@@ -361,7 +361,9 @@ distributions is recorded in `THIRD_PARTY_LICENSES/SERDES-AI-MIT.txt`.
 
 Reasoning behavior depends on the selected API. Public OpenAI Responses and Codex Responses
 forward their validated reasoning effort and summary settings (default summary `auto`),
-request encrypted reasoning, and replay returned private continuation state. Readable
+request encrypted reasoning, and replay returned private continuation state. Both accept
+every documented OpenAI effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)
+and send it unchanged; which values a model supports is decided by the provider. Readable
 thinking is emitted and persisted by default, separate from that private state. Anthropic
 signed/redacted blocks and compatible Chat `reasoning_content` are retained for tool
 continuation; no opaque fields enter transcript display. Public Responses also supports

@@ -143,9 +143,10 @@ fn parse_reasoning(map: &Map<String, Value>, name: &str) -> Result<Option<String
         return Ok(None);
     }
     let effort = required_string(map, "reasoning.effort", name)?;
-    if !matches!(effort, "low" | "medium" | "high") {
+    if !super::OPENAI_REASONING_EFFORTS.contains(&effort) {
         return Err(format!(
-            "profile {name:?}: 'reasoning.effort' must be 'low', 'medium', or 'high'"
+            "profile {name:?}: 'reasoning.effort' must be one of {}",
+            super::OPENAI_REASONING_EFFORTS.join(", ")
         ));
     }
     require_exact_string(map, "reasoning.summary", "auto", name)?;

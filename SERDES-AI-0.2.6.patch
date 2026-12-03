@@ -17774,7 +17774,7 @@ index c1e00c9..34b9981 100644
  
  /// Create a new OpenAI chat model.
 diff --git a/vendor/serdes-ai-models/src/openai/responses.rs b/vendor/serdes-ai-models/src/openai/responses.rs
-index 9384750..e13ae83 100644
+index 9384750..006cc08 100644
 --- a/vendor/serdes-ai-models/src/openai/responses.rs
 +++ b/vendor/serdes-ai-models/src/openai/responses.rs
 @@ -10,23 +10,28 @@
@@ -17810,7 +17810,7 @@ index 9384750..e13ae83 100644
  
  // ============================================================================
  // Responses API Settings
-@@ -58,6 +63,35 @@ pub struct OpenAIResponsesModelSettings {
+@@ -58,26 +63,70 @@ pub struct OpenAIResponsesModelSettings {
  
      /// Previous response ID for continuation
      pub previous_response_id: Option<String>,
@@ -17846,7 +17846,44 @@ index 9384750..e13ae83 100644
  }
  
  /// Reasoning effort level for reasoning models.
-@@ -180,11 +214,13 @@ impl Serialize for TruncationMode {
++///
++/// The variants are every value OpenAI documents for `reasoning.effort`; which
++/// values a given model accepts is decided by the provider.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+ pub enum ReasoningEffort {
+-    /// Minimal reasoning - fastest responses
++    /// No reasoning
++    None,
++    /// Minimal reasoning
++    Minimal,
++    /// Low reasoning - fastest of the reasoning levels
+     Low,
+     /// Balanced reasoning - default
+     #[default]
+     Medium,
+-    /// Deep reasoning - most thorough
++    /// Deep reasoning
+     High,
++    /// Extra-deep reasoning
++    XHigh,
++    /// Maximum reasoning
++    Max,
+ }
+ 
+ impl ReasoningEffort {
+     fn as_str(&self) -> &'static str {
+         match self {
++            Self::None => "none",
++            Self::Minimal => "minimal",
+             Self::Low => "low",
+             Self::Medium => "medium",
+             Self::High => "high",
++            Self::XHigh => "xhigh",
++            Self::Max => "max",
+         }
+     }
+ }
+@@ -180,11 +229,13 @@ impl Serialize for TruncationMode {
  
  /// Request body for the Responses API.
  #[derive(Debug, Clone, Serialize)]
@@ -17862,7 +17899,7 @@ index 9384750..e13ae83 100644
      /// System instructions (replaces system message).
      #[serde(skip_serializing_if = "Option::is_none")]
      pub instructions: Option<String>,
-@@ -217,14 +253,29 @@ pub struct ResponsesApiRequest {
+@@ -217,14 +268,29 @@ pub struct ResponsesApiRequest {
      /// User identifier for tracking.
      #[serde(skip_serializing_if = "Option::is_none")]
      pub user: Option<String>,
@@ -17870,11 +17907,11 @@ index 9384750..e13ae83 100644
 +    /// Store response for later retrieval. Stateless clients always send `false`.
 +    pub store: bool,
 +    /// Text generation configuration.
-+    #[serde(skip_serializing_if = "Option::is_none")]
-+    pub text: Option<ResponseTextConfig>,
-+    /// Stable prompt-cache identity.
      #[serde(skip_serializing_if = "Option::is_none")]
 -    pub store: Option<bool>,
++    pub text: Option<ResponseTextConfig>,
++    /// Stable prompt-cache identity.
++    #[serde(skip_serializing_if = "Option::is_none")]
 +    pub prompt_cache_key: Option<String>,
 +    /// Prompt-cache retention policy.
 +    #[serde(skip_serializing_if = "Option::is_none")]
@@ -17894,7 +17931,7 @@ index 9384750..e13ae83 100644
  /// Reasoning configuration.
  #[derive(Debug, Clone, Serialize)]
  pub struct ReasoningConfig {
-@@ -246,33 +297,67 @@ pub struct TruncationConfig {
+@@ -246,33 +312,67 @@ pub struct TruncationConfig {
  
  /// Input item for the Responses API.
  #[derive(Debug, Clone, Serialize)]
@@ -17919,12 +17956,7 @@ index 9384750..e13ae83 100644
          #[serde(skip_serializing_if = "Option::is_none")]
 -        reasoning_id: Option<String>,
 +        phase: Option<Text>,
-     },
--    /// Tool output.
--    #[serde(rename = "tool")]
--    Tool {
--        tool_call_id: String,
--        content: String,
++    },
 +    /// A prior assistant function call.
 +    FunctionCall {
 +        #[serde(rename = "type")]
@@ -17932,7 +17964,12 @@ index 9384750..e13ae83 100644
 +        call_id: Text,
 +        name: Text,
 +        arguments: Text,
-+    },
+     },
+-    /// Tool output.
+-    #[serde(rename = "tool")]
+-    Tool {
+-        tool_call_id: String,
+-        content: String,
 +    /// Output that matches a prior assistant function call.
 +    FunctionCallOutput {
 +        #[serde(rename = "type")]
@@ -17979,7 +18016,7 @@ index 9384750..e13ae83 100644
      /// Multi-part content.
      Parts(Vec<ResponseInputPart>),
  }
-@@ -476,7 +561,7 @@ pub struct ResponseError {
+@@ -476,7 +576,7 @@ pub struct ResponseError {
  }
  
  /// Output item from the Responses API.
@@ -17988,7 +18025,7 @@ index 9384750..e13ae83 100644
  #[serde(tag = "type")]
  #[allow(missing_docs)]
  pub enum ResponseOutputItem {
-@@ -486,6 +571,9 @@ pub enum ResponseOutputItem {
+@@ -486,6 +586,9 @@ pub enum ResponseOutputItem {
          id: String,
          #[serde(default)]
          summary: Vec<ReasoningSummaryItem>,
@@ -17998,7 +18035,7 @@ index 9384750..e13ae83 100644
          status: Option<String>,
      },
      /// Text message output.
-@@ -494,6 +582,7 @@ pub enum ResponseOutputItem {
+@@ -494,6 +597,7 @@ pub enum ResponseOutputItem {
          id: String,
          role: String,
          content: Vec<MessageContentItem>,
@@ -18006,7 +18043,7 @@ index 9384750..e13ae83 100644
          status: Option<String>,
      },
      /// Function tool call.
-@@ -549,16 +638,20 @@ pub enum ResponseOutputItem {
+@@ -549,16 +653,20 @@ pub enum ResponseOutputItem {
  }
  
  /// Reasoning summary item.
@@ -18030,7 +18067,7 @@ index 9384750..e13ae83 100644
  #[serde(tag = "type")]
  #[allow(missing_docs)]
  pub enum MessageContentItem {
-@@ -573,7 +666,7 @@ pub enum MessageContentItem {
+@@ -573,7 +681,7 @@ pub enum MessageContentItem {
  }
  
  /// Code interpreter result.
@@ -18039,7 +18076,7 @@ index 9384750..e13ae83 100644
  #[serde(tag = "type")]
  #[allow(missing_docs)]
  pub enum CodeInterpreterResult {
-@@ -586,7 +679,7 @@ pub enum CodeInterpreterResult {
+@@ -586,7 +694,7 @@ pub enum CodeInterpreterResult {
  }
  
  /// File search result.
@@ -18048,7 +18085,7 @@ index 9384750..e13ae83 100644
  #[allow(missing_docs)]
  pub struct FileSearchResult {
      pub file_id: String,
-@@ -596,7 +689,7 @@ pub struct FileSearchResult {
+@@ -596,7 +704,7 @@ pub struct FileSearchResult {
  }
  
  /// Image generation result.
@@ -18057,7 +18094,7 @@ index 9384750..e13ae83 100644
  #[allow(missing_docs)]
  pub struct ImageGenerationResult {
      pub image: Option<String>, // base64 or URL
-@@ -647,7 +740,7 @@ pub struct OutputTokensDetails {
+@@ -647,7 +755,7 @@ pub struct OutputTokensDetails {
  ///
  /// let response = model.request(&messages, &settings, &params).await?;
  /// ```
@@ -18066,7 +18103,7 @@ index 9384750..e13ae83 100644
  pub struct OpenAIResponsesModel {
      model_name: String,
      client: Client,
-@@ -660,6 +753,16 @@ pub struct OpenAIResponsesModel {
+@@ -660,6 +768,16 @@ pub struct OpenAIResponsesModel {
      default_settings: OpenAIResponsesModelSettings,
  }
  
@@ -18083,7 +18120,7 @@ index 9384750..e13ae83 100644
  impl OpenAIResponsesModel {
      /// Create a new OpenAI Responses model.
      pub fn new(model_name: impl Into<String>, api_key: impl Into<String>) -> Self {
-@@ -668,7 +771,7 @@ impl OpenAIResponsesModel {
+@@ -668,7 +786,7 @@ impl OpenAIResponsesModel {
  
          Self {
              model_name,
@@ -18092,7 +18129,7 @@ index 9384750..e13ae83 100644
              api_key: api_key.into(),
              base_url: "https://api.openai.com/v1".to_string(),
              organization: None,
-@@ -729,13 +832,6 @@ impl OpenAIResponsesModel {
+@@ -729,13 +847,6 @@ impl OpenAIResponsesModel {
          self
      }
  
@@ -18106,7 +18143,7 @@ index 9384750..e13ae83 100644
      /// Set the default timeout.
      #[must_use]
      pub fn with_timeout(mut self, timeout: Duration) -> Self {
-@@ -761,77 +857,82 @@ impl OpenAIResponsesModel {
+@@ -761,77 +872,82 @@ impl OpenAIResponsesModel {
          }
      }
  
@@ -18245,7 +18282,7 @@ index 9384750..e13ae83 100644
              UserContentPart::Image { image } => {
                  let url = match image {
                      ImageContent::Url(u) => u.url.clone(),
-@@ -843,61 +944,12 @@ impl OpenAIResponsesModel {
+@@ -843,61 +959,12 @@ impl OpenAIResponsesModel {
                          )
                      }
                  };
@@ -18309,7 +18346,7 @@ index 9384750..e13ae83 100644
          }
      }
  
-@@ -922,12 +974,16 @@ impl OpenAIResponsesModel {
+@@ -922,12 +989,16 @@ impl OpenAIResponsesModel {
      /// Build the request body.
      fn build_request(
          &self,
@@ -18329,7 +18366,7 @@ index 9384750..e13ae83 100644
  
          let tools = if params.tools.is_empty() {
              None
-@@ -951,7 +1007,8 @@ impl OpenAIResponsesModel {
+@@ -951,7 +1022,8 @@ impl OpenAIResponsesModel {
              .truncation
              .map(|t| TruncationConfig { truncation_type: t });
  
@@ -18339,7 +18376,7 @@ index 9384750..e13ae83 100644
              model: self.model_name.clone(),
              input,
              instructions,
-@@ -965,55 +1022,117 @@ impl OpenAIResponsesModel {
+@@ -965,55 +1037,117 @@ impl OpenAIResponsesModel {
              service_tier: self.default_settings.service_tier,
              truncation,
              user: None,
@@ -18476,7 +18513,7 @@ index 9384750..e13ae83 100644
                              }
                          }
                      }
-@@ -1022,32 +1141,39 @@ impl OpenAIResponsesModel {
+@@ -1022,32 +1156,39 @@ impl OpenAIResponsesModel {
                      call_id,
                      name,
                      arguments,
@@ -18526,10 +18563,14 @@ index 9384750..e13ae83 100644
          };
  
          let usage = resp.usage.map(|u| RequestUsage {
-@@ -1076,31 +1202,138 @@ impl OpenAIResponsesModel {
+@@ -1076,31 +1217,138 @@ impl OpenAIResponsesModel {
              kind: "response".to_string(),
          })
      }
++}
++
++fn reasoning_item(thinking: &ThinkingPart) -> Option<&JsonValue> {
++    thinking.provider_details.as_ref()?.get("reasoning_item")
 +}
  
 -    /// Handle API error response.
@@ -18537,9 +18578,7 @@ index 9384750..e13ae83 100644
 -        // Try to parse as OpenAI error
 -        if let Ok(err) = serde_json::from_str::<super::types::OpenAIError>(body) {
 -            let code = err.error.code.clone();
-+fn reasoning_item(thinking: &ThinkingPart) -> Option<&JsonValue> {
-+    thinking.provider_details.as_ref()?.get("reasoning_item")
-+}
++type WireInput<'a> = ResponseInput<&'a JsonValue, Cow<'a, str>, ResponseInputContent<&'a str>>;
  
 -            if status == 401 {
 -                return ModelError::auth(err.error.message);
@@ -18550,17 +18589,15 @@ index 9384750..e13ae83 100644
 -            if status == 404 {
 -                return ModelError::NotFound(err.error.message);
 -            }
-+type WireInput<'a> = ResponseInput<&'a JsonValue, Cow<'a, str>, ResponseInputContent<&'a str>>;
++struct ResponsesInputs {
++    source: RefCell<Box<dyn RecordSource>>,
++    failure: RefCell<Option<SourceError>>,
++}
  
 -            return ModelError::Api {
 -                message: err.error.message,
 -                code,
 -            };
-+struct ResponsesInputs {
-+    source: RefCell<Box<dyn RecordSource>>,
-+    failure: RefCell<Option<SourceError>>,
-+}
-+
 +impl std::fmt::Debug for ResponsesInputs {
 +    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 +        f.write_str("ResponsesInputs")
@@ -18666,14 +18703,14 @@ index 9384750..e13ae83 100644
 +        seq.end()
 +    }
 +}
- 
--        ModelError::http(status, body)
++
 +fn required_call_id(call_id: Option<&str>) -> Result<&str, ModelError> {
 +    call_id
 +        .filter(|value| !value.is_empty())
 +        .ok_or_else(|| ModelError::api("function call identifier is missing"))
 +}
-+
+ 
+-        ModelError::http(status, body)
 +fn require_completed_status(status: Option<&str>) -> Result<(), ModelError> {
 +    if status != Some("completed") {
 +        return Err(ModelError::api(
@@ -18684,7 +18721,7 @@ index 9384750..e13ae83 100644
  }
  
  #[async_trait]
-@@ -1123,8 +1356,26 @@ impl Model for OpenAIResponsesModel {
+@@ -1123,8 +1371,26 @@ impl Model for OpenAIResponsesModel {
          settings: &ModelSettings,
          params: &ModelRequestParameters,
      ) -> Result<ModelResponse, ModelError> {
@@ -18692,7 +18729,7 @@ index 9384750..e13ae83 100644
 +        self.request_shared(&SharedHistory::copied_from(messages), settings, params)
 +            .await
 +    }
-+
+ 
 +    async fn request_shared(
 +        &self,
 +        history: &SharedHistory,
@@ -18702,7 +18739,7 @@ index 9384750..e13ae83 100644
 +        self.request_records(Arc::new(history.lease()), settings, params)
 +            .await
 +    }
- 
++
 +    async fn request_records(
 +        &self,
 +        feed: Arc<dyn RecordFeed>,
@@ -18712,7 +18749,7 @@ index 9384750..e13ae83 100644
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
          let mut request = self
-@@ -1141,18 +1392,29 @@ impl Model for OpenAIResponsesModel {
+@@ -1141,18 +1407,29 @@ impl Model for OpenAIResponsesModel {
              request = request.header("OpenAI-Project", project);
          }
  
@@ -18750,7 +18787,7 @@ index 9384750..e13ae83 100644
  
          self.process_response(resp)
      }
-@@ -1162,10 +1424,20 @@ impl Model for OpenAIResponsesModel {
+@@ -1162,10 +1439,20 @@ impl Model for OpenAIResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -18772,7 +18809,22 @@ index 9384750..e13ae83 100644
  
          // Convert to a single-event stream
          let events: Vec<Result<serdes_ai_core::messages::ModelResponseStreamEvent, ModelError>> =
-@@ -1266,22 +1538,211 @@ mod tests {
+@@ -1204,6 +1491,14 @@ mod tests {
+             serde_json::to_string(&ReasoningEffort::High).unwrap(),
+             "\"high\""
+         );
++        for (effort, wire) in [
++            (ReasoningEffort::None, "\"none\""),
++            (ReasoningEffort::Minimal, "\"minimal\""),
++            (ReasoningEffort::XHigh, "\"xhigh\""),
++            (ReasoningEffort::Max, "\"max\""),
++        ] {
++            assert_eq!(serde_json::to_string(&effort).unwrap(), wire);
++        }
+     }
+ 
+     #[test]
+@@ -1266,22 +1561,211 @@ mod tests {
  
      #[test]
      fn test_response_input_serialization() {

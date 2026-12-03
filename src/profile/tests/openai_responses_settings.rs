@@ -54,7 +54,8 @@ fn openai_responses_rejects_inapplicable_and_conflicting_settings() {
     let invalid_settings = [
         json!({"reasoning.enabled": true, "reasoning.effort": "high"}),
         json!({"reasoning.enabled": false, "reasoning.summary": "auto"}),
-        json!({"reasoning.enabled": true, "reasoning.effort": "minimal", "reasoning.summary": "auto"}),
+        json!({"reasoning.enabled": true, "reasoning.effort": "ultra", "reasoning.summary": "auto"}),
+        json!({"reasoning.enabled": true, "reasoning.effort": "XHIGH", "reasoning.summary": "auto"}),
         json!({"text.verbosity": "max"}),
         json!({"prompt-caching": "5m"}),
         json!({"seed": 1}),

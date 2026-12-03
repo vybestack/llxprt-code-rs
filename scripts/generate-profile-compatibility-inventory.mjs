@@ -979,8 +979,9 @@ export function renderMarkdown(artifact) {
   push('paths are limited to an origin, `/v1`, `/responses`, or `/v1/responses`, with one optional trailing');
   push('slash.');
   push();
-  push('Responses reasoning requires `reasoning.enabled: true`, effort `low`, `medium`, or `high`, and');
-  push('summary `concise`, `detailed`, or `auto`. Optional `text.verbosity` uses the same three levels.');
+  push('Responses reasoning requires `reasoning.enabled: true`, effort `none`, `minimal`, `low`,');
+  push('`medium`, `high`, `xhigh`, or `max`, and summary `concise`, `detailed`, or `auto`. The provider');
+  push('decides which efforts a model accepts. Optional `text.verbosity` is `low`, `medium`, or `high`.');
   push('Omitted `prompt-caching`, `1h`, and `24h` send the validated session label as');
   push('`prompt_cache_key` with retention `24h`; `off` omits both fields. Session labels therefore leave');
   push('the process in cached mode and must not contain project or secret information. The literal');
@@ -1008,8 +1009,8 @@ export function renderMarkdown(artifact) {
   push();
   push("Codex `context-limit` is a positive JSON integer, preserved as the agent's configured");
   push("context budget rather than constrained to a single model window. Zero and other types");
-  push("reject. Enabled reasoning accepts `low`, `medium`, or `high` (the existing Responses");
-  push("effort levels); the configured value is projected onto the Codex HTTP request with");
+  push("reject. Enabled reasoning accepts the same effort levels as public OpenAI Responses;");
+  push("the configured value is projected onto the Codex HTTP request with");
   push("summary `auto`. Disabled reasoning still requires effort and summary to be omitted.");
   push();
   push("The current `astramedium` shape includes host image-resize settings.");

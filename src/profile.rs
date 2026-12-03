@@ -255,6 +255,11 @@ pub const DEFAULT_CALLS: usize = 16;
 pub const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 120;
 pub const MAX_SHELL_TIMEOUT_SECONDS: u64 = 7_200;
 
+/// Every `reasoning.effort` value OpenAI documents for the Responses API. Which
+/// values a model accepts is model-dependent; the provider rejects unsupported ones.
+pub(crate) const OPENAI_REASONING_EFFORTS: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 impl MaxToolCalls {
     /// Strict parse in the file's sibling-key error style: only a JSON
     /// integer is accepted; 0, out-of-range values, strings, floats, and

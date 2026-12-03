@@ -35,8 +35,9 @@ transcript on every round, force `store: false`, and never send `previous_respon
 paths are limited to an origin, `/v1`, `/responses`, or `/v1/responses`, with one optional trailing
 slash.
 
-Responses reasoning requires `reasoning.enabled: true`, effort `low`, `medium`, or `high`, and
-summary `concise`, `detailed`, or `auto`. Optional `text.verbosity` uses the same three levels.
+Responses reasoning requires `reasoning.enabled: true`, effort `none`, `minimal`, `low`,
+`medium`, `high`, `xhigh`, or `max`, and summary `concise`, `detailed`, or `auto`. The provider
+decides which efforts a model accepts. Optional `text.verbosity` is `low`, `medium`, or `high`.
 Omitted `prompt-caching`, `1h`, and `24h` send the validated session label as
 `prompt_cache_key` with retention `24h`; `off` omits both fields. Session labels therefore leave
 the process in cached mode and must not contain project or secret information. The literal
@@ -79,8 +80,8 @@ TypeScript inputs, not aliases accepted by this Rust runtime.
 
 Codex `context-limit` is a positive JSON integer, preserved as the agent's configured
 context budget rather than constrained to a single model window. Zero and other types
-reject. Enabled reasoning accepts `low`, `medium`, or `high` (the existing Responses
-effort levels); the configured value is projected onto the Codex HTTP request with
+reject. Enabled reasoning accepts the same effort levels as public OpenAI Responses;
+the configured value is projected onto the Codex HTTP request with
 summary `auto`. Disabled reasoning still requires effort and summary to be omitted.
 
 The current `astramedium` shape includes host image-resize settings.
