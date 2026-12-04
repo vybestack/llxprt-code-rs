@@ -242,6 +242,9 @@ fn recovered_calls(old: Vec<&gateway::TurnRecord>) -> Result<Recovery, StoreErro
     Ok(Recovery { rounds, replies })
 }
 
+#[allow(dead_code)] // The provider-ledger writer/reader cutover is a later sub-commit.
+mod ledger;
+
 #[cfg(test)]
 mod tests;
 
