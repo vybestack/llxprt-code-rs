@@ -15,13 +15,17 @@ impl SessionStore {
     pub(crate) fn committed_provider_turns(&self) -> Result<Vec<gateway::TurnRecord>, StoreError> {
         self.locked(|| {
             let _ = self.read()?;
-            let mut turns = Vec::new();
-            ledger::replay(&self.dir, |entry| {
-                gateway::apply(&mut turns, &entry.command).map_err(protocol_error)?;
-                Ok(())
-            })?;
-            Ok(turns)
+            self.replay_committed_provider_turns()
         })
+    }
+
+    fn replay_committed_provider_turns(&self) -> Result<Vec<gateway::TurnRecord>, StoreError> {
+        let mut turns = Vec::new();
+        ledger::replay(&self.dir, |entry| {
+            gateway::apply(&mut turns, &entry.command).map_err(protocol_error)?;
+            Ok(())
+        })?;
+        Ok(turns)
     }
 
     pub(crate) fn publish_render_contract(
@@ -54,9 +58,10 @@ impl SessionStore {
             intent.owner = reserved.owner.clone();
             intent.branch = reserved.branch_id.clone();
             intent.epoch = state.provider_epoch;
+            let mut turns = self.replay_committed_provider_turns()?;
             intent.identity = match intent.kind {
                 gateway::TurnKind::Conversation => {
-                    format!("{}:{}", self.session_id, state.provider_turns.len() + 1)
+                    format!("{}:{}", self.session_id, turns.len() + 1)
                 }
                 gateway::TurnKind::Management => format!(
                     "{}:{}:management:{}",
@@ -65,9 +70,7 @@ impl SessionStore {
                     gateway::digest(intent.identity.as_bytes())
                 ),
             };
-            let mut candidate = state.provider_turns.clone();
-            gateway::apply(&mut candidate, &Command::Intent(intent.clone()))
-                .map_err(protocol_error)?;
+            gateway::apply(&mut turns, &Command::Intent(intent.clone())).map_err(protocol_error)?;
             self.append_event(log::Event::Provider {
                 branch_id: reserved.branch_id.clone(),
                 owner: reserved.owner.clone(),
@@ -87,8 +90,8 @@ impl SessionStore {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
             let intent = permit.consume();
-            if !state
-                .provider_turns
+            if !self
+                .replay_committed_provider_turns()?
                 .iter()
                 .any(|r| r.intent == intent && r.status == Status::Intent)
             {
@@ -105,8 +108,8 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
-            let mut candidate = state.provider_turns.clone();
-            gateway::apply(&mut candidate, &command).map_err(protocol_error)?;
+            let mut turns = self.replay_committed_provider_turns()?;
+            gateway::apply(&mut turns, &command).map_err(protocol_error)?;
             self.append_event(log::Event::Provider {
                 branch_id: reserved.branch_id.clone(),
                 owner: reserved.owner.clone(),
@@ -146,8 +149,7 @@ impl SessionStore {
         let identity = self.locked(|| {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
-            state
-                .provider_turns
+            self.replay_committed_provider_turns()?
                 .iter()
                 .rev()
                 .find(|r| {
@@ -177,9 +179,9 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
-            let old: Vec<_> = state
-                .provider_turns
-                .iter()
+            let old: Vec<_> = self
+                .replay_committed_provider_turns()?
+                .into_iter()
                 .filter(|r| {
                     r.intent.branch == reserved.branch_id && r.intent.owner != reserved.owner
                 })
@@ -214,7 +216,7 @@ fn protocol_error(error: gateway::GatewayError) -> StoreError {
     StoreError::Invalid(error.to_string())
 }
 
-fn recovered_calls(old: Vec<&gateway::TurnRecord>) -> Result<Recovery, StoreError> {
+fn recovered_calls(old: Vec<gateway::TurnRecord>) -> Result<Recovery, StoreError> {
     let mut rounds = Vec::new();
     let mut replies = Vec::new();
     for r in old.into_iter().filter(|r| {
