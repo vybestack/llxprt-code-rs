@@ -328,7 +328,6 @@ fn bind_provider_ledger_reference(
         branch_id,
         owner,
         command,
-        result_live,
     } = &event
     else {
         return Ok((vec![event], None));
@@ -355,7 +354,6 @@ fn bind_provider_ledger_reference(
         owner: owner.clone(),
         epoch,
         command: command.clone(),
-        result_live: result_live.clone(),
     };
     let reference = provider_turn::ledger::stage(dir, &entry)?;
     Ok((

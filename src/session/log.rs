@@ -28,7 +28,6 @@ pub(super) enum Event {
         branch_id: String,
         owner: String,
         command: crate::context_gateway::Command,
-        result_live: Option<String>,
     },
     RenderContract {
         branch_id: String,

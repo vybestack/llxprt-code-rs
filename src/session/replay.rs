@@ -44,7 +44,6 @@ pub(super) fn apply_committed_batch(
                 branch_id: branch_id.clone(),
                 owner: owner.clone(),
                 command: entry.command,
-                result_live: entry.result_live,
             }],
         };
         apply_batch(state, &materialized_batch)?;

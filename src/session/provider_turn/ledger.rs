@@ -21,8 +21,7 @@ pub(crate) struct TransactionId(pub(crate) [u8; 16]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LeaseId(pub(crate) [u8; 16]);
 
-/// One durable protocol transition. `result_live` is present only on a tool
-/// completion and retains the exact approved provider-facing projection.
+/// One durable provider protocol transition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LedgerEntry {
     pub transaction_id: TransactionId,
@@ -31,7 +30,6 @@ pub(crate) struct LedgerEntry {
     pub owner: String,
     pub epoch: u64,
     pub command: Command,
-    pub result_live: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,15 +72,6 @@ impl LedgerEntry {
             return Err(StoreError::Invalid(
                 "provider ledger identity is invalid".into(),
             ));
-        }
-        match (&self.command, &self.result_live) {
-            (Command::Complete { .. }, Some(_)) => {}
-            (Command::Complete { .. }, None) | (_, Some(_)) => {
-                return Err(StoreError::Invalid(
-                    "provider ledger live result does not match completion".into(),
-                ));
-            }
-            (_, None) => {}
         }
         Ok(())
     }
@@ -681,7 +670,12 @@ mod tests {
         [byte; 16]
     }
 
-    fn entry(tx: u8, lease: u8, command: Command, result_live: Option<&str>) -> LedgerEntry {
+    fn entry(
+        tx: u8,
+        lease: u8,
+        command: Command,
+        _transient_projection: Option<&str>,
+    ) -> LedgerEntry {
         LedgerEntry {
             transaction_id: TransactionId(id(tx)),
             lease_id: LeaseId(id(lease)),
@@ -689,12 +683,11 @@ mod tests {
             owner: "owner-a".into(),
             epoch: 7,
             command,
-            result_live: result_live.map(str::to_owned),
         }
     }
 
     #[test]
-    fn response_staging_execution_and_live_projection_replay_in_order() {
+    fn response_staging_execution_replay_omits_transient_projection() {
         let root = tempfile::tempdir().unwrap();
         let dir = openat::Dir::open(root.path()).unwrap();
         let intent = crate::context_gateway::SendIntent {
@@ -762,9 +755,11 @@ mod tests {
             serde_json::to_vec(&sequence).unwrap()
         );
         assert_eq!(replayed[1].lease_id, LeaseId(id(9)));
-        assert_eq!(
-            replayed[3].result_live.as_deref(),
-            Some("approved live evidence")
+        assert!(
+            !String::from_utf8(serde_json::to_vec(&replayed).unwrap())
+                .unwrap()
+                .contains("result_live"),
+            "the provider ledger must not persist the transient projection"
         );
     }
 
@@ -911,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_frame_corruption_and_projection_mismatch_fail_closed() {
+    fn committed_frame_corruption_fails_closed() {
         let root = tempfile::tempdir().unwrap();
         let dir = openat::Dir::open(root.path()).unwrap();
         let completed = entry(
@@ -926,16 +921,6 @@ mod tests {
             Some("live"),
         );
         append(&dir, &completed).unwrap();
-        assert!(entry(
-            2,
-            9,
-            Command::Recover {
-                branch: "branch-a".into()
-            },
-            Some("invalid")
-        )
-        .validate()
-        .is_err());
         let mut file = open_log(&dir, libc::O_RDWR).unwrap();
         file.seek(std::io::SeekFrom::Start(HEADER_LEN as u64))
             .unwrap();

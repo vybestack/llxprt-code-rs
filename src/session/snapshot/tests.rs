@@ -350,7 +350,6 @@ fn indexed_provider_intent_event() -> log::Event {
         branch_id: "b1".into(),
         owner: "owner".into(),
         command: crate::context_gateway::Command::Intent(intent),
-        result_live: None,
     }
 }
 
@@ -471,7 +470,6 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
             branch_id: "b1".into(),
             owner: "owner".into(),
             command: Command::Intent(intent),
-            result_live: None,
         }],
     )
     .unwrap();
@@ -485,7 +483,6 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
                 identity: identity.into(),
                 bytes: b"provider response".to_vec(),
             },
-            result_live: None,
         }],
     )
     .unwrap();
@@ -505,7 +502,6 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
                     completion: None,
                 }],
             },
-            result_live: None,
         }],
     )
     .unwrap();
@@ -525,7 +521,6 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
                 ok: true,
                 result: result.clone(),
             },
-            result_live: Some(result.clone()),
         }],
     )
     .unwrap();
