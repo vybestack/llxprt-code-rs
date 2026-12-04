@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 19;
+pub const STORE_VERSION: u32 = 20;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -139,6 +139,26 @@ impl HistoryCursor {
                 .ok_or_else(|| StoreError::Corrupt("test history round is missing".into()));
         }
         store.read_archived_round(&turn.branch_id, ordinal)
+    }
+
+    /// Read a committed round from existing archive files without opening a writable
+    /// SessionStore. Used by read-only transcript consumers.
+    pub(crate) fn read_round_at(
+        &self,
+        session: &SessionId,
+        config_root: &Path,
+        turn_index: usize,
+        ordinal: usize,
+    ) -> Result<RoundRecord, StoreError> {
+        let turn = self.turns.get(turn_index).ok_or_else(|| {
+            StoreError::Corrupt("history cursor turn index is out of bounds".to_string())
+        })?;
+        if ordinal >= turn.round_count {
+            return Err(StoreError::Corrupt(
+                "history cursor round ordinal is out of bounds".to_string(),
+            ));
+        }
+        SessionStore::read_archived_round_at(session, config_root, &turn.branch_id, ordinal)
     }
 
     pub(crate) fn for_each_round(
@@ -775,14 +795,40 @@ impl SessionStore {
         branch_id: &str,
         ordinal: usize,
     ) -> Result<RoundRecord, StoreError> {
+        Self::read_archived_round_from_dir(&self.dir, branch_id, ordinal)
+    }
+
+    fn read_archived_round_from_dir(
+        dir: &openat::Dir,
+        branch_id: &str,
+        ordinal: usize,
+    ) -> Result<RoundRecord, StoreError> {
         let branch = log::round_archive::branch_handle(branch_id);
         let ordinal = u64::try_from(ordinal)
             .map_err(|_| StoreError::Corrupt("round ordinal overflow".into()))?;
-        let location = log::round_archive::lookup_round(&self.dir, branch, ordinal)?
+        let location = log::round_archive::lookup_round(dir, branch, ordinal)?
             .ok_or_else(|| StoreError::Corrupt("committed round is missing from archive".into()))?;
-        let bytes = log::round_archive::read_round_at(&self.dir, branch, ordinal, location)?;
+        let bytes = log::round_archive::read_round_at(dir, branch, ordinal, location)?;
         serde_json::from_slice(&bytes)
             .map_err(|_| StoreError::Corrupt("archived round payload is invalid".into()))
+    }
+
+    /// Read one committed transcript round using existing files only. This path does not
+    /// open a writable SessionStore, create a lock, repair a tail, or publish archive heads.
+    pub(crate) fn read_archived_round_at(
+        session: &SessionId,
+        config_root: &Path,
+        branch_id: &str,
+        ordinal: usize,
+    ) -> Result<RoundRecord, StoreError> {
+        let config = crate::tools::open_root(config_root).map_err(StoreError::Io)?;
+        let sessions = config
+            .sub_dir("code-rs-sessions")
+            .map_err(|_| StoreError::Io("open existing sessions directory failed".into()))?;
+        let dir = sessions
+            .sub_dir(&session.id)
+            .map_err(|_| StoreError::Io("open existing session directory failed".into()))?;
+        Self::read_archived_round_from_dir(&dir, branch_id, ordinal)
     }
 
     /// Explicit compatibility bridge for consumers that still require complete owned rounds.

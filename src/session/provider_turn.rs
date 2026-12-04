@@ -10,6 +10,20 @@ pub(crate) struct Recovery {
     pub replies: Vec<Vec<u8>>,
 }
 impl SessionStore {
+    /// Replay committed provider-ledger entries in sequence order into the
+    /// protocol state used by recovery consumers.
+    pub(crate) fn committed_provider_turns(&self) -> Result<Vec<gateway::TurnRecord>, StoreError> {
+        self.locked(|| {
+            let _ = self.read()?;
+            let mut turns = Vec::new();
+            ledger::replay(&self.dir, |entry| {
+                gateway::apply(&mut turns, &entry.command).map_err(protocol_error)?;
+                Ok(())
+            })?;
+            Ok(turns)
+        })
+    }
+
     pub(crate) fn publish_render_contract(
         &self,
         reserved: &ReservedRequest,

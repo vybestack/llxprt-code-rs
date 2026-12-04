@@ -422,7 +422,6 @@ pub(crate) fn append(dir: &openat::Dir, entry: &LedgerEntry) -> Result<(), Store
 }
 
 /// Replay validated committed entries in order without retaining the ledger.
-#[cfg(test)]
 pub(crate) fn replay(
     dir: &openat::Dir,
     mut visit: impl FnMut(&LedgerEntry) -> Result<(), StoreError>,
