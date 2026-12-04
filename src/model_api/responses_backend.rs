@@ -568,4 +568,6 @@ Connection: close
         );
         server.join().expect("server");
     }
+
+    mod wire_identity_tests;
 }
