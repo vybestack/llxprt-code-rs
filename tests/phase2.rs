@@ -2209,41 +2209,52 @@ fn second_model_call_observes_renewed_lease_after_elapsed_interval() {
     assert_eq!(b.rounds.len(), 2);
 }
 
+/// Build completed branches through committed round events so the overflow fixtures have
+/// the round-index pages required by the current session format.
+fn complete_overflow_fixture_branch(
+    store: &SessionStore,
+    cwd: &Path,
+    requested_turn: Option<u32>,
+    prompt: &str,
+) {
+    let reserved = store
+        .start_request(requested_turn, None, prompt, cwd)
+        .unwrap();
+    let rounds = [RoundRecord {
+        thinking: String::new(),
+        continuation: None,
+        assistant: "done".into(),
+        calls: Vec::new(),
+    }];
+    store.finalize(&reserved, "done", &rounds).unwrap();
+}
+
 /// Checked arithmetic: a fork that would overflow the attempt counter returns a typed
 /// input error, never a panic.
 #[test]
 fn attempt_overflow_is_a_typed_error() {
     let cwd = new_cwd();
     let _root = shared_root();
-    let state = SessionState {
-        provider_epoch: 0,
-        provider_turns: Vec::new(),
-        render_contracts: Vec::new(),
-        version: llxprt_code_rs::session::STORE_VERSION,
-        session_id: "attemptmax".into(),
-        cwd: Some(cwd.canonicalize().unwrap().to_string_lossy().to_string()),
-        cwd_dev: workspace_identity(&cwd).0,
-        cwd_ino: workspace_identity(&cwd).1,
-        branches: vec![
-            branch(1, 1, "b1", "P1", Lifecycle::Completed),
-            branch(1, u32::MAX, "b2", "P2", Lifecycle::Completed),
-        ],
-        next_branch_seq: 2,
-    };
     let store = SessionStore::load(&SessionId::parse("attemptmax").unwrap()).unwrap();
-    let install = store.replace_snapshot(&state);
-    let installed = install.is_ok();
-    let outcome = install.and_then(|()| store.start_request(Some(1), None, "fork-attempt", &cwd));
+    complete_overflow_fixture_branch(&store, &cwd, None, "P1");
+    complete_overflow_fixture_branch(&store, &cwd, Some(1), "P2");
+
+    let mut state = store.snapshot().unwrap();
+    let max_attempt = state
+        .branches
+        .iter_mut()
+        .find(|branch| branch.branch_id == "b2")
+        .unwrap();
+    assert_eq!(max_attempt.attempt, 2);
+    max_attempt.attempt = u32::MAX;
+    store.replace_snapshot(&state).unwrap();
+
+    let outcome = store.start_request(Some(1), None, "fork-attempt", &cwd);
     match outcome {
         Err(StoreError::Invalid(m)) if m.contains("attempt overflow") => {}
         other => panic!("attempt overflow must be a typed Invalid error, got {other:?}"),
     }
-    let snap = store.snapshot().unwrap();
-    assert_eq!(
-        snap.branches.len(),
-        usize::from(installed) * 2,
-        "no branch may be added on overflow"
-    );
+    assert_eq!(store.snapshot().unwrap().branches.len(), 2);
 }
 
 /// Checked arithmetic: next_branch_seq at u64::MAX with a live completed branch makes a
@@ -2252,32 +2263,19 @@ fn attempt_overflow_is_a_typed_error() {
 fn branch_seq_overflow_is_a_typed_error() {
     let cwd = new_cwd();
     let _root = shared_root();
-    let state = SessionState {
-        provider_epoch: 0,
-        provider_turns: Vec::new(),
-        render_contracts: Vec::new(),
-        version: llxprt_code_rs::session::STORE_VERSION,
-        session_id: "seqmax".into(),
-        cwd: Some(cwd.canonicalize().unwrap().to_string_lossy().to_string()),
-        cwd_dev: workspace_identity(&cwd).0,
-        cwd_ino: workspace_identity(&cwd).1,
-        branches: vec![branch(1, 1, "b1", "P1", Lifecycle::Completed)],
-        next_branch_seq: u64::MAX,
-    };
     let store = SessionStore::load(&SessionId::parse("seqmax").unwrap()).unwrap();
-    let install = store.replace_snapshot(&state);
-    let installed = install.is_ok();
-    let outcome = install.and_then(|()| store.start_request(Some(1), None, "fork-seq", &cwd));
+    complete_overflow_fixture_branch(&store, &cwd, None, "P1");
+
+    let mut state = store.snapshot().unwrap();
+    state.next_branch_seq = u64::MAX;
+    store.replace_snapshot(&state).unwrap();
+
+    let outcome = store.start_request(Some(1), None, "fork-seq", &cwd);
     match outcome {
         Err(StoreError::Invalid(m)) if m.contains("overflow") => {}
         other => panic!("branch sequence overflow must be typed, got {other:?}"),
     }
-    let snap = store.snapshot().unwrap();
-    assert_eq!(
-        snap.branches.len(),
-        usize::from(installed),
-        "no branch may be added on overflow"
-    );
+    assert_eq!(store.snapshot().unwrap().branches.len(), 1);
 }
 
 fn read_current_state(session_dir: &std::path::Path) -> SessionState {
