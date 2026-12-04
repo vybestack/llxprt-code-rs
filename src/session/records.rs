@@ -184,3 +184,204 @@ fn required_continuation<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<crate::reasoning::Continuation>, D::Error> {
     Option::deserialize(d)
 }
+
+/// Opaque 128-bit identifier used by the indexed session record format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct RecordHandle(pub(crate) [u8; 16]);
+
+/// Location of one bounded immutable record frame in a session segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct RecordLocation {
+    pub handle: RecordHandle,
+    pub offset: u64,
+    pub frame_len: u32,
+    pub digest: [u8; 16],
+}
+
+#[allow(dead_code)]
+impl RecordLocation {
+    pub(crate) fn validate(&self) -> Result<(), crate::session::StoreError> {
+        const MAX_RECORD_FRAME_BYTES: u32 = 64 * 1024 + 128;
+        if self.frame_len == 0 || self.frame_len > MAX_RECORD_FRAME_BYTES {
+            return Err(crate::session::StoreError::Corrupt(
+                "indexed session record has an invalid frame length".into(),
+            ));
+        }
+        self.offset
+            .checked_add(u64::from(self.frame_len))
+            .ok_or_else(|| {
+                crate::session::StoreError::Corrupt(
+                    "indexed session record offset overflows".into(),
+                )
+            })?;
+        Ok(())
+    }
+}
+
+/// Bounded ordered page mapping one branch's round ordinals to immutable frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct RoundIndexPage {
+    pub format_version: u32,
+    pub branch: RecordHandle,
+    pub entries: Vec<RoundIndexEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct RoundIndexEntry {
+    pub ordinal: u64,
+    pub record: RecordLocation,
+}
+
+#[allow(dead_code)]
+impl RoundIndexPage {
+    pub(crate) const FORMAT_VERSION: u32 = 1;
+    pub(crate) const MAX_ENTRIES: usize = 128;
+
+    pub(crate) fn validate(&self) -> Result<(), crate::session::StoreError> {
+        if self.format_version != Self::FORMAT_VERSION || self.entries.len() > Self::MAX_ENTRIES {
+            return Err(crate::session::StoreError::Corrupt(
+                "round index page has an unsupported version or size".into(),
+            ));
+        }
+        let mut previous = None;
+        for entry in &self.entries {
+            entry.record.validate()?;
+            if previous.is_some_and(|ordinal: u64| ordinal.checked_add(1) != Some(entry.ordinal)) {
+                return Err(crate::session::StoreError::Corrupt(
+                    "round index ordinals are not contiguous".into(),
+                ));
+            }
+            previous = Some(entry.ordinal);
+        }
+        Ok(())
+    }
+}
+
+/// Ordered durable reference to one provider-turn ledger record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct ProviderTurnIndexEntry {
+    pub sequence: u64,
+    pub transaction: RecordHandle,
+    pub lease: RecordHandle,
+    pub record: RecordLocation,
+}
+
+/// Bounded ordered page of provider-turn ledger references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct ProviderTurnIndexPage {
+    pub format_version: u32,
+    pub entries: Vec<ProviderTurnIndexEntry>,
+}
+
+#[allow(dead_code)]
+impl ProviderTurnIndexPage {
+    pub(crate) const FORMAT_VERSION: u32 = 1;
+    pub(crate) const MAX_ENTRIES: usize = 128;
+
+    pub(crate) fn validate(&self) -> Result<(), crate::session::StoreError> {
+        if self.format_version != Self::FORMAT_VERSION || self.entries.len() > Self::MAX_ENTRIES {
+            return Err(crate::session::StoreError::Corrupt(
+                "provider-turn index page has an unsupported version or size".into(),
+            ));
+        }
+        let mut previous = None;
+        for entry in &self.entries {
+            entry.record.validate()?;
+            if previous.is_some_and(|sequence: u64| sequence >= entry.sequence) {
+                return Err(crate::session::StoreError::Corrupt(
+                    "provider-turn index sequence is not increasing".into(),
+                ));
+            }
+            previous = Some(entry.sequence);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    fn location(offset: u64, handle: u8) -> RecordLocation {
+        RecordLocation {
+            handle: RecordHandle([handle; 16]),
+            offset,
+            frame_len: 64,
+            digest: [handle; 16],
+        }
+    }
+
+    #[test]
+    fn round_index_pages_are_bounded_contiguous_and_roundtrip() {
+        let page = RoundIndexPage {
+            format_version: RoundIndexPage::FORMAT_VERSION,
+            branch: RecordHandle([7; 16]),
+            entries: vec![
+                RoundIndexEntry {
+                    ordinal: 4,
+                    record: location(0, 1),
+                },
+                RoundIndexEntry {
+                    ordinal: 5,
+                    record: location(64, 2),
+                },
+            ],
+        };
+        page.validate().unwrap();
+        let encoded = serde_json::to_vec(&page).unwrap();
+        let decoded: RoundIndexPage = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, page);
+
+        let mut gap = page.clone();
+        gap.entries[1].ordinal = 6;
+        assert!(matches!(
+            gap.validate(),
+            Err(crate::session::StoreError::Corrupt(_))
+        ));
+        let mut oversized = page;
+        oversized.entries.resize(
+            RoundIndexPage::MAX_ENTRIES + 1,
+            RoundIndexEntry {
+                ordinal: 0,
+                record: location(0, 3),
+            },
+        );
+        assert!(matches!(
+            oversized.validate(),
+            Err(crate::session::StoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn provider_turn_pages_require_order_and_valid_locations() {
+        let entry = |sequence, id| ProviderTurnIndexEntry {
+            sequence,
+            transaction: RecordHandle([id; 16]),
+            lease: RecordHandle([id.wrapping_add(1); 16]),
+            record: location(sequence * 64, id),
+        };
+        let page = ProviderTurnIndexPage {
+            format_version: ProviderTurnIndexPage::FORMAT_VERSION,
+            entries: vec![entry(2, 1), entry(5, 3)],
+        };
+        page.validate().unwrap();
+        let mut duplicate = page;
+        duplicate.entries[1].sequence = 2;
+        assert!(matches!(
+            duplicate.validate(),
+            Err(crate::session::StoreError::Corrupt(_))
+        ));
+        let mut invalid_location = entry(1, 9);
+        invalid_location.record.frame_len = u32::MAX;
+        assert!(matches!(
+            invalid_location.record.validate(),
+            Err(crate::session::StoreError::Corrupt(_))
+        ));
+    }
+}

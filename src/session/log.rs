@@ -196,56 +196,66 @@ pub(super) fn replay_read_mode(
     permit_tail_repair: bool,
     writable: bool,
 ) -> Result<ReplayResult, StoreError> {
-    let bytes = read_replay_bytes(file, &cursor)?;
-    crate::telemetry::store_io::artifact("segment.log", bytes.len(), false);
-    let base_offset = cursor.offset;
-    let mut at = 0usize;
+    let file_len = file
+        .metadata()
+        .map_err(|_| StoreError::Io("inspect session segment failed".into()))?
+        .len();
+    if cursor.offset > file_len {
+        return Err(corrupt("session segment shrank"));
+    }
+    let remaining = file_len - cursor.offset;
+    if remaining > max_replay_bytes() {
+        return Err(corrupt("active session segment exceeds replay bound"));
+    }
+    crate::telemetry::store_io::artifact("segment.log", remaining as usize, false);
+    file.seek(std::io::SeekFrom::Start(cursor.offset))
+        .map_err(|_| StoreError::Io("seek session segment failed".into()))?;
+
     let mut repaired = false;
-    while at < bytes.len() {
-        let available = bytes.len() - at;
-        if available < HEADER_LEN {
-            if available <= MAGIC.len() && bytes[at..] != MAGIC[..available] {
+    while cursor.offset < file_len {
+        let frame_offset = cursor.offset;
+        let available = file_len - frame_offset;
+        let mut header = [0; HEADER_LEN];
+        let header_read = read_at_most(file, &mut header)?;
+        if header_read < HEADER_LEN {
+            if header_read <= MAGIC.len() && header[..header_read] != MAGIC[..header_read] {
                 return Err(corrupt("garbage follows the final session frame"));
             }
-            repaired = if writable {
-                repair_tail(file, base_offset + at as u64, permit_tail_repair)?
-            } else if permit_tail_repair {
-                false
-            } else {
-                return Err(corrupt("retained session segment has an incomplete frame"));
-            };
+            repaired = incomplete_tail(file, frame_offset, permit_tail_repair, writable)?;
             break;
         }
-        let header = &bytes[at..at + HEADER_LEN];
-        let payload_len = validate_header(header, &cursor)?;
+
+        let payload_len = validate_header(&header, &cursor)?;
         let frame_len = HEADER_LEN
             .checked_add(payload_len)
             .and_then(|value| value.checked_add(DIGEST_LEN))
             .ok_or_else(|| corrupt("session frame length overflow"))?;
-        if available < frame_len {
-            repaired = if writable {
-                repair_tail(file, base_offset + at as u64, permit_tail_repair)?
-            } else if permit_tail_repair {
-                false
-            } else {
-                return Err(corrupt("retained session segment has an incomplete frame"));
-            };
+        let frame_len_u64 =
+            u64::try_from(frame_len).map_err(|_| corrupt("session frame length overflow"))?;
+        if available < frame_len_u64 {
+            repaired = incomplete_tail(file, frame_offset, permit_tail_repair, writable)?;
             break;
         }
-        let frame = &bytes[at..at + frame_len];
-        let digest = validate_frame(frame, payload_len)?;
-        let batch = decode_batch(frame, payload_len, header)?;
+
+        let body_len = frame_len - HEADER_LEN;
+        let mut frame = vec![0; frame_len];
+        frame[..HEADER_LEN].copy_from_slice(&header);
+        let body_read = read_at_most(file, &mut frame[HEADER_LEN..])?;
+        if body_read < body_len {
+            repaired = incomplete_tail(file, frame_offset, permit_tail_repair, writable)?;
+            break;
+        }
+        let digest = validate_frame(&frame, payload_len)?;
+        let batch = decode_batch(&frame, payload_len, &header)?;
         super::replay::apply_batch(state, &batch)?;
-        cursor.seq = u64_at(header, 16);
+        cursor.seq = u64_at(&header, 16);
         cursor.digest = digest;
         cursor.events = cursor
             .events
             .checked_add(1)
             .ok_or_else(|| corrupt("session event count overflow"))?;
-        at += frame_len;
-        cursor.offset = cursor
-            .offset
-            .checked_add(frame_len as u64)
+        cursor.offset = frame_offset
+            .checked_add(frame_len_u64)
             .ok_or_else(|| corrupt("session segment offset overflow"))?;
     }
     state.validate()?;
@@ -261,28 +271,32 @@ pub(super) const fn max_replay_bytes() -> u64 {
         .saturating_add((HEADER_LEN + DIGEST_LEN) as u64)
 }
 
-fn read_replay_bytes(
+fn read_at_most(file: &mut std::fs::File, buffer: &mut [u8]) -> Result<usize, StoreError> {
+    let mut read = 0;
+    while read < buffer.len() {
+        match file.read(&mut buffer[read..]) {
+            Ok(0) => break,
+            Ok(count) => read += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(StoreError::Io("read session segment failed".into())),
+        }
+    }
+    Ok(read)
+}
+
+fn incomplete_tail(
     file: &mut std::fs::File,
-    cursor: &ReplayCursor,
-) -> Result<Vec<u8>, StoreError> {
-    let file_len = file
-        .metadata()
-        .map_err(|_| StoreError::Io("inspect session segment failed".into()))?
-        .len();
-    if cursor.offset > file_len {
-        return Err(corrupt("session segment shrank"));
+    frame_offset: u64,
+    permit_tail_repair: bool,
+    writable: bool,
+) -> Result<bool, StoreError> {
+    if writable {
+        repair_tail(file, frame_offset, permit_tail_repair)
+    } else if permit_tail_repair {
+        Ok(false)
+    } else {
+        Err(corrupt("retained session segment has an incomplete frame"))
     }
-    file.seek(std::io::SeekFrom::Start(cursor.offset))
-        .map_err(|_| StoreError::Io("seek session segment failed".into()))?;
-    let remaining = file_len - cursor.offset;
-    if remaining > max_replay_bytes() {
-        return Err(corrupt("active session segment exceeds replay bound"));
-    }
-    let mut bytes = Vec::new();
-    file.take(remaining)
-        .read_to_end(&mut bytes)
-        .map_err(|_| StoreError::Io("read session segment failed".into()))?;
-    Ok(bytes)
 }
 
 fn validate_header(header: &[u8], cursor: &ReplayCursor) -> Result<usize, StoreError> {
