@@ -8,6 +8,8 @@ pub(super) use read_only::read_transcript;
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
+#[allow(dead_code)] // Parallel index persistence is consumed at the later writer cutover.
+pub(crate) mod round_index;
 
 const MANIFEST: &str = "session.manifest.json";
 const MANIFEST_TEMP: &str = ".session.manifest.tmp";

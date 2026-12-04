@@ -1,0 +1,695 @@
+//! Immutable bounded round payload frames with a copy-on-write branch/round index.
+//!
+//! This parallel archive is not yet the active session writer or reader. Callers
+//! must hold the session writer lock. Payload bytes are opaque to this module;
+//! storage cutover must provide the approved protected payload representation.
+use super::*;
+use crate::session::records::{RecordHandle, RecordLocation, RoundIndexEntry, RoundIndexPage};
+use serde::{Deserialize, Serialize};
+
+const ROUND_MAGIC: &[u8; 8] = b"LLXRR001";
+const ROUND_FRAME_VERSION: u32 = 1;
+const ROUND_HEADER_LEN: usize = 56;
+const ROUND_DIGEST_LEN: usize = 16;
+const MAX_ROUND_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_ROUND_FRAME_BYTES: usize = ROUND_HEADER_LEN + MAX_ROUND_PAYLOAD_BYTES + ROUND_DIGEST_LEN;
+const ROUND_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BranchRoundHead {
+    format_version: u32,
+    branch: RecordHandle,
+    round_count: u64,
+}
+
+pub(super) fn append_round(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    ordinal: u64,
+    handle: RecordHandle,
+    payload: &[u8],
+) -> Result<RecordLocation, StoreError> {
+    append_round_with_segment_limit(dir, branch, ordinal, handle, payload, ROUND_SEGMENT_BYTES)
+}
+
+fn append_round_with_segment_limit(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    ordinal: u64,
+    handle: RecordHandle,
+    payload: &[u8],
+    segment_limit: u64,
+) -> Result<RecordLocation, StoreError> {
+    if payload.len() > MAX_ROUND_PAYLOAD_BYTES {
+        return Err(StoreError::Invalid(
+            "round payload exceeds its 64 KiB frame limit".into(),
+        ));
+    }
+    if segment_limit == 0 {
+        return Err(StoreError::Invalid(
+            "round segment limit must be nonzero".into(),
+        ));
+    }
+    let mut head = read_head(dir, branch)?.unwrap_or(BranchRoundHead {
+        format_version: RoundIndexPage::FORMAT_VERSION,
+        branch,
+        round_count: 0,
+    });
+    if head.round_count > ordinal {
+        let existing = lookup_round(dir, branch, ordinal)?.ok_or_else(|| {
+            StoreError::Corrupt("round head count disagrees with its index page".into())
+        })?;
+        let stored = read_payload_at(dir, branch, ordinal, existing)?;
+        if existing.handle == handle && stored == payload {
+            return Ok(existing);
+        }
+        return Err(StoreError::Invalid(
+            "round ordinal is already committed with different content".into(),
+        ));
+    }
+    if head.round_count != ordinal {
+        return Err(StoreError::Invalid(
+            "round ordinals must be appended contiguously".into(),
+        ));
+    }
+
+    let page_number = ordinal / RoundIndexPage::MAX_ENTRIES as u64;
+    let in_page = (ordinal % RoundIndexPage::MAX_ENTRIES as u64) as usize;
+    let name = page_name(branch, page_number);
+    let mut page = read_page_if_present(dir, branch, page_number)?;
+    let committed_entries = in_page;
+    match page.as_ref() {
+        Some(page) if page.entries.len() == committed_entries => {}
+        Some(page) if page.entries.len() == committed_entries + 1 => {
+            let candidate = page.entries[committed_entries];
+            if candidate.ordinal != ordinal || candidate.record.handle != handle {
+                return Err(StoreError::Corrupt(
+                    "uncommitted round index page conflicts with the retry".into(),
+                ));
+            }
+            let stored = read_payload_at(dir, branch, ordinal, candidate.record)?;
+            if stored != payload {
+                return Err(StoreError::Corrupt(
+                    "uncommitted round frame conflicts with the retry".into(),
+                ));
+            }
+            head.round_count = ordinal
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Corrupt("round count overflow".into()))?;
+            publish_head(dir, &head)?;
+            return Ok(candidate.record);
+        }
+        Some(_) => {
+            return Err(StoreError::Corrupt(
+                "round index page has an impossible entry count".into(),
+            ));
+        }
+        None if committed_entries != 0 => {
+            return Err(StoreError::Corrupt(
+                "round index page is missing committed entries".into(),
+            ));
+        }
+        None => {}
+    }
+
+    let frame = encode_round_frame(branch, ordinal, handle, payload)?;
+    let (segment, offset) = next_location(dir, branch, ordinal, frame.len() as u64, segment_limit)?;
+    let frame_len = u32::try_from(frame.len())
+        .map_err(|_| StoreError::Invalid("round frame exceeds its byte cap".into()))?;
+    let location = RecordLocation {
+        handle,
+        segment,
+        offset,
+        frame_len,
+        digest: digest_prefix(&frame[..frame.len() - ROUND_DIGEST_LEN]),
+    };
+    location.validate()?;
+    append_segment_frame(dir, branch, &location, &frame)?;
+
+    let page = page.get_or_insert_with(|| RoundIndexPage {
+        format_version: RoundIndexPage::FORMAT_VERSION,
+        branch,
+        page_number,
+        entries: Vec::new(),
+    });
+    page.entries.push(RoundIndexEntry {
+        ordinal,
+        record: location,
+    });
+    page.validate()?;
+    let page_bytes = serde_json::to_vec(page)
+        .map_err(|error| StoreError::Corrupt(format!("serialize round index page: {error}")))?;
+    crate::session::snapshot::round_index::publish_round_index_page(dir, &name, &page_bytes)?;
+
+    head.round_count = ordinal
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Corrupt("round count overflow".into()))?;
+    publish_head(dir, &head)?;
+    Ok(location)
+}
+
+pub(super) fn lookup_round(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    ordinal: u64,
+) -> Result<Option<RecordLocation>, StoreError> {
+    let Some(head) = read_head(dir, branch)? else {
+        return Ok(None);
+    };
+    if ordinal >= head.round_count {
+        return Ok(None);
+    }
+    let page_number = ordinal / RoundIndexPage::MAX_ENTRIES as u64;
+    let last_page = (head.round_count - 1) / RoundIndexPage::MAX_ENTRIES as u64;
+    let expected_count = if page_number == last_page {
+        ((head.round_count - 1) % RoundIndexPage::MAX_ENTRIES as u64 + 1) as usize
+    } else {
+        RoundIndexPage::MAX_ENTRIES
+    };
+    let page = read_page(dir, branch, page_number, expected_count)?;
+    let index = (ordinal % RoundIndexPage::MAX_ENTRIES as u64) as usize;
+    Ok(Some(page.entries[index].record))
+}
+
+pub(super) fn read_round(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    ordinal: u64,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(location) = lookup_round(dir, branch, ordinal)? else {
+        return Ok(None);
+    };
+    read_payload_at(dir, branch, ordinal, location).map(Some)
+}
+
+fn read_payload_at(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    ordinal: u64,
+    location: RecordLocation,
+) -> Result<Vec<u8>, StoreError> {
+    location.validate()?;
+    let name = segment_name(branch, location.segment);
+    let mut file =
+        crate::session::open_regular_at(dir, &name, libc::O_RDONLY, 0).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                StoreError::Corrupt("indexed round segment is missing".into())
+            } else {
+                StoreError::Io("open indexed round segment failed".into())
+            }
+        })?;
+    file.seek(std::io::SeekFrom::Start(location.offset))
+        .map_err(|_| StoreError::Io("seek indexed round frame failed".into()))?;
+    let mut frame = vec![0; location.frame_len as usize];
+    file.read_exact(&mut frame)
+        .map_err(|_| StoreError::Corrupt("indexed round frame is truncated".into()))?;
+    decode_round_frame(&frame, branch, ordinal, location)
+}
+
+fn next_location(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    ordinal: u64,
+    frame_len: u64,
+    segment_limit: u64,
+) -> Result<(u32, u64), StoreError> {
+    if ordinal == 0 {
+        return Ok((0, 0));
+    }
+    let previous = lookup_round(dir, branch, ordinal - 1)?.ok_or_else(|| {
+        StoreError::Corrupt("previous round is missing from the branch index".into())
+    })?;
+    let previous_end = previous
+        .offset
+        .checked_add(u64::from(previous.frame_len))
+        .ok_or_else(|| StoreError::Corrupt("round segment offset overflow".into()))?;
+    let projected_end = previous_end
+        .checked_add(frame_len)
+        .ok_or_else(|| StoreError::Corrupt("round segment length overflow".into()))?;
+    Ok(if previous_end > 0 && projected_end > segment_limit {
+        (
+            previous
+                .segment
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Corrupt("round segment number overflow".into()))?,
+            0,
+        )
+    } else {
+        (previous.segment, previous_end)
+    })
+}
+
+fn read_head(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+) -> Result<Option<BranchRoundHead>, StoreError> {
+    let name = head_name(branch);
+    let Some(bytes) = crate::session::snapshot::round_index::read_index_artifact(dir, &name)?
+    else {
+        return Ok(None);
+    };
+    let head: BranchRoundHead = serde_json::from_slice(&bytes)
+        .map_err(|_| StoreError::Corrupt("branch round-index head is invalid".into()))?;
+    if head.format_version != RoundIndexPage::FORMAT_VERSION || head.branch != branch {
+        return Err(StoreError::Corrupt(
+            "branch round-index head metadata is inconsistent".into(),
+        ));
+    }
+    Ok(Some(head))
+}
+
+fn publish_head(dir: &openat::Dir, head: &BranchRoundHead) -> Result<(), StoreError> {
+    let bytes = serde_json::to_vec(head)
+        .map_err(|error| StoreError::Corrupt(format!("serialize round-index head: {error}")))?;
+    crate::session::snapshot::round_index::publish_round_index_head(
+        dir,
+        &head_name(head.branch),
+        &bytes,
+    )
+}
+
+fn read_page_if_present(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    page_number: u64,
+) -> Result<Option<RoundIndexPage>, StoreError> {
+    let name = page_name(branch, page_number);
+    let Some(bytes) = crate::session::snapshot::round_index::read_index_artifact(dir, &name)?
+    else {
+        return Ok(None);
+    };
+    let page: RoundIndexPage = serde_json::from_slice(&bytes)
+        .map_err(|_| StoreError::Corrupt("round index page is invalid".into()))?;
+    validate_page_identity(&page, branch, page_number)?;
+    Ok(Some(page))
+}
+
+fn read_page(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    page_number: u64,
+    expected_count: usize,
+) -> Result<RoundIndexPage, StoreError> {
+    let mut page = read_page_if_present(dir, branch, page_number)?
+        .ok_or_else(|| StoreError::Corrupt("round index page is missing".into()))?;
+    if page.entries.len() < expected_count || expected_count > RoundIndexPage::MAX_ENTRIES {
+        return Err(StoreError::Corrupt(
+            "round index page is shorter than its committed head".into(),
+        ));
+    }
+    page.entries.truncate(expected_count);
+    let first = page_number
+        .checked_mul(RoundIndexPage::MAX_ENTRIES as u64)
+        .ok_or_else(|| StoreError::Corrupt("round page ordinal overflow".into()))?;
+    if page.entries.first().map(|entry| entry.ordinal) != Some(first)
+        || page
+            .entries
+            .last()
+            .is_some_and(|entry| entry.ordinal != first + expected_count as u64 - 1)
+    {
+        return Err(StoreError::Corrupt(
+            "round index page ordinals do not match its position".into(),
+        ));
+    }
+    Ok(page)
+}
+
+fn validate_page_identity(
+    page: &RoundIndexPage,
+    branch: RecordHandle,
+    page_number: u64,
+) -> Result<(), StoreError> {
+    page.validate()?;
+    if page.branch != branch || page.page_number != page_number {
+        return Err(StoreError::Corrupt(
+            "round index page identity is inconsistent".into(),
+        ));
+    }
+    let first = page_number
+        .checked_mul(RoundIndexPage::MAX_ENTRIES as u64)
+        .ok_or_else(|| StoreError::Corrupt("round page ordinal overflow".into()))?;
+    if page
+        .entries
+        .first()
+        .is_some_and(|entry| entry.ordinal != first)
+    {
+        return Err(StoreError::Corrupt(
+            "round index page starts at the wrong ordinal".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn append_segment_frame(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    location: &RecordLocation,
+    frame: &[u8],
+) -> Result<(), StoreError> {
+    let name = segment_name(branch, location.segment);
+    let mut file = match crate::session::open_regular_at(dir, &name, libc::O_RDWR, 0) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if location.offset != 0 {
+                return Err(StoreError::Corrupt(
+                    "indexed round segment is missing before its committed offset".into(),
+                ));
+            }
+            let created = crate::session::open_regular_at(
+                dir,
+                &name,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                0o600,
+            )
+            .map_err(|_| StoreError::Io("create round segment failed".into()))?;
+            super::super::fchmod(std::os::fd::AsRawFd::as_raw_fd(&created), 0o600)?;
+            created
+                .sync_all()
+                .map_err(|_| StoreError::Io("sync new round segment failed".into()))?;
+            sync_parent(dir)?;
+            created
+        }
+        Err(_) => return Err(StoreError::Io("open round segment failed".into())),
+    };
+    let installed = crate::session::open_regular_at(dir, &name, libc::O_RDONLY, 0)
+        .map_err(|_| StoreError::Io("verify round segment failed".into()))?;
+    if !super::super::same_file_identity(&file, &installed)? {
+        return Err(StoreError::Io("round segment was replaced".into()));
+    }
+    let length = file
+        .metadata()
+        .map_err(|_| StoreError::Io("inspect round segment failed".into()))?
+        .len();
+    if length < location.offset {
+        return Err(StoreError::Corrupt(
+            "round segment is shorter than its committed offset".into(),
+        ));
+    }
+    if length > location.offset {
+        file.set_len(location.offset)
+            .map_err(|_| StoreError::Io("truncate unindexed round tail failed".into()))?;
+        file.sync_all()
+            .map_err(|_| StoreError::Io("sync truncated round segment failed".into()))?;
+    }
+    file.seek(std::io::SeekFrom::Start(location.offset))
+        .map_err(|_| StoreError::Io("seek round segment failed".into()))?;
+    file.write_all(frame)
+        .map_err(|_| StoreError::Io("append immutable round frame failed".into()))?;
+    file.sync_all()
+        .map_err(|_| StoreError::Io("sync immutable round frame failed".into()))?;
+    crate::telemetry::store_io::artifact("round-segment", frame.len(), true);
+    let installed = crate::session::open_regular_at(dir, &name, libc::O_RDONLY, 0)
+        .map_err(|_| StoreError::Io("verify appended round segment failed".into()))?;
+    let expected_len = location
+        .offset
+        .checked_add(frame.len() as u64)
+        .ok_or_else(|| StoreError::Corrupt("round segment length overflow".into()))?;
+    let actual_len = installed
+        .metadata()
+        .map_err(|_| StoreError::Io("inspect appended round segment failed".into()))?
+        .len();
+    if !super::super::same_file_identity(&file, &installed)? || actual_len != expected_len {
+        return Err(StoreError::Io("round segment name was replaced".into()));
+    }
+    Ok(())
+}
+
+fn sync_parent(dir: &openat::Dir) -> Result<(), StoreError> {
+    let parent = dir
+        .open_file(".")
+        .map_err(|_| StoreError::InstalledDurabilityUnknown)?;
+    if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&parent)) } != 0 {
+        return Err(StoreError::InstalledDurabilityUnknown);
+    }
+    Ok(())
+}
+
+fn encode_round_frame(
+    branch: RecordHandle,
+    ordinal: u64,
+    handle: RecordHandle,
+    payload: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| StoreError::Invalid("round payload exceeds its frame limit".into()))?;
+    let mut frame = Vec::with_capacity(ROUND_HEADER_LEN + payload.len() + ROUND_DIGEST_LEN);
+    frame.extend_from_slice(ROUND_MAGIC);
+    frame.extend_from_slice(&ROUND_FRAME_VERSION.to_le_bytes());
+    frame.extend_from_slice(&branch.0);
+    frame.extend_from_slice(&ordinal.to_le_bytes());
+    frame.extend_from_slice(&handle.0);
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    frame.extend_from_slice(payload);
+    let digest = digest_prefix(&frame);
+    frame.extend_from_slice(&digest);
+    Ok(frame)
+}
+
+fn decode_round_frame(
+    frame: &[u8],
+    branch: RecordHandle,
+    ordinal: u64,
+    location: RecordLocation,
+) -> Result<Vec<u8>, StoreError> {
+    if frame.len() < ROUND_HEADER_LEN + ROUND_DIGEST_LEN
+        || frame.len() > MAX_ROUND_FRAME_BYTES
+        || &frame[..8] != ROUND_MAGIC
+        || u32::from_le_bytes(frame[8..12].try_into().expect("fixed round header"))
+            != ROUND_FRAME_VERSION
+        || frame[12..28] != branch.0
+        || u64::from_le_bytes(frame[28..36].try_into().expect("fixed round header")) != ordinal
+        || frame[36..52] != location.handle.0
+    {
+        return Err(StoreError::Corrupt(
+            "indexed round frame header is invalid".into(),
+        ));
+    }
+    let payload_len =
+        u32::from_le_bytes(frame[52..56].try_into().expect("fixed round header")) as usize;
+    let expected_len = ROUND_HEADER_LEN
+        .checked_add(payload_len)
+        .and_then(|length| length.checked_add(ROUND_DIGEST_LEN))
+        .ok_or_else(|| StoreError::Corrupt("round frame length overflow".into()))?;
+    if payload_len > MAX_ROUND_PAYLOAD_BYTES
+        || expected_len != frame.len()
+        || expected_len != location.frame_len as usize
+    {
+        return Err(StoreError::Corrupt(
+            "indexed round frame length is invalid".into(),
+        ));
+    }
+    let digest = digest_prefix(&frame[..frame.len() - ROUND_DIGEST_LEN]);
+    if frame[frame.len() - ROUND_DIGEST_LEN..] != digest || digest != location.digest {
+        return Err(StoreError::Corrupt(
+            "indexed round frame digest mismatch".into(),
+        ));
+    }
+    Ok(frame[ROUND_HEADER_LEN..ROUND_HEADER_LEN + payload_len].to_vec())
+}
+
+fn digest_prefix(bytes: &[u8]) -> [u8; ROUND_DIGEST_LEN] {
+    let digest = Sha256::digest(bytes);
+    let mut prefix = [0; ROUND_DIGEST_LEN];
+    prefix.copy_from_slice(&digest[..ROUND_DIGEST_LEN]);
+    prefix
+}
+
+fn branch_hex(branch: RecordHandle) -> String {
+    branch.0.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn head_name(branch: RecordHandle) -> String {
+    format!("round-index-{}-head.json", branch_hex(branch))
+}
+
+fn page_name(branch: RecordHandle, page: u64) -> String {
+    format!("round-index-{}-p{page:016x}.json", branch_hex(branch))
+}
+
+fn segment_name(branch: RecordHandle, segment: u32) -> String {
+    format!("round-data-{}-s{segment:08x}.dat", branch_hex(branch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir() -> (tempfile::TempDir, openat::Dir) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = openat::Dir::open(root.path()).unwrap();
+        (root, dir)
+    }
+
+    #[test]
+    fn immutable_frames_roundtrip_in_order_and_index_lookup_is_bounded() {
+        let (_root, dir) = test_dir();
+        let branch = RecordHandle([0xabu8; 16]);
+        for ordinal in 0..(RoundIndexPage::MAX_ENTRIES as u64 + 3) {
+            let payload = format!("opaque payload {ordinal}");
+            let handle = RecordHandle([ordinal as u8; 16]);
+            let location = append_round(&dir, branch, ordinal, handle, payload.as_bytes()).unwrap();
+            assert_eq!(lookup_round(&dir, branch, ordinal).unwrap(), Some(location));
+            assert_eq!(
+                read_round(&dir, branch, ordinal).unwrap().unwrap(),
+                payload.as_bytes()
+            );
+        }
+        assert_eq!(lookup_round(&dir, branch, 1000).unwrap(), None);
+        assert!(
+            std::fs::read_dir(dir_path_for_test(&_root))
+                .unwrap()
+                .count()
+                > 2
+        );
+    }
+
+    #[test]
+    fn index_pages_roll_over_and_locations_track_multiple_segments() {
+        let (_root, dir) = test_dir();
+        let branch = RecordHandle([0x51; 16]);
+        let first =
+            append_round_with_segment_limit(&dir, branch, 0, RecordHandle([1; 16]), &[1; 96], 180)
+                .unwrap();
+        let second =
+            append_round_with_segment_limit(&dir, branch, 1, RecordHandle([2; 16]), &[2; 96], 180)
+                .unwrap();
+        assert_eq!(first.segment, 0);
+        assert_eq!(second.segment, 1);
+        assert_eq!(second.offset, 0);
+        assert_eq!(read_round(&dir, branch, 0).unwrap().unwrap(), [1; 96]);
+        assert_eq!(read_round(&dir, branch, 1).unwrap().unwrap(), [2; 96]);
+    }
+
+    #[test]
+    fn bounded_index_page_metadata_scales_to_one_hundred_thousand_rounds() {
+        for record_count in [1_000usize, 10_000, 100_000] {
+            let branch = RecordHandle([0x33; 16]);
+            let mut current_page = Vec::with_capacity(RoundIndexPage::MAX_ENTRIES);
+            let mut page_count = 0usize;
+            let mut max_page_bytes = 0usize;
+            for ordinal in 0..record_count {
+                let page_number = ordinal / RoundIndexPage::MAX_ENTRIES;
+                if ordinal > 0 && ordinal % RoundIndexPage::MAX_ENTRIES == 0 {
+                    let page = RoundIndexPage {
+                        format_version: RoundIndexPage::FORMAT_VERSION,
+                        branch,
+                        page_number: (page_number - 1) as u64,
+                        entries: std::mem::take(&mut current_page),
+                    };
+                    page.validate().unwrap();
+                    let encoded = serde_json::to_vec(&page).unwrap();
+                    max_page_bytes = max_page_bytes.max(encoded.len());
+                    assert!(page.entries.len() <= RoundIndexPage::MAX_ENTRIES);
+                    page_count += 1;
+                }
+                current_page.push(RoundIndexEntry {
+                    ordinal: ordinal as u64,
+                    record: RecordLocation {
+                        handle: RecordHandle([(ordinal % 251) as u8; 16]),
+                        segment: (ordinal / 64) as u32,
+                        offset: ((ordinal % 64) * 128) as u64,
+                        frame_len: 128,
+                        digest: [(ordinal % 239) as u8; 16],
+                    },
+                });
+            }
+            let last_page = RoundIndexPage {
+                format_version: RoundIndexPage::FORMAT_VERSION,
+                branch,
+                page_number: ((record_count - 1) / RoundIndexPage::MAX_ENTRIES) as u64,
+                entries: current_page,
+            };
+            last_page.validate().unwrap();
+            let encoded = serde_json::to_vec(&last_page).unwrap();
+            max_page_bytes = max_page_bytes.max(encoded.len());
+            assert!(last_page.entries.len() <= RoundIndexPage::MAX_ENTRIES);
+            page_count += 1;
+            assert_eq!(
+                page_count,
+                record_count.div_ceil(RoundIndexPage::MAX_ENTRIES)
+            );
+            assert!(max_page_bytes < 64 * 1024);
+        }
+    }
+
+    #[test]
+    fn unindexed_frame_tail_is_truncated_before_retry_append() {
+        let (_root, dir) = test_dir();
+        let branch = RecordHandle([0x44; 16]);
+        let handle = RecordHandle([0x21; 16]);
+        let payload = b"durable frame with no published index";
+        let frame = encode_round_frame(branch, 0, handle, payload).unwrap();
+        let location = RecordLocation {
+            handle,
+            segment: 0,
+            offset: 0,
+            frame_len: frame.len() as u32,
+            digest: digest_prefix(&frame[..frame.len() - ROUND_DIGEST_LEN]),
+        };
+        append_segment_frame(&dir, branch, &location, &frame).unwrap();
+        let recovered = append_round(&dir, branch, 0, handle, payload).unwrap();
+        assert_eq!(recovered, location);
+        assert_eq!(read_round(&dir, branch, 0).unwrap().unwrap(), payload);
+        let segment =
+            crate::session::open_regular_at(&dir, &segment_name(branch, 0), libc::O_RDONLY, 0)
+                .unwrap();
+        assert_eq!(segment.metadata().unwrap().len(), frame.len() as u64);
+    }
+
+    #[test]
+    fn published_page_without_head_is_recovered_idempotently() {
+        let (_root, dir) = test_dir();
+        let branch = RecordHandle([0x45; 16]);
+        let handle = RecordHandle([0x22; 16]);
+        let payload = b"page precedes branch head";
+        let frame = encode_round_frame(branch, 0, handle, payload).unwrap();
+        let location = RecordLocation {
+            handle,
+            segment: 0,
+            offset: 0,
+            frame_len: frame.len() as u32,
+            digest: digest_prefix(&frame[..frame.len() - ROUND_DIGEST_LEN]),
+        };
+        append_segment_frame(&dir, branch, &location, &frame).unwrap();
+        let page = RoundIndexPage {
+            format_version: RoundIndexPage::FORMAT_VERSION,
+            branch,
+            page_number: 0,
+            entries: vec![RoundIndexEntry {
+                ordinal: 0,
+                record: location,
+            }],
+        };
+        let bytes = serde_json::to_vec(&page).unwrap();
+        crate::session::snapshot::round_index::publish_round_index_page(
+            &dir,
+            &page_name(branch, 0),
+            &bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            append_round(&dir, branch, 0, handle, payload).unwrap(),
+            location
+        );
+        assert_eq!(read_round(&dir, branch, 0).unwrap().unwrap(), payload);
+    }
+
+    #[test]
+    fn interrupted_index_publication_is_resolved_by_retry() {
+        let (_root, dir) = test_dir();
+        let branch = RecordHandle([0x42; 16]);
+        let handle = RecordHandle([0x19; 16]);
+        let payload = b"retry after payload and index page are durable";
+        let location = append_round(&dir, branch, 0, handle, payload).unwrap();
+        let retried = append_round(&dir, branch, 0, handle, payload).unwrap();
+        assert_eq!(retried, location);
+        assert!(matches!(
+            append_round(&dir, branch, 0, handle, b"different"),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+
+    fn dir_path_for_test(root: &tempfile::TempDir) -> &std::path::Path {
+        root.path()
+    }
+}

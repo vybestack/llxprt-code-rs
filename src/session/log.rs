@@ -411,5 +411,8 @@ pub(super) fn identity(file: &std::fs::File) -> Result<(u64, u64), StoreError> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
+#[allow(dead_code)] // Added in parallel; session writer/reader cutover is a later sub-commit.
+mod round_archive;
+
 #[cfg(test)]
 mod tests;

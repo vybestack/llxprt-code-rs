@@ -195,6 +195,8 @@ pub(crate) struct RecordHandle(pub(crate) [u8; 16]);
 #[allow(dead_code)]
 pub(crate) struct RecordLocation {
     pub handle: RecordHandle,
+    /// Zero-based immutable segment within the owning branch's round stream.
+    pub segment: u32,
     pub offset: u64,
     pub frame_len: u32,
     pub digest: [u8; 16],
@@ -226,6 +228,7 @@ impl RecordLocation {
 pub(crate) struct RoundIndexPage {
     pub format_version: u32,
     pub branch: RecordHandle,
+    pub page_number: u64,
     pub entries: Vec<RoundIndexEntry>,
 }
 
@@ -311,6 +314,7 @@ mod index_tests {
     fn location(offset: u64, handle: u8) -> RecordLocation {
         RecordLocation {
             handle: RecordHandle([handle; 16]),
+            segment: 0,
             offset,
             frame_len: 64,
             digest: [handle; 16],
@@ -322,6 +326,7 @@ mod index_tests {
         let page = RoundIndexPage {
             format_version: RoundIndexPage::FORMAT_VERSION,
             branch: RecordHandle([7; 16]),
+            page_number: 0,
             entries: vec![
                 RoundIndexEntry {
                     ordinal: 4,
