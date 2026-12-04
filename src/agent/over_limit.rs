@@ -96,7 +96,7 @@ impl super::Turn<'_> {
     ) -> Result<Vec<serdes_ai::core::ModelRequest>, AgentError> {
         self.renew(store, reserved)?;
         let mut requests = store
-            .resume_request_prefix(reserved, self.materialize_requests(reserved), {
+            .resume_request_prefix(reserved, || self.materialize_requests(reserved), {
                 let mut tail = reserved
                     .history
                     .last()

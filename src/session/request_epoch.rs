@@ -53,7 +53,7 @@ impl SessionStore {
     pub(crate) fn resume_request_prefix(
         &self,
         reserved: &ReservedRequest,
-        fallback: Vec<ModelRequest>,
+        fallback: impl FnOnce() -> Vec<ModelRequest>,
         tail: Vec<ModelRequest>,
     ) -> Result<Vec<ModelRequest>, StoreError> {
         let mut guard = self
@@ -69,12 +69,12 @@ impl SessionStore {
             .as_mut()
             .ok_or_else(|| StoreError::Lock("context state missing".into()))?;
         let Some(parent) = reserved.history.last() else {
-            return Ok(fallback);
+            return Ok(fallback());
         };
         let Some(prefix) = state.request_prefixes.get(&parent.branch_id).cloned() else {
             // Store-only turns (no provider request ever sent) have no prefix.
             if state.policy.epoch_cache().records().is_empty() {
-                return Ok(fallback);
+                return Ok(fallback());
             }
             return Err(StoreError::Corrupt(
                 "completed request prefix is missing".into(),
