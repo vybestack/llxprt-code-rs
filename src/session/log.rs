@@ -391,7 +391,7 @@ fn replay_read_mode_inner(
     state.validate()?;
     if writable && reconcile_tails {
         if let Some(dir) = round_dir {
-            round_archive::reconcile_state(dir, state)?;
+            super::replay::reconcile_round_archive(dir, state)?;
             super::provider_turn::ledger::reconcile_tail(dir)?;
         }
     }

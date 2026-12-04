@@ -266,10 +266,10 @@ mod tests;
 impl SessionStore {
     fn publish_provider_index(&self) -> Result<(), StoreError> {
         // Advisory index is derived from the committed log, never the replay authority.
-        let state = self.read()?;
+        let turns = self.replay_committed_provider_turns()?;
         let context = ensure_private_subdir(&self.dir, "context")
             .map_err(|_| StoreError::Io("open provider index directory".into()))?;
-        let bytes = serde_json::to_vec(&state.provider_turns)
+        let bytes = serde_json::to_vec(&turns)
             .map_err(|_| StoreError::Invalid("provider index encoding".into()))?;
         crate::safe_file::publish_artifact(&context, "provider-index", &bytes, open_regular_at)
             .map_err(|_| StoreError::Io("publish provider index".into()))

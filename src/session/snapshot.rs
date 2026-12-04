@@ -264,15 +264,18 @@ fn bind_round_references(
         }
         _ => return Ok((vec![event], Vec::new())),
     };
-    let branch_record = state
+    if !state
         .branches
         .iter()
-        .find(|branch| branch.branch_id == branch_id)
-        .ok_or_else(|| StoreError::Corrupt("round event names unknown branch".into()))?;
+        .any(|branch| branch.branch_id == branch_id)
+    {
+        return Err(StoreError::Corrupt(
+            "round event names unknown branch".into(),
+        ));
+    }
     let branch = log::round_archive::branch_handle(&branch_id);
     let mut references = Vec::with_capacity(rounds.len());
-    let first = u64::try_from(branch_record.rounds.len())
-        .map_err(|_| StoreError::Corrupt("round ordinal overflow".into()))?;
+    let first = log::round_archive::round_count(dir, branch)?;
     for (offset, round) in rounds.iter().enumerate() {
         let ordinal = first
             .checked_add(offset as u64)

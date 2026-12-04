@@ -364,6 +364,13 @@ fn lookup_staged_round(
         .map(|entry| entry.record))
 }
 
+pub(in crate::session) fn round_count(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+) -> Result<u64, StoreError> {
+    Ok(read_head(dir, branch)?.map_or(0, |head| head.round_count))
+}
+
 pub(in crate::session) fn lookup_round(
     dir: &openat::Dir,
     branch: RecordHandle,
@@ -739,24 +746,11 @@ fn append_segment_frame(
     Ok(())
 }
 
-pub(in crate::session) fn reconcile_state(
-    dir: &openat::Dir,
-    state: &SessionState,
-) -> Result<(), StoreError> {
-    for branch_record in &state.branches {
-        let branch = branch_handle(&branch_record.branch_id);
-        reconcile_branch(dir, branch, &branch_record.rounds)?;
-    }
-    Ok(())
-}
-
-fn reconcile_branch(
+pub(in crate::session) fn reconcile_branch(
     dir: &openat::Dir,
     branch: RecordHandle,
-    committed_rounds: &[RoundRecord],
+    committed_count: u64,
 ) -> Result<(), StoreError> {
-    let committed_count = u64::try_from(committed_rounds.len())
-        .map_err(|_| StoreError::Corrupt("round count overflow".into()))?;
     let expected_pages = committed_count.div_ceil(RoundIndexPage::MAX_ENTRIES as u64);
     let mut last_location = None;
     for page_number in 0..expected_pages {

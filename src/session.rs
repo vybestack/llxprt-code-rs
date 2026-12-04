@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 21;
+pub const STORE_VERSION: u32 = 22;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -767,27 +767,72 @@ impl SessionStore {
         state: &SessionState,
         current: Option<usize>,
         target: u32,
-    ) -> HistoryCursor {
-        match current {
-            None => HistoryCursor::default(),
-            Some(i) => HistoryCursor::new(
-                Self::collapse_per_turn(&state.branches, &Self::lineage(state, i))
-                    .into_iter()
-                    .filter(|&j| state.branches[j].turn < target)
-                    .map(|j| {
-                        let branch = &state.branches[j];
-                        HistoryTurn {
-                            turn: branch.turn,
-                            attempt: branch.attempt,
-                            branch_id: branch.branch_id.clone(),
-                            prompt: branch.prompt.clone(),
-                            round_count: branch.rounds.len(),
-                            summary: branch.summary.clone(),
-                        }
-                    })
-                    .collect(),
-            ),
+    ) -> Result<HistoryCursor, StoreError> {
+        let Some(i) = current else {
+            return Ok(HistoryCursor::default());
+        };
+        let turns = Self::collapse_per_turn(&state.branches, &Self::lineage(state, i))
+            .into_iter()
+            .filter(|&j| state.branches[j].turn < target)
+            .map(|j| {
+                let branch = &state.branches[j];
+                Ok(HistoryTurn {
+                    turn: branch.turn,
+                    attempt: branch.attempt,
+                    branch_id: branch.branch_id.clone(),
+                    prompt: branch.prompt.clone(),
+                    round_count: self.archived_round_count(&branch.branch_id)?,
+                    summary: branch.summary.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(HistoryCursor::new(turns))
+    }
+
+    pub(crate) fn archived_round_count(&self, branch_id: &str) -> Result<usize, StoreError> {
+        let branch = log::round_archive::branch_handle(branch_id);
+        usize::try_from(log::round_archive::round_count(&self.dir, branch)?)
+            .map_err(|_| StoreError::Corrupt("archived round count exceeds address space".into()))
+    }
+
+    fn archived_round_prefix(
+        &self,
+        branch_id: &str,
+        supplied: &[RoundRecord],
+    ) -> Result<usize, StoreError> {
+        let count = self.archived_round_count(branch_id)?;
+        if count > supplied.len() {
+            return Err(StoreError::Invalid(
+                "persisted rounds are not a prefix of supplied rounds".into(),
+            ));
         }
+        for (ordinal, proposed) in supplied.iter().enumerate().take(count) {
+            let stored = self.read_archived_round(branch_id, ordinal)?;
+            let stored = serde_json::to_vec(&stored).map_err(|error| {
+                StoreError::Corrupt(format!("serialize archived round: {error}"))
+            })?;
+            let proposed = serde_json::to_vec(proposed).map_err(|error| {
+                StoreError::Corrupt(format!("serialize supplied round: {error}"))
+            })?;
+            if stored != proposed {
+                return Err(StoreError::Invalid(
+                    "persisted rounds are not a prefix of supplied rounds".into(),
+                ));
+            }
+        }
+        Ok(count)
+    }
+
+    fn archived_rounds_equal(
+        &self,
+        branch_id: &str,
+        supplied: &[RoundRecord],
+    ) -> Result<bool, StoreError> {
+        if self.archived_round_count(branch_id)? != supplied.len() {
+            return Ok(false);
+        }
+        self.archived_round_prefix(branch_id, supplied)
+            .map(|_| true)
     }
 
     pub(crate) fn read_archived_round(
@@ -893,11 +938,11 @@ impl SessionStore {
             let state = self.read()?;
             let branch = self.live_branch(&state, reserved)?;
             let rounds = self.context_exchange(rounds)?;
-            let suffix = replay::suffix(&branch.rounds, &rounds)?;
+            let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
             self.append_event(log::Event::Checkpoint {
                 branch_id: branch.branch_id.clone(),
                 owner: reserved.owner.clone(),
-                rounds: suffix.to_vec(),
+                rounds: rounds[persisted..].to_vec(),
                 lease_expiry: now_secs().saturating_add(crate::limits::TIMEOUT_LEASE_SECONDS),
             })
         })
@@ -920,7 +965,9 @@ impl SessionStore {
                 if branch.owner != reserved.owner {
                     return Err(StoreError::Stale);
                 }
-                if branch.summary == summary && replay::rounds_equal(&branch.rounds, &rounds)? {
+                if branch.summary == summary
+                    && self.archived_rounds_equal(&branch.branch_id, &rounds)?
+                {
                     return Ok(());
                 }
                 return Err(StoreError::Invalid(
@@ -932,7 +979,7 @@ impl SessionStore {
                     "cannot complete a failed branch".into(),
                 ));
             }
-            let suffix = replay::suffix(&branch.rounds, &rounds)?;
+            let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
             // The context artifacts are durable before BranchCompleted is
             // appended: the event is what makes completion observable to a
             // later process, so it must not be able to fire for state the
@@ -941,7 +988,7 @@ impl SessionStore {
             self.append_event(log::Event::BranchCompleted {
                 branch_id: branch.branch_id.clone(),
                 owner: reserved.owner.clone(),
-                rounds: suffix.to_vec(),
+                rounds: rounds[persisted..].to_vec(),
                 summary: summary.to_string(),
             })
         })
@@ -964,7 +1011,9 @@ impl SessionStore {
                 if branch.owner != reserved.owner {
                     return Err(StoreError::Stale);
                 }
-                if branch.error == error && replay::rounds_equal(&branch.rounds, &rounds)? {
+                if branch.error == error
+                    && self.archived_rounds_equal(&branch.branch_id, &rounds)?
+                {
                     return Ok(());
                 }
                 return Err(StoreError::Invalid(
@@ -974,11 +1023,11 @@ impl SessionStore {
             if branch.lifecycle == Lifecycle::Completed {
                 return Err(StoreError::Invalid("cannot fail a completed branch".into()));
             }
-            let suffix = replay::suffix(&branch.rounds, &rounds)?;
+            let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
             self.append_event(log::Event::BranchFailed {
                 branch_id: branch.branch_id.clone(),
                 owner: reserved.owner.clone(),
-                rounds: suffix.to_vec(),
+                rounds: rounds[persisted..].to_vec(),
                 error: error.to_string(),
             })
         })

@@ -1,6 +1,22 @@
 //! Semantic validation and rollback-safe application of log transactions.
 
 use super::*;
+
+pub(in crate::session) fn reconcile_round_archive(
+    dir: &openat::Dir,
+    state: &SessionState,
+) -> Result<(), StoreError> {
+    for branch in &state.branches {
+        let count = u64::try_from(branch.rounds.len())
+            .map_err(|_| StoreError::Corrupt("round count overflow".into()))?;
+        log::round_archive::reconcile_branch(
+            dir,
+            log::round_archive::branch_handle(&branch.branch_id),
+            count,
+        )?;
+    }
+    Ok(())
+}
 use log::{Event, EventBatch};
 
 pub(super) fn apply_committed_batch(
@@ -390,38 +406,6 @@ fn clear_lease(branch: &mut BranchRecord) {
 
 fn corrupt(message: &str) -> StoreError {
     StoreError::Corrupt(message.to_string())
-}
-
-pub(super) fn suffix<'a>(
-    persisted: &[RoundRecord],
-    supplied: &'a [RoundRecord],
-) -> Result<&'a [RoundRecord], StoreError> {
-    if persisted.len() > supplied.len() {
-        return Err(StoreError::Invalid(
-            "persisted rounds are not a prefix of supplied rounds".into(),
-        ));
-    }
-    let persisted_bytes = serde_json::to_vec(persisted)
-        .map_err(|error| StoreError::Corrupt(format!("serialize rounds: {error}")))?;
-    let supplied_prefix = serde_json::to_vec(&supplied[..persisted.len()])
-        .map_err(|error| StoreError::Corrupt(format!("serialize rounds: {error}")))?;
-    if persisted_bytes != supplied_prefix {
-        return Err(StoreError::Invalid(
-            "persisted rounds are not a prefix of supplied rounds".into(),
-        ));
-    }
-    Ok(&supplied[persisted.len()..])
-}
-
-pub(super) fn rounds_equal(
-    left: &[RoundRecord],
-    right: &[RoundRecord],
-) -> Result<bool, StoreError> {
-    let left = serde_json::to_vec(left)
-        .map_err(|error| StoreError::Corrupt(format!("serialize rounds: {error}")))?;
-    let right = serde_json::to_vec(right)
-        .map_err(|error| StoreError::Corrupt(format!("serialize rounds: {error}")))?;
-    Ok(left == right)
 }
 
 fn publish_render(
