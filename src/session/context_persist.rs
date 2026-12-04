@@ -117,6 +117,18 @@ pub(crate) struct ContextState {
     /// (issue 102 restart).
     pub(crate) recovered_checkpoints: Option<Vec<u8>>,
     pub(crate) request_prefixes: super::request_epoch::RequestPrefixes,
+    /// What this process last committed for the two large artifacts, so an
+    /// unchanged one is linked from the committed generation instead of being
+    /// re-encoded. In memory only; a recovered state starts empty.
+    pub(crate) published: std::cell::Cell<Option<PublishedMarks>>,
+}
+
+/// Change markers of the large artifacts in the committed generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PublishedMarks {
+    pub(crate) vault_revision: u64,
+    pub(crate) spine_len: u64,
+    pub(crate) spine_records: usize,
 }
 
 /// Durable context-store facts the CLI envelope re-reads after the run.
@@ -309,6 +321,7 @@ pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> C
         ),
         recovered_checkpoints: None,
         request_prefixes: Default::default(),
+        published: std::cell::Cell::new(None),
     }
 }
 

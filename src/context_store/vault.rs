@@ -60,6 +60,9 @@ pub struct Vault {
     next: u64,
     /// Per-process random 32-bit prefix mixed into every nonce.
     nonce_prefix: u32,
+    /// In-memory change counter, never persisted: bumped by every mutation so a
+    /// publisher can tell that the vault matches the snapshot it last wrote.
+    revision: u64,
 }
 
 impl Vault {
@@ -84,6 +87,7 @@ impl Vault {
             slots: HashMap::new(),
             next: 0,
             nonce_prefix,
+            revision: 0,
         }
     }
 
@@ -115,6 +119,7 @@ impl Vault {
                 ciphertext,
             },
         );
+        self.revision += 1;
         Ok(handle)
     }
 
@@ -143,6 +148,7 @@ impl Vault {
             None => Err(VaultError::UnknownHandle),
             Some(slot) => {
                 *slot = Slot::Tombstone;
+                self.revision += 1;
                 Ok(())
             }
         }
@@ -247,7 +253,13 @@ impl Vault {
         // process, and resuming it under the same key would reuse a nonce.
         // Drawn from the OS entropy pool, never from a hashed counter seed.
         self.nonce_prefix = os_entropy_u64() as u32;
+        self.revision += 1;
         Ok(())
+    }
+
+    /// In-memory change counter; equal values mean an identical snapshot.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 }
 

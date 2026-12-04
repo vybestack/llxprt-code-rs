@@ -5,8 +5,8 @@
 use std::path::Path;
 
 use crate::session::context_persist::{
-    context_dir, ContextManifest, ContextState, DurableCheckpoint, CONTEXT_COMMITTED_DIR,
-    CONTEXT_PREV_DIR, CONTEXT_STAGE_DIR,
+    context_dir, ContextManifest, ContextState, DurableCheckpoint, PublishedMarks,
+    CONTEXT_COMMITTED_DIR, CONTEXT_PREV_DIR, CONTEXT_STAGE_DIR,
 };
 use crate::session::context_recover::write_artifact;
 use crate::session::{ensure_private_subdir, SessionStore};
@@ -26,10 +26,24 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
     let _ = std::fs::remove_dir_all(&stage);
     let dir = ensure_private_subdir(&root, CONTEXT_STAGE_DIR)
         .map_err(|error| format!("open context staging directory failed: {error}"))?;
-    write_artifact(&dir, &stage, "sanitized", &state.store.spine_bytes())?;
-    let vault = serde_json::to_vec(&state.store.vault_snapshot())
-        .map_err(|error| format!("encode vault snapshot failed: {error}"))?;
-    write_artifact(&dir, &stage, "vault", &vault)?;
+    let marks = PublishedMarks {
+        vault_revision: state.store.vault_revision(),
+        spine_len: state.store.spine_ref().len(),
+        spine_records: state.store.spine_ref().records().len(),
+    };
+    let previous = state.published.get();
+    let committed = context.join(CONTEXT_COMMITTED_DIR);
+    let spine_unchanged = previous
+        .is_some_and(|p| p.spine_len == marks.spine_len && p.spine_records == marks.spine_records);
+    if !(spine_unchanged && link_committed(&committed, &stage, "sanitized")) {
+        write_artifact(&dir, &stage, "sanitized", &state.store.spine_bytes())?;
+    }
+    let vault_unchanged = previous.is_some_and(|p| p.vault_revision == marks.vault_revision);
+    if !(vault_unchanged && link_committed(&committed, &stage, "vault")) {
+        let vault = serde_json::to_vec(&state.store.vault_snapshot())
+            .map_err(|error| format!("encode vault snapshot failed: {error}"))?;
+        write_artifact(&dir, &stage, "vault", &vault)?;
+    }
     write_artifact(&dir, &stage, "events.log", policy_events(state)?.as_bytes())?;
     let checkpoints = checkpoint_lines(state)?;
     write_artifact(&dir, &stage, "checkpoints", checkpoints.as_bytes())?;
@@ -52,10 +66,29 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
     // slot whose manifest is missing or unparsable is a torn publication (137).
     write_context_manifest(&dir, &stage, state, state.generation.saturating_add(1))?;
     commit_generation(&root, &context)?;
-    let index =
-        serde_json::to_vec(state.store.spine_ref().records()).map_err(|_| "encode unit index")?;
-    crate::safe_file::publish_artifact(&root, "unit-index", &index, crate::session::open_regular_at)
-        .map_err(|_| "publish unit index".to_string())
+    if !spine_unchanged {
+        let index = serde_json::to_vec(state.store.spine_ref().records())
+            .map_err(|_| "encode unit index")?;
+        crate::safe_file::publish_artifact(
+            &root,
+            "unit-index",
+            &index,
+            crate::session::open_regular_at,
+        )
+        .map_err(|_| "publish unit index".to_string())?;
+    }
+    // The marks advance only after every artifact they describe is published,
+    // so a failed publication never lets a later one skip what it left behind.
+    state.published.set(Some(marks));
+    Ok(())
+}
+
+/// Hard-links an unchanged artifact from the committed generation into the
+/// stage. The committed file was fully written and synced when it was first
+/// published; the stage's directory rename and sync commit the new link.
+/// Returns false (so the caller re-encodes) when the committed copy is absent.
+fn link_committed(committed: &Path, stage: &Path, name: &str) -> bool {
+    std::fs::hard_link(committed.join(name), stage.join(name)).is_ok()
 }
 
 /// Swaps the staged generation in: the committed slot moves aside to `.prev`,

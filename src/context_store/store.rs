@@ -257,6 +257,11 @@ impl ContextStore {
     }
 
     /// Deterministic serialized vault state for durable artifacts.
+    /// In-memory vault change counter (see [`crate::context_store::vault::Vault::revision`]).
+    pub fn vault_revision(&self) -> u64 {
+        self.vault.revision()
+    }
+
     pub fn vault_snapshot(&self) -> crate::context_store::vault::VaultSnapshot {
         self.vault.snapshot()
     }
