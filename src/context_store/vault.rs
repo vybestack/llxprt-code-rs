@@ -300,9 +300,23 @@ pub struct VaultSnapshot {
 
 /// Lowercase hex encoding without an external codec dependency.
 fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod hex_tests {
+    #[test]
+    fn hex_matches_two_digit_lowercase_formatting_and_round_trips() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let expected: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(super::hex(&bytes), expected);
+        assert_eq!(super::unhex(&expected), Some(bytes));
+        assert_eq!(super::hex(&[]), "");
+    }
 }
