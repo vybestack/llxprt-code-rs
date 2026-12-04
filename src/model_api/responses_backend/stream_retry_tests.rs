@@ -83,7 +83,12 @@ fn run_detailed(
     let result = agent.run(&store, &reserved);
     let requests = server.join().unwrap();
     let state = SessionStore::read_transcript_at(&id, root.path()).unwrap();
-    let transcript = json!({"turns":[{"model_retries":state.branches[0].stream_retries,"rounds":state.branches[0].rounds}]});
+    let rounds = (0..state.branches[0].round_count)
+        .map(|ordinal| store.read_archived_round(&state.branches[0].branch_id, ordinal))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let transcript =
+        json!({"turns":[{"model_retries":state.branches[0].stream_retries,"rounds":rounds}]});
     (result, requests, transcript, root)
 }
 

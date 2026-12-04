@@ -280,7 +280,7 @@ mod tests {
             .iter()
             .find(|b| b.branch_id == reserved.branch_id)
             .unwrap();
-        assert_written_prefix(branch, &write);
+        assert_written_prefix(&store, branch, &write);
         let reopened =
             SessionStore::load(&crate::session::SessionId::parse("later-invalid-prefix").unwrap())
                 .unwrap();
@@ -338,11 +338,16 @@ mod tests {
         }
     }
 
-    fn assert_written_prefix(branch: &crate::session::BranchRecord, write: &ToolCall) {
+    fn assert_written_prefix(
+        store: &SessionStore,
+        branch: &crate::session::BranchRecord,
+        write: &ToolCall,
+    ) {
         assert_eq!(branch.lifecycle, crate::session::Lifecycle::Failed);
-        assert_eq!(branch.rounds.len(), 1);
-        assert_eq!(branch.rounds[0].calls.len(), 1);
-        let record = &branch.rounds[0].calls[0];
+        assert_eq!(branch.round_count, 1);
+        let round = store.read_archived_round(&branch.branch_id, 0).unwrap();
+        assert_eq!(round.calls.len(), 1);
+        let record = &round.calls[0];
         assert_eq!(record.id, write.id);
         assert_eq!(record.args, write.args_json);
         assert_eq!(record.name, write.name);

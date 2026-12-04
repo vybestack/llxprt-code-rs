@@ -189,7 +189,7 @@ impl Fixture {
             .find(|branch| branch.branch_id == self.reserved.branch_id)
             .expect("the active reservation remains in the snapshot");
         assert_eq!(branch.lifecycle, Lifecycle::Failed);
-        assert_eq!(branch.rounds.len(), rounds);
+        assert_eq!(branch.round_count, rounds);
         assert!(!self
             .store
             .session_dir()
@@ -301,7 +301,11 @@ fn naming_failure_prefix_survives_cancellation_on_the_same_turn_deadline() {
     );
     f.assert_timeout(2, 1);
     let snapshot = f.store.snapshot().unwrap();
-    let record = &snapshot.branches[0].rounds[0].calls[0];
+    let round = f
+        .store
+        .read_archived_round(&snapshot.branches[0].branch_id, 0)
+        .unwrap();
+    let record = &round.calls[0];
     assert_eq!(record.name, "run_socket_command");
     assert_eq!((record.ok, record.refused), (false, false));
     assert!(record.result.contains("available:"));
@@ -333,8 +337,14 @@ fn provider_request_timeout_after_naming_failure_is_not_a_turn_timeout() {
     assert_eq!(f.active.get(), 0);
     let snapshot = f.store.snapshot().unwrap();
     assert_eq!(snapshot.branches[0].lifecycle, Lifecycle::Failed);
-    assert_eq!(snapshot.branches[0].rounds.len(), 1);
-    assert!(!snapshot.branches[0].rounds[0].calls[0].refused);
+    assert_eq!(snapshot.branches[0].round_count, 1);
+    assert!(
+        !f.store
+            .read_archived_round(&snapshot.branches[0].branch_id, 0)
+            .unwrap()
+            .calls[0]
+            .refused
+    );
 }
 
 #[test]
@@ -361,7 +371,11 @@ fn truncated_tool_preamble_summary_cancels_on_the_shared_deadline() {
     assert!(!f._root.path().join("must-not-exist").exists());
     assert_eq!(f.active.get(), 0, "final request future was dropped");
     let snapshot = f.store.snapshot().unwrap();
-    let calls = &snapshot.branches[0].rounds[0].calls;
+    let round = f
+        .store
+        .read_archived_round(&snapshot.branches[0].branch_id, 0)
+        .unwrap();
+    let calls = &round.calls;
     assert_eq!(calls.len(), 2);
     assert!(!calls[0].ok);
     assert!(!calls[0].refused);

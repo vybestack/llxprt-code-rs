@@ -162,12 +162,17 @@ fn forced_response_at_exact_remaining_assistant_cap_succeeds() {
     let b = snap.branches[0].clone();
     assert_eq!(b.lifecycle, Lifecycle::Completed);
     assert_eq!(
-        b.rounds.len(),
-        2,
+        b.round_count, 2,
         "final summary persisted as the final round"
     );
     assert_eq!(b.summary.len(), MAX_TURN_ASSISTANT_BYTES - pre);
-    assert_eq!(b.rounds[1].assistant.len(), MAX_TURN_ASSISTANT_BYTES - pre);
+    assert_eq!(
+        st.read_archived_round(&b.branch_id, 1)
+            .unwrap()
+            .assistant
+            .len(),
+        MAX_TURN_ASSISTANT_BYTES - pre
+    );
     assert!(!b.owner.is_empty(), "finalize retained the owner identity");
 }
 
@@ -444,7 +449,10 @@ fn tool_output_is_scrubbed_before_model_return_and_persistence() {
     agent.run(&store, &reserved).unwrap();
     let state = store.snapshot().unwrap();
     assert!(!serde_json::to_string(&state).unwrap().contains(secret));
-    assert!(state.branches[0].rounds[0].calls[0]
+    assert!(store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap()
+        .calls[0]
         .result
         .contains("[redacted]"));
 }

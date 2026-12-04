@@ -69,7 +69,7 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
     assert!(json.contains("current prompt verbatim"));
     assert!(json.contains("long-23"));
     assert!(json.contains("latest evidence bytes"));
-    assert_eq!(store.snapshot().unwrap().branches[0].rounds.len(), 25);
+    assert_eq!(store.snapshot().unwrap().branches[0].round_count, 25);
     let last = last.clone();
     drop(captured);
     drop(store);

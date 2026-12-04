@@ -50,20 +50,13 @@ pub(super) fn apply_committed_batch(
             return Err(corrupt("indexed provider log binding is inconsistent"));
         }
         let entry = provider_turn::ledger::read_reference(dir, ledger_reference)?;
-        if entry.branch != *branch_id || entry.owner != *owner {
+        if entry.branch != *branch_id || entry.owner != *owner || entry.epoch > state.provider_epoch
+        {
             return Err(corrupt(
                 "provider ledger reference disagrees with its log event",
             ));
         }
-        let materialized_batch = EventBatch {
-            txn_id: batch.txn_id.clone(),
-            events: vec![log::Event::Provider {
-                branch_id: branch_id.clone(),
-                owner: owner.clone(),
-                command: entry.command,
-            }],
-        };
-        apply_batch(state, &materialized_batch)?;
+        provider_event(state, branch_id, owner, &entry.command)?;
         return Ok((Vec::new(), Some(ledger_reference.clone())));
     }
     let log::Event::IndexedHistory {
@@ -95,8 +88,7 @@ pub(super) fn apply_committed_batch(
     if *bound_sequence != sequence || *bound_previous != previous_digest {
         return Err(corrupt("indexed history log binding is inconsistent"));
     }
-    let mut materialized = (**event).clone();
-    let (branch_id, rounds) = match &mut materialized {
+    let (branch_id, completion_summary) = match &**event {
         log::Event::Checkpoint {
             branch_id, rounds, ..
         }
@@ -105,44 +97,76 @@ pub(super) fn apply_committed_batch(
         }
         | log::Event::BranchFailed {
             branch_id, rounds, ..
-        } => (branch_id.clone(), rounds),
+        } => {
+            if !rounds.is_empty() {
+                return Err(corrupt(
+                    "indexed history event contains materialized rounds",
+                ));
+            }
+            let summary = match &**event {
+                log::Event::BranchCompleted { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            };
+            (branch_id.clone(), summary)
+        }
         _ => return Err(corrupt("indexed history does not wrap a round event")),
     };
-    if !rounds.is_empty() {
-        return Err(corrupt(
-            "indexed history event contains materialized rounds",
-        ));
-    }
-    let branch = log::round_archive::branch_handle(&branch_id);
-    let start: u64 = state
+    let branch_id_handle = log::round_archive::branch_handle(&branch_id);
+    let position = state
         .branches
         .iter()
-        .find(|record| record.branch_id == branch_id)
-        .ok_or_else(|| corrupt("indexed round event names unknown branch"))?
+        .position(|record| record.branch_id == branch_id)
+        .ok_or_else(|| corrupt("indexed round event names unknown branch"))?;
+    let start: u64 = state.branches[position]
         .round_count
         .try_into()
         .map_err(|_| corrupt("indexed round count overflow"))?;
+    let mut totals = RunningTotals::from(&state.branches[position]);
+    let mut ids = std::collections::HashSet::new();
     for (offset, reference) in round_references.iter().enumerate() {
         let ordinal = start
             .checked_add(offset as u64)
             .ok_or_else(|| corrupt("indexed round ordinal overflow"))?;
         if reference.branch_id != branch_id
-            || reference.branch != branch
+            || reference.branch != branch_id_handle
             || reference.ordinal != ordinal
-            || reference.location.handle != log::round_archive::round_handle(branch, ordinal)
+            || reference.location.handle
+                != log::round_archive::round_handle(branch_id_handle, ordinal)
         {
             return Err(corrupt("indexed round reference identity is inconsistent"));
         }
-        let bytes = log::round_archive::read_round_at(dir, branch, ordinal, reference.location)?;
+        let bytes =
+            log::round_archive::read_round_at(dir, branch_id_handle, ordinal, reference.location)?;
         let round: RoundRecord = serde_json::from_slice(&bytes)
             .map_err(|_| corrupt("indexed round payload is invalid"))?;
-        rounds.push(round);
+        let completed_final = completion_summary.is_some() && offset + 1 == round_references.len();
+        validate_round(&branch_id, &round, completed_final, &mut ids, &mut totals)?;
+        if totals.tool_entry_count > crate::session::MAX_TOOL_ENTRIES {
+            return Err(corrupt(&format!(
+                "too many tool entries (limit {})",
+                crate::session::MAX_TOOL_ENTRIES
+            )));
+        }
     }
+    if let Some(summary) = completion_summary {
+        if totals.round_count == 0
+            || totals.final_round_has_calls
+            || totals.final_round_assistant_digest != assistant_digest(summary)
+        {
+            return Err(round_corrupt(
+                &branch_id,
+                "completed summary disagrees with the final no-tool round",
+            ));
+        }
+    }
+    let mut candidate = state.clone();
+    apply_running_totals(&mut candidate, position, totals)?;
     let materialized_batch = EventBatch {
         txn_id: batch.txn_id.clone(),
-        events: vec![materialized],
+        events: vec![(**event).clone()],
     };
-    apply_batch(state, &materialized_batch)?;
+    apply_batch(&mut candidate, &materialized_batch)?;
+    *state = candidate;
     Ok((round_references.clone(), None))
 }
 
@@ -252,7 +276,6 @@ fn reserve(
         .iter()
         .any(|item| item.branch_id == branch.branch_id)
         || branch.lifecycle != Lifecycle::Pending
-        || !branch.rounds.is_empty()
         || branch.round_count != 0
         || branch.tool_entry_count != 0
         || branch.assistant_bytes != 0
@@ -401,16 +424,6 @@ fn validate_round(
     ids: &mut std::collections::HashSet<String>,
     totals: &mut RunningTotals,
 ) -> Result<(), StoreError> {
-    if round.calls.is_empty()
-        && !completed_final
-        && round.continuation.is_none()
-        && round.thinking.is_empty()
-    {
-        return Err(round_corrupt(
-            branch_id,
-            "only a completed branch may have a final no-tool round",
-        ));
-    }
     if let Some(state) = &round.continuation {
         state
             .validate(&[])
@@ -487,7 +500,7 @@ fn validate_round(
     if totals.assistant_bytes > crate::limits::MAX_TURN_ASSISTANT_BYTES {
         return Err(round_corrupt(
             branch_id,
-            "assistant transcript exceeds its byte cap",
+            "assistant text exceeds its byte cap",
         ));
     }
     if totals.argument_bytes > crate::limits::MAX_TURN_ARGS_BYTES {
@@ -500,6 +513,16 @@ fn validate_round(
         return Err(round_corrupt(
             branch_id,
             "tool results exceed their byte cap",
+        ));
+    }
+    if round.calls.is_empty()
+        && !completed_final
+        && round.continuation.is_none()
+        && round.thinking.is_empty()
+    {
+        return Err(round_corrupt(
+            branch_id,
+            "only a completed branch may have a final no-tool round",
         ));
     }
     totals.round_count = totals
@@ -524,11 +547,7 @@ fn append_rounds(
         .ok_or_else(|| corrupt("transaction names an unknown branch"))?;
     let branch = &state.branches[position];
     let mut totals = RunningTotals::from(branch);
-    let mut ids: std::collections::HashSet<String> = branch
-        .rounds
-        .iter()
-        .flat_map(|round| round.calls.iter().map(|call| call.id.clone()))
-        .collect();
+    let mut ids = std::collections::HashSet::new();
     for (index, round) in rounds.iter().enumerate() {
         let completed_final = completion_summary.is_some() && index + 1 == rounds.len();
         validate_round(branch_id, round, completed_final, &mut ids, &mut totals)?;
@@ -550,7 +569,27 @@ fn append_rounds(
             ));
         }
     }
-    let added_entries = totals.tool_entry_count - branch.tool_entry_count;
+    apply_running_totals(state, position, totals)
+}
+
+fn apply_running_totals(
+    state: &mut SessionState,
+    position: usize,
+    totals: RunningTotals,
+) -> Result<(), StoreError> {
+    let branch = &state.branches[position];
+    let added_entries = totals
+        .tool_entry_count
+        .checked_sub(branch.tool_entry_count)
+        .ok_or_else(|| corrupt("branch tool entry total moved backwards"))?;
+    let added_rounds = totals
+        .round_count
+        .checked_sub(branch.round_count)
+        .ok_or_else(|| corrupt("branch round total moved backwards"))?;
+    let session_round_total = state
+        .round_count_total
+        .checked_add(added_rounds)
+        .ok_or_else(|| corrupt("session round total overflow"))?;
     let session_total = state
         .tool_entry_count
         .checked_add(added_entries)
@@ -562,6 +601,7 @@ fn append_rounds(
         )));
     }
     state.tool_entry_count = session_total;
+    state.round_count_total = session_round_total;
     let branch = &mut state.branches[position];
     branch.round_count = totals.round_count;
     branch.tool_entry_count = totals.tool_entry_count;
@@ -570,7 +610,6 @@ fn append_rounds(
     branch.result_bytes = totals.result_bytes;
     branch.final_round_has_calls = totals.final_round_has_calls;
     branch.final_round_assistant_digest = totals.final_round_assistant_digest;
-    branch.rounds.extend_from_slice(rounds);
     Ok(())
 }
 
@@ -668,22 +707,19 @@ fn provider_event(
         Command::Intent(intent)
             if intent.branch == branch
                 && intent.owner == owner
-                && intent.epoch == state.provider_epoch => {}
-        Command::Recover { branch: target } if target == branch => {}
+                && intent.epoch == state.provider_epoch =>
+        {
+            Ok(())
+        }
+        Command::Recover { branch: target } if target == branch => Ok(()),
         Command::Stage { identity, .. }
         | Command::Admit { identity, .. }
         | Command::Reject { identity }
-        | Command::Complete { identity, .. } => {
-            if !state.provider_turns.iter().any(|r| {
-                r.intent.identity == *identity
-                    && r.intent.branch == branch
-                    && r.intent.owner == owner
-            }) {
-                return Err(corrupt("provider command crosses owner or branch fence"));
-            }
+        | Command::Complete { identity, .. }
+            if !identity.is_empty() =>
+        {
+            Ok(())
         }
-        _ => return Err(corrupt("provider intent has invalid owner or epoch")),
+        _ => Err(corrupt("provider intent has invalid owner or epoch")),
     }
-    crate::context_gateway::apply(&mut state.provider_turns, command)
-        .map_err(|e| corrupt(&e.to_string()))
 }

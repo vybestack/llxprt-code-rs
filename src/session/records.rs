@@ -114,9 +114,6 @@ pub struct BranchRecord {
     pub digest: String,
     /// Lifecycle state of this branch.
     pub lifecycle: Lifecycle,
-    /// The complete round history, including the final no-tool response.
-    #[serde(default)]
-    pub rounds: Vec<RoundRecord>,
     /// Writer-maintained round count and transcript totals.
     #[serde(default)]
     pub round_count: usize,
@@ -163,7 +160,10 @@ pub struct SessionState {
     /// Running number of tool entries across every branch.
     #[serde(default)]
     pub tool_entry_count: usize,
-    pub provider_turns: Vec<crate::context_gateway::TurnRecord>,
+    /// In-memory cross-check for branch round counts; reconstructed from branch metadata
+    /// when a snapshot is loaded and never serialized.
+    #[serde(skip)]
+    pub round_count_total: usize,
     pub render_contracts: Vec<crate::context_gateway::RenderPublication>,
     pub version: u32,
     pub session_id: String,
@@ -182,12 +182,21 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    pub(crate) fn restore_round_count_total(&mut self) -> Result<(), crate::session::StoreError> {
+        self.round_count_total = self.branches.iter().try_fold(0usize, |total, branch| {
+            total.checked_add(branch.round_count).ok_or_else(|| {
+                crate::session::StoreError::Corrupt("session round total overflow".into())
+            })
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn empty(session_id: &str) -> SessionState {
         SessionState {
             version: STORE_VERSION,
             provider_epoch: 0,
             tool_entry_count: 0,
-            provider_turns: Vec::new(),
+            round_count_total: 0,
             render_contracts: Vec::new(),
             session_id: session_id.to_string(),
             cwd: None,

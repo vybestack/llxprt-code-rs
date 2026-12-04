@@ -185,15 +185,21 @@ fn compiled_tool_workload_compacts_and_remains_productive_after_restore() {
     for branch in &state.branches {
         assert_eq!(branch.lifecycle, Lifecycle::Completed);
     }
-    assert!(state.branches[0].rounds[0].calls[0]
+    assert!(store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap()
+        .calls[0]
         .result
         .contains("CTXDIGEST v1"));
     assert!(state
         .branches
         .iter()
-        .flat_map(|b| &b.rounds)
-        .flat_map(|r| &r.calls)
-        .all(|c| c.result_live.is_empty()));
+        .all(|branch| (0..branch.round_count).all(|ordinal| store
+            .read_archived_round(&branch.branch_id, ordinal)
+            .unwrap()
+            .calls
+            .iter()
+            .all(|call| call.result_live.is_empty()))));
     assert!(std::fs::read_to_string(fixture.root.path().join("task.py"))
         .unwrap()
         .contains("return a + b"));

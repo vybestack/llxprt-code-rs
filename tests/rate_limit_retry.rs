@@ -151,15 +151,20 @@ fn retry_after_recovers_after_tool_progress_without_reexecuting_tools() {
     // The same backoff bounds are asserted with a paused clock in
     // agent::rate_limit::tests::one_second_hint_keeps_the_backoff_bounds.
     assert!(second.to_string().contains("checkpointed"));
-    let state = f.state().snapshot().unwrap();
+    let store = f.state();
+    let state = store.snapshot().unwrap();
     assert_eq!(state.branches[0].lifecycle, Lifecycle::Completed);
     // Only the tool round and final summary persist; the failed 429 does not.
-    assert_eq!(state.branches[0].rounds.len(), 2);
+    assert_eq!(state.branches[0].round_count, 2);
     assert_eq!(
-        state.branches[0]
-            .rounds
-            .iter()
-            .map(|r| r.calls.len())
+        (0..state.branches[0].round_count)
+            .map(|ordinal| {
+                store
+                    .read_archived_round(&state.branches[0].branch_id, ordinal)
+                    .unwrap()
+                    .calls
+                    .len()
+            })
             .sum::<usize>(),
         1
     );

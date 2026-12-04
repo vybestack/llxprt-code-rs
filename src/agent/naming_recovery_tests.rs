@@ -57,7 +57,10 @@ fn mixed_names_use_original_order_and_budget_prefix() {
     assert!(run.budget_exhausted);
     assert!(!cwd.path().join("must-not-exist").exists());
     let state = store.snapshot().unwrap();
-    let recorded = &state.branches[0].rounds[0].calls;
+    let recorded = &store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap()
+        .calls;
     assert_eq!(
         recorded
             .iter()
@@ -79,7 +82,11 @@ fn mixed_names_use_original_order_and_budget_prefix() {
     assert_eq!(
         semantic_requests(&requests[1][start..start + calls.len() + 1]),
         semantic_requests(&crate::context_kernel::security::quote_requests(
-            &persisted_round_requests(&state.branches[0].rounds[0])
+            &persisted_round_requests(
+                &store
+                    .read_archived_round(&state.branches[0].branch_id, 0)
+                    .unwrap()
+            )
         ))
     );
 }
@@ -108,10 +115,13 @@ fn repeated_unknown_names_cannot_bypass_call_budget() {
     assert!(run.budget_exhausted);
     assert_eq!(agent.model_calls(), 3);
     let state = store.snapshot().unwrap();
-    let calls = state.branches[0]
-        .rounds
-        .iter()
-        .flat_map(|r| &r.calls)
+    let calls = (0..state.branches[0].round_count)
+        .flat_map(|ordinal| {
+            store
+                .read_archived_round(&state.branches[0].branch_id, ordinal)
+                .unwrap()
+                .calls
+        })
         .collect::<Vec<_>>();
     assert_eq!(calls.iter().filter(|c| !c.refused).count(), run.tool_count);
     assert!(calls[2].refused);
@@ -167,12 +177,17 @@ fn socket_name_corrects_to_shell_in_same_turn_with_matching_history() {
         std::fs::read_to_string(cwd.path().join("corrected")).unwrap(),
         "corrected"
     );
-    let state = SessionStore::load(&id).unwrap().snapshot().unwrap();
-    let rounds = &state.branches[0].rounds;
-    assert!(!rounds[0].calls[0].ok);
-    assert!(rounds[1].calls[0].ok);
-    let recorded = rounds[..2]
-        .iter()
+    let state = store.snapshot().unwrap();
+    let first_round = store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap();
+    let second_round = store
+        .read_archived_round(&state.branches[0].branch_id, 1)
+        .unwrap();
+    assert!(!first_round.calls[0].ok);
+    assert!(second_round.calls[0].ok);
+    let recorded = [&first_round, &second_round]
+        .into_iter()
         .flat_map(persisted_round_requests)
         .collect::<Vec<_>>();
     let requests = requests.lock().unwrap();
@@ -209,7 +224,10 @@ fn disabled_shell_never_executes_and_failure_is_bounded() {
     assert_eq!(run.tool_count, 1);
     assert!(!cwd.path().join("must-not-exist").exists());
     let state = store.snapshot().unwrap();
-    let failure = &state.branches[0].rounds[0].calls[0];
+    let failure = &store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap()
+        .calls[0];
     assert_eq!((failure.ok, failure.refused), (false, false));
     assert!(failure.result.len() <= 64);
     assert!(!failure.result.contains("touch"));
@@ -239,7 +257,7 @@ fn malformed_unknown_args_abort_entire_batch_before_side_effects() {
         );
         assert_eq!(agent.model_calls(), 1);
         assert!(!cwd.path().join("must-not-exist").exists());
-        assert!(store.snapshot().unwrap().branches[0].rounds.is_empty());
+        assert!(store.snapshot().unwrap().branches[0].round_count == 0);
     }
 }
 
@@ -289,7 +307,7 @@ fn naming_failures_obey_existing_round_and_time_limits() {
         "turn-time-exhausted"
     );
     assert_eq!(attempt.usage.total_calls, 1);
-    assert_eq!(store.snapshot().unwrap().branches[0].rounds.len(), 1);
+    assert_eq!(store.snapshot().unwrap().branches[0].round_count, 1);
     assert_eq!(agent.model_calls(), 1);
     drop(entered);
 
@@ -305,7 +323,7 @@ fn naming_failures_obey_existing_round_and_time_limits() {
     )
     .with_max_rounds(1);
     assert_eq!(agent.run(&store, &reserved).unwrap_err().key, "turn-budget");
-    assert_eq!(store.snapshot().unwrap().branches[0].rounds.len(), 1);
+    assert_eq!(store.snapshot().unwrap().branches[0].round_count, 1);
 }
 
 // Timestamps belong to each materialization, not the persisted call/result identity.
@@ -348,7 +366,7 @@ fn authorization_denial_is_not_a_correctable_naming_failure() {
         state.branches[0].lifecycle,
         crate::session::Lifecycle::Failed
     );
-    assert!(state.branches[0].rounds.is_empty());
+    assert!(state.branches[0].round_count == 0);
 }
 
 #[test]
@@ -402,7 +420,7 @@ fn unsafe_or_oversized_names_and_secret_args_stay_fail_closed() {
             assert!(error.message.contains("sanitized excerpt="));
         }
         let state = store.snapshot().unwrap();
-        assert!(state.branches[0].rounds.is_empty());
+        assert!(state.branches[0].round_count == 0);
         assert!(!serde_json::to_string(&state).unwrap().contains(secret));
         assert!(!cwd.path().join("bypass").exists());
     }
@@ -424,7 +442,11 @@ fn naming_failure_does_not_echo_args() {
     );
     agent.run(&store, &reserved).unwrap();
     let state = store.snapshot().unwrap();
-    let result = &state.branches[0].rounds[0].calls[0].result;
+    let result = &store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap()
+        .calls[0]
+        .result;
     assert!(result.contains(name));
     assert!(!result.contains("sensitive-argument"));
     assert!(result.len() <= crate::redact::MAX_ERROR_TEXT_BYTES);
@@ -451,6 +473,14 @@ fn repeated_names_exhaust_output_cap_before_next_failure() {
     });
     assert_eq!(agent.run(&store, &reserved).unwrap_err().key, "limit");
     let state = store.snapshot().unwrap();
-    assert_eq!(state.branches[0].rounds.len(), 1);
-    assert!(state.branches[0].rounds[0].calls[0].result.len() <= 32);
+    assert_eq!(state.branches[0].round_count, 1);
+    assert!(
+        store
+            .read_archived_round(&state.branches[0].branch_id, 0)
+            .unwrap()
+            .calls[0]
+            .result
+            .len()
+            <= 32
+    );
 }

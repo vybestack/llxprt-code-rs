@@ -110,12 +110,16 @@ fn oversized_provider_name_refuses_batch_then_corrects_in_same_turn() {
     assert!(!second.contains(&name));
     assert!(!second.contains("private-arg"));
     assert!(!root.path().join("must-not-exist").exists());
-    let snapshot = store(root.path()).snapshot().unwrap();
+    let store = store(root.path());
+    let snapshot = store.snapshot().unwrap();
     assert_eq!(snapshot.branches[0].lifecycle, Lifecycle::Completed);
-    let calls = snapshot.branches[0]
-        .rounds
-        .iter()
-        .flat_map(|r| &r.calls)
+    let calls = (0..snapshot.branches[0].round_count)
+        .flat_map(|ordinal| {
+            store
+                .read_archived_round(&snapshot.branches[0].branch_id, ordinal)
+                .unwrap()
+                .calls
+        })
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "list_directory");
@@ -152,7 +156,7 @@ fn repeated_invalid_name_has_typed_terminal_and_sanitized_source_after_work() {
     let store = store(root.path());
     let snapshot = store.snapshot().unwrap();
     assert_eq!(snapshot.branches[0].lifecycle, Lifecycle::Failed);
-    assert_eq!(snapshot.branches[0].rounds.len(), 1);
+    assert_eq!(snapshot.branches[0].round_count, 1);
     assert!(!store.session_dir().join("tool-in-flight.json").exists());
     let retry = store
         .start_request(
@@ -203,9 +207,10 @@ fn secret_in_later_call_prevents_reissue_and_diagnostic_excerpt() {
     assert!(message.contains("configured secret"));
     assert!(!message.contains("configured-fixture-secret"));
     assert!(!message.contains(&name));
-    assert!(store(root.path()).snapshot().unwrap().branches[0]
-        .rounds
-        .is_empty());
+    assert_eq!(
+        store(root.path()).snapshot().unwrap().branches[0].round_count,
+        0
+    );
 }
 
 // Issue 206 is already integrated on main. These compiled-provider cases pin the
@@ -262,11 +267,20 @@ fn unknown_name_after_investigation_corrects_to_shell_without_losing_the_turn() 
         std::fs::read(root.path().join("corrected")).unwrap(),
         b"corrected"
     );
-    let state = store(root.path()).snapshot().unwrap();
+    let store = store(root.path());
+    let state = store.snapshot().unwrap();
     let branch = &state.branches[0];
     assert_eq!(branch.lifecycle, Lifecycle::Completed);
-    assert_eq!(branch.rounds[0].calls.len(), 41);
-    let bad = &branch.rounds[1].calls[0];
+    assert_eq!(
+        store
+            .read_archived_round(&branch.branch_id, 0)
+            .unwrap()
+            .calls
+            .len(),
+        41
+    );
+    let bad_round = store.read_archived_round(&branch.branch_id, 1).unwrap();
+    let bad = &bad_round.calls[0];
     assert_eq!(
         (&*bad.id, &*bad.name, &*bad.args),
         ("typo", "run_socket_command", args)
@@ -274,7 +288,13 @@ fn unknown_name_after_investigation_corrects_to_shell_without_losing_the_turn() 
     assert_eq!((bad.ok, bad.refused), (false, false));
     assert_eq!(bad.result, content);
     assert!(bad.result_live.is_empty());
-    assert!(branch.rounds[2].calls[0].ok);
+    assert!(
+        store
+            .read_archived_round(&branch.branch_id, 2)
+            .unwrap()
+            .calls[0]
+            .ok
+    );
 }
 
 #[test]
@@ -325,9 +345,13 @@ fn disabled_shell_returns_bounded_failure_and_cannot_execute_under_unlimited_bud
         .nth(1)
         .unwrap()
         .contains("run_shell_command"));
-    let state = store(root.path()).snapshot().unwrap();
+    let store = store(root.path());
+    let state = store.snapshot().unwrap();
     assert_eq!(state.branches[0].lifecycle, Lifecycle::Completed);
-    let bad = &state.branches[0].rounds[0].calls[0];
+    let round = store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap();
+    let bad = &round.calls[0];
     assert_eq!((bad.ok, bad.refused), (false, false));
     assert_eq!(bad.result, content);
 }
@@ -373,8 +397,12 @@ fn repeated_unknown_names_consume_the_existing_call_budget() {
         .as_str()
         .unwrap()
         .contains("tool-call budget exhausted"));
-    let state = store(root.path()).snapshot().unwrap();
-    let calls = &state.branches[0].rounds[1].calls;
+    let store = store(root.path());
+    let state = store.snapshot().unwrap();
+    let round = store
+        .read_archived_round(&state.branches[0].branch_id, 1)
+        .unwrap();
+    let calls = &round.calls;
     assert_eq!((calls[0].ok, calls[0].refused), (false, false));
     assert_eq!((calls[1].ok, calls[1].refused), (false, true));
 }
@@ -403,7 +431,7 @@ fn malformed_unknown_call_refuses_whole_provider_batch_before_any_side_effect() 
         assert!(!root.path().join("must-not-exist").exists());
         let state = store(root.path()).snapshot().unwrap();
         assert_eq!(state.branches[0].lifecycle, Lifecycle::Failed);
-        assert!(state.branches[0].rounds.is_empty());
+        assert!(state.branches[0].round_count == 0);
     }
 }
 

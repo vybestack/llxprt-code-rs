@@ -165,15 +165,48 @@ fn run_case(off: bool, cached_overflow: bool) {
     let branch = &state.branches[0];
     assert_eq!(branch.lifecycle, Lifecycle::Completed);
     assert_eq!(branch.summary, "done");
-    assert_eq!(branch.rounds.len(), 2);
-    assert_eq!(branch.rounds[0].calls.len(), 1);
-    assert_eq!(branch.rounds[0].calls[0].name, "read_file");
-    assert!(branch.rounds[0].calls[0].ok);
-    assert!(branch.rounds[0].calls[0]
+    assert_eq!(branch.round_count, 2);
+    assert_eq!(
+        store
+            .read_archived_round(&branch.branch_id, 0)
+            .unwrap()
+            .calls
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .read_archived_round(&branch.branch_id, 0)
+            .unwrap()
+            .calls[0]
+            .name,
+        "read_file"
+    );
+    assert!(
+        store
+            .read_archived_round(&branch.branch_id, 0)
+            .unwrap()
+            .calls[0]
+            .ok
+    );
+    assert!(store
+        .read_archived_round(&branch.branch_id, 0)
+        .unwrap()
+        .calls[0]
         .result
         .contains("overflow tool evidence"));
-    assert_eq!(branch.rounds[1].assistant, "done");
-    assert!(branch.rounds[1].calls.is_empty());
+    assert_eq!(
+        store
+            .read_archived_round(&branch.branch_id, 1)
+            .unwrap()
+            .assistant,
+        "done"
+    );
+    assert!(store
+        .read_archived_round(&branch.branch_id, 1)
+        .unwrap()
+        .calls
+        .is_empty());
     let persisted = serde_json::to_vec(&state).unwrap();
     std::fs::remove_file(work.path().join("cache.jsonl")).unwrap();
     let replay = invoke();

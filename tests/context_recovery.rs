@@ -382,7 +382,8 @@ fn restart_reopens_spine_vault_and_filter_versions() {
         .find(|b| b.branch_id == "b1")
         .expect("the branch completed");
     assert_eq!(branch.lifecycle, Lifecycle::Completed);
-    let record = &branch.rounds[0].calls[0].result;
+    let archived = first.read_archived_round(&branch.branch_id, 0).unwrap();
+    let record = &archived.calls[0].result;
     assert!(
         record.starts_with("CTXDIGEST v1 tool=read_file "),
         "the bulk result is retained as a digest record: {record}"
@@ -583,7 +584,8 @@ fn digest_records_stay_inside_the_preserved_span_byte_budget() {
         .iter()
         .find(|b| b.branch_id == reserved.branch_id)
         .unwrap();
-    let record = &branch.rounds[0].calls[0].result;
+    let archived = store.read_archived_round(&branch.branch_id, 0).unwrap();
+    let record = &archived.calls[0].result;
     assert!(
         record.len() < 2048,
         "the record stays inside the span byte budget: {} bytes",

@@ -76,11 +76,8 @@ fn unresolved_send_and_pending_stage_never_authorize_reissue() {
             .unwrap()
             .to_string()
             .contains("indeterminate"));
-        let record = reopen(&root, &fresh)
-            .snapshot()
-            .unwrap()
-            .provider_turns
-            .remove(0);
+        let mut records = reopen(&root, &fresh).committed_provider_turns().unwrap();
+        let record = records.remove(0);
         assert_eq!(record.intent.identity, id);
         assert_eq!(record.status, Status::Indeterminate);
         assert!(record.response.is_none());
@@ -124,7 +121,7 @@ fn admission_and_tool_prefix_survive_without_repeating_effects() {
     assert!(recovered.rounds[0].calls[1]
         .result
         .contains("indeterminate"));
-    let turns = reopen(&root, &fresh).snapshot().unwrap().provider_turns;
+    let turns = reopen(&root, &fresh).committed_provider_turns().unwrap();
     assert_eq!(
         turns[0].executions[0].completion,
         Some((true, "kept".into()))
@@ -156,7 +153,7 @@ fn late_reply_suppressed_under_strictly_newer_epoch() {
     assert!(store
         .admit_provider_response(&reserved, &id, b"late".to_vec(), vec![call("bad")])
         .is_err());
-    let record = fresh.snapshot().unwrap().provider_turns.remove(0);
+    let record = fresh.committed_provider_turns().unwrap().remove(0);
     assert!(record.response.is_none());
     assert!(record.executions.is_empty());
     assert!(
@@ -189,7 +186,7 @@ fn identity_bounds_and_cross_branch_commands_fail_closed() {
         )
         .is_err());
     assert_eq!(
-        store.snapshot().unwrap().provider_turns[0].status,
+        store.committed_provider_turns().unwrap()[0].status,
         Status::Intent
     );
     assert!(store
@@ -219,7 +216,7 @@ fn identity_bounds_and_cross_branch_commands_fail_closed() {
         )
         .is_err());
     assert_eq!(
-        store.snapshot().unwrap().provider_turns[0].status,
+        store.committed_provider_turns().unwrap()[0].status,
         Status::Pending
     );
 }

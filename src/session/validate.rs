@@ -32,16 +32,6 @@ impl SessionState {
     /// (unreadable/wrong-version) problems are caught before this is called.
     pub(super) fn validate(&self) -> Result<(), StoreError> {
         self.validate_header()?;
-        crate::context_gateway::validate_records(&self.provider_turns)
-            .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        if self.provider_turns.iter().any(|r| {
-            r.intent.epoch > self.provider_epoch
-                || !self.branches.iter().any(|b| b.branch_id == r.intent.branch)
-        }) {
-            return Err(StoreError::Corrupt(
-                "provider record has unknown branch or future epoch".into(),
-            ));
-        }
         for p in &self.render_contracts {
             p.validate()
                 .map_err(|e| StoreError::Corrupt(e.to_string()))?;
@@ -69,7 +59,8 @@ impl SessionState {
                 "too many branches (limit {MAX_BRANCHES})"
             )));
         }
-        self.validate_tool_entry_total()
+        self.validate_tool_entry_total()?;
+        self.validate_round_count_total()
     }
 
     fn validate_tool_entry_total(&self) -> Result<(), StoreError> {
@@ -87,6 +78,21 @@ impl SessionState {
         if total != self.tool_entry_count {
             return Err(StoreError::Corrupt(
                 "session tool entry total disagrees with branch totals".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_round_count_total(&self) -> Result<(), StoreError> {
+        let mut total = 0usize;
+        for branch in &self.branches {
+            total = total
+                .checked_add(branch.round_count)
+                .ok_or_else(|| StoreError::Corrupt("session round total overflow".into()))?;
+        }
+        if total != self.round_count_total {
+            return Err(StoreError::Corrupt(
+                "session round total disagrees with branch totals".into(),
             ));
         }
         Ok(())

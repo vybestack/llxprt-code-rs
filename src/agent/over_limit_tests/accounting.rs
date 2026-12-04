@@ -62,7 +62,10 @@ fn compaction_does_not_refund_live_output_usage_under_backpressure() {
     let run = agent.run(&store, &reserved).unwrap();
     assert_eq!(run.tool_count, 4);
     let state = store.snapshot().unwrap();
-    let last = &state.branches[0].rounds[3].calls[0];
+    let last = &store
+        .read_archived_round(&state.branches[0].branch_id, 3)
+        .unwrap()
+        .calls[0];
     // The fourth read has only the original live-byte balance, not space refunded
     // by replacing earlier request results with digest records.
     assert!(last.result.contains("CTXDIGEST v1"));

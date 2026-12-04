@@ -117,7 +117,7 @@ impl Fixture {
             .unwrap();
         let state = store.snapshot().unwrap();
         assert_eq!(state.branches[0].lifecycle, Lifecycle::Failed);
-        assert_eq!(state.branches[0].rounds.len(), rounds);
+        assert_eq!(state.branches[0].round_count, rounds);
         assert!(!store.session_dir().join("tool-in-flight.json").exists());
         let retry = store
             .start_request(Some(1), None, "Reply OK", self.root.path())

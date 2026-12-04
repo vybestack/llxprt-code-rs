@@ -211,15 +211,15 @@ fn retried_turn_can_continue_into_tool_work() {
     let snapshot = store.snapshot().unwrap();
     assert_eq!(snapshot.branches[0].lifecycle, Lifecycle::Completed);
     assert_eq!(
-        snapshot.branches[0].rounds.len(),
-        2,
+        snapshot.branches[0].round_count, 2,
         "the truncated completion is not persisted as a round"
     );
     assert!(
-        !snapshot.branches[0]
-            .rounds
-            .iter()
-            .any(|round| round.assistant.contains("ran out of tokens")),
+        !store
+            .read_archived_round(&snapshot.branches[0].branch_id, 1)
+            .unwrap()
+            .assistant
+            .contains("ran out of tokens"),
         "no truncated text reaches the transcript"
     );
 }

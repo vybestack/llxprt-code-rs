@@ -20,7 +20,6 @@ fn reservation_event(prompt: &str) -> log::Event {
             prompt: prompt.into(),
             digest: crate::limits::prompt_digest(prompt),
             lifecycle: Lifecycle::Pending,
-            rounds: Vec::new(),
             round_count: 0,
             tool_entry_count: 0,
             assistant_bytes: 0,
@@ -267,7 +266,7 @@ fn uncommitted_round_sidecar_tail_is_removed_during_recovery() {
     );
 
     let recovered = load_set(&dir, &loaded.manifest, &loaded.manifest.current, true).unwrap();
-    assert!(recovered.state.branches[0].rounds.is_empty());
+    assert!(recovered.state.branches[0].round_count == 0);
     assert!(log::round_archive::read_round_at(
         &dir,
         reference.branch,
@@ -320,9 +319,19 @@ fn committed_round_reference_recovers_before_head_publication() {
         true,
     )
     .unwrap();
+    let recovered_round: RoundRecord = serde_json::from_slice(
+        &log::round_archive::read_round_at(
+            &dir,
+            reference.branch,
+            reference.ordinal,
+            reference.location,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        serde_json::to_value(&recovered_state.branches[0].rounds).unwrap(),
-        serde_json::to_value(vec![round.clone()]).unwrap(),
+        serde_json::to_value(&recovered_round).unwrap(),
+        serde_json::to_value(&round).unwrap()
     );
     assert_eq!(
         log::round_archive::lookup_round(&dir, reference.branch, reference.ordinal).unwrap(),
@@ -391,8 +400,7 @@ fn uncommitted_provider_ledger_tail_is_removed_during_recovery() {
         "b1"
     );
 
-    let recovered = load_set(&dir, &loaded.manifest, &loaded.manifest.current, true).unwrap();
-    assert!(recovered.state.provider_turns.is_empty());
+    let _recovered = load_set(&dir, &loaded.manifest, &loaded.manifest.current, true).unwrap();
     assert_eq!(provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(), 0);
     assert_eq!(
         std::fs::metadata(root.path().join("provider-turn-ledger.log"))
@@ -432,12 +440,13 @@ fn committed_provider_reference_recovers_before_manifest_publication() {
         "simulate a crash after the durable log commit but before ledger publication"
     );
 
-    let recovered = load_state(&dir, "round-crash").unwrap();
-    assert_eq!(recovered.state.provider_turns.len(), 1);
-    assert_eq!(
-        recovered.state.provider_turns[0].intent.identity,
-        "indexed-provider-turn"
-    );
+    let _recovered = load_state(&dir, "round-crash").unwrap();
+    let recovered_entry = provider_turn::ledger::read_reference(&dir, &reference).unwrap();
+    assert!(matches!(
+        recovered_entry.command,
+        crate::context_gateway::Command::Intent(intent)
+            if intent.identity == "indexed-provider-turn"
+    ));
     assert_eq!(
         provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(),
         1,
@@ -553,10 +562,22 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
         "test must inspect at least one log segment"
     );
 
-    let restored = load_state(&dir, "round-crash").unwrap();
-    assert_eq!(restored.state.provider_turns.len(), 1);
+    let _restored = load_state(&dir, "round-crash").unwrap();
+    let mut turns = Vec::new();
+    let mut completion = None;
+    let entry_count = provider_turn::ledger::replay(&dir, |entry| {
+        crate::context_gateway::apply(&mut turns, &entry.command).unwrap();
+        if let Command::Complete { ok, result, .. } = &entry.command {
+            completion = Some((*ok, result.clone()));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(turns.len(), 1);
     assert_eq!(
-        restored.state.provider_turns[0].executions[0].completion,
-        Some((true, result))
+        turns[0].executions[0].completion,
+        Some((true, result.clone()))
     );
+    assert_eq!(entry_count, 4);
+    assert_eq!(completion, Some((true, result)));
 }

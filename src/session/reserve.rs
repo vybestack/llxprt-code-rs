@@ -405,7 +405,6 @@ impl SessionStore {
             prompt: input.prompt.to_string(),
             digest: crate::limits::prompt_digest(input.prompt),
             lifecycle: Lifecycle::Pending,
-            rounds: Vec::new(),
             round_count: 0,
             tool_entry_count: 0,
             assistant_bytes: 0,

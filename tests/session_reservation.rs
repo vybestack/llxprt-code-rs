@@ -135,12 +135,6 @@ fn branch(turn: u32, attempt: u32, id: &str, prompt: &str) -> BranchRecord {
         prompt: prompt.to_string(),
         digest: llxprt_code_rs::agent::prompt_digest(prompt),
         lifecycle: Lifecycle::Completed,
-        rounds: vec![RoundRecord {
-            thinking: String::new(),
-            continuation: None,
-            assistant: "done".into(),
-            calls: Vec::new(),
-        }],
         round_count: 1,
         tool_entry_count: 0,
         assistant_bytes: 4,
@@ -374,7 +368,7 @@ fn finalize_and_fail_reject_expired_lease_leaving_state_unchanged() {
     let snap = st.snapshot().unwrap();
     assert_eq!(snap.branches.len(), 1, "finalize: no branch added");
     assert!(
-        snap.branches[0].rounds.is_empty(),
+        snap.branches[0].round_count == 0,
         "finalize: rounds unchanged"
     );
     assert_eq!(
@@ -406,7 +400,7 @@ fn finalize_and_fail_reject_expired_lease_leaving_state_unchanged() {
     }
     let snap = st.snapshot().unwrap();
     assert_eq!(snap.branches.len(), 1, "fail: no branch added");
-    assert!(snap.branches[0].rounds.is_empty(), "fail: rounds unchanged");
+    assert!(snap.branches[0].round_count == 0, "fail: rounds unchanged");
     assert_eq!(
         snap.branches[0].lifecycle,
         Lifecycle::Pending,
@@ -440,7 +434,7 @@ fn finalize_and_fail_reject_exact_now_lease_leaving_state_unchanged() {
     let snap = st.snapshot().unwrap();
     assert_eq!(snap.branches.len(), 1, "finalize: no branch added");
     assert!(
-        snap.branches[0].rounds.is_empty(),
+        snap.branches[0].round_count == 0,
         "finalize: rounds unchanged"
     );
     assert_eq!(
@@ -472,7 +466,7 @@ fn finalize_and_fail_reject_exact_now_lease_leaving_state_unchanged() {
     }
     let snap = st.snapshot().unwrap();
     assert_eq!(snap.branches.len(), 1, "fail: no branch added");
-    assert!(snap.branches[0].rounds.is_empty(), "fail: rounds unchanged");
+    assert!(snap.branches[0].round_count == 0, "fail: rounds unchanged");
     assert_eq!(
         snap.branches[0].lifecycle,
         Lifecycle::Pending,
@@ -571,7 +565,6 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     for index in COMMITTED_CHAIN_LEN..MAX_BRANCHES {
         let mut filler = branch(1, 1, &format!("b{}", index + 1), "failed fixture branch");
         filler.lifecycle = Lifecycle::Failed;
-        filler.rounds.clear();
         filler.round_count = 0;
         filler.tool_entry_count = 0;
         filler.assistant_bytes = 0;
@@ -609,7 +602,7 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
         let valid_again = SessionState {
             provider_epoch: 0,
             tool_entry_count: 0,
-            provider_turns: Vec::new(),
+            round_count_total: 0,
             render_contracts: Vec::new(),
             version: llxprt_code_rs::session::STORE_VERSION,
             session_id: "resv-over".into(),

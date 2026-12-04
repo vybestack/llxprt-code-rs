@@ -84,7 +84,7 @@ fn unsafe_or_oversized_continuation_refuses_before_emission_tools_and_private_pe
         assert_eq!(outcome.key, "model");
         assert!(!root.path().join("must-not-exist").exists());
         let state = store.snapshot().unwrap();
-        assert!(state.branches[0].rounds.is_empty());
+        assert!(state.branches[0].round_count == 0);
         assert_eq!(
             state.branches[0].lifecycle,
             llxprt_code_rs::session::Lifecycle::Failed

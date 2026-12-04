@@ -159,9 +159,13 @@ fn an_exhausted_turn_budget_fails_with_the_typed_output_cap_refusal() {
     );
     let state = turn.store.snapshot().unwrap();
     let branch = &state.branches[0];
-    assert_eq!(branch.rounds.len(), 1);
-    assert_eq!(branch.rounds[0].calls.len(), 1);
-    let recorded = &branch.rounds[0].calls[0];
+    assert_eq!(branch.round_count, 1);
+    let recorded_round = turn
+        .store
+        .read_archived_round(&branch.branch_id, 0)
+        .unwrap();
+    assert_eq!(recorded_round.calls.len(), 1);
+    let recorded = &recorded_round.calls[0];
     assert!(!recorded.ok, "the replace guard must refuse the edit");
     assert!(
         !recorded.refused,
@@ -197,7 +201,11 @@ fn agent_refusal_digest_is_whole_or_omitted_under_a_shrinking_turn_budget() {
         ..
     } = run_refusal_turn(16 * 1024, &digest[..16]);
     run.expect("the uncut turn must complete");
-    let uncut = uncut_store.snapshot().unwrap().branches[0].rounds[0].calls[0]
+    let uncut_state = uncut_store.snapshot().unwrap();
+    let uncut = uncut_store
+        .read_archived_round(&uncut_state.branches[0].branch_id, 0)
+        .unwrap()
+        .calls[0]
         .result
         .clone();
     // Every cut inside the digest itself, including the 1..7-byte cuts below any guessed
@@ -223,7 +231,10 @@ fn agent_refusal_digest_is_whole_or_omitted_under_a_shrinking_turn_budget() {
         } = run_refusal_turn(turn_cap, &digest[..16]);
         let run = run.unwrap_or_else(|error| panic!("turn cap {turn_cap} failed: {error}"));
         let state = store.snapshot().unwrap();
-        let seen = state.branches[0].rounds[0].calls[0].result.as_str();
+        let recorded_round = store
+            .read_archived_round(&state.branches[0].branch_id, 0)
+            .unwrap();
+        let seen = recorded_round.calls[0].result.as_str();
         assert!(
             seen.len() <= turn_cap,
             "turn cap {turn_cap}: rendered {} bytes: {seen}",
@@ -265,7 +276,10 @@ fn agent_stale_refusal_digest_is_whole_or_omitted() {
     let uncut = {
         let Turn { run, store, .. } = run_refusal_turn(16 * 1024, &stale_digest);
         run.expect("the uncut turn must complete");
-        store.snapshot().unwrap().branches[0].rounds[0].calls[0]
+        store
+            .read_archived_round(&store.snapshot().unwrap().branches[0].branch_id, 0)
+            .unwrap()
+            .calls[0]
             .result
             .clone()
     };
@@ -279,7 +293,10 @@ fn agent_stale_refusal_digest_is_whole_or_omitted() {
         } = run_refusal_turn(turn_cap, &stale_digest);
         run.unwrap_or_else(|error| panic!("stale at {turn_cap} failed: {error}"));
         let state = store.snapshot().unwrap();
-        let seen = state.branches[0].rounds[0].calls[0].result.as_str();
+        let recorded_round = store
+            .read_archived_round(&state.branches[0].branch_id, 0)
+            .unwrap();
+        let seen = recorded_round.calls[0].result.as_str();
         assert!(seen.len() <= turn_cap, "turn cap {turn_cap}: {seen}");
         assert_digest_whole_or_absent(
             uncut.as_str(),
@@ -310,7 +327,10 @@ fn the_digest_assertion_is_sensitive_to_every_partial_length() {
     let uncut = {
         let Turn { run, store, .. } = run_refusal_turn(16 * 1024, &digest[..16]);
         run.expect("the uncut turn must complete");
-        store.snapshot().unwrap().branches[0].rounds[0].calls[0]
+        store
+            .read_archived_round(&store.snapshot().unwrap().branches[0].branch_id, 0)
+            .unwrap()
+            .calls[0]
             .result
             .clone()
     };
@@ -354,7 +374,10 @@ fn agent_refusal_keeps_the_full_route_when_the_budget_is_adequate() {
     let Turn { run, store, .. } = run_refusal_turn(16 * 1024, &digest[..16]);
     let run = run.expect("an adequate budget must complete the turn");
     let state = store.snapshot().unwrap();
-    let seen = state.branches[0].rounds[0].calls[0].result.as_str();
+    let recorded_round = store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap();
+    let seen = recorded_round.calls[0].result.as_str();
     assert!(
         seen.contains(&digest),
         "the full digest must survive: {seen}"

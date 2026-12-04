@@ -179,6 +179,13 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
         state.branches[0].lifecycle,
         crate::session::Lifecycle::Failed
     );
-    assert_eq!(state.branches[0].rounds.len(), 2);
-    assert_eq!(state.branches[0].rounds[1].calls[0].id, "latest");
+    assert_eq!(state.branches[0].round_count, 2);
+    assert_eq!(
+        store
+            .read_archived_round(&state.branches[0].branch_id, 1)
+            .unwrap()
+            .calls[0]
+            .id,
+        "latest"
+    );
 }

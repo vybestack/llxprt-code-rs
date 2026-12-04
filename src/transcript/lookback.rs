@@ -55,14 +55,14 @@ impl Options {
             SessionId::parse(&self.session).map_err(|e| Error::new(Code::Usage, "session", e))?;
         let root = crate::config::std_profile_dir()
             .map_err(|e| Error::new(Code::Config, "config-home", e))?;
-        let mut state = SessionStore::read_transcript_at(&session, &root)
+        let state = SessionStore::read_transcript_at(&session, &root)
             .map_err(|e| Error::new(Code::Session, "transcript", e.to_string()))?;
         let selected: Vec<_> = state
             .branches
             .iter()
             .enumerate()
             .filter(|(_, branch)| self.turn.is_none_or(|turn| turn == branch.turn))
-            .map(|(index, branch)| (index, branch.rounds.len()))
+            .map(|(index, branch)| (index, branch.round_count))
             .collect();
         if self.turn.is_some() && selected.is_empty() {
             return Err(Error::new(
@@ -70,9 +70,6 @@ impl Options {
                 "transcript",
                 "turn does not exist",
             ));
-        }
-        for branch in &mut state.branches {
-            drop(std::mem::take(&mut branch.rounds));
         }
         let branches: Vec<_> = selected
             .into_iter()

@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 24;
+pub const STORE_VERSION: u32 = 25;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -784,7 +784,8 @@ impl SessionStore {
             .map(|_| true)
     }
 
-    pub(crate) fn read_archived_round(
+    /// Read one committed round without materializing the session's full history.
+    pub fn read_archived_round(
         &self,
         branch_id: &str,
         ordinal: usize,

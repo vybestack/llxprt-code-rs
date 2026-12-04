@@ -139,10 +139,12 @@ fn corrective_reply_never_executes_or_replays_any_of_refused_batch() {
     assert!(!correction.contains(&"x".repeat(65)));
     let state = store.snapshot().unwrap();
     assert_eq!(state.branches[0].lifecycle, Lifecycle::Completed);
-    assert!(state.branches[0]
-        .rounds
-        .iter()
-        .all(|round| round.calls.is_empty()));
+    for ordinal in 0..state.branches[0].round_count {
+        let round = store
+            .read_archived_round(&state.branches[0].branch_id, ordinal)
+            .unwrap();
+        assert!(round.calls.is_empty());
+    }
 }
 
 #[test]
@@ -173,7 +175,7 @@ fn repeated_refusal_keeps_completed_round_and_allows_explicit_retry() {
     let store = SessionStore::load(&id).unwrap();
     let state = store.snapshot().unwrap();
     assert_eq!(state.branches[0].lifecycle, Lifecycle::Failed);
-    assert_eq!(state.branches[0].rounds.len(), 1);
+    assert_eq!(state.branches[0].round_count, 1);
     let retry = store.start_request(Some(1), None, "P", cwd.path()).unwrap();
     assert!(retry.retry);
     let agent = CodingAgent::with_backend(

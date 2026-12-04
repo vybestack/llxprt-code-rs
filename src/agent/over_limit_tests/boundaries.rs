@@ -120,8 +120,20 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
         state.branches[0].lifecycle,
         crate::session::Lifecycle::Failed
     );
-    assert_eq!(state.branches[0].rounds[0].calls[0].id, "new-call");
-    assert!(state.branches[0].rounds[0].calls[0].result_live.is_empty());
+    assert_eq!(
+        store
+            .read_archived_round(&state.branches[0].branch_id, 0)
+            .unwrap()
+            .calls[0]
+            .id,
+        "new-call"
+    );
+    assert!(store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap()
+        .calls[0]
+        .result_live
+        .is_empty());
 }
 
 #[test]

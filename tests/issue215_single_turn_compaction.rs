@@ -168,8 +168,11 @@ fn issue215_single_turn_observed_results_shrink_at_original_guard() {
         "this must remain a single-turn fixture"
     );
     assert_eq!(state.branches[0].lifecycle, Lifecycle::Completed);
-    assert_eq!(state.branches[0].rounds.len(), 4);
-    for (index, round) in state.branches[0].rounds[..3].iter().enumerate() {
+    assert_eq!(state.branches[0].round_count, 4);
+    for index in 0..3 {
+        let round = store
+            .read_archived_round(&state.branches[0].branch_id, index)
+            .unwrap();
         assert_eq!(round.calls[0].id, format!("read-{}", index + 1));
         assert!(round.calls[0].result.contains("CTXDIGEST v1"));
         assert!(round.calls[0].result_live.is_empty());
@@ -222,11 +225,36 @@ fn issue215_single_turn_latest_result_cannot_fit_reports_identical_measured_size
     assert_eq!(state.branches.len(), 1);
     let branch = &state.branches[0];
     assert_eq!(branch.lifecycle, Lifecycle::Failed);
-    assert_eq!(branch.rounds.len(), 1);
-    assert_eq!(branch.rounds[0].calls.len(), 2);
-    assert_eq!(branch.rounds[0].calls[0].id, "read-1");
-    assert_eq!(branch.rounds[0].calls[1].id, "read-2");
-    for call in &branch.rounds[0].calls {
+    assert_eq!(branch.round_count, 1);
+    assert_eq!(
+        store
+            .read_archived_round(&branch.branch_id, 0)
+            .unwrap()
+            .calls
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .read_archived_round(&branch.branch_id, 0)
+            .unwrap()
+            .calls[0]
+            .id,
+        "read-1"
+    );
+    assert_eq!(
+        store
+            .read_archived_round(&branch.branch_id, 0)
+            .unwrap()
+            .calls[1]
+            .id,
+        "read-2"
+    );
+    for call in &store
+        .read_archived_round(&branch.branch_id, 0)
+        .unwrap()
+        .calls
+    {
         assert!(call.ok);
         assert!(call.result.contains("CTXDIGEST v1"));
         assert!(call.result_live.is_empty());

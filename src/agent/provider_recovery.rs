@@ -180,6 +180,6 @@ mod tests {
             "provider-class"
         );
         assert_eq!(agent.model_calls(), 0);
-        assert!(store.snapshot().unwrap().provider_turns.is_empty());
+        assert!(store.committed_provider_turns().unwrap().is_empty());
     }
 }

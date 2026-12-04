@@ -61,8 +61,10 @@ fn large_shell_transcripts_compact_and_final_report_survives() {
         .all(|e| e["result"].as_str().unwrap().contains("test result: ok")));
     let state = fixture.state();
     assert_eq!(state.branches[0].lifecycle, Lifecycle::Completed);
-    assert_eq!(state.branches[0].rounds.len(), 4);
-    fixture::assert_durable_calls(&state.branches[0].rounds, 3);
+    assert_eq!(state.branches[0].round_count, 4);
+    let rounds =
+        fixture.archived_rounds(&state.branches[0].branch_id, state.branches[0].round_count);
+    fixture::assert_durable_calls(&rounds, 3);
     println!("issue32 original guard={GUARD}; recovered wire bytes={before}->{after}");
 }
 
@@ -128,7 +130,8 @@ fn unavoidable_limit_keeps_progress_work_and_same_session_usable() {
     assert_eq!(failed.lifecycle, Lifecycle::Failed);
     assert_eq!(failed.summary, "");
     assert_eq!(failed.error, message);
-    fixture::assert_durable_calls(&failed.rounds, 2);
+    let rounds = fixture.archived_rounds(&failed.branch_id, failed.round_count);
+    fixture::assert_durable_calls(&rounds, 2);
 
     let transcript = fixture.lookback();
     assert_eq!(transcript["turns"][1]["lifecycle"], "failed");

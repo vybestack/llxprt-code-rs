@@ -12,7 +12,6 @@ fn branch() -> BranchRecord {
         prompt: "hello".into(),
         digest: crate::limits::prompt_digest("hello"),
         lifecycle: Lifecycle::Pending,
-        rounds: Vec::new(),
         round_count: 0,
         tool_entry_count: 0,
         assistant_bytes: 0,
