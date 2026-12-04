@@ -35,10 +35,14 @@ pub(crate) fn artifact(name: &str, bytes: usize, written: bool) {
             } else {
                 &mut operation.manifest_read_bytes
             }
-        } else if written {
-            &mut operation.snapshot_written_bytes
+        } else if name.starts_with("snapshot-") && name.ends_with(".json") {
+            if written {
+                &mut operation.snapshot_written_bytes
+            } else {
+                &mut operation.snapshot_read_bytes
+            }
         } else {
-            &mut operation.snapshot_read_bytes
+            return;
         };
         *counter = counter.saturating_add(bytes as u64);
     });

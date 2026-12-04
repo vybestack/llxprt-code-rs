@@ -287,16 +287,17 @@ fn replay_read_mode_inner(
     if remaining > max_replay_bytes() {
         return Err(corrupt("active session segment exceeds replay bound"));
     }
-    crate::telemetry::store_io::artifact("segment.log", remaining as usize, false);
     file.seek(std::io::SeekFrom::Start(cursor.offset))
         .map_err(|_| StoreError::Io("seek session segment failed".into()))?;
 
     let mut repaired = false;
+    let mut segment_bytes_read = 0usize;
     while cursor.offset < file_len {
         let frame_offset = cursor.offset;
         let available = file_len - frame_offset;
         let mut header = [0; HEADER_LEN];
         let header_read = read_at_most(file, &mut header)?;
+        segment_bytes_read = segment_bytes_read.saturating_add(header_read);
         if header_read < HEADER_LEN {
             if header_read <= MAGIC.len() && header[..header_read] != MAGIC[..header_read] {
                 return Err(corrupt("garbage follows the final session frame"));
@@ -321,6 +322,7 @@ fn replay_read_mode_inner(
         let mut frame = vec![0; frame_len];
         frame[..HEADER_LEN].copy_from_slice(&header);
         let body_read = read_at_most(file, &mut frame[HEADER_LEN..])?;
+        segment_bytes_read = segment_bytes_read.saturating_add(body_read);
         if body_read < body_len {
             repaired = incomplete_tail(file, frame_offset, permit_tail_repair, writable)?;
             break;
@@ -385,6 +387,7 @@ fn replay_read_mode_inner(
             .checked_add(frame_len_u64)
             .ok_or_else(|| corrupt("session segment offset overflow"))?;
     }
+    crate::telemetry::store_io::artifact("segment.log", segment_bytes_read, false);
     state.validate()?;
     if writable && reconcile_tails {
         if let Some(dir) = round_dir {
