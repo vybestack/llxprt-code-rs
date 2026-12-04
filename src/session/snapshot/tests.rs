@@ -210,3 +210,125 @@ fn dual_recovery_failure_preserves_causes_and_io_semantics() {
     assert!(message.contains("current recovery set failed"));
     assert!(message.contains("retained recovery set failed"));
 }
+
+fn indexed_test_round() -> RoundRecord {
+    RoundRecord {
+        thinking: "safe projection".into(),
+        continuation: None,
+        assistant: "answer".into(),
+        calls: Vec::new(),
+    }
+}
+
+fn checkpoint_event(round: RoundRecord) -> log::Event {
+    log::Event::Checkpoint {
+        branch_id: "b1".into(),
+        owner: "owner".into(),
+        rounds: vec![round],
+        lease_expiry: 3,
+    }
+}
+
+fn loaded_reserved_session(root: &std::path::Path) -> (openat::Dir, LoadedStore) {
+    let dir = open(root);
+    let state = SessionState::empty("round-crash");
+    let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
+    let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
+    append(&dir, &mut loaded, vec![reservation_event("prompt")]).unwrap();
+    (dir, loaded)
+}
+
+#[test]
+fn uncommitted_round_sidecar_tail_is_removed_during_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, loaded) = loaded_reserved_session(root.path());
+    let event = checkpoint_event(indexed_test_round());
+    let sequence = loaded.cursor.seq + 1;
+    let (_stored, references) = bind_round_references(
+        &dir,
+        &loaded.state,
+        sequence,
+        loaded.cursor.digest,
+        &[event],
+    )
+    .unwrap();
+    let reference = &references[0];
+    assert!(
+        log::round_archive::lookup_round(&dir, reference.branch, reference.ordinal)
+            .unwrap()
+            .is_none()
+    );
+
+    let recovered = load_set(&dir, &loaded.manifest, &loaded.manifest.current, true).unwrap();
+    assert!(recovered.state.branches[0].rounds.is_empty());
+    assert!(log::round_archive::read_round_at(
+        &dir,
+        reference.branch,
+        reference.ordinal,
+        reference.location,
+    )
+    .is_err());
+}
+
+#[test]
+fn committed_round_reference_recovers_before_head_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, loaded) = loaded_reserved_session(root.path());
+    let round = indexed_test_round();
+    let event = checkpoint_event(round.clone());
+    let sequence = loaded.cursor.seq + 1;
+    let (stored_events, references) = bind_round_references(
+        &dir,
+        &loaded.state,
+        sequence,
+        loaded.cursor.digest,
+        &[event],
+    )
+    .unwrap();
+    let frame = log::encode_frame(sequence, loaded.cursor.digest, &stored_events).unwrap();
+    log::append_frame(
+        &dir,
+        &loaded.manifest.current.segment,
+        loaded.cursor.offset,
+        &frame,
+    )
+    .unwrap();
+    let reference = &references[0];
+    assert!(
+        log::round_archive::lookup_round(&dir, reference.branch, reference.ordinal)
+            .unwrap()
+            .is_none(),
+        "head must remain unpublished at the simulated crash boundary"
+    );
+
+    let mut recovered_state = loaded.state.clone();
+    let mut segment =
+        crate::session::open_regular_at(&dir, &loaded.manifest.current.segment, libc::O_RDONLY, 0)
+            .unwrap();
+    log::replay_from_with_dir(
+        &dir,
+        &mut segment,
+        &mut recovered_state,
+        loaded.cursor,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&recovered_state.branches[0].rounds).unwrap(),
+        serde_json::to_value(vec![round.clone()]).unwrap(),
+    );
+    assert_eq!(
+        log::round_archive::lookup_round(&dir, reference.branch, reference.ordinal).unwrap(),
+        Some(reference.location),
+    );
+    assert_eq!(
+        log::round_archive::read_round_at(
+            &dir,
+            reference.branch,
+            reference.ordinal,
+            reference.location,
+        )
+        .unwrap(),
+        serde_json::to_vec(&round).unwrap(),
+    );
+}

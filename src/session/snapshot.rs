@@ -127,7 +127,8 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
         return Ok(());
     }
     let mut candidate = loaded.state.clone();
-    let result = log::replay_from(
+    let result = log::replay_from_with_dir(
+        dir,
         &mut file,
         &mut candidate,
         ReplayCursor {
@@ -172,10 +173,14 @@ pub(super) fn append(
         .seq
         .checked_add(1)
         .ok_or_else(|| StoreError::Corrupt("session sequence overflow".into()))?;
-    let frame = log::encode_frame(seq, loaded.cursor.digest, &events)?;
+    let previous_digest = loaded.cursor.digest;
+    let logical_frame = log::encode_frame(seq, previous_digest, &events)?;
     let mut candidate = loaded.state.clone();
-    replay::apply_batch(&mut candidate, &frame.batch)?;
+    replay::apply_batch(&mut candidate, &logical_frame.batch)?;
     check_logical_write(&candidate)?;
+    let (stored_events, round_references) =
+        bind_round_references(dir, &loaded.state, seq, previous_digest, &events)?;
+    let frame = log::encode_frame(seq, previous_digest, &stored_events)?;
     let offset = loaded
         .cursor
         .offset
@@ -197,6 +202,19 @@ pub(super) fn append(
     loaded.cursor.offset = offset;
     loaded.cursor.digest = frame.digest;
     loaded.cursor.events = event_count;
+    for reference in &round_references {
+        log::round_archive::publish_staged_round(
+            dir,
+            reference.branch,
+            reference.ordinal,
+            reference.location,
+        )
+        .map_err(|error| {
+            StoreError::CommittedMaintenance(format!(
+                "round archive head publication failed after log commit: {error}"
+            ))
+        })?;
+    }
     if loaded.cursor.offset >= log::SEGMENT_BYTE_THRESHOLD
         || loaded.cursor.events >= log::EVENT_THRESHOLD
     {
@@ -205,6 +223,77 @@ pub(super) fn append(
         })?;
     }
     Ok(())
+}
+
+fn bind_round_references(
+    dir: &openat::Dir,
+    state: &SessionState,
+    sequence: u64,
+    previous_digest: [u8; log::DIGEST_LEN],
+    events: &[log::Event],
+) -> Result<(Vec<log::Event>, Vec<log::RoundReference>), StoreError> {
+    if events.len() != 1 {
+        return Err(StoreError::Corrupt(
+            "a transaction must contain exactly one logical event".into(),
+        ));
+    }
+    let mut event = events[0].clone();
+    let (branch_id, rounds) = match &mut event {
+        log::Event::Checkpoint {
+            branch_id, rounds, ..
+        }
+        | log::Event::BranchCompleted {
+            branch_id, rounds, ..
+        }
+        | log::Event::BranchFailed {
+            branch_id, rounds, ..
+        } => (branch_id.clone(), rounds),
+        log::Event::IndexedHistory { .. } => {
+            return Err(StoreError::Corrupt(
+                "indexed history cannot be nested in a logical event".into(),
+            ));
+        }
+        _ => return Ok((vec![event], Vec::new())),
+    };
+    let branch_record = state
+        .branches
+        .iter()
+        .find(|branch| branch.branch_id == branch_id)
+        .ok_or_else(|| StoreError::Corrupt("round event names unknown branch".into()))?;
+    let branch = log::round_archive::branch_handle(&branch_id);
+    let mut references = Vec::with_capacity(rounds.len());
+    let first = u64::try_from(branch_record.rounds.len())
+        .map_err(|_| StoreError::Corrupt("round ordinal overflow".into()))?;
+    for (offset, round) in rounds.iter().enumerate() {
+        let ordinal = first
+            .checked_add(offset as u64)
+            .ok_or_else(|| StoreError::Corrupt("round ordinal overflow".into()))?;
+        let payload = serde_json::to_vec(round)
+            .map_err(|error| StoreError::Corrupt(format!("serialize indexed round: {error}")))?;
+        let location = log::round_archive::stage_round(
+            dir,
+            branch,
+            ordinal,
+            log::round_archive::round_handle(branch, ordinal),
+            &payload,
+        )?;
+        references.push(log::RoundReference {
+            branch_id: branch_id.clone(),
+            branch,
+            ordinal,
+            location,
+        });
+    }
+    rounds.clear();
+    Ok((
+        vec![log::Event::IndexedHistory {
+            sequence,
+            previous_digest,
+            round_references: references.clone(),
+            event: Box::new(event),
+        }],
+        references,
+    ))
 }
 
 fn recover_previous(
@@ -407,7 +496,8 @@ fn load_set_mode(
     let ReplayResult {
         cursor,
         repaired_tail,
-    } = log::replay_read_mode(
+    } = log::replay_read_mode_with_dir(
+        dir,
         &mut segment,
         &mut state,
         ReplayCursor {

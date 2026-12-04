@@ -12,7 +12,7 @@ pub(super) const SEGMENT_BYTE_THRESHOLD: u64 = 4 * 1024 * 1024;
 pub(super) const EVENT_THRESHOLD: u64 = 1024;
 const MAGIC: &[u8; 8] = b"LLXLOG01";
 const HEADER_LEN: usize = 56;
-const DIGEST_LEN: usize = 16;
+pub(super) const DIGEST_LEN: usize = 16;
 const MAX_FRAME_PAYLOAD: usize = MAX_SESSION_BYTES + 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -81,6 +81,20 @@ pub(super) enum Event {
         rounds: Vec<RoundRecord>,
         error: String,
     },
+    IndexedHistory {
+        sequence: u64,
+        previous_digest: [u8; DIGEST_LEN],
+        round_references: Vec<RoundReference>,
+        event: Box<Event>,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct RoundReference {
+    pub branch_id: String,
+    pub branch: crate::session::records::RecordHandle,
+    pub ordinal: u64,
+    pub location: crate::session::records::RecordLocation,
 }
 
 pub(super) struct EncodedFrame {
@@ -180,6 +194,7 @@ fn corrupt(message: &str) -> StoreError {
     StoreError::Corrupt(message.to_string())
 }
 
+#[cfg(test)]
 pub(super) fn replay_from(
     file: &mut std::fs::File,
     state: &mut SessionState,
@@ -189,12 +204,70 @@ pub(super) fn replay_from(
     replay_read_mode(file, state, cursor, permit_tail_repair, true)
 }
 
+pub(super) fn replay_from_with_dir(
+    dir: &openat::Dir,
+    file: &mut std::fs::File,
+    state: &mut SessionState,
+    cursor: ReplayCursor,
+    permit_tail_repair: bool,
+) -> Result<ReplayResult, StoreError> {
+    replay_read_mode_inner(
+        Some(dir),
+        file,
+        state,
+        cursor,
+        permit_tail_repair,
+        true,
+        false,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn replay_read_mode(
+    file: &mut std::fs::File,
+    state: &mut SessionState,
+    cursor: ReplayCursor,
+    permit_tail_repair: bool,
+    writable: bool,
+) -> Result<ReplayResult, StoreError> {
+    replay_read_mode_inner(
+        None,
+        file,
+        state,
+        cursor,
+        permit_tail_repair,
+        writable,
+        false,
+    )
+}
+
+pub(super) fn replay_read_mode_with_dir(
+    dir: &openat::Dir,
+    file: &mut std::fs::File,
+    state: &mut SessionState,
+    cursor: ReplayCursor,
+    permit_tail_repair: bool,
+    writable: bool,
+) -> Result<ReplayResult, StoreError> {
+    replay_read_mode_inner(
+        Some(dir),
+        file,
+        state,
+        cursor,
+        permit_tail_repair,
+        writable,
+        true,
+    )
+}
+
+fn replay_read_mode_inner(
+    round_dir: Option<&openat::Dir>,
     file: &mut std::fs::File,
     state: &mut SessionState,
     mut cursor: ReplayCursor,
     permit_tail_repair: bool,
     writable: bool,
+    reconcile_tails: bool,
 ) -> Result<ReplayResult, StoreError> {
     let file_len = file
         .metadata()
@@ -247,8 +320,39 @@ pub(super) fn replay_read_mode(
         }
         let digest = validate_frame(&frame, payload_len)?;
         let batch = decode_batch(&frame, payload_len, &header)?;
-        super::replay::apply_batch(state, &batch)?;
-        cursor.seq = u64_at(&header, 16);
+        let sequence = u64_at(&header, 16);
+        let previous_digest: [u8; DIGEST_LEN] = header[40..56]
+            .try_into()
+            .expect("fixed session frame header");
+        let references = if let Some(dir) = round_dir {
+            super::replay::apply_committed_batch(dir, state, &batch, sequence, previous_digest)?
+        } else {
+            if matches!(batch.events.first(), Some(Event::IndexedHistory { .. })) {
+                return Err(corrupt(
+                    "indexed history replay requires its archive directory",
+                ));
+            }
+            super::replay::apply_batch(state, &batch)?;
+            Vec::new()
+        };
+        if writable {
+            if let Some(dir) = round_dir {
+                for reference in &references {
+                    round_archive::publish_staged_round(
+                        dir,
+                        reference.branch,
+                        reference.ordinal,
+                        reference.location,
+                    )
+                    .map_err(|error| {
+                        StoreError::CommittedMaintenance(format!(
+                            "round archive head recovery failed: {error}"
+                        ))
+                    })?;
+                }
+            }
+        }
+        cursor.seq = sequence;
         cursor.digest = digest;
         cursor.events = cursor
             .events
@@ -259,6 +363,11 @@ pub(super) fn replay_read_mode(
             .ok_or_else(|| corrupt("session segment offset overflow"))?;
     }
     state.validate()?;
+    if writable && reconcile_tails {
+        if let Some(dir) = round_dir {
+            round_archive::reconcile_state(dir, state)?;
+        }
+    }
     Ok(ReplayResult {
         cursor,
         repaired_tail: repaired,
@@ -412,7 +521,7 @@ pub(super) fn identity(file: &std::fs::File) -> Result<(u64, u64), StoreError> {
 }
 
 #[allow(dead_code)] // Added in parallel; session writer/reader cutover is a later sub-commit.
-mod round_archive;
+pub(super) mod round_archive;
 
 #[cfg(test)]
 mod tests;

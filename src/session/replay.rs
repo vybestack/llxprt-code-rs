@@ -3,6 +3,92 @@
 use super::*;
 use log::{Event, EventBatch};
 
+pub(super) fn apply_committed_batch(
+    dir: &openat::Dir,
+    state: &mut SessionState,
+    batch: &EventBatch,
+    sequence: u64,
+    previous_digest: [u8; log::DIGEST_LEN],
+) -> Result<Vec<log::RoundReference>, StoreError> {
+    if batch.events.len() != 1 {
+        return Err(corrupt(
+            "a transaction must contain exactly one logical event",
+        ));
+    }
+    let log::Event::IndexedHistory {
+        sequence: bound_sequence,
+        previous_digest: bound_previous,
+        round_references,
+        event,
+    } = &batch.events[0]
+    else {
+        if matches!(
+            &batch.events[0],
+            log::Event::Checkpoint { rounds, .. }
+                | log::Event::BranchCompleted { rounds, .. }
+                | log::Event::BranchFailed { rounds, .. }
+                if !rounds.is_empty()
+        ) {
+            return Err(corrupt(
+                "round records must be materialized through indexed history references",
+            ));
+        }
+        apply_batch(state, batch)?;
+        return Ok(Vec::new());
+    };
+    if *bound_sequence != sequence || *bound_previous != previous_digest {
+        return Err(corrupt("indexed history log binding is inconsistent"));
+    }
+    let mut materialized = (**event).clone();
+    let (branch_id, rounds) = match &mut materialized {
+        log::Event::Checkpoint {
+            branch_id, rounds, ..
+        }
+        | log::Event::BranchCompleted {
+            branch_id, rounds, ..
+        }
+        | log::Event::BranchFailed {
+            branch_id, rounds, ..
+        } => (branch_id.clone(), rounds),
+        _ => return Err(corrupt("indexed history does not wrap a round event")),
+    };
+    if !rounds.is_empty() {
+        return Err(corrupt(
+            "indexed history event contains materialized rounds",
+        ));
+    }
+    let branch = log::round_archive::branch_handle(&branch_id);
+    let start = state
+        .branches
+        .iter()
+        .find(|record| record.branch_id == branch_id)
+        .ok_or_else(|| corrupt("indexed round event names unknown branch"))?
+        .rounds
+        .len() as u64;
+    for (offset, reference) in round_references.iter().enumerate() {
+        let ordinal = start
+            .checked_add(offset as u64)
+            .ok_or_else(|| corrupt("indexed round ordinal overflow"))?;
+        if reference.branch_id != branch_id
+            || reference.branch != branch
+            || reference.ordinal != ordinal
+            || reference.location.handle != log::round_archive::round_handle(branch, ordinal)
+        {
+            return Err(corrupt("indexed round reference identity is inconsistent"));
+        }
+        let bytes = log::round_archive::read_round_at(dir, branch, ordinal, reference.location)?;
+        let round: RoundRecord = serde_json::from_slice(&bytes)
+            .map_err(|_| corrupt("indexed round payload is invalid"))?;
+        rounds.push(round);
+    }
+    let materialized_batch = EventBatch {
+        txn_id: batch.txn_id.clone(),
+        events: vec![materialized],
+    };
+    apply_batch(state, &materialized_batch)?;
+    Ok(round_references.clone())
+}
+
 pub(super) fn apply_batch(state: &mut SessionState, batch: &EventBatch) -> Result<(), StoreError> {
     if batch.events.len() != 1 {
         return Err(corrupt(
@@ -86,6 +172,9 @@ fn apply_event(state: &mut SessionState, event: &Event) -> Result<(), StoreError
             rounds,
             error,
         } => fail(state, branch_id, owner, rounds, error),
+        Event::IndexedHistory { .. } => Err(corrupt(
+            "indexed history requires its committed sidecar adapter",
+        )),
     }
 }
 
