@@ -82,31 +82,73 @@ fn recovery_store_with_prompt(
     let reserved = store.start_request(None, None, prompt, cwd.path()).unwrap();
     (cwd, store, reserved)
 }
+fn store_at(name: &str) -> (tempfile::TempDir, SessionStore) {
+    let cwd = tempfile::tempdir().unwrap();
+    let _config = shared_config_home();
+    let store = SessionStore::load(&SessionId::parse(name).unwrap()).unwrap();
+    (cwd, store)
+}
+
+pub(super) fn completed_history_rounds(summary: &str, rounds: &[RoundRecord]) -> Vec<RoundRecord> {
+    let mut completed = rounds.to_vec();
+    if !matches!(
+        completed.last(),
+        Some(round) if round.calls.is_empty() && round.assistant == summary
+    ) {
+        completed.push(RoundRecord {
+            thinking: String::new(),
+            continuation: None,
+            assistant: summary.to_string(),
+            calls: Vec::new(),
+        });
+    }
+    completed
+}
+
+fn reserve_after_prior(
+    cwd: &tempfile::TempDir,
+    store: &SessionStore,
+    prior_prompt: &str,
+    prompt: &str,
+    summary: &str,
+    rounds: &[RoundRecord],
+) -> ReservedRequest {
+    let prior = store
+        .start_request(None, None, prior_prompt, cwd.path())
+        .unwrap();
+    let completed = completed_history_rounds(summary, rounds);
+    store.finalize(&prior, summary, &completed).unwrap();
+    store.start_request(None, None, prompt, cwd.path()).unwrap()
+}
+
+fn recovery_store_with_prior(
+    name: &str,
+    prompt: &str,
+    summary: &str,
+    rounds: &[RoundRecord],
+) -> (tempfile::TempDir, SessionStore, ReservedRequest) {
+    let (cwd, store) = store_at(name);
+    let reserved = reserve_after_prior(&cwd, &store, "prior prompt", prompt, summary, rounds);
+    (cwd, store, reserved)
+}
+
 fn recovery_store(name: &str) -> (tempfile::TempDir, SessionStore, ReservedRequest) {
     recovery_store_with_prompt(name, "current prompt verbatim")
 }
 
 #[test]
 fn over_limit_preflight_compacts_once_and_proceeds() {
-    let (cwd, store, mut reserved) = recovery_store("over-preflight");
-    reserved
-        .history
-        .push_materialized_for_test(crate::session::MaterializedHistoryTurn {
-            metadata: crate::session::HistoryTurn {
-                turn: 0,
-                attempt: 1,
-                branch_id: "old".into(),
-                round_count: 1,
-                prompt: "old".into(),
-                summary: "Prior work completed, routing preserved".into(),
-            },
-            rounds: vec![RoundRecord {
-                thinking: String::new(),
-                continuation: None,
-                assistant: "x".repeat(20_000),
-                calls: Vec::new(),
-            }],
-        });
+    let (cwd, store, reserved) = recovery_store_with_prior(
+        "over-preflight",
+        "current prompt verbatim",
+        "Prior work completed, routing preserved",
+        &[RoundRecord {
+            thinking: "prior reasoning".into(),
+            continuation: None,
+            assistant: "x".repeat(20_000),
+            calls: Vec::new(),
+        }],
+    );
     let backend = std::sync::Arc::new(RecoveryBackend::new(vec![Ok(stop_reply())]));
     let agent =
         CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().to_path_buf(), false)
@@ -121,10 +163,12 @@ fn over_limit_preflight_compacts_once_and_proceeds() {
 
 #[test]
 fn over_limit_provider_verdict_compacts_once_and_proceeds() {
-    let (cwd, store, mut reserved) = recovery_store("over-provider");
-    reserved
-        .history
-        .push_materialized_for_test(compactable_history());
+    let (cwd, store, reserved) = recovery_store_with_prior(
+        "over-provider",
+        "current prompt verbatim",
+        "Full completed summary retained",
+        &[compactable_round()],
+    );
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![
             Err("Model context length exceeded (1 tokens maximum, 2 requested)".into()),
@@ -155,10 +199,12 @@ fn over_limit_twice_fails_naming_both_attempts() {
 
 #[test]
 fn provider_verdict_twice_fails_naming_both_attempts() {
-    let (cwd, store, mut reserved) = recovery_store("provider-twice");
-    reserved
-        .history
-        .push_materialized_for_test(compactable_history());
+    let (cwd, store, reserved) = recovery_store_with_prior(
+        "provider-twice",
+        "current prompt verbatim",
+        "Full completed summary retained",
+        &[compactable_round()],
+    );
     let message = "Model context length exceeded (1 tokens maximum, 2 requested)".to_string();
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![
@@ -191,22 +237,12 @@ fn unrelated_provider_error_untouched() {
     assert!(!error.message.contains("context length exceeded"));
 }
 
-fn compactable_history() -> crate::session::MaterializedHistoryTurn {
-    crate::session::MaterializedHistoryTurn {
-        metadata: crate::session::HistoryTurn {
-            turn: 0,
-            attempt: 1,
-            branch_id: "prior".into(),
-            prompt: "prior prompt".into(),
-            round_count: 1,
-            summary: "Full completed summary retained".into(),
-        },
-        rounds: vec![RoundRecord {
-            thinking: String::new(),
-            continuation: None,
-            assistant: "narration".repeat(400),
-            calls: vec![],
-        }],
+pub(super) fn compactable_round() -> RoundRecord {
+    RoundRecord {
+        thinking: "prior reasoning".into(),
+        continuation: None,
+        assistant: "narration".repeat(400),
+        calls: vec![],
     }
 }
 

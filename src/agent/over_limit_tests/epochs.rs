@@ -188,10 +188,12 @@ fn actual_pressure_cut_is_one_invalidation_then_only_appends_across_turns() {
 
 #[test]
 fn explicit_request_uses_existing_compactor_but_idle_turn_does_not_cut() {
-    let (cwd, store, mut reserved) = recovery_store("epoch-explicit");
-    reserved
-        .history
-        .push_materialized_for_test(super::compactable_history());
+    let (cwd, store, reserved) = recovery_store_with_prior(
+        "epoch-explicit",
+        "current prompt verbatim",
+        "Full completed summary retained",
+        &[super::compactable_round()],
+    );
     let backend = std::sync::Arc::new(RecoveryBackend::new(vec![Ok(stop_reply())]));
     CodingAgent::with_backend(Box::new(backend), cwd.path().into(), false)
         .with_checkpoint_request()

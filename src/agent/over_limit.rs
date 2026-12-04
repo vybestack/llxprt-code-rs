@@ -63,6 +63,43 @@ use super::AttemptState;
 use crate::agent::{AgentError, LlmResult};
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 
+#[derive(Default)]
+pub(super) struct CompactionFacts {
+    summaries: std::collections::HashSet<String>,
+    assistant_text_digests: std::collections::HashSet<[u8; 32]>,
+    checkpoint_summary: String,
+}
+
+impl CompactionFacts {
+    fn from_history(
+        store: &SessionStore,
+        history: &crate::session::HistoryCursor,
+    ) -> Result<Self, crate::session::StoreError> {
+        let mut facts = Self::default();
+        for (turn_index, turn) in history.iter().enumerate() {
+            facts.checkpoint_summary.clone_from(&turn.summary);
+            if turn.summary.is_empty() {
+                continue;
+            }
+            facts.summaries.insert(turn.summary.clone());
+            for ordinal in 0..turn.round_count {
+                let round = history.read_round(store, turn_index, ordinal)?;
+                if round.continuation.is_none() && round.assistant != turn.summary {
+                    facts
+                        .assistant_text_digests
+                        .insert(Self::digest(&round.assistant));
+                }
+            }
+        }
+        Ok(facts)
+    }
+
+    fn digest(text: &str) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(text.as_bytes()).into()
+    }
+}
+
 impl super::Turn<'_> {
     /// Materialize the first request after one preservation-oriented recovery attempt.
     pub(super) fn preflight_recovery(
@@ -196,8 +233,7 @@ impl super::Turn<'_> {
         requests: &mut Vec<serdes_ai::core::ModelRequest>,
         rounds: &[RoundRecord],
     ) -> Result<bool, AgentError> {
-        let history = store
-            .collect_rounds_for_history(&reserved.history)
+        let history = CompactionFacts::from_history(store, &reserved.history)
             .map_err(AgentError::from_store)?;
         let mut candidate = requests.clone();
         // The resumed prefix can include live projections absent from the

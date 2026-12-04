@@ -89,6 +89,26 @@ struct Fixture {
 
 impl Fixture {
     fn new(replies: Vec<Reply>, budget: Option<u64>) -> Self {
+        Self::build(replies, budget, None)
+    }
+
+    fn new_with_prior(replies: Vec<Reply>, budget: Option<u64>) -> Self {
+        Self::build(
+            replies,
+            budget,
+            Some((
+                "Completed prior task",
+                RoundRecord {
+                    thinking: "prior reasoning".into(),
+                    continuation: None,
+                    assistant: "narration".repeat(100),
+                    calls: vec![],
+                },
+            )),
+        )
+    }
+
+    fn build(replies: Vec<Reply>, budget: Option<u64>, prior: Option<(&str, RoundRecord)>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let active = Rc::new(Cell::new(0));
         let agent = CodingAgent::with_backend(
@@ -103,6 +123,25 @@ impl Fixture {
         .with_turn_time(budget.map(Duration::from_secs));
         let store =
             SessionStore::load_at(&SessionId::parse("deadline").unwrap(), root.path()).unwrap();
+        if let Some((summary, round)) = prior {
+            let previous = store
+                .start_request(None, None, "prior prompt", root.path())
+                .unwrap();
+            let rounds = if round.calls.is_empty() && round.assistant == summary {
+                vec![round]
+            } else {
+                vec![
+                    round,
+                    RoundRecord {
+                        thinking: String::new(),
+                        continuation: None,
+                        assistant: summary.to_string(),
+                        calls: vec![],
+                    },
+                ]
+            };
+            store.finalize(&previous, summary, &rounds).unwrap();
+        }
         let reserved = store.start_request(None, None, "P", root.path()).unwrap();
         Self {
             _root: root,
@@ -144,7 +183,11 @@ impl Fixture {
         assert_eq!(self.agent.model_calls(), calls);
         assert_eq!(self.active.get(), 0, "cancelled request must be dropped");
         let snapshot = self.store.snapshot().unwrap();
-        let branch = &snapshot.branches[0];
+        let branch = snapshot
+            .branches
+            .iter()
+            .find(|branch| branch.branch_id == self.reserved.branch_id)
+            .expect("the active reservation remains in the snapshot");
         assert_eq!(branch.lifecycle, Lifecycle::Failed);
         assert_eq!(branch.rounds.len(), rounds);
         assert!(!self
@@ -206,27 +249,7 @@ fn provider_context_retry_does_not_restart_the_clock() {
         delay: Duration::from_secs(6),
         result: Err("context length exceeded".into()),
     };
-    let mut f = Fixture::new(vec![first, reply(6, "OK", vec![])], Some(10));
-    // Recovery retries only a strictly smaller request. Give this clock fixture
-    // genuinely reclaimable completed narration, not an unchanged empty history.
-    f.reserved.history = crate::session::HistoryCursor::from_materialized_for_test(vec![
-        crate::session::MaterializedHistoryTurn {
-            metadata: crate::session::HistoryTurn {
-                turn: 0,
-                attempt: 1,
-                branch_id: "prior".into(),
-                round_count: 1,
-                prompt: "prior prompt".into(),
-                summary: "Completed prior task".into(),
-            },
-            rounds: vec![RoundRecord {
-                thinking: String::new(),
-                continuation: None,
-                assistant: "narration".repeat(100),
-                calls: vec![],
-            }],
-        },
-    ]);
+    let mut f = Fixture::new_with_prior(vec![first, reply(6, "OK", vec![])], Some(10));
     f.assert_timeout(2, 0);
 }
 

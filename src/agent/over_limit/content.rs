@@ -78,7 +78,7 @@ pub(super) fn current_prompt_start(requests: &[ModelRequest], prompt: &str) -> u
 /// rather than reconstructed messages. Call/return pairing and metadata stay put.
 pub(super) fn compact_narration(
     requests: &mut [ModelRequest],
-    history: &[crate::session::MaterializedHistoryTurn],
+    history: &super::CompactionFacts,
 ) -> bool {
     let mut changed = false;
     for part in requests.iter_mut().flat_map(|r| &mut r.parts) {
@@ -89,14 +89,10 @@ pub(super) fn compact_narration(
             let serdes_ai::core::ModelResponsePart::Text(text) = piece else {
                 continue;
             };
-            if history.iter().any(|turn| {
-                !turn.summary.is_empty()
-                    && turn.rounds.iter().any(|round| {
-                        round.continuation.is_none()
-                            && round.assistant != turn.summary
-                            && round.assistant == text.content
-                    })
-            }) && !text.content.is_empty()
+            if !text.content.is_empty()
+                && history
+                    .assistant_text_digests
+                    .contains(&super::CompactionFacts::digest(&text.content))
             {
                 text.content.clear();
                 changed = true;
@@ -110,7 +106,7 @@ pub(super) fn compact_narration(
 /// All subsequent calls inherit it verbatim through the persisted projection.
 pub(super) fn checkpoint_head(
     requests: &mut Vec<ModelRequest>,
-    history: &[crate::session::MaterializedHistoryTurn],
+    history: &super::CompactionFacts,
 ) -> Vec<(usize, ModelRequest)> {
     let mut previous = Vec::new();
     let mut retained = Vec::with_capacity(requests.len());
@@ -128,10 +124,7 @@ pub(super) fn checkpoint_head(
         }
     }
     *requests = retained;
-    let summary = history
-        .last()
-        .map(|turn| turn.summary.as_str())
-        .unwrap_or("");
+    let summary = history.checkpoint_summary.as_str();
     let mut text = String::from("Context checkpoint: older results use admitted digests; older completed executions may be elided from this projection. Preserve prompts, completed summaries, latest evidence and tool pairing.");
     if !summary.is_empty() {
         text.push('\n');

@@ -21,6 +21,25 @@ pub(super) fn isolated_store(name: &str) -> (tempfile::TempDir, SessionStore, Re
     (cwd, store, reserved)
 }
 
+pub(super) fn isolated_store_with_prior(
+    name: &str,
+    summary: &str,
+    round: RoundRecord,
+) -> (tempfile::TempDir, SessionStore, ReservedRequest) {
+    let cwd = tempfile::tempdir().unwrap();
+    let store = SessionStore::load_at(&SessionId::parse(name).unwrap(), &cwd.path().join("config"))
+        .unwrap();
+    let prior = store
+        .start_request(None, None, "prior prompt", cwd.path())
+        .unwrap();
+    let completed = super::completed_history_rounds(summary, &[round]);
+    store.finalize(&prior, summary, &completed).unwrap();
+    let reserved = store
+        .start_request(None, None, "current prompt verbatim", cwd.path())
+        .unwrap();
+    (cwd, store, reserved)
+}
+
 #[test]
 fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
     let (cwd, store, reserved) = isolated_store("assistant-long-turn");

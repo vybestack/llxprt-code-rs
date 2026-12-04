@@ -1,5 +1,5 @@
 //! Pairing and oldest-first pressure boundaries for assistant reclamation.
-use super::assistant_framing::isolated_store;
+use super::assistant_framing::{isolated_store, isolated_store_with_prior};
 use super::*;
 use crate::agent::over_limit::request_total_bytes;
 
@@ -26,10 +26,11 @@ fn append_batch(requests: &mut Vec<serdes_ai::core::ModelRequest>, reply: &LlmRe
 
 #[test]
 fn one_recovery_keeps_reducing_oldest_batches_until_the_complete_guard_fits() {
-    let (cwd, store, mut reserved) = isolated_store("assistant-batches");
-    reserved
-        .history
-        .push_materialized_for_test(compactable_history());
+    let (cwd, store, mut reserved) = isolated_store_with_prior(
+        "assistant-batches",
+        "Full completed summary retained",
+        super::compactable_round(),
+    );
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),

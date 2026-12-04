@@ -109,11 +109,12 @@ fn no_eligible_history_reports_actual_excess_and_retained_prompt() {
 
 #[test]
 fn reduced_but_oversized_preflight_names_both_estimates() {
-    let (cwd, store, mut reserved) =
-        recovery_store_with_prompt("diagnostic-reduced", &"x".repeat(60_000));
-    reserved
-        .history
-        .push_materialized_for_test(compactable_history());
+    let (cwd, store, mut reserved) = recovery_store_with_prior(
+        "diagnostic-reduced",
+        &"x".repeat(60_000),
+        "Full completed summary retained",
+        &[super::compactable_round()],
+    );
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),

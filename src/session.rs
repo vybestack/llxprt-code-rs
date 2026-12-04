@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 23;
+pub const STORE_VERSION: u32 = 24;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -81,36 +81,11 @@ pub struct HistoryTurn {
 #[derive(Debug, Clone, Default)]
 pub struct HistoryCursor {
     turns: Vec<HistoryTurn>,
-    #[cfg(test)]
-    test_rounds: Vec<Vec<RoundRecord>>,
 }
 
 impl HistoryCursor {
     pub(crate) fn new(turns: Vec<HistoryTurn>) -> Self {
-        Self {
-            turns,
-            #[cfg(test)]
-            test_rounds: Vec::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_materialized_for_test(materialized: Vec<MaterializedHistoryTurn>) -> Self {
-        let mut cursor = Self::default();
-        for turn in materialized {
-            cursor.push_materialized_for_test(turn);
-        }
-        cursor
-    }
-
-    #[cfg(test)]
-    pub(crate) fn push_materialized_for_test(&mut self, mut materialized: MaterializedHistoryTurn) {
-        materialized.metadata.round_count = materialized.rounds.len();
-        while self.test_rounds.len() < self.turns.len() {
-            self.test_rounds.push(Vec::new());
-        }
-        self.turns.push(materialized.metadata);
-        self.test_rounds.push(materialized.rounds);
+        Self { turns }
     }
 
     pub(crate) fn read_round(
@@ -126,17 +101,6 @@ impl HistoryCursor {
             return Err(StoreError::Corrupt(
                 "history cursor round ordinal is out of bounds".to_string(),
             ));
-        }
-        #[cfg(test)]
-        if let Some(rounds) = self
-            .test_rounds
-            .get(turn_index)
-            .filter(|rounds| !rounds.is_empty())
-        {
-            return rounds
-                .get(ordinal)
-                .cloned()
-                .ok_or_else(|| StoreError::Corrupt("test history round is missing".into()));
         }
         store.read_archived_round(&turn.branch_id, ordinal)
     }
@@ -205,21 +169,6 @@ impl<'a> IntoIterator for &'a mut HistoryCursor {
 
     fn into_iter(self) -> Self::IntoIter {
         self.turns.iter_mut()
-    }
-}
-
-/// A temporary full-history view for legacy consumers that still require owned round vectors.
-#[derive(Debug, Clone)]
-pub(crate) struct MaterializedHistoryTurn {
-    pub metadata: HistoryTurn,
-    pub rounds: Vec<RoundRecord>,
-}
-
-impl std::ops::Deref for MaterializedHistoryTurn {
-    type Target = HistoryTurn;
-
-    fn deref(&self) -> &Self::Target {
-        &self.metadata
     }
 }
 
@@ -874,26 +823,6 @@ impl SessionStore {
             .sub_dir(&session.id)
             .map_err(|_| StoreError::Io("open existing session directory failed".into()))?;
         Self::read_archived_round_from_dir(&dir, branch_id, ordinal)
-    }
-
-    /// Explicit compatibility bridge for consumers that still require complete owned rounds.
-    /// Prefer `HistoryCursor::for_each_round` where one-at-a-time consumption is possible.
-    pub(crate) fn collect_rounds_for_history(
-        &self,
-        history: &HistoryCursor,
-    ) -> Result<Vec<MaterializedHistoryTurn>, StoreError> {
-        let mut materialized = Vec::with_capacity(history.len());
-        for (turn_index, metadata) in history.iter().enumerate() {
-            let mut rounds = Vec::with_capacity(metadata.round_count);
-            for ordinal in 0..metadata.round_count {
-                rounds.push(history.read_round(self, turn_index, ordinal)?);
-            }
-            materialized.push(MaterializedHistoryTurn {
-                metadata: metadata.clone(),
-                rounds,
-            });
-        }
-        Ok(materialized)
     }
 
     /// Persist retry metadata before sleeping or reissuing; never model input.

@@ -68,10 +68,12 @@ fn mandatory_history_rejection_calls_backend_exactly_once() {
 
 #[test]
 fn genuine_history_shrink_retains_unaffected_metadata_and_is_idempotent() {
-    let (cwd, store, mut reserved) = recovery_store("history-metadata");
-    reserved
-        .history
-        .push_materialized_for_test(compactable_history());
+    let (cwd, store, mut reserved) = recovery_store_with_prior(
+        "history-metadata",
+        "current prompt verbatim",
+        "Full completed summary retained",
+        &[super::compactable_round()],
+    );
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),

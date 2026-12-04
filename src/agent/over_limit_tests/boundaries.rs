@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::agent::over_limit::request_total_bytes;
-use crate::session::{HistoryTurn, MaterializedHistoryTurn, ToolCallRecord};
+use crate::session::ToolCallRecord;
 
 pub(super) fn admitted_round(store: &SessionStore, id: &str, text: &str) -> RoundRecord {
     let projection = store.compact_tool_result("read_file", text).unwrap();
@@ -126,21 +126,16 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
 
 #[test]
 fn compacted_history_keeps_semantic_summary_and_tool_pairs() {
-    let (cwd, store, mut reserved) = recovery_store("semantic-history");
+    let (cwd, store) = super::store_at("semantic-history");
     let round = admitted_round(&store, "prior-call", &"prior evidence\n".repeat(100));
-    reserved
-        .history
-        .push_materialized_for_test(MaterializedHistoryTurn {
-            metadata: HistoryTurn {
-                turn: 0,
-                attempt: 1,
-                branch_id: "prior".into(),
-                prompt: "prior routing".into(),
-                round_count: 1,
-                summary: "Completed task and test status verbatim".into(),
-            },
-            rounds: vec![round],
-        });
+    let mut reserved = super::reserve_after_prior(
+        &cwd,
+        &store,
+        "prior routing",
+        "current prompt verbatim",
+        "Completed task and test status verbatim",
+        &[round],
+    );
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().to_path_buf(),
