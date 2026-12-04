@@ -180,6 +180,8 @@ pub(super) fn append(
     check_logical_write(&candidate)?;
     let (stored_events, round_references) =
         bind_round_references(dir, &loaded.state, seq, previous_digest, &events)?;
+    let (stored_events, provider_reference) =
+        bind_provider_ledger_reference(dir, &loaded.state, seq, previous_digest, &stored_events)?;
     let frame = log::encode_frame(seq, previous_digest, &stored_events)?;
     let offset = loaded
         .cursor
@@ -212,6 +214,13 @@ pub(super) fn append(
         .map_err(|error| {
             StoreError::CommittedMaintenance(format!(
                 "round archive head publication failed after log commit: {error}"
+            ))
+        })?;
+    }
+    if let Some(reference) = &provider_reference {
+        provider_turn::ledger::publish_staged(dir, reference).map_err(|error| {
+            StoreError::CommittedMaintenance(format!(
+                "provider ledger manifest publication failed after log commit: {error}"
             ))
         })?;
     }
@@ -248,9 +257,9 @@ fn bind_round_references(
         | log::Event::BranchFailed {
             branch_id, rounds, ..
         } => (branch_id.clone(), rounds),
-        log::Event::IndexedHistory { .. } => {
+        log::Event::IndexedHistory { .. } | log::Event::IndexedProvider { .. } => {
             return Err(StoreError::Corrupt(
-                "indexed history cannot be nested in a logical event".into(),
+                "indexed event cannot be nested in a logical event".into(),
             ));
         }
         _ => return Ok((vec![event], Vec::new())),
@@ -293,6 +302,70 @@ fn bind_round_references(
             event: Box::new(event),
         }],
         references,
+    ))
+}
+
+fn bind_provider_ledger_reference(
+    dir: &openat::Dir,
+    state: &SessionState,
+    sequence: u64,
+    previous_digest: [u8; log::DIGEST_LEN],
+    events: &[log::Event],
+) -> Result<
+    (
+        Vec<log::Event>,
+        Option<provider_turn::ledger::LedgerReference>,
+    ),
+    StoreError,
+> {
+    if events.len() != 1 {
+        return Err(StoreError::Corrupt(
+            "a transaction must contain exactly one logical event".into(),
+        ));
+    }
+    let event = events[0].clone();
+    let log::Event::Provider {
+        branch_id,
+        owner,
+        command,
+        result_live,
+    } = &event
+    else {
+        return Ok((vec![event], None));
+    };
+    let epoch = match command {
+        crate::context_gateway::Command::Intent(intent) => intent.epoch,
+        _ => state.provider_epoch,
+    };
+    let mut transaction_bytes = b"llxprt-provider-ledger-transaction-v1".to_vec();
+    transaction_bytes.extend_from_slice(&sequence.to_le_bytes());
+    transaction_bytes.extend_from_slice(&previous_digest);
+    let transaction_id =
+        provider_turn::ledger::TransactionId(log::digest_prefix(&transaction_bytes));
+    let mut lease_bytes = b"llxprt-provider-ledger-lease-v1".to_vec();
+    lease_bytes.extend_from_slice(branch_id.as_bytes());
+    lease_bytes.push(0);
+    lease_bytes.extend_from_slice(owner.as_bytes());
+    lease_bytes.extend_from_slice(&epoch.to_le_bytes());
+    let lease_id = provider_turn::ledger::LeaseId(log::digest_prefix(&lease_bytes));
+    let entry = provider_turn::ledger::LedgerEntry {
+        transaction_id,
+        lease_id,
+        branch: branch_id.clone(),
+        owner: owner.clone(),
+        epoch,
+        command: command.clone(),
+        result_live: result_live.clone(),
+    };
+    let reference = provider_turn::ledger::stage(dir, &entry)?;
+    Ok((
+        vec![log::Event::IndexedProvider {
+            sequence,
+            previous_digest,
+            ledger_reference: reference.clone(),
+            event: Box::new(event),
+        }],
+        Some(reference),
     ))
 }
 

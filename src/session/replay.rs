@@ -9,11 +9,57 @@ pub(super) fn apply_committed_batch(
     batch: &EventBatch,
     sequence: u64,
     previous_digest: [u8; log::DIGEST_LEN],
-) -> Result<Vec<log::RoundReference>, StoreError> {
+) -> Result<
+    (
+        Vec<log::RoundReference>,
+        Option<provider_turn::ledger::LedgerReference>,
+    ),
+    StoreError,
+> {
     if batch.events.len() != 1 {
         return Err(corrupt(
             "a transaction must contain exactly one logical event",
         ));
+    }
+    if let log::Event::IndexedProvider {
+        sequence: bound_sequence,
+        previous_digest: bound_previous,
+        ledger_reference,
+        event,
+    } = &batch.events[0]
+    {
+        if *bound_sequence != sequence || *bound_previous != previous_digest {
+            return Err(corrupt("indexed provider log binding is inconsistent"));
+        }
+        let log::Event::Provider {
+            branch_id,
+            owner,
+            command,
+            result_live,
+        } = event.as_ref()
+        else {
+            return Err(corrupt("indexed provider does not wrap a provider command"));
+        };
+        let entry = provider_turn::ledger::read_reference(dir, ledger_reference)?;
+        let command_bytes = serde_json::to_vec(command)
+            .map_err(|_| corrupt("provider command encoding is invalid"))?;
+        let ledger_command_bytes = serde_json::to_vec(&entry.command)
+            .map_err(|_| corrupt("provider ledger command encoding is invalid"))?;
+        if entry.branch != *branch_id
+            || entry.owner != *owner
+            || entry.result_live != *result_live
+            || command_bytes != ledger_command_bytes
+        {
+            return Err(corrupt(
+                "provider ledger reference disagrees with its log event",
+            ));
+        }
+        let materialized_batch = EventBatch {
+            txn_id: batch.txn_id.clone(),
+            events: vec![(**event).clone()],
+        };
+        apply_batch(state, &materialized_batch)?;
+        return Ok((Vec::new(), Some(ledger_reference.clone())));
     }
     let log::Event::IndexedHistory {
         sequence: bound_sequence,
@@ -33,8 +79,13 @@ pub(super) fn apply_committed_batch(
                 "round records must be materialized through indexed history references",
             ));
         }
+        if matches!(batch.events.first(), Some(log::Event::Provider { .. })) {
+            return Err(corrupt(
+                "provider commands must be materialized through ledger references",
+            ));
+        }
         apply_batch(state, batch)?;
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     if *bound_sequence != sequence || *bound_previous != previous_digest {
         return Err(corrupt("indexed history log binding is inconsistent"));
@@ -86,7 +137,7 @@ pub(super) fn apply_committed_batch(
         events: vec![materialized],
     };
     apply_batch(state, &materialized_batch)?;
-    Ok(round_references.clone())
+    Ok((round_references.clone(), None))
 }
 
 pub(super) fn apply_batch(state: &mut SessionState, batch: &EventBatch) -> Result<(), StoreError> {
@@ -108,6 +159,7 @@ fn apply_event(state: &mut SessionState, event: &Event) -> Result<(), StoreError
             branch_id,
             owner,
             command,
+            ..
         } => provider_event(state, branch_id, owner, command),
         Event::RenderContract {
             branch_id,
@@ -174,6 +226,9 @@ fn apply_event(state: &mut SessionState, event: &Event) -> Result<(), StoreError
         } => fail(state, branch_id, owner, rounds, error),
         Event::IndexedHistory { .. } => Err(corrupt(
             "indexed history requires its committed sidecar adapter",
+        )),
+        Event::IndexedProvider { .. } => Err(corrupt(
+            "indexed provider event requires its committed ledger adapter",
         )),
     }
 }

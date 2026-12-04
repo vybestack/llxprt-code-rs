@@ -28,6 +28,7 @@ pub(super) enum Event {
         branch_id: String,
         owner: String,
         command: crate::context_gateway::Command,
+        result_live: Option<String>,
     },
     RenderContract {
         branch_id: String,
@@ -85,6 +86,12 @@ pub(super) enum Event {
         sequence: u64,
         previous_digest: [u8; DIGEST_LEN],
         round_references: Vec<RoundReference>,
+        event: Box<Event>,
+    },
+    IndexedProvider {
+        sequence: u64,
+        previous_digest: [u8; DIGEST_LEN],
+        ledger_reference: crate::session::provider_turn::ledger::LedgerReference,
         event: Box<Event>,
     },
 }
@@ -327,17 +334,24 @@ fn replay_read_mode_inner(
         let references = if let Some(dir) = round_dir {
             super::replay::apply_committed_batch(dir, state, &batch, sequence, previous_digest)?
         } else {
-            if matches!(batch.events.first(), Some(Event::IndexedHistory { .. })) {
+            if matches!(
+                batch.events.first(),
+                Some(
+                    Event::IndexedHistory { .. }
+                        | Event::IndexedProvider { .. }
+                        | Event::Provider { .. }
+                )
+            ) {
                 return Err(corrupt(
-                    "indexed history replay requires its archive directory",
+                    "indexed event replay requires its sidecar directory",
                 ));
             }
             super::replay::apply_batch(state, &batch)?;
-            Vec::new()
+            (Vec::new(), None)
         };
         if writable {
             if let Some(dir) = round_dir {
-                for reference in &references {
+                for reference in &references.0 {
                     round_archive::publish_staged_round(
                         dir,
                         reference.branch,
@@ -349,6 +363,15 @@ fn replay_read_mode_inner(
                             "round archive head recovery failed: {error}"
                         ))
                     })?;
+                }
+                if let Some(reference) = &references.1 {
+                    super::provider_turn::ledger::publish_staged(dir, reference).map_err(
+                        |error| {
+                            StoreError::CommittedMaintenance(format!(
+                                "provider ledger manifest recovery failed: {error}"
+                            ))
+                        },
+                    )?;
                 }
             }
         }
@@ -366,6 +389,7 @@ fn replay_read_mode_inner(
     if writable && reconcile_tails {
         if let Some(dir) = round_dir {
             round_archive::reconcile_state(dir, state)?;
+            super::provider_turn::ledger::reconcile_tail(dir)?;
         }
     }
     Ok(ReplayResult {

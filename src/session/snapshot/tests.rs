@@ -332,3 +332,115 @@ fn committed_round_reference_recovers_before_head_publication() {
         serde_json::to_vec(&round).unwrap(),
     );
 }
+
+fn indexed_provider_intent_event() -> log::Event {
+    let intent = crate::context_gateway::SendIntent {
+        identity: "indexed-provider-turn".into(),
+        branch: "b1".into(),
+        owner: "owner".into(),
+        epoch: 1,
+        context_version: 1,
+        request_hash: crate::context_gateway::digest(b"request"),
+        contract_hash: crate::context_gateway::digest(b"contract"),
+        class: crate::context_gateway::ProviderClass::AtMostOneAttempt,
+        kind: crate::context_gateway::TurnKind::Conversation,
+        allowance: 4096,
+    };
+    log::Event::Provider {
+        branch_id: "b1".into(),
+        owner: "owner".into(),
+        command: crate::context_gateway::Command::Intent(intent),
+        result_live: None,
+    }
+}
+
+#[test]
+fn uncommitted_provider_ledger_tail_is_removed_during_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, loaded) = loaded_reserved_session(root.path());
+    let event = indexed_provider_intent_event();
+    let sequence = loaded.cursor.seq + 1;
+    let (stored_events, reference) = bind_provider_ledger_reference(
+        &dir,
+        &loaded.state,
+        sequence,
+        loaded.cursor.digest,
+        &[event],
+    )
+    .unwrap();
+    assert!(matches!(
+        stored_events.first(),
+        Some(log::Event::IndexedProvider { .. })
+    ));
+    let reference = reference.unwrap();
+    assert_eq!(
+        provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(),
+        0,
+        "staging must not advance the visible ledger manifest"
+    );
+    assert_eq!(
+        provider_turn::ledger::read_reference(&dir, &reference)
+            .unwrap()
+            .branch,
+        "b1"
+    );
+
+    let recovered = load_set(&dir, &loaded.manifest, &loaded.manifest.current, true).unwrap();
+    assert!(recovered.state.provider_turns.is_empty());
+    assert_eq!(provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(), 0);
+    assert_eq!(
+        std::fs::metadata(root.path().join("provider-turn-ledger.log"))
+            .unwrap()
+            .len(),
+        0,
+        "writable recovery removes staged bytes no committed log event names"
+    );
+}
+
+#[test]
+fn committed_provider_reference_recovers_before_manifest_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, loaded) = loaded_reserved_session(root.path());
+    let event = indexed_provider_intent_event();
+    let sequence = loaded.cursor.seq + 1;
+    let (stored_events, reference) = bind_provider_ledger_reference(
+        &dir,
+        &loaded.state,
+        sequence,
+        loaded.cursor.digest,
+        &[event],
+    )
+    .unwrap();
+    let frame = log::encode_frame(sequence, loaded.cursor.digest, &stored_events).unwrap();
+    log::append_frame(
+        &dir,
+        &loaded.manifest.current.segment,
+        loaded.cursor.offset,
+        &frame,
+    )
+    .unwrap();
+    let reference = reference.unwrap();
+    assert_eq!(
+        provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(),
+        0,
+        "simulate a crash after the durable log commit but before ledger publication"
+    );
+
+    let recovered = load_state(&dir, "round-crash").unwrap();
+    assert_eq!(recovered.state.provider_turns.len(), 1);
+    assert_eq!(
+        recovered.state.provider_turns[0].intent.identity,
+        "indexed-provider-turn"
+    );
+    assert_eq!(
+        provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(),
+        1,
+        "replay publishes the ledger manifest only after validating the log reference"
+    );
+    assert_eq!(
+        provider_turn::ledger::read_reference(&dir, &reference)
+            .unwrap()
+            .transaction_id,
+        reference.transaction_id
+    );
+}

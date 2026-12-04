@@ -58,6 +58,7 @@ impl SessionStore {
                 branch_id: reserved.branch_id.clone(),
                 owner: reserved.owner.clone(),
                 command: Command::Intent(intent.clone()),
+                result_live: None,
             })?;
             self.publish_provider_index()?;
             Ok(SendPermit::new(intent))
@@ -88,6 +89,18 @@ impl SessionStore {
         reserved: &ReservedRequest,
         command: Command,
     ) -> Result<(), StoreError> {
+        self.provider_command_with_live_result(reserved, command, None)
+    }
+    fn provider_command_with_live_result(
+        &self,
+        reserved: &ReservedRequest,
+        command: Command,
+        result_live: Option<String>,
+    ) -> Result<(), StoreError> {
+        let result_live = result_live.or_else(|| match &command {
+            Command::Complete { result, .. } => Some(result.clone()),
+            _ => None,
+        });
         self.locked(|| {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
@@ -97,6 +110,7 @@ impl SessionStore {
                 branch_id: reserved.branch_id.clone(),
                 owner: reserved.owner.clone(),
                 command,
+                result_live,
             })?;
             self.publish_provider_index()
         })
@@ -144,7 +158,7 @@ impl SessionStore {
                 .map(|r| r.intent.identity.clone())
                 .ok_or_else(|| StoreError::Invalid("tool has no provider execution intent".into()))
         })?;
-        self.provider_command(
+        self.provider_command_with_live_result(
             reserved,
             Command::Complete {
                 identity,
@@ -152,6 +166,7 @@ impl SessionStore {
                 ok: call.ok,
                 result: call.result.clone(),
             },
+            Some(call.result_live.clone()),
         )
     }
     /// Fresh owner refuses any unresolved send; missing tool completions become paired
@@ -188,6 +203,7 @@ impl SessionStore {
                 command: Command::Recover {
                     branch: reserved.branch_id.clone(),
                 },
+                result_live: None,
             })?;
             if unresolved {
                 return Err(protocol_error(gateway::GatewayError::Indeterminate));
@@ -242,8 +258,7 @@ fn recovered_calls(old: Vec<&gateway::TurnRecord>) -> Result<Recovery, StoreErro
     Ok(Recovery { rounds, replies })
 }
 
-#[allow(dead_code)] // The provider-ledger writer/reader cutover is a later sub-commit.
-mod ledger;
+pub(super) mod ledger;
 
 #[cfg(test)]
 mod tests;
