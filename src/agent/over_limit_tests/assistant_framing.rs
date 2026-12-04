@@ -73,7 +73,7 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
 
 #[test]
 fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
-    let (cwd, _store, mut reserved) = isolated_store("assistant-reasoning");
+    let (cwd, store, mut reserved) = isolated_store("assistant-reasoning");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),
@@ -81,7 +81,7 @@ fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
     )
     .with_context_limit(Some(20_000));
     let turn = Turn::new(&agent).unwrap();
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     for id in ["old-reasoning", "latest-reasoning"] {
         let mut response = match assistant_request(&large_read(id)).parts.remove(0) {
             ModelRequestPart::ModelResponse(response) => response,
@@ -100,10 +100,14 @@ fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
     }
     requests.push(user_request("mandatory correction"));
     let latest = requests[requests.len() - 3..].to_vec();
-    assert!(turn.compact_provider_context(&mut reserved, &mut requests, &[]));
+    assert!(turn
+        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .unwrap());
     assert!(requests.ends_with(&latest));
     let json = serde_json::to_string(&requests).unwrap();
     assert!(!json.contains("old-reasoning"));
     assert!(json.contains("signature-latest-reasoning"));
-    assert!(!turn.compact_provider_context(&mut reserved, &mut requests, &[]));
+    assert!(!turn
+        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .unwrap());
 }

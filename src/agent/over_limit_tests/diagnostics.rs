@@ -111,7 +111,9 @@ fn no_eligible_history_reports_actual_excess_and_retained_prompt() {
 fn reduced_but_oversized_preflight_names_both_estimates() {
     let (cwd, store, mut reserved) =
         recovery_store_with_prompt("diagnostic-reduced", &"x".repeat(60_000));
-    reserved.history.push(compactable_history());
+    reserved
+        .history
+        .push_materialized_for_test(compactable_history());
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),
@@ -145,7 +147,7 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
     let latest = boundaries::admitted_round(&store, "latest", &"界".repeat(15_000));
     let rounds = vec![old, latest];
     store.checkpoint(&reserved, &rounds).unwrap();
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     for round in &rounds {
         boundaries::append_live(&mut requests, round);
     }

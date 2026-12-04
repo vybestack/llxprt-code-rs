@@ -19,7 +19,7 @@ struct ReservationInput<'a> {
     attempt: u32,
     retry: bool,
     prompt: &'a str,
-    prior: Vec<HistoryTurn>,
+    prior: HistoryCursor,
     owner: String,
 }
 
@@ -201,10 +201,10 @@ impl SessionStore {
             attempt: record.attempt,
             replay: true,
             retry: false,
-            rounds: record.rounds.clone(),
+            round_count: record.rounds.len(),
             summary: record.summary.clone(),
             prompt: record.prompt.clone(),
-            history: Vec::new(),
+            history: HistoryCursor::default(),
             owner,
         }
     }
@@ -281,7 +281,7 @@ impl SessionStore {
             attempt,
             replay: false,
             retry: false,
-            rounds: Vec::new(),
+            round_count: record.rounds.len(),
             summary: String::new(),
             prompt: prompt.to_string(),
             history: prior,
@@ -428,7 +428,7 @@ impl SessionStore {
             attempt: input.attempt,
             replay: false,
             retry: input.retry,
-            rounds: Vec::new(),
+            round_count: 0,
             summary: String::new(),
             prompt: input.prompt.to_string(),
             history: input.prior,
@@ -443,7 +443,7 @@ impl SessionStore {
         state: &SessionState,
         target: u32,
         prompt: &str,
-        prior: Vec<HistoryTurn>,
+        prior: HistoryCursor,
         owner: String,
     ) -> ReservedRequest {
         let attempt = state

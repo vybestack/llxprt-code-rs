@@ -49,32 +49,40 @@ pub fn history_needs_check(history: &[crate::session::HistoryTurn]) -> bool {
 }
 
 /// Whether the materialized history is inside the byte budget.
-pub fn history_within(history: &[crate::session::HistoryTurn], budget: usize) -> bool {
-    estimate_history_bytes(history) <= budget
+pub fn history_within(
+    store: &crate::session::SessionStore,
+    history: &crate::session::HistoryCursor,
+    budget: usize,
+) -> Result<bool, crate::session::StoreError> {
+    Ok(estimate_history_bytes(store, history)? <= budget)
 }
 
 /// Estimate the bytes a history turn will occupy when materialized (prompt + assistant
-/// text + calls + results). Used only for the conservative context gate.
-pub fn estimate_history_bytes(h: &[crate::session::HistoryTurn]) -> usize {
-    let mut n = 0usize;
-    for t in h {
-        n = n
-            .saturating_add(t.prompt.len())
-            .saturating_add(t.summary.len());
-        for r in &t.rounds {
-            n = n
-                .saturating_add(r.assistant.len())
-                .saturating_add(r.thinking.len())
-                .saturating_add(r.continuation.as_ref().map_or(0, |s| s.bytes()));
-            for c in &r.calls {
-                n = n
-                    .saturating_add(c.args.len())
-                    .saturating_add(c.result.len());
-            }
-        }
-        n = n.saturating_add(16 * 1024);
+/// text + calls + results), reading one archived round at a time.
+pub fn estimate_history_bytes(
+    store: &crate::session::SessionStore,
+    history: &crate::session::HistoryCursor,
+) -> Result<usize, crate::session::StoreError> {
+    let mut bytes = 0usize;
+    for turn in history {
+        bytes = bytes
+            .saturating_add(turn.prompt.len())
+            .saturating_add(turn.summary.len())
+            .saturating_add(16 * 1024);
     }
-    n
+    history.for_each_round(store, |_, _, round| {
+        bytes = bytes
+            .saturating_add(round.assistant.len())
+            .saturating_add(round.thinking.len())
+            .saturating_add(round.continuation.as_ref().map_or(0, |s| s.bytes()));
+        for call in &round.calls {
+            bytes = bytes
+                .saturating_add(call.args.len())
+                .saturating_add(call.result.len());
+        }
+        Ok(())
+    })?;
+    Ok(bytes)
 }
 
 /// A conservative estimate of the *complete* outgoing request: every serialized part of
@@ -129,19 +137,7 @@ pub fn context_exceeded_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::{user_request, ChatBackend};
-
-    struct NoopBackend;
-
-    impl ChatBackend for NoopBackend {
-        fn request<'a>(
-            &'a self,
-            _requests: &'a [serdes_ai::core::ModelRequest],
-            _tools: &'a [crate::tools::ToolSpec],
-        ) -> crate::adapter::ModelFuture<'a> {
-            Box::pin(async move { unreachable!("request-budget fixtures never call the backend") })
-        }
-    }
+    use crate::adapter::{system_request, user_request};
 
     fn materialized_request_fixture(
         prompt: &str,
@@ -149,25 +145,10 @@ mod tests {
         Vec<serdes_ai::core::ModelRequest>,
         Vec<crate::tools::ToolSpec>,
     ) {
-        let agent = crate::agent::CodingAgent::with_backend(
-            Box::new(NoopBackend),
-            std::env::temp_dir(),
-            false,
-        );
-        let reserved = crate::session::ReservedRequest {
-            branch_id: "b1".into(),
-            turn: 1,
-            attempt: 1,
-            replay: false,
-            retry: false,
-            rounds: Vec::new(),
-            summary: String::new(),
-            prompt: prompt.into(),
-            history: Vec::new(),
-            owner: "owner".into(),
-        };
+        let system =
+            crate::agent::coding_system_prompt(std::env::temp_dir().as_path(), "", false, None);
         (
-            agent.materialize_requests(&reserved),
+            vec![system_request(&system), user_request(prompt)],
             crate::tools::tool_specs(false),
         )
     }
@@ -267,12 +248,19 @@ mod tests {
             attempt: 1,
             branch_id: "b1".into(),
             prompt: "x".repeat(1_000),
-            rounds: vec![],
+            round_count: 0,
             summary: String::new(),
         };
-        assert!(history_needs_check(std::slice::from_ref(&huge)));
-        assert!(!history_within(std::slice::from_ref(&huge), 10));
-        assert!(history_within(&[huge], 10 * 1024 * 1024));
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::load_at(
+            &crate::session::SessionId::parse("request-budget-history").unwrap(),
+            root.path(),
+        )
+        .unwrap();
+        let history = crate::session::HistoryCursor::new(vec![huge]);
+        assert!(history_needs_check(&history));
+        assert!(!history_within(&store, &history, 10).unwrap());
+        assert!(history_within(&store, &history, 10 * 1024 * 1024).unwrap());
         assert!(!history_needs_check(&[]));
     }
 

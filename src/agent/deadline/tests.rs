@@ -209,19 +209,24 @@ fn provider_context_retry_does_not_restart_the_clock() {
     let mut f = Fixture::new(vec![first, reply(6, "OK", vec![])], Some(10));
     // Recovery retries only a strictly smaller request. Give this clock fixture
     // genuinely reclaimable completed narration, not an unchanged empty history.
-    f.reserved.history.push(crate::session::HistoryTurn {
-        turn: 0,
-        attempt: 1,
-        branch_id: "prior".into(),
-        prompt: "prior prompt".into(),
-        rounds: vec![RoundRecord {
-            thinking: String::new(),
-            continuation: None,
-            assistant: "narration".repeat(100),
-            calls: vec![],
-        }],
-        summary: "Completed prior task".into(),
-    });
+    f.reserved.history = crate::session::HistoryCursor::from_materialized_for_test(vec![
+        crate::session::MaterializedHistoryTurn {
+            metadata: crate::session::HistoryTurn {
+                turn: 0,
+                attempt: 1,
+                branch_id: "prior".into(),
+                round_count: 1,
+                prompt: "prior prompt".into(),
+                summary: "Completed prior task".into(),
+            },
+            rounds: vec![RoundRecord {
+                thinking: String::new(),
+                continuation: None,
+                assistant: "narration".repeat(100),
+                calls: vec![],
+            }],
+        },
+    ]);
     f.assert_timeout(2, 0);
 }
 

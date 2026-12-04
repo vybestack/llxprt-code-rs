@@ -1,7 +1,7 @@
 //! Durable outgoing-request prefix authority. Payloads stay encrypted in the
 //! existing vault, not in policy telemetry or plaintext transcript artifacts.
 use crate::context_policy::cache::{CheckpointCut, CutTrigger, EpochError};
-use crate::session::{ReservedRequest, SessionStore, StoreError};
+use crate::session::{HistoryTurn, ReservedRequest, SessionStore, StoreError};
 use serde::{Deserialize, Serialize};
 use serdes_ai::core::ModelRequest;
 use sha2::{Digest, Sha256};
@@ -53,8 +53,8 @@ impl SessionStore {
     pub(crate) fn resume_request_prefix(
         &self,
         reserved: &ReservedRequest,
-        fallback: impl FnOnce() -> Vec<ModelRequest>,
-        tail: Vec<ModelRequest>,
+        fallback: impl FnOnce() -> Result<Vec<ModelRequest>, StoreError>,
+        tail: impl FnOnce(&HistoryTurn) -> Result<Vec<ModelRequest>, StoreError>,
     ) -> Result<Vec<ModelRequest>, StoreError> {
         let mut guard = self
             .context
@@ -69,19 +69,19 @@ impl SessionStore {
             .as_mut()
             .ok_or_else(|| StoreError::Lock("context state missing".into()))?;
         let Some(parent) = reserved.history.last() else {
-            return Ok(fallback());
+            return fallback();
         };
         let Some(prefix) = state.request_prefixes.get(&parent.branch_id).cloned() else {
             // Store-only turns (no provider request ever sent) have no prefix.
             if state.policy.epoch_cache().records().is_empty() {
-                return Ok(fallback());
+                return fallback();
             }
             return Err(StoreError::Corrupt(
                 "completed request prefix is missing".into(),
             ));
         };
         let mut requests = load(state, &prefix)?;
-        requests.extend(tail);
+        requests.extend(tail(parent)?);
         state
             .request_prefixes
             .insert(reserved.branch_id.clone(), prefix);

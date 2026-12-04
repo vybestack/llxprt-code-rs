@@ -23,7 +23,7 @@ fn sent_prefix_cannot_change_without_a_checkpoint_and_survives_restart() {
         cwd.path().into(),
         false,
     );
-    let original = agent.materialize_requests(&reserved);
+    let original = agent.materialize_requests(&store, &reserved).unwrap();
     let epoch = store
         .record_request_prefix(&reserved, &original, None)
         .unwrap();
@@ -81,7 +81,7 @@ fn resume_request_prefix_evaluates_only_the_selected_source() {
         cwd.path().into(),
         false,
     );
-    let original = agent.materialize_requests(&reserved);
+    let original = agent.materialize_requests(&store, &reserved).unwrap();
     store
         .record_request_prefix(&reserved, &original, None)
         .unwrap();
@@ -93,7 +93,7 @@ fn resume_request_prefix_evaluates_only_the_selected_source() {
         attempt: 1,
         branch_id: reserved.branch_id.clone(),
         prompt: "parent prompt".into(),
-        rounds: Vec::new(),
+        round_count: 0,
         summary: String::new(),
     });
     let tail = vec![crate::adapter::user_request("next prompt")];
@@ -101,7 +101,7 @@ fn resume_request_prefix_evaluates_only_the_selected_source() {
         .resume_request_prefix(
             &child,
             || panic!("stored prefix must bypass fallback"),
-            tail.clone(),
+            |_| Ok(tail.clone()),
         )
         .unwrap();
     assert_eq!(&resumed[..original.len()], original.as_slice());
@@ -114,7 +114,7 @@ fn resume_request_prefix_evaluates_only_the_selected_source() {
         attempt: 1,
         branch_id: "missing-parent-prefix".into(),
         prompt: "parent prompt".into(),
-        rounds: Vec::new(),
+        round_count: 0,
         summary: String::new(),
     });
     let called = Cell::new(false);
@@ -124,9 +124,9 @@ fn resume_request_prefix_evaluates_only_the_selected_source() {
             &reconstructed,
             || {
                 called.set(true);
-                expected.clone()
+                Ok(expected.clone())
             },
-            Vec::new(),
+            |_| Ok(Vec::new()),
         )
         .unwrap();
     assert!(called.get());
@@ -189,7 +189,9 @@ fn actual_pressure_cut_is_one_invalidation_then_only_appends_across_turns() {
 #[test]
 fn explicit_request_uses_existing_compactor_but_idle_turn_does_not_cut() {
     let (cwd, store, mut reserved) = recovery_store("epoch-explicit");
-    reserved.history.push(super::compactable_history());
+    reserved
+        .history
+        .push_materialized_for_test(super::compactable_history());
     let backend = std::sync::Arc::new(RecoveryBackend::new(vec![Ok(stop_reply())]));
     CodingAgent::with_backend(Box::new(backend), cwd.path().into(), false)
         .with_checkpoint_request()

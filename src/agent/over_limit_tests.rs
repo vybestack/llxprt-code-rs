@@ -89,19 +89,24 @@ fn recovery_store(name: &str) -> (tempfile::TempDir, SessionStore, ReservedReque
 #[test]
 fn over_limit_preflight_compacts_once_and_proceeds() {
     let (cwd, store, mut reserved) = recovery_store("over-preflight");
-    reserved.history.push(crate::session::HistoryTurn {
-        turn: 0,
-        attempt: 1,
-        branch_id: "old".into(),
-        prompt: "old".into(),
-        rounds: vec![RoundRecord {
-            thinking: String::new(),
-            continuation: None,
-            assistant: "x".repeat(20_000),
-            calls: Vec::new(),
-        }],
-        summary: "Prior work completed, routing preserved".into(),
-    });
+    reserved
+        .history
+        .push_materialized_for_test(crate::session::MaterializedHistoryTurn {
+            metadata: crate::session::HistoryTurn {
+                turn: 0,
+                attempt: 1,
+                branch_id: "old".into(),
+                round_count: 1,
+                prompt: "old".into(),
+                summary: "Prior work completed, routing preserved".into(),
+            },
+            rounds: vec![RoundRecord {
+                thinking: String::new(),
+                continuation: None,
+                assistant: "x".repeat(20_000),
+                calls: Vec::new(),
+            }],
+        });
     let backend = std::sync::Arc::new(RecoveryBackend::new(vec![Ok(stop_reply())]));
     let agent =
         CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().to_path_buf(), false)
@@ -117,7 +122,9 @@ fn over_limit_preflight_compacts_once_and_proceeds() {
 #[test]
 fn over_limit_provider_verdict_compacts_once_and_proceeds() {
     let (cwd, store, mut reserved) = recovery_store("over-provider");
-    reserved.history.push(compactable_history());
+    reserved
+        .history
+        .push_materialized_for_test(compactable_history());
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![
             Err("Model context length exceeded (1 tokens maximum, 2 requested)".into()),
@@ -149,7 +156,9 @@ fn over_limit_twice_fails_naming_both_attempts() {
 #[test]
 fn provider_verdict_twice_fails_naming_both_attempts() {
     let (cwd, store, mut reserved) = recovery_store("provider-twice");
-    reserved.history.push(compactable_history());
+    reserved
+        .history
+        .push_materialized_for_test(compactable_history());
     let message = "Model context length exceeded (1 tokens maximum, 2 requested)".to_string();
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![
@@ -182,19 +191,22 @@ fn unrelated_provider_error_untouched() {
     assert!(!error.message.contains("context length exceeded"));
 }
 
-fn compactable_history() -> crate::session::HistoryTurn {
-    crate::session::HistoryTurn {
-        turn: 0,
-        attempt: 1,
-        branch_id: "prior".into(),
-        prompt: "prior prompt".into(),
+fn compactable_history() -> crate::session::MaterializedHistoryTurn {
+    crate::session::MaterializedHistoryTurn {
+        metadata: crate::session::HistoryTurn {
+            turn: 0,
+            attempt: 1,
+            branch_id: "prior".into(),
+            prompt: "prior prompt".into(),
+            round_count: 1,
+            summary: "Full completed summary retained".into(),
+        },
         rounds: vec![RoundRecord {
             thinking: String::new(),
             continuation: None,
             assistant: "narration".repeat(400),
             calls: vec![],
         }],
-        summary: "Full completed summary retained".into(),
     }
 }
 

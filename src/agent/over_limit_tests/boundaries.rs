@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::agent::over_limit::request_total_bytes;
-use crate::session::{HistoryTurn, ToolCallRecord};
+use crate::session::{HistoryTurn, MaterializedHistoryTurn, ToolCallRecord};
 
 pub(super) fn admitted_round(store: &SessionStore, id: &str, text: &str) -> RoundRecord {
     let projection = store.compact_tool_result("read_file", text).unwrap();
@@ -42,14 +42,16 @@ fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
     let turn = Turn::new(&agent).unwrap();
     let old = admitted_round(&store, "old", &"old evidence\n".repeat(1200));
     let latest = admitted_round(&store, "latest", &"最新 evidence\n".repeat(1200));
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     append_live(&mut requests, &old);
     append_live(&mut requests, &latest);
     requests.push(user_request("mandatory correction notice"));
     let tools = crate::tools::tool_specs(false);
     let original = request_total_bytes(&requests, &tools);
     let rounds = vec![old, latest];
-    assert!(turn.compact_provider_context(&mut reserved, &mut requests, &rounds));
+    assert!(turn
+        .compact_provider_context(&store, &mut reserved, &mut requests, &rounds)
+        .unwrap());
     let after = request_total_bytes(&requests, &tools);
     println!("controlled source request bytes: before={original} after={after}");
     assert!(after < original - 10_000);
@@ -69,7 +71,9 @@ fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
     assert!(json.contains("mandatory correction notice"));
     assert!(json.contains("current prompt verbatim"));
     assert!(json.contains("CTXDIGEST v1"));
-    assert!(!turn.compact_provider_context(&mut reserved, &mut requests, &rounds));
+    assert!(!turn
+        .compact_provider_context(&store, &mut reserved, &mut requests, &rounds)
+        .unwrap());
     assert_eq!(request_total_bytes(&requests, &tools), after);
 }
 
@@ -87,7 +91,7 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
     store
         .checkpoint(&reserved, std::slice::from_ref(&round))
         .unwrap();
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     append_live(&mut requests, &round);
     let before = request_total_bytes(&requests, &crate::tools::tool_specs(false));
     let error = turn
@@ -124,23 +128,29 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
 fn compacted_history_keeps_semantic_summary_and_tool_pairs() {
     let (cwd, store, mut reserved) = recovery_store("semantic-history");
     let round = admitted_round(&store, "prior-call", &"prior evidence\n".repeat(100));
-    reserved.history.push(HistoryTurn {
-        turn: 0,
-        attempt: 1,
-        branch_id: "prior".into(),
-        prompt: "prior routing".into(),
-        rounds: vec![round],
-        summary: "Completed task and test status verbatim".into(),
-    });
+    reserved
+        .history
+        .push_materialized_for_test(MaterializedHistoryTurn {
+            metadata: HistoryTurn {
+                turn: 0,
+                attempt: 1,
+                branch_id: "prior".into(),
+                prompt: "prior routing".into(),
+                round_count: 1,
+                summary: "Completed task and test status verbatim".into(),
+            },
+            rounds: vec![round],
+        });
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().to_path_buf(),
         false,
     );
-    assert!(crate::agent::over_limit::compact_history(
-        &mut reserved.history
-    ));
-    let requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
+    let turn = Turn::new(&agent).unwrap();
+    assert!(turn
+        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .unwrap());
     let json = serde_json::to_string(&requests).unwrap();
     assert!(json.contains("Completed task and test status verbatim"));
     assert!(json.contains("prior routing"));

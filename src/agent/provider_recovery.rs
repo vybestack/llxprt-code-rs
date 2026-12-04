@@ -9,16 +9,27 @@ impl Turn<'_> {
         mut requests: Vec<serdes_ai::core::ModelRequest>,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
-        let mut recovered = store.recover_provider_turns(reserved).map_err(|error| {
-            self.dead_coded(
-                store,
-                reserved,
-                crate::envelope::Code::Session,
-                "provider-indeterminate",
-                &error.to_string(),
-                &reserved.rounds,
-            )
-        })?;
+        let mut recovered = match store.recover_provider_turns(reserved) {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                let mut rounds = Vec::with_capacity(reserved.round_count);
+                for ordinal in 0..reserved.round_count {
+                    rounds.push(
+                        store
+                            .read_archived_round(&reserved.branch_id, ordinal)
+                            .map_err(AgentError::from_store)?,
+                    );
+                }
+                return Err(self.dead_coded(
+                    store,
+                    reserved,
+                    crate::envelope::Code::Session,
+                    "provider-indeterminate",
+                    &error.to_string(),
+                    &rounds,
+                ));
+            }
+        };
         if recovered.rounds.is_empty() && recovered.replies.is_empty() {
             return self.begin_attempt(store, reserved, requests, tools);
         }

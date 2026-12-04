@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 18;
+pub const STORE_VERSION: u32 = 19;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -64,16 +64,143 @@ mod snapshot;
 pub(crate) use snapshot::persisted_version;
 mod validate;
 
-/// A turn's history materialized for a model request: the completed turn's prompt, full
-/// round history (including the final assistant response), and summary.
+/// Per-turn metadata for committed history. Round payloads are read from the archive on
+/// demand by [`HistoryCursor`].
 #[derive(Debug, Clone)]
 pub struct HistoryTurn {
     pub turn: u32,
     pub attempt: u32,
     pub branch_id: String,
     pub prompt: String,
-    pub rounds: Vec<RoundRecord>,
+    pub round_count: usize,
     pub summary: String,
+}
+
+/// Metadata-only cursor over committed turns. It never retains round payloads; callers
+/// request one archived round at a time using its branch and ordinal.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryCursor {
+    turns: Vec<HistoryTurn>,
+    #[cfg(test)]
+    test_rounds: Vec<Vec<RoundRecord>>,
+}
+
+impl HistoryCursor {
+    pub(crate) fn new(turns: Vec<HistoryTurn>) -> Self {
+        Self {
+            turns,
+            #[cfg(test)]
+            test_rounds: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_materialized_for_test(materialized: Vec<MaterializedHistoryTurn>) -> Self {
+        let mut cursor = Self::default();
+        for turn in materialized {
+            cursor.push_materialized_for_test(turn);
+        }
+        cursor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_materialized_for_test(&mut self, mut materialized: MaterializedHistoryTurn) {
+        materialized.metadata.round_count = materialized.rounds.len();
+        while self.test_rounds.len() < self.turns.len() {
+            self.test_rounds.push(Vec::new());
+        }
+        self.turns.push(materialized.metadata);
+        self.test_rounds.push(materialized.rounds);
+    }
+
+    pub(crate) fn read_round(
+        &self,
+        store: &SessionStore,
+        turn_index: usize,
+        ordinal: usize,
+    ) -> Result<RoundRecord, StoreError> {
+        let turn = self.turns.get(turn_index).ok_or_else(|| {
+            StoreError::Corrupt("history cursor turn index is out of bounds".to_string())
+        })?;
+        if ordinal >= turn.round_count {
+            return Err(StoreError::Corrupt(
+                "history cursor round ordinal is out of bounds".to_string(),
+            ));
+        }
+        #[cfg(test)]
+        if let Some(rounds) = self
+            .test_rounds
+            .get(turn_index)
+            .filter(|rounds| !rounds.is_empty())
+        {
+            return rounds
+                .get(ordinal)
+                .cloned()
+                .ok_or_else(|| StoreError::Corrupt("test history round is missing".into()));
+        }
+        store.read_archived_round(&turn.branch_id, ordinal)
+    }
+
+    pub(crate) fn for_each_round(
+        &self,
+        store: &SessionStore,
+        mut visit: impl FnMut(&HistoryTurn, usize, &RoundRecord) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        for (turn_index, turn) in self.turns.iter().enumerate() {
+            for ordinal in 0..turn.round_count {
+                let round = self.read_round(store, turn_index, ordinal)?;
+                visit(turn, ordinal, &round)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for HistoryCursor {
+    type Target = Vec<HistoryTurn>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.turns
+    }
+}
+
+impl std::ops::DerefMut for HistoryCursor {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.turns
+    }
+}
+
+impl<'a> IntoIterator for &'a HistoryCursor {
+    type Item = &'a HistoryTurn;
+    type IntoIter = std::slice::Iter<'a, HistoryTurn>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.turns.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut HistoryCursor {
+    type Item = &'a mut HistoryTurn;
+    type IntoIter = std::slice::IterMut<'a, HistoryTurn>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.turns.iter_mut()
+    }
+}
+
+/// A temporary full-history view for legacy consumers that still require owned round vectors.
+#[derive(Debug, Clone)]
+pub(crate) struct MaterializedHistoryTurn {
+    pub metadata: HistoryTurn,
+    pub rounds: Vec<RoundRecord>,
+}
+
+impl std::ops::Deref for MaterializedHistoryTurn {
+    type Target = HistoryTurn;
+
+    fn deref(&self) -> &Self::Target {
+        &self.metadata
+    }
 }
 
 struct RequestLease {
@@ -94,13 +221,13 @@ pub struct ReservedRequest {
     /// True when this is a fresh retry attempt of a previously **failed** prompt at the
     /// same turn. A retry is never a replay and never reports ok on its own.
     pub retry: bool,
-    /// The completed branch's rounds (populated when `replay`).
-    pub rounds: Vec<RoundRecord>,
+    /// Number of committed rounds on this branch; payloads remain in the archive.
+    pub round_count: usize,
     pub summary: String,
     pub prompt: String,
-    /// Prior-turn history materialized for this branch (empty when `replay`). Sibling
-    /// branches are never mixed in.
-    pub history: Vec<HistoryTurn>,
+    /// Prior-turn metadata for this branch (empty when `replay`). Round payloads are
+    /// read from the archive on demand. Sibling branches are never mixed in.
+    pub history: HistoryCursor,
     /// The unique owner token of this reservation.
     pub owner: String,
 }
@@ -620,28 +747,62 @@ impl SessionStore {
         state: &SessionState,
         current: Option<usize>,
         target: u32,
-    ) -> Vec<HistoryTurn> {
+    ) -> HistoryCursor {
         match current {
-            None => Vec::new(),
-            Some(i) => {
-                let chain = Self::lineage(state, i);
-                Self::collapse_per_turn(&state.branches, &chain)
+            None => HistoryCursor::default(),
+            Some(i) => HistoryCursor::new(
+                Self::collapse_per_turn(&state.branches, &Self::lineage(state, i))
                     .into_iter()
                     .filter(|&j| state.branches[j].turn < target)
                     .map(|j| {
-                        let b = &state.branches[j];
+                        let branch = &state.branches[j];
                         HistoryTurn {
-                            turn: b.turn,
-                            attempt: b.attempt,
-                            branch_id: b.branch_id.clone(),
-                            prompt: b.prompt.clone(),
-                            rounds: b.rounds.clone(),
-                            summary: b.summary.clone(),
+                            turn: branch.turn,
+                            attempt: branch.attempt,
+                            branch_id: branch.branch_id.clone(),
+                            prompt: branch.prompt.clone(),
+                            round_count: branch.rounds.len(),
+                            summary: branch.summary.clone(),
                         }
                     })
-                    .collect()
-            }
+                    .collect(),
+            ),
         }
+    }
+
+    pub(crate) fn read_archived_round(
+        &self,
+        branch_id: &str,
+        ordinal: usize,
+    ) -> Result<RoundRecord, StoreError> {
+        let branch = log::round_archive::branch_handle(branch_id);
+        let ordinal = u64::try_from(ordinal)
+            .map_err(|_| StoreError::Corrupt("round ordinal overflow".into()))?;
+        let location = log::round_archive::lookup_round(&self.dir, branch, ordinal)?
+            .ok_or_else(|| StoreError::Corrupt("committed round is missing from archive".into()))?;
+        let bytes = log::round_archive::read_round_at(&self.dir, branch, ordinal, location)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError::Corrupt("archived round payload is invalid".into()))
+    }
+
+    /// Explicit compatibility bridge for consumers that still require complete owned rounds.
+    /// Prefer `HistoryCursor::for_each_round` where one-at-a-time consumption is possible.
+    pub(crate) fn collect_rounds_for_history(
+        &self,
+        history: &HistoryCursor,
+    ) -> Result<Vec<MaterializedHistoryTurn>, StoreError> {
+        let mut materialized = Vec::with_capacity(history.len());
+        for (turn_index, metadata) in history.iter().enumerate() {
+            let mut rounds = Vec::with_capacity(metadata.round_count);
+            for ordinal in 0..metadata.round_count {
+                rounds.push(history.read_round(self, turn_index, ordinal)?);
+            }
+            materialized.push(MaterializedHistoryTurn {
+                metadata: metadata.clone(),
+                rounds,
+            });
+        }
+        Ok(materialized)
     }
 
     /// Persist retry metadata before sleeping or reissuing; never model input.

@@ -37,7 +37,7 @@ fn mandatory_history_rejection_calls_backend_exactly_once() {
             attempt: 1,
             branch_id: format!("h{i}"),
             prompt: "prior routing".into(),
-            rounds: vec![],
+            round_count: 0,
             summary: "completed summary".into(),
         });
     }
@@ -46,10 +46,12 @@ fn mandatory_history_rejection_calls_backend_exactly_once() {
     )]));
     let agent = CodingAgent::with_backend(Box::new(backend), cwd.path().into(), false);
     let turn = Turn::new(&agent).unwrap();
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     timestamps(&mut requests, "2026-10-04T03:12:08.269228001Z");
     let before = requests.clone();
-    assert!(!turn.compact_provider_context(&mut reserved, &mut requests, &[]));
+    assert!(!turn
+        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .unwrap());
     assert_eq!(requests, before, "unaffected creation metadata stays exact");
     let error = turn
         .first_completion(
@@ -66,23 +68,29 @@ fn mandatory_history_rejection_calls_backend_exactly_once() {
 
 #[test]
 fn genuine_history_shrink_retains_unaffected_metadata_and_is_idempotent() {
-    let (cwd, _store, mut reserved) = recovery_store("history-metadata");
-    reserved.history.push(compactable_history());
+    let (cwd, store, mut reserved) = recovery_store("history-metadata");
+    reserved
+        .history
+        .push_materialized_for_test(compactable_history());
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),
         false,
     );
     let turn = Turn::new(&agent).unwrap();
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     timestamps(&mut requests, "2026-10-04T03:12:08.269228001Z");
     let before = requests.clone();
-    assert!(turn.compact_provider_context(&mut reserved, &mut requests, &[]));
+    assert!(turn
+        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .unwrap());
     assert_eq!(requests[0], before[0]);
     assert_eq!(requests[1], before[1]);
     assert_eq!(requests.last(), before.last());
     let reduced = requests.clone();
-    assert!(!turn.compact_provider_context(&mut reserved, &mut requests, &[]));
+    assert!(!turn
+        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .unwrap());
     assert_eq!(requests, reduced);
 }
 

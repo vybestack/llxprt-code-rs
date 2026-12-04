@@ -246,7 +246,9 @@ fn no_tool_turn_persists_final_response_and_turn2_includes_prior() {
     assert!(!r2.replay);
     assert_eq!(r2.history.len(), 1);
     assert_eq!(r2.history[0].prompt, "P1");
-    assert_eq!(r2.history[0].rounds[0].assistant, "T1 summary");
+    assert_eq!(r2.history[0].round_count, 1);
+    let archived = archived_round(&st, &r2.history[0], 0);
+    assert_eq!(archived.assistant, "T1 summary");
 
     let a = agent(Box::new(MockBackend::new(vec![result("T2 summary")])), &cwd);
     let b2 = a.run(&st, &r2).expect("turn2 runs");
@@ -296,10 +298,11 @@ fn multi_tool_turn_persists_call_ids_results_and_turn2_replays_roles() {
     let r2 = reserved(&st, None, None, "P2", &cwd).unwrap();
     let h = &r2.history[0];
     assert_eq!(h.prompt, "P1");
-    assert_eq!(h.rounds[0].calls[0].id, "call-1");
-    assert!(h.rounds[0].calls[0].result.contains("wrote 1 bytes"));
-    assert_eq!(h.rounds[0].calls[1].id, "call-2");
-    let parts = replay_parts(h);
+    let archived = archived_round(&st, h, 0);
+    assert_eq!(archived.calls[0].id, "call-1");
+    assert!(archived.calls[0].result.contains("wrote 1 bytes"));
+    assert_eq!(archived.calls[1].id, "call-2");
+    let parts = replay_parts(&st, h);
     assert!(parts.contains("call-1"));
     assert!(parts.contains("call-2"));
 }
@@ -316,7 +319,13 @@ fn same_prompt_replay_does_no_network() {
     let r = reserved(&st, Some(1), None, "P1", &cwd).unwrap();
     assert!(r.replay, "same completed prompt must replay");
     assert!(
-        r.rounds
+        st.snapshot()
+            .unwrap()
+            .branches
+            .into_iter()
+            .find(|branch| branch.branch_id == r.branch_id)
+            .unwrap()
+            .rounds
             .iter()
             .flat_map(|round| &round.calls)
             .all(|call| call.result_live.is_empty()),
@@ -2312,10 +2321,23 @@ fn final_round(text: &str) -> LlmResult {
     result(text)
 }
 
-fn replay_parts(h: &HistoryTurn) -> String {
+fn archived_round(store: &SessionStore, history: &HistoryTurn, ordinal: usize) -> RoundRecord {
+    store
+        .snapshot()
+        .unwrap()
+        .branches
+        .into_iter()
+        .find(|branch| branch.branch_id == history.branch_id)
+        .unwrap()
+        .rounds[ordinal]
+        .clone()
+}
+
+fn replay_parts(store: &SessionStore, history: &HistoryTurn) -> String {
     let mut out = String::new();
-    for r in &h.rounds {
-        out.push_str(&serde_json::to_string(r).unwrap());
+    for ordinal in 0..history.round_count {
+        let round = archived_round(store, history, ordinal);
+        out.push_str(&serde_json::to_string(&round).unwrap());
     }
     out
 }

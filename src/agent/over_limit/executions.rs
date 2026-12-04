@@ -100,7 +100,7 @@ fn call_count(requests: &[ModelRequest], id: &str) -> usize {
         .count()
 }
 
-fn eligible(r: &ModelResponse, history: &[crate::session::HistoryTurn]) -> bool {
+fn eligible(r: &ModelResponse, history: &[crate::session::MaterializedHistoryTurn]) -> bool {
     let meaningful = r.parts.iter().any(|p| match p {
         ModelResponsePart::Text(t) => !t.content.is_empty(),
         ModelResponsePart::Thinking(_) | ModelResponsePart::ToolCall(_) => true,
@@ -133,7 +133,7 @@ fn assistant_dominated(requests: &[ModelRequest], group: &[usize], r: &ModelResp
 /// between removals. Completed semantic summaries are mandatory, not old narration.
 pub(super) fn elide_oldest(
     requests: &mut Vec<ModelRequest>,
-    history: &[crate::session::HistoryTurn],
+    history: &[crate::session::MaterializedHistoryTurn],
 ) -> bool {
     let Some(boundary) = evidence_boundary(requests) else {
         return false;

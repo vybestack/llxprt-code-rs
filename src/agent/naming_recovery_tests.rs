@@ -270,7 +270,7 @@ fn naming_failures_obey_existing_round_and_time_limits() {
     let entered = runtime.enter();
     let tools = crate::tools::tool_specs(false);
     let config = agent.tools_config(false).unwrap();
-    let requests = agent.materialize_requests(&reserved);
+    let requests = agent.materialize_requests(&store, &reserved).unwrap();
     let mut attempt = turn
         .begin_attempt(&store, &mut reserved, requests, &tools)
         .unwrap();
