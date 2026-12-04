@@ -141,6 +141,17 @@ fn branch(turn: u32, attempt: u32, id: &str, prompt: &str) -> BranchRecord {
             assistant: "done".into(),
             calls: Vec::new(),
         }],
+        round_count: 1,
+        tool_entry_count: 0,
+        assistant_bytes: 4,
+        argument_bytes: 0,
+        result_bytes: 0,
+        final_round_has_calls: false,
+        final_round_assistant_digest: [
+            0xa4, 0xc3, 0xed, 0x04, 0xa9, 0x5a, 0x3d, 0xa1, 0x4a, 0x9d, 0x23, 0x5c, 0x83, 0xd8,
+            0x68, 0xbe, 0xd7, 0xc0, 0xf4, 0x5c, 0xf7, 0xf3, 0xfa, 0xa7, 0x51, 0xee, 0x8f, 0x50,
+            0x59, 0x8d, 0x22, 0x11,
+        ],
         summary: "done".into(),
         error: String::new(),
         owner: String::new(),
@@ -561,6 +572,13 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
         let mut filler = branch(1, 1, &format!("b{}", index + 1), "failed fixture branch");
         filler.lifecycle = Lifecycle::Failed;
         filler.rounds.clear();
+        filler.round_count = 0;
+        filler.tool_entry_count = 0;
+        filler.assistant_bytes = 0;
+        filler.argument_bytes = 0;
+        filler.result_bytes = 0;
+        filler.final_round_has_calls = false;
+        filler.final_round_assistant_digest = [0; 32];
         filler.summary.clear();
         filler.error = "fixture failure".into();
         valid.branches.push(filler);
@@ -590,6 +608,7 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     let over = {
         let valid_again = SessionState {
             provider_epoch: 0,
+            tool_entry_count: 0,
             provider_turns: Vec::new(),
             render_contracts: Vec::new(),
             version: llxprt_code_rs::session::STORE_VERSION,

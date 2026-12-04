@@ -14,6 +14,7 @@ use llxprt_code_rs::session::{
 };
 use llxprt_code_rs::tools::ToolSpec;
 use serdes_ai::core::FinishReason;
+use sha2::Digest as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -448,6 +449,7 @@ fn u32_max_turn_state_cannot_panic() {
     let _root = shared_root();
     let state = SessionState {
         provider_epoch: 0,
+        tool_entry_count: 0,
         provider_turns: Vec::new(),
         render_contracts: Vec::new(),
         version: llxprt_code_rs::session::STORE_VERSION,
@@ -491,6 +493,7 @@ fn child_of_failed_parent_is_corrupt() {
     };
     let state = SessionState {
         provider_epoch: 0,
+        tool_entry_count: 0,
         provider_turns: Vec::new(),
         render_contracts: Vec::new(),
         version: llxprt_code_rs::session::STORE_VERSION,
@@ -528,6 +531,7 @@ fn turn1_child_of_turn2_parent_is_corrupt() {
     };
     let st: SessionState = SessionState {
         provider_epoch: 0,
+        tool_entry_count: 0,
         provider_turns: Vec::new(),
         render_contracts: Vec::new(),
         version: llxprt_code_rs::session::STORE_VERSION,
@@ -2385,6 +2389,29 @@ fn branch(turn: u32, attempt: u32, id: &str, prompt: &str, lifecycle: Lifecycle)
         prompt: prompt.to_string(),
         digest: llxprt_code_rs::agent::prompt_digest(prompt),
         lifecycle,
+        round_count: rounds.len(),
+        tool_entry_count: rounds.iter().map(|round| round.calls.len()).sum(),
+        assistant_bytes: rounds
+            .iter()
+            .map(|round| {
+                round.assistant.len()
+                    + round.thinking.len()
+                    + round.continuation.as_ref().map_or(0, |state| state.bytes())
+            })
+            .sum(),
+        argument_bytes: rounds
+            .iter()
+            .flat_map(|round| round.calls.iter().map(|call| call.args.len()))
+            .sum(),
+        result_bytes: rounds
+            .iter()
+            .flat_map(|round| round.calls.iter().map(|call| call.result.len()))
+            .sum(),
+        final_round_has_calls: rounds.last().is_some_and(|round| !round.calls.is_empty()),
+        final_round_assistant_digest: rounds
+            .last()
+            .map(|round| sha2::Sha256::digest(round.assistant.as_bytes()).into())
+            .unwrap_or([0; 32]),
         rounds,
         summary,
         error,

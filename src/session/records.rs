@@ -117,6 +117,22 @@ pub struct BranchRecord {
     /// The complete round history, including the final no-tool response.
     #[serde(default)]
     pub rounds: Vec<RoundRecord>,
+    /// Writer-maintained round count and transcript totals.
+    #[serde(default)]
+    pub round_count: usize,
+    #[serde(default)]
+    pub tool_entry_count: usize,
+    #[serde(default)]
+    pub assistant_bytes: usize,
+    #[serde(default)]
+    pub argument_bytes: usize,
+    #[serde(default)]
+    pub result_bytes: usize,
+    /// Facts about the latest round used to validate completed lifecycle metadata.
+    #[serde(default)]
+    pub final_round_has_calls: bool,
+    #[serde(default)]
+    pub final_round_assistant_digest: [u8; 32],
     /// Transport reissues, independent of assistant/tool history.
     pub stream_retries: Vec<StreamRetryRecord>,
     /// Final plain-text summary (completed branches).
@@ -144,6 +160,9 @@ pub struct BranchRecord {
 pub struct SessionState {
     /// Durable universal gateway protocol, replayed with the session transaction log.
     pub provider_epoch: u64,
+    /// Running number of tool entries across every branch.
+    #[serde(default)]
+    pub tool_entry_count: usize,
     pub provider_turns: Vec<crate::context_gateway::TurnRecord>,
     pub render_contracts: Vec<crate::context_gateway::RenderPublication>,
     pub version: u32,
@@ -167,6 +186,7 @@ impl SessionState {
         SessionState {
             version: STORE_VERSION,
             provider_epoch: 0,
+            tool_entry_count: 0,
             provider_turns: Vec::new(),
             render_contracts: Vec::new(),
             session_id: session_id.to_string(),

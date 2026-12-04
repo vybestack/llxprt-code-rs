@@ -1,13 +1,14 @@
 //! Semantic validation and rollback-safe application of log transactions.
 
 use super::*;
+use sha2::{Digest as _, Sha256};
 
 pub(in crate::session) fn reconcile_round_archive(
     dir: &openat::Dir,
     state: &SessionState,
 ) -> Result<(), StoreError> {
     for branch in &state.branches {
-        let count = u64::try_from(branch.rounds.len())
+        let count = u64::try_from(branch.round_count)
             .map_err(|_| StoreError::Corrupt("round count overflow".into()))?;
         log::round_archive::reconcile_branch(
             dir,
@@ -113,13 +114,14 @@ pub(super) fn apply_committed_batch(
         ));
     }
     let branch = log::round_archive::branch_handle(&branch_id);
-    let start = state
+    let start: u64 = state
         .branches
         .iter()
         .find(|record| record.branch_id == branch_id)
         .ok_or_else(|| corrupt("indexed round event names unknown branch"))?
-        .rounds
-        .len() as u64;
+        .round_count
+        .try_into()
+        .map_err(|_| corrupt("indexed round count overflow"))?;
     for (offset, reference) in round_references.iter().enumerate() {
         let ordinal = start
             .checked_add(offset as u64)
@@ -250,6 +252,14 @@ fn reserve(
         .iter()
         .any(|item| item.branch_id == branch.branch_id)
         || branch.lifecycle != Lifecycle::Pending
+        || !branch.rounds.is_empty()
+        || branch.round_count != 0
+        || branch.tool_entry_count != 0
+        || branch.assistant_bytes != 0
+        || branch.argument_bytes != 0
+        || branch.result_bytes != 0
+        || branch.final_round_has_calls
+        || branch.final_round_assistant_digest != [0; 32]
         || next_branch_seq
             != state
                 .next_branch_seq
@@ -345,10 +355,221 @@ fn renew(
     Ok(())
 }
 
-fn append_rounds(branch: &mut BranchRecord, rounds: &[RoundRecord]) -> Result<(), StoreError> {
-    if rounds.is_empty() {
-        return Ok(());
+#[derive(Clone, Copy)]
+struct RunningTotals {
+    round_count: usize,
+    tool_entry_count: usize,
+    assistant_bytes: usize,
+    argument_bytes: usize,
+    result_bytes: usize,
+    final_round_has_calls: bool,
+    final_round_assistant_digest: [u8; 32],
+}
+
+impl From<&BranchRecord> for RunningTotals {
+    fn from(branch: &BranchRecord) -> Self {
+        Self {
+            round_count: branch.round_count,
+            tool_entry_count: branch.tool_entry_count,
+            assistant_bytes: branch.assistant_bytes,
+            argument_bytes: branch.argument_bytes,
+            result_bytes: branch.result_bytes,
+            final_round_has_calls: branch.final_round_has_calls,
+            final_round_assistant_digest: branch.final_round_assistant_digest,
+        }
     }
+}
+
+fn assistant_digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
+}
+
+fn round_corrupt(branch_id: &str, message: &str) -> StoreError {
+    StoreError::Corrupt(format!("branch {branch_id}: {message}"))
+}
+
+fn checked_round_total(branch_id: &str, total: usize, amount: usize) -> Result<usize, StoreError> {
+    total
+        .checked_add(amount)
+        .ok_or_else(|| round_corrupt(branch_id, "transcript byte count overflow"))
+}
+
+fn validate_round(
+    branch_id: &str,
+    round: &RoundRecord,
+    completed_final: bool,
+    ids: &mut std::collections::HashSet<String>,
+    totals: &mut RunningTotals,
+) -> Result<(), StoreError> {
+    if round.calls.is_empty()
+        && !completed_final
+        && round.continuation.is_none()
+        && round.thinking.is_empty()
+    {
+        return Err(round_corrupt(
+            branch_id,
+            "only a completed branch may have a final no-tool round",
+        ));
+    }
+    if let Some(state) = &round.continuation {
+        state
+            .validate(&[])
+            .map_err(|error| round_corrupt(branch_id, error))?;
+    }
+    totals.assistant_bytes =
+        checked_round_total(branch_id, totals.assistant_bytes, round.assistant.len())?;
+    totals.assistant_bytes =
+        checked_round_total(branch_id, totals.assistant_bytes, round.thinking.len())?;
+    totals.assistant_bytes = checked_round_total(
+        branch_id,
+        totals.assistant_bytes,
+        round.continuation.as_ref().map_or(0, |state| state.bytes()),
+    )?;
+    let mut mapped_bytes = round
+        .assistant
+        .len()
+        .saturating_add(round.thinking.len())
+        .saturating_add(round.continuation.as_ref().map_or(0, |state| state.bytes()));
+    if mapped_bytes > crate::limits::MAX_RESPONSE_BYTES {
+        return Err(round_corrupt(
+            branch_id,
+            "mapped response exceeds the model response byte cap",
+        ));
+    }
+    for call in &round.calls {
+        if call.id.is_empty() || !ids.insert(call.id.clone()) {
+            return Err(round_corrupt(branch_id, "empty or duplicate tool call id"));
+        }
+        if call.id.len() > crate::limits::MAX_TOOL_CALL_ID_BYTES {
+            return Err(round_corrupt(
+                branch_id,
+                "tool call id exceeds its byte cap",
+            ));
+        }
+        if call.name.len() > crate::limits::MAX_TOOL_NAME_BYTES {
+            return Err(round_corrupt(branch_id, "tool name exceeds its byte cap"));
+        }
+        if !crate::tools::is_safe_tool_name(&call.name) {
+            return Err(round_corrupt(branch_id, "invalid tool name identifier"));
+        }
+        if !crate::tools::is_known_tool_name(&call.name) && call.ok {
+            return Err(round_corrupt(branch_id, "unknown tool name"));
+        }
+        let object = serde_json::from_str::<serde_json::Value>(&call.args)
+            .map(|value| value.is_object())
+            .unwrap_or(false);
+        if !object {
+            return Err(round_corrupt(
+                branch_id,
+                "tool call args are not a JSON object",
+            ));
+        }
+        totals.tool_entry_count = totals
+            .tool_entry_count
+            .checked_add(1)
+            .ok_or_else(|| round_corrupt(branch_id, "tool entry count overflow"))?;
+        totals.argument_bytes =
+            checked_round_total(branch_id, totals.argument_bytes, call.args.len())?;
+        totals.result_bytes =
+            checked_round_total(branch_id, totals.result_bytes, call.result.len())?;
+        mapped_bytes = mapped_bytes
+            .checked_add(call.id.len())
+            .and_then(|total| total.checked_add(call.name.len()))
+            .and_then(|total| total.checked_add(call.args.len()))
+            .ok_or_else(|| round_corrupt(branch_id, "mapped response size overflow"))?;
+        if mapped_bytes > crate::limits::MAX_RESPONSE_BYTES {
+            return Err(round_corrupt(
+                branch_id,
+                "mapped response exceeds the model response byte cap",
+            ));
+        }
+    }
+    if totals.assistant_bytes > crate::limits::MAX_TURN_ASSISTANT_BYTES {
+        return Err(round_corrupt(
+            branch_id,
+            "assistant transcript exceeds its byte cap",
+        ));
+    }
+    if totals.argument_bytes > crate::limits::MAX_TURN_ARGS_BYTES {
+        return Err(round_corrupt(
+            branch_id,
+            "tool arguments exceed their byte cap",
+        ));
+    }
+    if totals.result_bytes > crate::limits::MAX_TURN_OUTPUT_BYTES {
+        return Err(round_corrupt(
+            branch_id,
+            "tool results exceed their byte cap",
+        ));
+    }
+    totals.round_count = totals
+        .round_count
+        .checked_add(1)
+        .ok_or_else(|| round_corrupt(branch_id, "round count overflow"))?;
+    totals.final_round_has_calls = !round.calls.is_empty();
+    totals.final_round_assistant_digest = assistant_digest(&round.assistant);
+    Ok(())
+}
+
+fn append_rounds(
+    state: &mut SessionState,
+    branch_id: &str,
+    rounds: &[RoundRecord],
+    completion_summary: Option<&str>,
+) -> Result<(), StoreError> {
+    let position = state
+        .branches
+        .iter()
+        .position(|branch| branch.branch_id == branch_id)
+        .ok_or_else(|| corrupt("transaction names an unknown branch"))?;
+    let branch = &state.branches[position];
+    let mut totals = RunningTotals::from(branch);
+    let mut ids: std::collections::HashSet<String> = branch
+        .rounds
+        .iter()
+        .flat_map(|round| round.calls.iter().map(|call| call.id.clone()))
+        .collect();
+    for (index, round) in rounds.iter().enumerate() {
+        let completed_final = completion_summary.is_some() && index + 1 == rounds.len();
+        validate_round(branch_id, round, completed_final, &mut ids, &mut totals)?;
+        if totals.tool_entry_count > crate::session::MAX_TOOL_ENTRIES {
+            return Err(corrupt(&format!(
+                "too many tool entries (limit {})",
+                crate::session::MAX_TOOL_ENTRIES
+            )));
+        }
+    }
+    if let Some(summary) = completion_summary {
+        if totals.round_count == 0
+            || totals.final_round_has_calls
+            || totals.final_round_assistant_digest != assistant_digest(summary)
+        {
+            return Err(round_corrupt(
+                branch_id,
+                "completed summary disagrees with the final no-tool round",
+            ));
+        }
+    }
+    let added_entries = totals.tool_entry_count - branch.tool_entry_count;
+    let session_total = state
+        .tool_entry_count
+        .checked_add(added_entries)
+        .ok_or_else(|| corrupt("session tool entry count overflow"))?;
+    if session_total > crate::session::MAX_TOOL_ENTRIES {
+        return Err(corrupt(&format!(
+            "too many tool entries (limit {})",
+            crate::session::MAX_TOOL_ENTRIES
+        )));
+    }
+    state.tool_entry_count = session_total;
+    let branch = &mut state.branches[position];
+    branch.round_count = totals.round_count;
+    branch.tool_entry_count = totals.tool_entry_count;
+    branch.assistant_bytes = totals.assistant_bytes;
+    branch.argument_bytes = totals.argument_bytes;
+    branch.result_bytes = totals.result_bytes;
+    branch.final_round_has_calls = totals.final_round_has_calls;
+    branch.final_round_assistant_digest = totals.final_round_assistant_digest;
     branch.rounds.extend_from_slice(rounds);
     Ok(())
 }
@@ -360,12 +581,12 @@ fn checkpoint(
     rounds: &[RoundRecord],
     lease_expiry: u64,
 ) -> Result<(), StoreError> {
-    let branch = pending(state, branch_id, owner)?;
-    append_rounds(branch, rounds)?;
-    if lease_expiry <= branch.reserved_at {
+    let reserved_at = pending(state, branch_id, owner)?.reserved_at;
+    if lease_expiry <= reserved_at {
         return Err(corrupt("checkpoint has an invalid lease expiry"));
     }
-    branch.lease_expiry = lease_expiry;
+    append_rounds(state, branch_id, rounds, None)?;
+    pending(state, branch_id, owner)?.lease_expiry = lease_expiry;
     Ok(())
 }
 
@@ -376,8 +597,9 @@ fn complete(
     rounds: &[RoundRecord],
     summary: &str,
 ) -> Result<(), StoreError> {
+    pending(state, branch_id, owner)?;
+    append_rounds(state, branch_id, rounds, Some(summary))?;
     let branch = pending(state, branch_id, owner)?;
-    append_rounds(branch, rounds)?;
     branch.summary = summary.to_string();
     branch.lifecycle = Lifecycle::Completed;
     clear_lease(branch);
@@ -391,8 +613,9 @@ fn fail(
     rounds: &[RoundRecord],
     error: &str,
 ) -> Result<(), StoreError> {
+    pending(state, branch_id, owner)?;
+    append_rounds(state, branch_id, rounds, None)?;
     let branch = pending(state, branch_id, owner)?;
-    append_rounds(branch, rounds)?;
     branch.error = error.to_string();
     branch.lifecycle = Lifecycle::Failed;
     clear_lease(branch);
