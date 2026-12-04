@@ -444,3 +444,117 @@ fn committed_provider_reference_recovers_before_manifest_publication() {
         reference.transaction_id
     );
 }
+
+#[test]
+fn large_provider_completion_payload_stays_out_of_session_log_segments() {
+    use crate::context_gateway::{Command, ExecutionIntent, ProviderClass, SendIntent, TurnKind};
+
+    let root = tempfile::tempdir().unwrap();
+    let (dir, mut loaded) = loaded_reserved_session(root.path());
+    let identity = "large-complete-result";
+    let intent = SendIntent {
+        identity: identity.into(),
+        branch: "b1".into(),
+        owner: "owner".into(),
+        epoch: loaded.state.provider_epoch,
+        context_version: 1,
+        request_hash: crate::context_gateway::digest(b"request"),
+        contract_hash: crate::context_gateway::digest(b"contract"),
+        class: ProviderClass::AtMostOneAttempt,
+        kind: TurnKind::Conversation,
+        allowance: 4096,
+    };
+    append(
+        &dir,
+        &mut loaded,
+        vec![log::Event::Provider {
+            branch_id: "b1".into(),
+            owner: "owner".into(),
+            command: Command::Intent(intent),
+            result_live: None,
+        }],
+    )
+    .unwrap();
+    append(
+        &dir,
+        &mut loaded,
+        vec![log::Event::Provider {
+            branch_id: "b1".into(),
+            owner: "owner".into(),
+            command: Command::Stage {
+                identity: identity.into(),
+                bytes: b"provider response".to_vec(),
+            },
+            result_live: None,
+        }],
+    )
+    .unwrap();
+    append(
+        &dir,
+        &mut loaded,
+        vec![log::Event::Provider {
+            branch_id: "b1".into(),
+            owner: "owner".into(),
+            command: Command::Admit {
+                identity: identity.into(),
+                executions: vec![ExecutionIntent {
+                    id: "call-large".into(),
+                    tool: "write_file".into(),
+                    args: "{}".into(),
+                    read_only: false,
+                    completion: None,
+                }],
+            },
+            result_live: None,
+        }],
+    )
+    .unwrap();
+
+    let marker = "UNIQUE_LAZY_CONTEXT_LARGE_PROVIDER_RESULT_MARKER_7f1c9a";
+    let result = marker.repeat(5_500);
+    assert!(result.len() >= 256 * 1024);
+    append(
+        &dir,
+        &mut loaded,
+        vec![log::Event::Provider {
+            branch_id: "b1".into(),
+            owner: "owner".into(),
+            command: Command::Complete {
+                identity: identity.into(),
+                call: "call-large".into(),
+                ok: true,
+                result: result.clone(),
+            },
+            result_live: Some(result.clone()),
+        }],
+    )
+    .unwrap();
+
+    let mut segment_count = 0;
+    for entry in std::fs::read_dir(root.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("segment-") && name.ends_with(".log") {
+            segment_count += 1;
+            let bytes = std::fs::read(entry.path()).unwrap();
+            assert!(
+                !bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker.as_bytes()),
+                "large completion marker leaked into session log segment {name}"
+            );
+        }
+    }
+    assert!(
+        segment_count > 0,
+        "test must inspect at least one log segment"
+    );
+
+    let restored = load_state(&dir, "round-crash").unwrap();
+    assert_eq!(restored.state.provider_turns.len(), 1);
+    assert_eq!(
+        restored.state.provider_turns[0].executions[0].completion,
+        Some((true, result))
+    );
+}

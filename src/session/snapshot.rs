@@ -363,7 +363,8 @@ fn bind_provider_ledger_reference(
             sequence,
             previous_digest,
             ledger_reference: reference.clone(),
-            event: Box::new(event),
+            branch_id: branch_id.clone(),
+            owner: owner.clone(),
         }],
         Some(reference),
     ))

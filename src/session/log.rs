@@ -92,7 +92,8 @@ pub(super) enum Event {
         sequence: u64,
         previous_digest: [u8; DIGEST_LEN],
         ledger_reference: crate::session::provider_turn::ledger::LedgerReference,
-        event: Box<Event>,
+        branch_id: String,
+        owner: String,
     },
 }
 

@@ -25,38 +25,27 @@ pub(super) fn apply_committed_batch(
         sequence: bound_sequence,
         previous_digest: bound_previous,
         ledger_reference,
-        event,
+        branch_id,
+        owner,
     } = &batch.events[0]
     {
         if *bound_sequence != sequence || *bound_previous != previous_digest {
             return Err(corrupt("indexed provider log binding is inconsistent"));
         }
-        let log::Event::Provider {
-            branch_id,
-            owner,
-            command,
-            result_live,
-        } = event.as_ref()
-        else {
-            return Err(corrupt("indexed provider does not wrap a provider command"));
-        };
         let entry = provider_turn::ledger::read_reference(dir, ledger_reference)?;
-        let command_bytes = serde_json::to_vec(command)
-            .map_err(|_| corrupt("provider command encoding is invalid"))?;
-        let ledger_command_bytes = serde_json::to_vec(&entry.command)
-            .map_err(|_| corrupt("provider ledger command encoding is invalid"))?;
-        if entry.branch != *branch_id
-            || entry.owner != *owner
-            || entry.result_live != *result_live
-            || command_bytes != ledger_command_bytes
-        {
+        if entry.branch != *branch_id || entry.owner != *owner {
             return Err(corrupt(
                 "provider ledger reference disagrees with its log event",
             ));
         }
         let materialized_batch = EventBatch {
             txn_id: batch.txn_id.clone(),
-            events: vec![(**event).clone()],
+            events: vec![log::Event::Provider {
+                branch_id: branch_id.clone(),
+                owner: owner.clone(),
+                command: entry.command,
+                result_live: entry.result_live,
+            }],
         };
         apply_batch(state, &materialized_batch)?;
         return Ok((Vec::new(), Some(ledger_reference.clone())));
