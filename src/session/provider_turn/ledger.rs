@@ -82,25 +82,27 @@ pub(crate) fn append(dir: &openat::Dir, entry: &LedgerEntry) -> Result<(), Store
         Some(manifest) => manifest,
         None => initialize(dir)?,
     };
-    replay(dir, |_| Ok(()))?;
-
-    if manifest.transaction_id == Some(entry.transaction_id) {
-        let mut last = None;
-        replay(dir, |stored| {
-            if stored.transaction_id == entry.transaction_id {
-                last = Some(stored.clone());
-            }
-            Ok(())
-        })?;
-        let same = last
-            .as_ref()
-            .and_then(|stored| serde_json::to_vec(stored).ok())
-            == serde_json::to_vec(entry).ok();
-        return if same {
+    let mut matched_transaction = None;
+    let mut transaction_matches = 0usize;
+    replay(dir, |stored| {
+        if stored.transaction_id == entry.transaction_id {
+            transaction_matches += 1;
+            matched_transaction = Some(stored.clone());
+        }
+        Ok(())
+    })?;
+    if transaction_matches > 1 {
+        return Err(StoreError::Corrupt(
+            "provider ledger contains a duplicate transaction ID".into(),
+        ));
+    }
+    if let Some(stored) = matched_transaction {
+        let same = serde_json::to_vec(&stored).ok() == serde_json::to_vec(entry).ok();
+        return if manifest.transaction_id == Some(entry.transaction_id) && same {
             Ok(())
         } else {
-            Err(StoreError::Corrupt(
-                "provider ledger transaction ID conflicts with committed content".into(),
+            Err(StoreError::Invalid(
+                "provider ledger transaction ID has already been committed".into(),
             ))
         };
     }
@@ -511,6 +513,32 @@ mod tests {
             replayed[3].result_live.as_deref(),
             Some("approved live evidence")
         );
+    }
+
+    #[test]
+    fn transaction_ids_are_unique_across_committed_history() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = openat::Dir::open(root.path()).unwrap();
+        let first = entry(
+            1,
+            9,
+            Command::Recover {
+                branch: "branch-a".into(),
+            },
+            None,
+        );
+        let second = entry(
+            2,
+            9,
+            Command::Recover {
+                branch: "branch-a".into(),
+            },
+            None,
+        );
+        append(&dir, &first).unwrap();
+        append(&dir, &second).unwrap();
+        assert!(matches!(append(&dir, &first), Err(StoreError::Invalid(_))));
+        assert_eq!(replay(&dir, |_| Ok(())).unwrap(), 2);
     }
 
     #[test]
