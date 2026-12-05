@@ -343,7 +343,7 @@ fn vault_key_is_private_entropy_not_a_function_of_public_state() {
     let published = [
         session_id.to_vec(),
         artifact(&a, "manifest.json"),
-        artifact(&a, "vault"),
+        artifact(&a, "vault-manifest.json"),
         artifact(&a, "sanitized"),
         artifact(&a, "events.log"),
         artifact(&a, "checkpoints"),
@@ -432,7 +432,7 @@ fn restart_reopens_spine_vault_and_filter_versions() {
     );
     // The vault artifact is non-empty and restorable, and the manifest reloads
     // the historical rule and vocabulary versions.
-    let vault = artifact(&second, "vault");
+    let vault = artifact(&second, "vault-manifest.json");
     assert!(!vault.is_empty(), "the vault snapshot is durable");
     let manifest: serde_json::Value =
         serde_json::from_slice(&artifact(&second, "manifest.json")).unwrap();
@@ -986,19 +986,27 @@ fn symlinked_vault_artifact_fails_recovery() {
     let cwd = workspace();
     let first = store("symlink-vault");
     run_bulk_turn(&first, &cwd, "bulk.txt", "c0");
-    let vault_before =
-        std::fs::read(first.session_dir.join("context/committed").join("vault")).unwrap();
-    assert!(!vault_before.is_empty(), "the vault snapshot is durable");
+    let vault_before = std::fs::read(
+        first
+            .session_dir
+            .join("context/committed")
+            .join("vault-manifest.json"),
+    )
+    .unwrap();
+    assert!(!vault_before.is_empty(), "the vault manifest is durable");
 
-    // Replace the vault artifact with a symlink: O_NOFOLLOW makes open fail
+    // Replace the vault manifest with a symlink: O_NOFOLLOW makes open fail
     // with a kind that is not NotFound, so recovery must refuse.
-    let vault = first.session_dir.join("context/committed").join("vault");
+    let vault = first
+        .session_dir
+        .join("context/committed")
+        .join("vault-manifest.json");
     let target = first
         .session_dir
         .join("context/committed")
-        .join("vault-real");
+        .join("vault-manifest-real.json");
     std::fs::rename(&vault, &target).unwrap();
-    std::os::unix::fs::symlink("vault-real", &vault).unwrap();
+    std::os::unix::fs::symlink("vault-manifest-real.json", &vault).unwrap();
 
     let second = reopen(&first);
     let second_turn = reserved(&second, Some(1), None, "P2", &cwd).unwrap();
@@ -1102,10 +1110,20 @@ fn production_secret_corpus_never_reaches_the_durable_artifacts() {
         !String::from_utf8_lossy(&sanitized).contains(SECRET),
         "the sanitized spine never holds an unscanned secret"
     );
-    let vault = artifact(&store, "vault");
+    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
+        serde_json::from_slice(&artifact(&store, "vault-manifest.json")).unwrap();
+    let vault_slot = vault_manifest
+        .slots
+        .iter()
+        .find(|slot| !slot.erased)
+        .unwrap();
+    let vault = std::fs::read(store.session_dir.join("context/committed/vault").join(
+        llxprt_code_rs::context_store::vault::slot_file_name(&vault_slot.handle),
+    ))
+    .unwrap();
     assert!(
         !String::from_utf8_lossy(&vault).contains(SECRET),
-        "the vault artifact is ciphertext, never the plaintext secret"
+        "the vault slot file is ciphertext, never the plaintext secret"
     );
     let events = artifact(&store, "events.log");
     assert!(
@@ -1885,8 +1903,14 @@ fn torn_publication_never_yields_a_mixed_generation() {
         "the first generation holds spine evidence"
     );
     assert!(
-        !std::fs::read(committed.join("vault")).unwrap().is_empty(),
-        "the first generation holds the vault snapshot"
+        !std::fs::read(committed.join("vault-manifest.json"))
+            .unwrap()
+            .is_empty(),
+        "the first generation holds the vault manifest"
+    );
+    assert!(
+        committed.join("vault").is_dir(),
+        "the first generation holds the vault slots"
     );
 
     // A crash between artifact writes: a stage carrying a NEW spine and no

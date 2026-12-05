@@ -1983,9 +1983,20 @@ fn oversized_search_output_is_bounded_before_retention() {
         context_artifact(&st, "sanitized").len() >= MAX_TURN_OUTPUT_BYTES,
         "the sanitized spine holds the payload bytes"
     );
+    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
+        serde_json::from_slice(&context_artifact(&st, "vault-manifest.json")).unwrap();
+    let vault_slot = vault_manifest
+        .slots
+        .iter()
+        .find(|slot| !slot.erased)
+        .unwrap();
+    let slot_bytes = std::fs::read(st.session_dir.join("context/committed/vault").join(
+        llxprt_code_rs::context_store::vault::slot_file_name(&vault_slot.handle),
+    ))
+    .unwrap();
     assert!(
-        context_artifact(&st, "vault").len() >= MAX_TURN_OUTPUT_BYTES,
-        "the vault holds the full payload bytes"
+        slot_bytes.len() >= MAX_TURN_OUTPUT_BYTES,
+        "the vault slot file holds the full payload bytes"
     );
 }
 

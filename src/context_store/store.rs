@@ -266,6 +266,24 @@ impl ContextStore {
         self.vault.snapshot()
     }
 
+    pub fn vault_manifest(&self) -> crate::context_store::vault::VaultManifest {
+        self.vault.manifest()
+    }
+
+    pub fn vault_slot_file(&self, handle: &str) -> Option<Vec<u8>> {
+        self.vault.slot_file(handle)
+    }
+
+    pub fn restore_vault_files(
+        &mut self,
+        manifest: crate::context_store::vault::VaultManifest,
+        files: std::collections::HashMap<String, Vec<u8>>,
+    ) -> Result<(), StoreError> {
+        self.vault
+            .restore_files(manifest, files)
+            .map_err(StoreError::Vault)
+    }
+
     /// Restores a vault from its durable snapshot: live slots re-open under
     /// their recorded ciphertext and the slot counter advances past every
     /// recorded handle, so restored handles read back and new seals never

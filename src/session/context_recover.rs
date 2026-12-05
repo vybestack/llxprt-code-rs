@@ -8,7 +8,8 @@ use std::path::Path;
 use crate::session::context_persist::{
     context_dir, ensure_vault_key, new_context_state, ContextState, PersistedManifest,
     CHECKPOINT_RELOAD_MAX, CONTEXT_COMMITTED_DIR, CONTEXT_PREV_DIR, CONTEXT_STAGE_DIR,
-    EPOCH_RELOAD_MAX, EVENTS_RELOAD_MAX, MANIFEST_RELOAD_MAX, SPINE_RELOAD_MAX, VAULT_RELOAD_MAX,
+    EPOCH_RELOAD_MAX, EVENTS_RELOAD_MAX, MANIFEST_RELOAD_MAX, SPINE_RELOAD_MAX,
+    VAULT_MANIFEST_RELOAD_MAX, VAULT_SLOT_COUNT_MAX, VAULT_SLOT_RELOAD_MAX,
 };
 use crate::session::{open_regular_at, SessionStore};
 
@@ -220,20 +221,46 @@ fn recover_manifest_artifacts(
     dir: &openat::Dir,
     state: &mut ContextState,
 ) -> Result<Option<(&'static str, Option<bool>)>, String> {
-    match crate::safe_file::read_artifact(dir, "vault", VAULT_RELOAD_MAX) {
+    match crate::safe_file::read_artifact(dir, "vault-manifest.json", VAULT_MANIFEST_RELOAD_MAX) {
         Ok(bytes) => {
-            let snapshot: crate::context_store::vault::VaultSnapshot =
-                serde_json::from_slice(&bytes).map_err(describe_vault_deser_error)?;
-            state.store.restore_vault(snapshot).map_err(|error| {
-                format!(
-                    "context vault refused restore: {}",
-                    context_store_error(&error)
-                )
-            })?;
+            let manifest: crate::context_store::vault::VaultManifest =
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| format!("context vault manifest corrupt: {error}"))?;
+            if manifest.slots.len() > VAULT_SLOT_COUNT_MAX {
+                return Err(format!(
+                    "context vault manifest exceeds {VAULT_SLOT_COUNT_MAX} slots"
+                ));
+            }
+            let vault_dir = dir
+                .sub_dir("vault")
+                .map_err(|error| format!("context vault slot directory unreadable: {error}"))?;
+            let mut files = std::collections::HashMap::new();
+            for item in manifest.slots.iter().filter(|item| !item.erased) {
+                if !crate::context_store::vault::validate_handle(&item.handle) {
+                    return Err("context vault manifest has an invalid handle".to_string());
+                }
+                let name = crate::context_store::vault::slot_file_name(&item.handle);
+                let file =
+                    crate::safe_file::read_artifact(&vault_dir, &name, VAULT_SLOT_RELOAD_MAX)
+                        .map_err(|error| {
+                            format!("context vault slot {name} unreadable: {error}")
+                        })?;
+                if file.len() < 28 {
+                    return Err(format!("context vault slot {name} is truncated"));
+                }
+                files.insert(item.handle.clone(), file);
+            }
+            state
+                .store
+                .restore_vault_files(manifest, files)
+                .map_err(|error| {
+                    format!(
+                        "context vault refused restore: {}",
+                        context_store_error(&error)
+                    )
+                })?;
         }
-        // A missing vault snapshot is legal (no quarantine ever
-        // happened); an unreadable one fails recovery, so sealed
-        // evidence is never silently reset away (issue 102).
+        // A missing vault manifest is legal (no quarantine ever happened).
         Err(crate::safe_file::ArtifactError::NotFound { .. }) => {}
         Err(error) => return Err(format!("context vault unreadable: {error}")),
     }
@@ -270,6 +297,7 @@ fn recover_manifest_artifacts(
 /// Discriminates a vault-snapshot deserialization failure: a missing field is a
 /// snapshot written by an older build (format skew, never damage - issue 208);
 /// anything else is a genuinely corrupt artifact.
+#[cfg(test)]
 fn describe_vault_deser_error(error: serde_json::Error) -> String {
     if error.to_string().contains("missing field") {
         // Written by an older build before the field existed. This is

@@ -32,8 +32,12 @@ pub(crate) const DIGEST_SPAN_LIMIT: usize = 4;
 pub(crate) const DIGEST_SPAN_BYTES: usize = 1024;
 /// Read bound for a reloaded sanitized spine (session slot cap).
 pub(crate) const SPINE_RELOAD_MAX: usize = 32 << 20;
-/// Read bound for a reloaded vault snapshot.
-pub(crate) const VAULT_RELOAD_MAX: usize = 8 << 20;
+/// Maximum number of vault slots accepted from one manifest.
+pub(crate) const VAULT_SLOT_COUNT_MAX: usize = 100_000;
+/// Maximum raw nonce-plus-ciphertext bytes in one vault slot file.
+pub(crate) const VAULT_SLOT_RELOAD_MAX: usize = 32 << 20;
+/// Read bound for the compact vault metadata manifest.
+pub(crate) const VAULT_MANIFEST_RELOAD_MAX: usize = 8 << 20;
 /// Read bound for a reloaded context manifest.
 pub(crate) const MANIFEST_RELOAD_MAX: usize = 1 << 20;
 /// Read bound for a reloaded policy event log.
@@ -124,12 +128,13 @@ pub(crate) struct ContextState {
     pub(crate) published: std::cell::Cell<Option<PublishedMarks>>,
     pub(crate) checkpoint_cache: Cell<Option<(u64, u64, u64)>>,
     pub(crate) request_prefix_encoding: std::cell::RefCell<Option<Vec<u8>>>,
+    /// Live vault slots present in the last committed generation, empty after recovery.
+    pub(crate) published_vault_slots: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 /// Change markers of the large artifacts in the committed generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PublishedMarks {
-    pub(crate) vault_revision: u64,
     pub(crate) spine_len: u64,
     pub(crate) spine_records: usize,
 }
@@ -339,6 +344,7 @@ pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> C
         published: std::cell::Cell::new(None),
         checkpoint_cache: Cell::new(None),
         request_prefix_encoding: std::cell::RefCell::new(None),
+        published_vault_slots: std::cell::RefCell::new(std::collections::HashSet::new()),
     }
 }
 

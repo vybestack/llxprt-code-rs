@@ -27,7 +27,6 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
     let dir = ensure_private_subdir(&root, CONTEXT_STAGE_DIR)
         .map_err(|error| format!("open context staging directory failed: {error}"))?;
     let marks = PublishedMarks {
-        vault_revision: state.store.vault_revision(),
         spine_len: state.store.spine_ref().len(),
         spine_records: state.store.spine_ref().records().len(),
     };
@@ -38,12 +37,39 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
     if !(spine_unchanged && link_committed(&committed, &stage, "sanitized")) {
         write_artifact(&dir, &stage, "sanitized", &state.store.spine_bytes())?;
     }
-    let vault_unchanged = previous.is_some_and(|p| p.vault_revision == marks.vault_revision);
-    if !(vault_unchanged && link_committed(&committed, &stage, "vault")) {
-        let vault = serde_json::to_vec(&state.store.vault_snapshot())
-            .map_err(|error| format!("encode vault snapshot failed: {error}"))?;
-        write_artifact(&dir, &stage, "vault", &vault)?;
+    let vault_manifest = state.store.vault_manifest();
+    let vault_bytes = serde_json::to_vec(&vault_manifest)
+        .map_err(|error| format!("encode vault manifest failed: {error}"))?;
+    write_artifact(&dir, &stage, "vault-manifest.json", &vault_bytes)?;
+    dir.create_dir("vault", 0o700)
+        .map_err(|error| format!("create vault staging directory failed: {error}"))?;
+    let stage_vault = openat::Dir::open(&stage.join("vault"))
+        .map_err(|error| format!("open vault staging directory failed: {error}"))?;
+    let committed_vault = committed.join("vault");
+    let prior_slots = state.published_vault_slots.borrow();
+    let mut published_slots = std::collections::HashSet::new();
+    for item in vault_manifest.slots.iter().filter(|item| !item.erased) {
+        let name = crate::context_store::vault::slot_file_name(&item.handle);
+        let linked = prior_slots.contains(&item.handle)
+            && std::fs::hard_link(committed_vault.join(&name), stage.join("vault").join(&name))
+                .is_ok();
+        if !linked {
+            let bytes = state
+                .store
+                .vault_slot_file(&item.handle)
+                .expect("live vault manifest entry has slot bytes");
+            write_artifact(&stage_vault, &stage.join("vault"), &name, &bytes)?;
+        }
+        published_slots.insert(item.handle.clone());
     }
+    stage_vault
+        .open_file(".")
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync vault staging directory failed: {error}"))?;
+    dir.open_file(".")
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync context staging directory failed: {error}"))?;
+    drop(prior_slots);
     write_artifact(&dir, &stage, "events.log", policy_events(state)?.as_bytes())?;
     let checkpoints = checkpoint_lines(state)?;
     write_artifact(&dir, &stage, "checkpoints", checkpoints.as_bytes())?;
@@ -92,6 +118,7 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
     // The marks advance only after every artifact they describe is published,
     // so a failed publication never lets a later one skip what it left behind.
     state.published.set(Some(marks));
+    *state.published_vault_slots.borrow_mut() = published_slots;
     Ok(())
 }
 
