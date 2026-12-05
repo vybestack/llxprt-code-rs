@@ -38,6 +38,9 @@ fn mandatory_history_rejection_calls_backend_exactly_once() {
             branch_id: format!("h{i}"),
             prompt: "prior routing".into(),
             round_count: 0,
+            assistant_bytes: 0,
+            argument_bytes: 0,
+            result_bytes: 0,
             summary: "completed summary".into(),
         });
     }

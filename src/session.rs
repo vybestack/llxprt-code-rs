@@ -73,6 +73,9 @@ pub struct HistoryTurn {
     pub branch_id: String,
     pub prompt: String,
     pub round_count: usize,
+    pub assistant_bytes: usize,
+    pub argument_bytes: usize,
+    pub result_bytes: usize,
     pub summary: String,
 }
 
@@ -123,20 +126,6 @@ impl HistoryCursor {
             ));
         }
         SessionStore::read_archived_round_at(session, config_root, &turn.branch_id, ordinal)
-    }
-
-    pub(crate) fn for_each_round(
-        &self,
-        store: &SessionStore,
-        mut visit: impl FnMut(&HistoryTurn, usize, &RoundRecord) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
-        for (turn_index, turn) in self.turns.iter().enumerate() {
-            for ordinal in 0..turn.round_count {
-                let round = self.read_round(store, turn_index, ordinal)?;
-                visit(turn, ordinal, &round)?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -748,7 +737,10 @@ impl SessionStore {
                     attempt: branch.attempt,
                     branch_id: branch.branch_id.clone(),
                     prompt: branch.prompt.clone(),
-                    round_count: self.archived_round_count(&branch.branch_id)?,
+                    round_count: branch.round_count,
+                    assistant_bytes: branch.assistant_bytes,
+                    argument_bytes: branch.argument_bytes,
+                    result_bytes: branch.result_bytes,
                     summary: branch.summary.clone(),
                 })
             })

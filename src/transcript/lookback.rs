@@ -84,6 +84,9 @@ impl Options {
                     branch_id: branch.branch_id.clone(),
                     prompt: branch.prompt.clone(),
                     round_count: *count,
+                    assistant_bytes: branch.assistant_bytes,
+                    argument_bytes: branch.argument_bytes,
+                    result_bytes: branch.result_bytes,
                     summary: branch.summary.clone(),
                 })
                 .collect(),

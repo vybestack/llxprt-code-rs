@@ -49,40 +49,21 @@ pub fn history_needs_check(history: &[crate::session::HistoryTurn]) -> bool {
 }
 
 /// Whether the materialized history is inside the byte budget.
-pub fn history_within(
-    store: &crate::session::SessionStore,
-    history: &crate::session::HistoryCursor,
-    budget: usize,
-) -> Result<bool, crate::session::StoreError> {
-    Ok(estimate_history_bytes(store, history)? <= budget)
+pub fn history_within(history: &crate::session::HistoryCursor, budget: usize) -> bool {
+    estimate_history_bytes(history) <= budget
 }
 
-/// Estimate the bytes a history turn will occupy when materialized (prompt + assistant
-/// text + calls + results), reading one archived round at a time.
-pub fn estimate_history_bytes(
-    store: &crate::session::SessionStore,
-    history: &crate::session::HistoryCursor,
-) -> Result<usize, crate::session::StoreError> {
-    let mut bytes = 0usize;
-    for turn in history {
-        bytes = bytes
+/// Estimate materialized history from the byte totals recorded while rounds were committed.
+pub fn estimate_history_bytes(history: &crate::session::HistoryCursor) -> usize {
+    history.iter().fold(0usize, |bytes, turn| {
+        bytes
             .saturating_add(turn.prompt.len())
             .saturating_add(turn.summary.len())
-            .saturating_add(16 * 1024);
-    }
-    history.for_each_round(store, |_, _, round| {
-        bytes = bytes
-            .saturating_add(round.assistant.len())
-            .saturating_add(round.thinking.len())
-            .saturating_add(round.continuation.as_ref().map_or(0, |s| s.bytes()));
-        for call in &round.calls {
-            bytes = bytes
-                .saturating_add(call.args.len())
-                .saturating_add(call.result.len());
-        }
-        Ok(())
-    })?;
-    Ok(bytes)
+            .saturating_add(turn.assistant_bytes)
+            .saturating_add(turn.argument_bytes)
+            .saturating_add(turn.result_bytes)
+            .saturating_add(16 * 1024)
+    })
 }
 
 /// A conservative estimate of the *complete* outgoing request: every serialized part of
@@ -271,19 +252,36 @@ mod tests {
             branch_id: "b1".into(),
             prompt: "x".repeat(1_000),
             round_count: 0,
+            assistant_bytes: 0,
+            argument_bytes: 0,
+            result_bytes: 0,
             summary: String::new(),
         };
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::session::SessionStore::load_at(
-            &crate::session::SessionId::parse("request-budget-history").unwrap(),
-            root.path(),
-        )
-        .unwrap();
         let history = crate::session::HistoryCursor::new(vec![huge]);
         assert!(history_needs_check(&history));
-        assert!(!history_within(&store, &history, 10).unwrap());
-        assert!(history_within(&store, &history, 10 * 1024 * 1024).unwrap());
+        assert!(!history_within(&history, 10));
+        assert!(history_within(&history, 10 * 1024 * 1024));
         assert!(!history_needs_check(&[]));
+    }
+
+    #[test]
+    fn saved_prefix_first_call_estimates_history_without_archive_decodes() {
+        let history = crate::session::HistoryCursor::new(vec![crate::session::HistoryTurn {
+            turn: 1,
+            attempt: 1,
+            branch_id: "b1".into(),
+            prompt: "prompt".into(),
+            round_count: 3,
+            assistant_bytes: 12,
+            argument_bytes: 7,
+            result_bytes: 9,
+            summary: "summary".into(),
+        }]);
+
+        assert_eq!(
+            estimate_history_bytes(&history),
+            "prompt".len() + "summary".len() + 12 + 7 + 9 + 16 * 1024
+        );
     }
 
     #[test]

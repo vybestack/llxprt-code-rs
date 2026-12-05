@@ -444,8 +444,7 @@ impl CodingAgent {
         match Turn::new(self) {
             Ok(turn) => {
                 turn.observations.borrow_mut().materialized_history_bytes =
-                    estimate_history_bytes(store, &reserved.history)
-                        .map_err(AgentError::from_store)? as u64;
+                    estimate_history_bytes(&reserved.history) as u64;
                 let mut result = turn.run_reserved(store, reserved);
                 let telemetry = turn.snapshot_observations(store);
                 if let Err(error) = store.record_telemetry(reserved, &telemetry) {

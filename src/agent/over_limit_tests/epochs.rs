@@ -94,6 +94,9 @@ fn resume_request_prefix_evaluates_only_the_selected_source() {
         branch_id: reserved.branch_id.clone(),
         prompt: "parent prompt".into(),
         round_count: 0,
+        assistant_bytes: 0,
+        argument_bytes: 0,
+        result_bytes: 0,
         summary: String::new(),
     });
     let tail = vec![crate::adapter::user_request("next prompt")];
@@ -115,6 +118,9 @@ fn resume_request_prefix_evaluates_only_the_selected_source() {
         branch_id: "missing-parent-prefix".into(),
         prompt: "parent prompt".into(),
         round_count: 0,
+        assistant_bytes: 0,
+        argument_bytes: 0,
+        result_bytes: 0,
         summary: String::new(),
     });
     let called = Cell::new(false);
