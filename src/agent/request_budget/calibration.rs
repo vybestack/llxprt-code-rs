@@ -111,8 +111,18 @@ fn terms(wire: &[u8], tokenizer: Option<&dyn Tokenizer>) -> Result<BoundTerms, C
         value = response.clone();
     }
     let count = |value: &serde_json::Value| -> Result<Option<u64>, CalibrationError> {
-        let bytes = serde_json::to_vec(value).map_err(|_| CalibrationError::Projection)?;
-        Ok(Some(count(&bytes, tokenizer)?))
+        match tokenizer {
+            Some(tokenizer) => {
+                let bytes = serde_json::to_vec(value).map_err(|_| CalibrationError::Projection)?;
+                Ok(Some(tokenizer.count(&bytes)?))
+            }
+            None => {
+                let mut counter = super::ByteCounter(0);
+                serde_json::to_writer(&mut counter, value)
+                    .map_err(|_| CalibrationError::Projection)?;
+                Ok(Some((counter.0 as u64).div_ceil(3)))
+            }
+        }
     };
     let tools = value
         .get("tools")

@@ -92,6 +92,28 @@ pub fn estimate_history_bytes(
 /// it is always a conservative over-count of the transport payload plus serialization
 /// overhead, and the accumulator uses saturated arithmetic so an oversized request can
 /// never wrap a smaller value.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn serialized_len(value: &impl serde::Serialize) -> usize {
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        0
+    }
+}
+
 pub fn estimate_request_bytes(requests: &[serdes_ai::core::ModelRequest]) -> usize {
     let mut n = REQUEST_FIXED_OVERHEAD_BYTES;
     for r in requests {
@@ -99,7 +121,7 @@ pub fn estimate_request_bytes(requests: &[serdes_ai::core::ModelRequest]) -> usi
         for p in &r.parts {
             n = n
                 .saturating_add(PER_PART_OVERHEAD_BYTES)
-                .saturating_add(serde_json::to_vec(p).map(|v| v.len()).unwrap_or(0));
+                .saturating_add(serialized_len(p));
         }
     }
     n

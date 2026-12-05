@@ -26,6 +26,19 @@ pub struct RenderPublication {
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 impl RenderPublication {
     pub fn new(capability: Capability, tools: &[u8]) -> Result<Self, super::GatewayError> {
         if capability.version == 0
@@ -64,10 +77,13 @@ impl RenderPublication {
         requests: &[ModelRequest],
         version: u64,
     ) -> Result<String, super::GatewayError> {
-        let bytes =
-            serde_json::to_vec(&("context-request", &self.contract_hash, version, requests))
-                .map_err(|_| super::GatewayError::Identity)?;
-        Ok(digest(&bytes))
+        let mut hasher = Sha256::new();
+        serde_json::to_writer(
+            &mut HashWriter(&mut hasher),
+            &("context-request", &self.contract_hash, version, requests),
+        )
+        .map_err(|_| super::GatewayError::Identity)?;
+        Ok(format!("{:x}", hasher.finalize()))
     }
 }
 /// Structural call/result legality at the actual send boundary. The typed kernel

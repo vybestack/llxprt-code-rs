@@ -30,7 +30,7 @@ impl RetainedBytes {
                     .framing
                     .saturating_add(crate::agent::PER_PART_OVERHEAD_BYTES);
                 // Match estimate_request_bytes, including its serialization-failure handling.
-                let size = serde_json::to_vec(part).map(|v| v.len()).unwrap_or(0);
+                let size = crate::agent::request_budget::serialized_len(part);
                 let category = match part {
                     ModelRequestPart::SystemPrompt(_) => &mut bytes.system,
                     ModelRequestPart::UserPrompt(_) | ModelRequestPart::RetryPrompt(_) => {
