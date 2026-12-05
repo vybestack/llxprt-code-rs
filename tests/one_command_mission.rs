@@ -113,7 +113,10 @@ fn run_with_inputs(
         envelope,
         output.status.code().unwrap(),
         server.join().unwrap(),
-        serde_json::to_value(store.snapshot().unwrap()).unwrap(),
+        with_archived_rounds(
+            &store,
+            serde_json::to_value(store.snapshot().unwrap()).unwrap(),
+        ),
         root.path().join("executed").exists(),
     )
 }
@@ -307,4 +310,21 @@ fn one_command_with_no_output_still_has_a_terminal_summary() {
     );
     assert_eq!(requests.len(), 1);
     assert_eq!(store["branches"][0]["lifecycle"], "completed");
+}
+
+/// The snapshot keeps round counts only; committed rounds live in the round
+/// archive. Read them back into each branch so the assertions below see the
+/// persisted rounds.
+fn with_archived_rounds(store: &llxprt_code_rs::session::SessionStore, mut state: Value) -> Value {
+    for branch in state["branches"].as_array_mut().unwrap() {
+        let id = branch["branch_id"].as_str().unwrap().to_owned();
+        let count = branch["round_count"].as_u64().unwrap() as usize;
+        let rounds: Vec<Value> = (0..count)
+            .map(|ordinal| {
+                serde_json::to_value(store.read_archived_round(&id, ordinal).unwrap()).unwrap()
+            })
+            .collect();
+        branch["rounds"] = Value::Array(rounds);
+    }
+    state
 }

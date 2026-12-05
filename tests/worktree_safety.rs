@@ -135,12 +135,31 @@ fn compiled_cli_sends_worktree_safety_prompt_and_retains_timeout_and_refusal() {
         root.path(),
     )
     .unwrap();
-    let snapshot = serde_json::to_value(store.snapshot().unwrap())
-        .unwrap()
-        .to_string();
+    let snapshot = with_archived_rounds(
+        &store,
+        serde_json::to_value(store.snapshot().unwrap()).unwrap(),
+    )
+    .to_string();
     assert!(
         snapshot.contains("partial filesystem effects"),
         "{snapshot}"
     );
     assert!(snapshot.contains("command exited with 1"), "{snapshot}");
+}
+
+/// The snapshot keeps round counts only; committed rounds live in the round
+/// archive. Read them back into each branch so the assertions below see the
+/// persisted rounds.
+fn with_archived_rounds(store: &llxprt_code_rs::session::SessionStore, mut state: Value) -> Value {
+    for branch in state["branches"].as_array_mut().unwrap() {
+        let id = branch["branch_id"].as_str().unwrap().to_owned();
+        let count = branch["round_count"].as_u64().unwrap() as usize;
+        let rounds: Vec<Value> = (0..count)
+            .map(|ordinal| {
+                serde_json::to_value(store.read_archived_round(&id, ordinal).unwrap()).unwrap()
+            })
+            .collect();
+        branch["rounds"] = Value::Array(rounds);
+    }
+    state
 }
