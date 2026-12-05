@@ -120,20 +120,17 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
         state.branches[0].lifecycle,
         crate::session::Lifecycle::Failed
     );
-    assert_eq!(
-        store
-            .read_archived_round(&state.branches[0].branch_id, 0)
-            .unwrap()
-            .calls[0]
-            .id,
-        "new-call"
-    );
-    assert!(store
-        .read_archived_round(&state.branches[0].branch_id, 0)
-        .unwrap()
-        .calls[0]
-        .result_live
-        .is_empty());
+    let archived_rounds = (0..state.branches[0].round_count)
+        .map(|ordinal| {
+            store
+                .read_archived_round(&state.branches[0].branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(archived_rounds[0].calls[0].id, "new-call");
+    assert!(archived_rounds
+        .iter()
+        .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) }));
 }
 
 #[test]

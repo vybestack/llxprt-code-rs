@@ -449,12 +449,19 @@ fn tool_output_is_scrubbed_before_model_return_and_persistence() {
     agent.run(&store, &reserved).unwrap();
     let state = store.snapshot().unwrap();
     assert!(!serde_json::to_string(&state).unwrap().contains(secret));
-    assert!(store
-        .read_archived_round(&state.branches[0].branch_id, 0)
-        .unwrap()
-        .calls[0]
-        .result
-        .contains("[redacted]"));
+    let branch = &state.branches[0];
+    let archived_rounds = (0..branch.round_count)
+        .map(|ordinal| {
+            store
+                .read_archived_round(&branch.branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert!(archived_rounds.iter().all(|round| {
+        !serde_json::to_string(round).unwrap().contains(secret)
+            && round.calls.iter().all(|call| call.result_live.is_empty())
+    }));
+    assert!(archived_rounds[0].calls[0].result.contains("[redacted]"));
 }
 
 #[test]

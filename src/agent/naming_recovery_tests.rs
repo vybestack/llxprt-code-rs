@@ -177,11 +177,12 @@ fn socket_name_corrects_to_shell_in_same_turn_with_matching_history() {
         std::fs::read_to_string(cwd.path().join("corrected")).unwrap(),
         "corrected"
     );
-    let state = store.snapshot().unwrap();
-    let first_round = store
+    let recovered = SessionStore::load(&id).unwrap();
+    let state = recovered.snapshot().unwrap();
+    let first_round = recovered
         .read_archived_round(&state.branches[0].branch_id, 0)
         .unwrap();
-    let second_round = store
+    let second_round = recovered
         .read_archived_round(&state.branches[0].branch_id, 1)
         .unwrap();
     assert!(!first_round.calls[0].ok);

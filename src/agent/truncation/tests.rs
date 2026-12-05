@@ -215,11 +215,11 @@ fn retried_turn_can_continue_into_tool_work() {
         "the truncated completion is not persisted as a round"
     );
     assert!(
-        !store
-            .read_archived_round(&snapshot.branches[0].branch_id, 1)
+        (0..snapshot.branches[0].round_count).all(|ordinal| !store
+            .read_archived_round(&snapshot.branches[0].branch_id, ordinal)
             .unwrap()
             .assistant
-            .contains("ran out of tokens"),
+            .contains("ran out of tokens")),
         "no truncated text reaches the transcript"
     );
 }
