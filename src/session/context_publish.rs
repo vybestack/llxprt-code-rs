@@ -193,15 +193,8 @@ fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
     let records = spine.records().len() as u64;
     let logical_time = state.policy.logical_time();
     let mut checkpoints = String::new();
-    if let Some(file) = state.recovered_checkpoints.as_ref() {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = file.borrow_mut();
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| format!("seek recovered checkpoints failed: {error}"))?;
-        let mut recovered = Vec::new();
-        file.read_to_end(&mut recovered)
-            .map_err(|error| format!("read recovered checkpoints failed: {error}"))?;
-        let recovered = String::from_utf8_lossy(&recovered);
+    if let Some(recovered) = state.recovered_checkpoints.as_deref() {
+        let recovered = String::from_utf8_lossy(recovered);
         let recovered = recovered.trim_end_matches('\n');
         if !recovered.is_empty() {
             checkpoints.push_str(recovered);
@@ -283,6 +276,44 @@ mod tests {
     /// instead of silently dropping the current line while the caller reports a
     /// successful publication (final-review finding).
     #[test]
+    fn recovered_checkpoint_republication_cannot_read_past_the_verified_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let id = crate::session::SessionId::parse("checkpoint-bound").unwrap();
+        let store = SessionStore::load_at(&id, root.path()).unwrap();
+        let key = crate::session::context_persist::ensure_vault_key(&store).unwrap();
+        let mut state = crate::session::context_persist::new_context_state(key);
+        state.store.sanitized_append(b"checkpointed bytes").unwrap();
+        persist_context(&store, &state).unwrap();
+
+        let recovered = crate::session::context_recover::recover_context_state(&store).unwrap();
+        let checkpoint_path = store
+            .session_dir
+            .join("context")
+            .join(CONTEXT_COMMITTED_DIR)
+            .join("checkpoints");
+        let verified = std::fs::read(&checkpoint_path).unwrap();
+        let mut grown = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&checkpoint_path)
+            .unwrap();
+        use std::io::Write as _;
+        grown.write_all(&vec![b'x'; 8 << 20]).unwrap();
+        drop(grown);
+
+        persist_context(&store, &recovered).unwrap();
+        let republished = std::fs::read(
+            store
+                .session_dir
+                .join("context")
+                .join(CONTEXT_COMMITTED_DIR)
+                .join("checkpoints"),
+        )
+        .unwrap();
+        assert!(republished.starts_with(&verified));
+        assert!(!republished.windows(32).any(|window| window == [b'x'; 32]));
+    }
+
+    #[test]
     fn checkpoint_lines_stamps_and_propagates_the_current_line() {
         let mut state = crate::session::context_persist::new_context_state(test_key());
         state.store.sanitized_append(b"checkpointed bytes").unwrap();
@@ -304,10 +335,7 @@ mod tests {
         );
         assert!(value["spine_digest"].is_u64());
         // A recovered generation's lines are preserved first, byte for byte.
-        let recovered = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(recovered.path(), b"recovered line\n").unwrap();
-        let file = std::fs::File::open(recovered.path()).unwrap();
-        state.recovered_checkpoints = Some(std::cell::RefCell::new(file));
+        state.recovered_checkpoints = Some(b"recovered line\n".to_vec());
         let lines = checkpoint_lines(&state).expect("the current line encodes");
         let mut written = lines.lines();
         assert_eq!(written.next(), Some("recovered line"));
