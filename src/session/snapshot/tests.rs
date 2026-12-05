@@ -250,14 +250,8 @@ fn uncommitted_round_sidecar_tail_is_removed_during_recovery() {
     let (dir, loaded) = loaded_reserved_session(root.path());
     let event = checkpoint_event(indexed_test_round());
     let sequence = loaded.cursor.seq + 1;
-    let (_stored, references) = bind_round_references(
-        &dir,
-        &loaded.state,
-        sequence,
-        loaded.cursor.digest,
-        &[event],
-    )
-    .unwrap();
+    let (_stored, references) =
+        bind_round_references(&dir, true, sequence, loaded.cursor.digest, &[event]).unwrap();
     let reference = &references[0];
     assert!(
         log::round_archive::lookup_round(&dir, reference.branch, reference.ordinal)
@@ -283,14 +277,8 @@ fn committed_round_reference_recovers_before_head_publication() {
     let round = indexed_test_round();
     let event = checkpoint_event(round.clone());
     let sequence = loaded.cursor.seq + 1;
-    let (stored_events, references) = bind_round_references(
-        &dir,
-        &loaded.state,
-        sequence,
-        loaded.cursor.digest,
-        &[event],
-    )
-    .unwrap();
+    let (stored_events, references) =
+        bind_round_references(&dir, true, sequence, loaded.cursor.digest, &[event]).unwrap();
     let frame = log::encode_frame(sequence, loaded.cursor.digest, &stored_events).unwrap();
     log::append_frame(
         &dir,
@@ -377,7 +365,7 @@ fn uncommitted_provider_ledger_tail_is_removed_during_recovery() {
     let sequence = loaded.cursor.seq + 1;
     let (stored_events, reference) = bind_provider_ledger_reference(
         &dir,
-        &loaded.state,
+        loaded.state.provider_epoch,
         sequence,
         loaded.cursor.digest,
         &[event],
@@ -419,7 +407,7 @@ fn committed_provider_reference_recovers_before_manifest_publication() {
     let sequence = loaded.cursor.seq + 1;
     let (stored_events, reference) = bind_provider_ledger_reference(
         &dir,
-        &loaded.state,
+        loaded.state.provider_epoch,
         sequence,
         loaded.cursor.digest,
         &[event],
@@ -580,4 +568,33 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
     );
     assert_eq!(entry_count, 4);
     assert_eq!(completion, Some((true, result)));
+}
+
+#[test]
+fn failed_append_reloads_cached_state_from_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = open(root.path());
+    let state = SessionState::empty("failed-append-reload");
+    let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
+    let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
+
+    let result = append(
+        &dir,
+        &mut loaded,
+        vec![log::Event::BranchReclaimed {
+            branch_id: "missing".into(),
+            prompt: "changed".into(),
+            owner: "new-owner".into(),
+            reserved_at: 2,
+            lease_expiry: 3,
+        }],
+    );
+
+    assert!(result.is_err());
+    let fresh = load_state(&dir, "failed-append-reload").unwrap();
+    assert_eq!(
+        serde_json::to_vec(&loaded.state).unwrap(),
+        serde_json::to_vec(&fresh.state).unwrap()
+    );
+    assert!(loaded.state.branches.is_empty());
 }

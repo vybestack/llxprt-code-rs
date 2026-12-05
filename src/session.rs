@@ -596,7 +596,10 @@ impl SessionStore {
         }
         let loaded = cache.as_mut().expect("session cache initialized");
         let before = loaded.cursor.offset;
-        snapshot::append(&self.dir, loaded, vec![event])?;
+        if let Err(error) = snapshot::append(&self.dir, loaded, vec![event]) {
+            *cache = None;
+            return Err(error);
+        }
         self.add_profile_metrics(0, loaded.cursor.offset.saturating_sub(before));
         Ok(())
     }

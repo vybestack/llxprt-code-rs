@@ -175,6 +175,21 @@ pub(super) fn append(
     loaded: &mut LoadedStore,
     events: Vec<log::Event>,
 ) -> Result<(), StoreError> {
+    let session_id = loaded.state.session_id.clone();
+    match append_inner(dir, loaded, events) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            *loaded = load_state(dir, &session_id)?;
+            Err(error)
+        }
+    }
+}
+
+fn append_inner(
+    dir: &openat::Dir,
+    loaded: &mut LoadedStore,
+    events: Vec<log::Event>,
+) -> Result<(), StoreError> {
     catch_up(dir, loaded)?;
     let seq = loaded
         .cursor
@@ -182,14 +197,29 @@ pub(super) fn append(
         .checked_add(1)
         .ok_or_else(|| StoreError::Corrupt("session sequence overflow".into()))?;
     let previous_digest = loaded.cursor.digest;
+    let provider_epoch = loaded.state.provider_epoch;
+    let round_branch_exists = events.first().is_none_or(|event| {
+        let branch_id = match event {
+            log::Event::Checkpoint { branch_id, .. }
+            | log::Event::BranchCompleted { branch_id, .. }
+            | log::Event::BranchFailed { branch_id, .. } => Some(branch_id),
+            _ => None,
+        };
+        branch_id.is_none_or(|branch_id| {
+            loaded
+                .state
+                .branches
+                .iter()
+                .any(|branch| branch.branch_id == *branch_id)
+        })
+    });
     let logical_frame = log::encode_frame(seq, previous_digest, &events)?;
-    let mut candidate = loaded.state.clone();
-    replay::apply_batch(&mut candidate, &logical_frame.batch)?;
-    check_logical_write(&candidate)?;
+    replay::apply_batch(&mut loaded.state, &logical_frame.batch)?;
+    check_logical_write(&loaded.state)?;
     let (stored_events, round_references) =
-        bind_round_references(dir, &loaded.state, seq, previous_digest, &events)?;
+        bind_round_references(dir, round_branch_exists, seq, previous_digest, &events)?;
     let (stored_events, provider_reference) =
-        bind_provider_ledger_reference(dir, &loaded.state, seq, previous_digest, &stored_events)?;
+        bind_provider_ledger_reference(dir, provider_epoch, seq, previous_digest, &stored_events)?;
     let frame = log::encode_frame(seq, previous_digest, &stored_events)?;
     let offset = loaded
         .cursor
@@ -207,7 +237,6 @@ pub(super) fn append(
         loaded.cursor.offset,
         &frame,
     )?;
-    loaded.state = candidate;
     loaded.cursor.seq = seq;
     loaded.cursor.offset = offset;
     loaded.cursor.digest = frame.digest;
@@ -244,7 +273,7 @@ pub(super) fn append(
 
 fn bind_round_references(
     dir: &openat::Dir,
-    state: &SessionState,
+    branch_exists: bool,
     sequence: u64,
     previous_digest: [u8; log::DIGEST_LEN],
     events: &[log::Event],
@@ -272,11 +301,7 @@ fn bind_round_references(
         }
         _ => return Ok((vec![event], Vec::new())),
     };
-    if !state
-        .branches
-        .iter()
-        .any(|branch| branch.branch_id == branch_id)
-    {
+    if !branch_exists {
         return Err(StoreError::Corrupt(
             "round event names unknown branch".into(),
         ));
@@ -318,7 +343,7 @@ fn bind_round_references(
 
 fn bind_provider_ledger_reference(
     dir: &openat::Dir,
-    state: &SessionState,
+    provider_epoch: u64,
     sequence: u64,
     previous_digest: [u8; log::DIGEST_LEN],
     events: &[log::Event],
@@ -345,7 +370,7 @@ fn bind_provider_ledger_reference(
     };
     let epoch = match command {
         crate::context_gateway::Command::Intent(intent) => intent.epoch,
-        _ => state.provider_epoch,
+        _ => provider_epoch,
     };
     let mut transaction_bytes = b"llxprt-provider-ledger-transaction-v1".to_vec();
     transaction_bytes.extend_from_slice(&sequence.to_le_bytes());
