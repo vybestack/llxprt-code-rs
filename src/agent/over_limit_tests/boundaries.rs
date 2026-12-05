@@ -154,11 +154,13 @@ fn compacted_history_keeps_semantic_summary_and_tool_pairs() {
         false,
     );
     let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
-    let turn = Turn::new(&agent).unwrap();
-    assert!(turn
-        .compact_provider_context(&store, &reserved, &mut requests, &[])
-        .unwrap());
+    assert!(crate::agent::over_limit::compact_history_narration(
+        &store,
+        &reserved,
+        &mut requests
+    ));
     let json = serde_json::to_string(&requests).unwrap();
+    assert!(!json.contains("Observed prior-call"));
     assert!(json.contains("Completed task and test status verbatim"));
     assert!(json.contains("prior routing"));
     assert!(json.contains("prior-call"));
@@ -196,4 +198,33 @@ fn multibyte_prompt_and_system_mass_are_noncompactable() {
         assert!(error.message.contains("no eligible history"));
         assert_eq!(agent.model_calls(), 0);
     }
+}
+
+#[test]
+fn marginal_narration_savings_do_not_buy_a_checkpoint() {
+    // Clearing 19 bytes of narration does not pay for a checkpoint head, so the
+    // compactor declines and the request is sent unchanged, as on main.
+    let (cwd, store) = super::store_at("marginal-narration");
+    let round = admitted_round(&store, "prior-call", "short evidence\n");
+    let reserved = super::reserve_after_prior(
+        &cwd,
+        &store,
+        "prior routing",
+        "current prompt verbatim",
+        "Completed task and test status verbatim",
+        &[round],
+    );
+    let agent = CodingAgent::with_backend(
+        Box::new(RecoveryBackend::new(vec![])),
+        cwd.path().to_path_buf(),
+        false,
+    );
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
+    let before = serde_json::to_vec(&requests).unwrap();
+    let turn = Turn::new(&agent).unwrap();
+    assert!(!turn
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
+        .unwrap());
+    assert_eq!(serde_json::to_vec(&requests).unwrap(), before);
+    assert!(turn.checkpoint_pending.get().is_none());
 }

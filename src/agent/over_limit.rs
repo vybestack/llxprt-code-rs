@@ -68,6 +68,8 @@ pub(super) struct CompactionFacts {
     summaries: std::collections::HashSet<String>,
     assistant_text_digests: std::collections::HashSet<[u8; 32]>,
     checkpoint_summary: String,
+    /// Some summarized turn still has nonempty narration besides its summary.
+    narration_eligible: bool,
 }
 
 impl CompactionFacts {
@@ -85,6 +87,7 @@ impl CompactionFacts {
             for ordinal in 0..turn.round_count {
                 let round = history.read_round(store, turn_index, ordinal)?;
                 if round.continuation.is_none() && round.assistant != turn.summary {
+                    facts.narration_eligible |= !round.assistant.is_empty();
                     facts
                         .assistant_text_digests
                         .insert(Self::digest(&round.assistant));
@@ -98,6 +101,22 @@ impl CompactionFacts {
         use sha2::Digest;
         sha2::Sha256::digest(text.as_bytes()).into()
     }
+}
+
+/// Test view of main's `compact_history`: reports whether the history has
+/// eligible narration and clears it from `requests` the way a committed
+/// compaction does.
+#[cfg(test)]
+pub(super) fn compact_history_narration(
+    store: &SessionStore,
+    reserved: &ReservedRequest,
+    requests: &mut [serdes_ai::core::ModelRequest],
+) -> bool {
+    let facts = CompactionFacts::from_history(store, &reserved.history).unwrap();
+    if facts.narration_eligible {
+        content::compact_narration(requests, &facts);
+    }
+    facts.narration_eligible
 }
 
 impl super::Turn<'_> {
@@ -130,7 +149,7 @@ impl super::Turn<'_> {
             .map_err(AgentError::from_store)?;
         let tools = crate::tools::tool_specs(self.allow_shell);
         if self.checkpoint_requested
-            && self.compact_provider_context(store, reserved, &mut requests, &[])?
+            && self.compact_with(store, reserved, &mut requests, &[], false)?
         {
             self.checkpoint_pending.set(Some(
                 crate::context_policy::cache::CutTrigger::ExplicitRequest,
@@ -233,15 +252,29 @@ impl super::Turn<'_> {
         requests: &mut Vec<serdes_ai::core::ModelRequest>,
         rounds: &[RoundRecord],
     ) -> Result<bool, AgentError> {
+        self.compact_with(store, reserved, requests, rounds, true)
+    }
+
+    /// `remember` records a committed narration clear for the rest of the turn;
+    /// the explicit checkpoint probe in preflight does not.
+    fn compact_with(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        rounds: &[RoundRecord],
+        remember: bool,
+    ) -> Result<bool, AgentError> {
         let history = CompactionFacts::from_history(store, &reserved.history)
             .map_err(AgentError::from_store)?;
         let mut candidate = requests.clone();
         // The resumed prefix can include live projections absent from the
         // transcript. Never splice it by a re-materialized transcript length.
         let current = content::current_prompt_start(requests, &reserved.prompt);
-        // Compare against the unmodified archive projection. Mutating the bridge
-        // first would erase the source text needed to identify request messages.
-        let history_changed = content::compact_narration(&mut candidate[..current], &history);
+        let history_changed = history.narration_eligible && !self.narration_cleared.get();
+        if history_changed {
+            content::compact_narration(&mut candidate[..current], &history);
+        }
         let results_changed = compact_observed_results(&mut candidate[current..], rounds, false);
         let tools = crate::tools::tool_specs(self.allow_shell);
         let mut changed = history_changed || results_changed;
@@ -257,7 +290,7 @@ impl super::Turn<'_> {
         if !changed {
             return Ok(false);
         }
-        let previous_checkpoints = content::checkpoint_head(&mut candidate, &history);
+        content::checkpoint_head(&mut candidate, &history);
         while crate::agent::round_budget_exceeded(&candidate, &tools, self.context_limit) {
             if !executions::elide_oldest(&mut candidate, &history) {
                 break;
@@ -267,19 +300,15 @@ impl super::Turn<'_> {
         // opted-in latest read to use its admitted durable handle.
         self.compact_latest_read(&mut candidate, rounds, &reserved.prompt, &tools);
         if !content::content_shrank(requests, &candidate) {
-            // A checkpoint is useful only when it does not consume more context
-            // than the selected compaction reclaimed. Keep the strict shrink
-            // guarantee and restore any prior checkpoint if this replacement
-            // would otherwise make the request grow.
-            content::restore_checkpoint_head(&mut candidate, previous_checkpoints);
-        }
-        if !content::content_shrank(requests, &candidate) {
             return Ok(false);
         }
         self.checkpoint_pending.set(Some(
             crate::context_policy::cache::CutTrigger::BudgetPressure,
         ));
         *requests = candidate;
+        if remember {
+            self.narration_cleared.set(true);
+        }
         Ok(true)
     }
 

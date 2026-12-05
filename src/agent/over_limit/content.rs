@@ -76,11 +76,7 @@ pub(super) fn current_prompt_start(requests: &[ModelRequest], prompt: &str) -> u
 
 /// The existing compactor's narration reduction, applied to the exact prefix
 /// rather than reconstructed messages. Call/return pairing and metadata stay put.
-pub(super) fn compact_narration(
-    requests: &mut [ModelRequest],
-    history: &super::CompactionFacts,
-) -> bool {
-    let mut changed = false;
+pub(super) fn compact_narration(requests: &mut [ModelRequest], history: &super::CompactionFacts) {
     for part in requests.iter_mut().flat_map(|r| &mut r.parts) {
         let ModelRequestPart::ModelResponse(response) = part else {
             continue;
@@ -95,35 +91,23 @@ pub(super) fn compact_narration(
                     .contains(&super::CompactionFacts::digest(&text.content))
             {
                 text.content.clear();
-                changed = true;
             }
         }
     }
-    changed
 }
 
 /// Put a compact, stable summary at the head only when crossing a checkpoint.
 /// All subsequent calls inherit it verbatim through the persisted projection.
-pub(super) fn checkpoint_head(
-    requests: &mut Vec<ModelRequest>,
-    history: &super::CompactionFacts,
-) -> Vec<(usize, ModelRequest)> {
-    let mut previous = Vec::new();
-    let mut retained = Vec::with_capacity(requests.len());
-    for (index, request) in requests.drain(..).enumerate() {
-        if request.parts.iter().any(|part| {
+pub(super) fn checkpoint_head(requests: &mut Vec<ModelRequest>, history: &super::CompactionFacts) {
+    requests.retain(|request| {
+        !request.parts.iter().any(|part| {
             if let ModelRequestPart::SystemPrompt(prompt) = part {
                 prompt.dynamic_ref.as_deref() == Some("context-checkpoint")
             } else {
                 false
             }
-        }) {
-            previous.push((index, request));
-        } else {
-            retained.push(request);
-        }
-    }
-    *requests = retained;
+        })
+    });
     let summary = history.checkpoint_summary.as_str();
     let mut text = String::from("Context checkpoint: older results use admitted digests; older completed executions may be elided from this projection. Preserve prompts, completed summaries, latest evidence and tool pairing.");
     if !summary.is_empty() {
@@ -139,25 +123,4 @@ pub(super) fn checkpoint_head(
     // Keep the immutable agent shell and initial user prompt intact. The
     // checkpoint summary precedes the retained execution evidence.
     requests.insert(2.min(requests.len()), head);
-    previous
-}
-
-/// Restore the prior checkpoint head when replacing it would defeat a strict
-/// content reduction. This moves the bounded checkpoint requests, not history.
-pub(super) fn restore_checkpoint_head(
-    requests: &mut Vec<ModelRequest>,
-    previous: Vec<(usize, ModelRequest)>,
-) {
-    requests.retain(|request| {
-        !request.parts.iter().any(|part| {
-            if let ModelRequestPart::SystemPrompt(prompt) = part {
-                prompt.dynamic_ref.as_deref() == Some("context-checkpoint")
-            } else {
-                false
-            }
-        })
-    });
-    for (index, request) in previous {
-        requests.insert(index.min(requests.len()), request);
-    }
 }

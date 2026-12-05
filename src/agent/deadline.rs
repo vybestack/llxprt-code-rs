@@ -18,6 +18,9 @@ pub(super) struct Turn<'a> {
     agent: &'a CodingAgent,
     pub(super) checkpoint_pending:
         std::cell::Cell<Option<crate::context_policy::cache::CutTrigger>>,
+    /// A committed compaction in this turn already cleared eligible narration,
+    /// so later compactions do not count narration as a change.
+    pub(super) narration_cleared: std::cell::Cell<bool>,
     pub(super) calibration: std::cell::RefCell<Vec<crate::telemetry::bounds::RequestBound>>,
     pub(super) observations: std::cell::RefCell<crate::telemetry::Telemetry>,
     pub(super) telemetry_round: std::cell::Cell<usize>,
@@ -76,6 +79,7 @@ impl<'a> Turn<'a> {
         Ok(Self {
             agent,
             checkpoint_pending: Default::default(),
+            narration_cleared: Default::default(),
             calibration: Default::default(),
             observations: Default::default(),
             telemetry_round: std::cell::Cell::new(1),
