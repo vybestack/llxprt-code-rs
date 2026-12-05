@@ -244,3 +244,107 @@ fn missing_or_corrupt_epoch_artifact_is_a_recovery_error_not_a_reset() {
         assert_eq!(before, std::fs::read(path).unwrap());
     }
 }
+
+fn prefix_state(
+    store: &SessionStore,
+    branch: &str,
+) -> (crate::session::request_epoch::RequestPrefix, usize, usize) {
+    let guard = store.context.lock().unwrap();
+    let state = guard.as_ref().unwrap();
+    let snapshot = state.store.vault_snapshot();
+    let live: Vec<_> = snapshot.slots.iter().filter(|slot| !slot.erased).collect();
+    let bytes = live.iter().map(|slot| slot.ciphertext.len() / 2).sum();
+    (
+        state.request_prefixes.get(branch).unwrap().clone(),
+        live.len(),
+        bytes,
+    )
+}
+
+#[test]
+fn appended_prefixes_share_sealed_segments_and_reload_exactly() {
+    let (cwd, store, reserved) = recovery_store("epoch-prefix-segments");
+    let agent = CodingAgent::with_backend(
+        Box::new(RecoveryBackend::new(vec![])),
+        cwd.path().into(),
+        false,
+    );
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
+    store
+        .record_request_prefix(&reserved, &requests, None)
+        .unwrap();
+    let payload = "x".repeat(16 * 1024);
+    for round in 0..12 {
+        requests.push(crate::adapter::user_request(&format!("{round}:{payload}")));
+        store
+            .record_request_prefix(&reserved, &requests, None)
+            .unwrap();
+    }
+    let (prefix, live, sealed) = prefix_state(&store, &reserved.branch_id);
+    assert_eq!(prefix.requests, requests.len());
+    assert_eq!(prefix.segments.len(), 13, "one shared segment per append");
+    assert_eq!(live, 13, "earlier segments are shared, not copied");
+    let encoded = serde_json::to_vec(&requests).unwrap().len();
+    // AEAD adds 16 bytes per segment; storage is the conversation once.
+    assert!(
+        sealed <= encoded + 13 * 64,
+        "sealed {sealed} vs encoded {encoded}"
+    );
+
+    // A recovered process validates the chain and reloads the exact list.
+    drop(store);
+    let reopened = SessionStore::load(&SessionId::parse("epoch-prefix-segments").unwrap()).unwrap();
+    requests.push(crate::adapter::user_request("after restart"));
+    reopened
+        .record_request_prefix(&reserved, &requests, None)
+        .unwrap();
+    let (prefix, _, _) = prefix_state(&reopened, &reserved.branch_id);
+    assert_eq!(prefix.segments.len(), 14);
+
+    // A changed earlier request is not an append, and a checkpoint starts a
+    // new chain and erases segments no branch names any more.
+    let mut changed = requests.clone();
+    changed[1] = crate::adapter::user_request("rewritten");
+    assert!(reopened
+        .record_request_prefix(&reserved, &changed, None)
+        .is_err());
+    reopened
+        .record_request_prefix(&reserved, &changed, Some(CutTrigger::ExplicitRequest))
+        .unwrap();
+    let (prefix, live, _) = prefix_state(&reopened, &reserved.branch_id);
+    assert_eq!(prefix.segments.len(), 1);
+    assert_eq!(live, 1, "the replaced chain is erased");
+}
+
+#[test]
+fn a_tampered_prefix_segment_fails_recovery() {
+    let (cwd, store, reserved) = recovery_store("epoch-prefix-tamper");
+    let agent = CodingAgent::with_backend(
+        Box::new(RecoveryBackend::new(vec![])),
+        cwd.path().into(),
+        false,
+    );
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
+    store
+        .record_request_prefix(&reserved, &requests, None)
+        .unwrap();
+    requests.push(crate::adapter::user_request("second"));
+    store
+        .record_request_prefix(&reserved, &requests, None)
+        .unwrap();
+    let path = store
+        .session_dir
+        .join("context/committed/request-prefixes.json");
+    let mut prefixes: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let digest = &mut prefixes[&reserved.branch_id]["segments"][1]["digest"];
+    *digest = serde_json::json!("0".repeat(64));
+    std::fs::write(&path, serde_json::to_vec(&prefixes).unwrap()).unwrap();
+    drop(store);
+    let reopened = SessionStore::load(&SessionId::parse("epoch-prefix-tamper").unwrap()).unwrap();
+    let error = reopened
+        .record_request_prefix(&reserved, &requests, None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("digest mismatch"), "{error}");
+}

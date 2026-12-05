@@ -8,10 +8,23 @@ use sha2::{Digest, Sha256};
 
 pub(crate) type RequestPrefixes = std::collections::BTreeMap<String, RequestPrefix>;
 
+/// A branch's last sent request list, stored as ordered vault segments whose
+/// request slices concatenate to the prefix. A later call that appends to the
+/// prefix adds one segment for the new requests and shares the earlier ones,
+/// so storage grows with the conversation, not with its square.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RequestPrefix {
     pub epoch: u64,
+    pub segments: Vec<PrefixSegment>,
+    pub requests: usize,
+}
+
+/// One sealed slice of a prefix: the JSON array encoding of `requests`
+/// consecutive requests, its SHA-256 and the vault handle holding it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrefixSegment {
     pub handle: String,
     pub digest: String,
     pub requests: usize,
@@ -24,27 +37,63 @@ fn encode(requests: &[ModelRequest]) -> Result<Vec<u8>, StoreError> {
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn load(
+/// Opens one segment and checks its digest; the bytes are what was sealed.
+fn open_segment(
     state: &super::context_persist::ContextState,
-    prefix: &RequestPrefix,
-) -> Result<Vec<ModelRequest>, StoreError> {
+    segment: &PrefixSegment,
+) -> Result<Vec<u8>, StoreError> {
     let bytes = state
         .store
-        .vault_get(&prefix.handle)
+        .vault_get(&segment.handle)
         .map_err(|_| StoreError::Corrupt("context request prefix vault refused read".into()))?;
-    if digest(&bytes) != prefix.digest {
+    if digest(&bytes) != segment.digest {
         return Err(StoreError::Corrupt(
             "context request prefix digest mismatch".into(),
         ));
     }
-    let requests: Vec<ModelRequest> = serde_json::from_slice(&bytes)
-        .map_err(|e| StoreError::Corrupt(format!("context request prefix corrupt: {e}")))?;
+    Ok(bytes)
+}
+
+fn load(
+    state: &super::context_persist::ContextState,
+    prefix: &RequestPrefix,
+) -> Result<Vec<ModelRequest>, StoreError> {
+    let mut requests = Vec::with_capacity(prefix.requests);
+    for segment in &prefix.segments {
+        let bytes = open_segment(state, segment)?;
+        let slice: Vec<ModelRequest> = serde_json::from_slice(&bytes)
+            .map_err(|e| StoreError::Corrupt(format!("context request prefix corrupt: {e}")))?;
+        if slice.len() != segment.requests {
+            return Err(StoreError::Corrupt(
+                "context request prefix length mismatch".into(),
+            ));
+        }
+        requests.extend(slice);
+    }
     if requests.len() != prefix.requests {
         return Err(StoreError::Corrupt(
             "context request prefix length mismatch".into(),
         ));
     }
     Ok(requests)
+}
+
+/// Seals `requests` as one new segment.
+fn seal(
+    state: &mut super::context_persist::ContextState,
+    requests: &[ModelRequest],
+) -> Result<PrefixSegment, StoreError> {
+    let bytes = encode(requests)?;
+    let digest = digest(&bytes);
+    let handle = state
+        .store
+        .vault_put(&bytes, "request-prefix")
+        .map_err(|_| StoreError::Invalid("context request prefix vault refused write".into()))?;
+    Ok(PrefixSegment {
+        handle,
+        digest,
+        requests: requests.len(),
+    })
 }
 
 impl SessionStore {
@@ -109,11 +158,7 @@ impl SessionStore {
             .as_mut()
             .ok_or_else(|| StoreError::Lock("context state missing".into()))?;
         let prior = state.request_prefixes.get(&reserved.branch_id).cloned();
-        let old = prior
-            .as_ref()
-            .map(|prefix| load(state, prefix))
-            .transpose()?;
-        let append = is_append(old.as_deref(), requests)?;
+        let append = is_append(prior.as_ref(), requests)?;
         if !append && trigger.is_none() {
             return Err(StoreError::Invalid(EpochError::PrefixChanged.to_string()));
         }
@@ -125,9 +170,10 @@ impl SessionStore {
         let bytes = encode(requests)?;
         let head_digest = digest(&bytes);
         let epoch = if let Some(trigger) = trigger {
-            let old_bytes = old
+            // Checkpoints are rare; only they need the old prefix's full size.
+            let old_bytes = prior
                 .as_ref()
-                .map(|old| encode(old))
+                .map(|prefix| load(state, prefix).and_then(|old| encode(&old)))
                 .transpose()?
                 .map_or(0, |b| b.len() as u64);
             state
@@ -151,23 +197,29 @@ impl SessionStore {
                 .start(head_digest.clone(), requests.len())
                 .map_err(|e| StoreError::Invalid(e.to_string()))?
         };
-        let handle = state
-            .store
-            .vault_put(&bytes, "request-prefix")
-            .map_err(|_| {
-                StoreError::Invalid("context request prefix vault refused write".into())
-            })?;
-        retire(state, &reserved.branch_id, prior.as_ref())?;
-        // Keep parent handles: branches can legitimately fork from that prefix.
-        state.request_prefixes.insert(
-            reserved.branch_id.clone(),
-            RequestPrefix {
-                epoch,
-                handle,
-                digest: head_digest,
-                requests: requests.len(),
-            },
-        );
+        drop(bytes);
+        let segments = match prior.as_ref().filter(|_| trigger.is_none()) {
+            // An append shares every earlier segment and seals only the new tail.
+            Some(prior) => {
+                let mut segments = prior.segments.clone();
+                if requests.len() > prior.requests {
+                    segments.push(seal(state, &requests[prior.requests..])?);
+                }
+                segments
+            }
+            // A first prefix or a checkpoint starts a new chain.
+            None => vec![seal(state, requests)?],
+        };
+        let next = RequestPrefix {
+            epoch,
+            segments,
+            requests: requests.len(),
+        };
+        retire(state, &reserved.branch_id, prior.as_ref(), &next)?;
+        // Keep parent segments: branches can legitimately fork from that prefix.
+        state
+            .request_prefixes
+            .insert(reserved.branch_id.clone(), next);
         super::context_publish::persist_context(self, state).map_err(StoreError::Invalid)?;
         Ok(epoch)
     }
@@ -196,29 +248,48 @@ impl SessionStore {
     }
 }
 
+/// Erases the prior prefix's segments that neither the replacement nor any
+/// other branch still names.
 fn retire(
     state: &mut super::context_persist::ContextState,
     branch: &str,
     prior: Option<&RequestPrefix>,
+    next: &RequestPrefix,
 ) -> Result<(), StoreError> {
-    if let Some(old) = prior {
-        if !state
-            .request_prefixes
-            .iter()
-            .any(|(other, prefix)| other != branch && prefix.handle == old.handle)
+    let Some(old) = prior else {
+        return Ok(());
+    };
+    for segment in &old.segments {
+        let named = |prefix: &RequestPrefix| {
+            prefix
+                .segments
+                .iter()
+                .any(|other| other.handle == segment.handle)
+        };
+        if named(next)
+            || state
+                .request_prefixes
+                .iter()
+                .any(|(other, prefix)| other != branch && named(prefix))
         {
-            state
-                .store
-                .vault_erase(&old.handle)
-                .map_err(|_| StoreError::Invalid("context prefix retirement failed".into()))?;
+            continue;
         }
+        state
+            .store
+            .vault_erase(&segment.handle)
+            .map_err(|_| StoreError::Invalid("context prefix retirement failed".into()))?;
     }
     Ok(())
 }
 
 /// Check recovered metadata after restoring the authenticated vault. Unknown
 /// epochs and missing/tampered payloads cannot quietly mint a fresh prefix.
+///
+/// Each shared segment is opened and digest-checked once. The AEAD tag and the
+/// digest together prove the bytes are the sealed encoding of `requests`
+/// requests, so recovery does not decode them; `load` decodes at use.
 pub(crate) fn validate(state: &super::context_persist::ContextState) -> Result<(), String> {
+    let mut checked = std::collections::BTreeSet::new();
     for prefix in state.request_prefixes.values() {
         if !state
             .policy
@@ -229,17 +300,42 @@ pub(crate) fn validate(state: &super::context_persist::ContextState) -> Result<(
         {
             return Err("context request prefix names an unknown epoch".into());
         }
-        load(state, prefix).map_err(|e| e.to_string())?;
+        if prefix.segments.is_empty()
+            || prefix.segments.iter().map(|s| s.requests).sum::<usize>() != prefix.requests
+        {
+            return Err(
+                StoreError::Corrupt("context request prefix length mismatch".into()).to_string(),
+            );
+        }
+        for segment in &prefix.segments {
+            if checked.insert(segment.handle.as_str()) {
+                open_segment(state, segment).map_err(|e| e.to_string())?;
+            }
+        }
     }
     Ok(())
 }
 
-fn is_append(old: Option<&[ModelRequest]>, requests: &[ModelRequest]) -> Result<bool, StoreError> {
-    // Equality of serialized projections excludes non-wire metadata skipped by
-    // serde (e.g. provider continuation metadata). Object PartialEq does not.
-    Ok(match old {
-        Some(old) if requests.len() >= old.len() => encode(&requests[..old.len()])? == encode(old)?,
-        Some(_) => false,
-        None => true,
-    })
+/// Whether `requests` begins with the prior prefix. Each segment's slice of
+/// `requests` is re-encoded and compared by digest with what was sealed, which
+/// is the same test as comparing the full encodings: the JSON array encoding
+/// is element-wise, so two lists encode equally exactly when every slice does.
+/// Equality of serialized projections excludes non-wire metadata skipped by
+/// serde (e.g. provider continuation metadata). Object PartialEq does not.
+fn is_append(prior: Option<&RequestPrefix>, requests: &[ModelRequest]) -> Result<bool, StoreError> {
+    let Some(prior) = prior else {
+        return Ok(true);
+    };
+    if requests.len() < prior.requests {
+        return Ok(false);
+    }
+    let mut start = 0usize;
+    for segment in &prior.segments {
+        let end = start + segment.requests;
+        if digest(&encode(&requests[start..end])?) != segment.digest {
+            return Ok(false);
+        }
+        start = end;
+    }
+    Ok(true)
 }

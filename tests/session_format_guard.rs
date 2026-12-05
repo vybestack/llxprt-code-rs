@@ -9,8 +9,8 @@ use llxprt_code_rs::session::STORE_VERSION;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const PINNED_VERSION: u32 = 27;
-const PINNED_SHA256: &str = "e1a6d07e1170d0713157f6c31b1419eb95937daf1aae7fe0b9f9404d29d6b336";
+const PINNED_VERSION: u32 = 28;
+const PINNED_SHA256: &str = "934a47ff0858d76cc0079af9f5a9128ab706f23ecc88d5bf57b30ff8ddfe752c";
 
 fn storage_sources(path: &Path, files: &mut Vec<PathBuf>) {
     if path.is_dir() {
