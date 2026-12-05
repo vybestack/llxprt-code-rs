@@ -120,7 +120,7 @@ pub(crate) struct ContextState {
     /// recovery so a republished `checkpoints` artifact preserves them ahead
     /// of this generation's own line instead of truncating them away
     /// (issue 102 restart).
-    pub(crate) recovered_checkpoints: Option<Vec<u8>>,
+    pub(crate) recovered_checkpoints: Option<std::cell::RefCell<std::fs::File>>,
     pub(crate) request_prefixes: super::request_epoch::RequestPrefixes,
     /// What this process last committed for the two large artifacts, so an
     /// unchanged one is linked from the committed generation instead of being

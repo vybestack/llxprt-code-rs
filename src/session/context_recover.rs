@@ -178,7 +178,12 @@ fn recover_durable_policy_artifacts(
     // so a restart preserves the previous process's checkpoints instead of
     // truncating the artifact to this generation's own line (issue 102).
     match crate::safe_file::read_artifact(dir, "checkpoints", CHECKPOINT_RELOAD_MAX) {
-        Ok(bytes) => state.recovered_checkpoints = Some(bytes),
+        Ok(_) => {
+            let file = dir
+                .open_file("checkpoints")
+                .map_err(|error| format!("open recovered checkpoints failed: {error}"))?;
+            state.recovered_checkpoints = Some(std::cell::RefCell::new(file));
+        }
         // A missing checkpoint artifact is a fresh session; an unreadable one
         // fails recovery instead of being read as absence (issue 102).
         Err(crate::safe_file::ArtifactError::NotFound { .. }) => {}

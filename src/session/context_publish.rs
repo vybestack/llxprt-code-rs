@@ -193,8 +193,15 @@ fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
     let records = spine.records().len() as u64;
     let logical_time = state.policy.logical_time();
     let mut checkpoints = String::new();
-    if let Some(recovered) = state.recovered_checkpoints.as_ref() {
-        let recovered = String::from_utf8_lossy(recovered);
+    if let Some(file) = state.recovered_checkpoints.as_ref() {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = file.borrow_mut();
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("seek recovered checkpoints failed: {error}"))?;
+        let mut recovered = Vec::new();
+        file.read_to_end(&mut recovered)
+            .map_err(|error| format!("read recovered checkpoints failed: {error}"))?;
+        let recovered = String::from_utf8_lossy(&recovered);
         let recovered = recovered.trim_end_matches('\n');
         if !recovered.is_empty() {
             checkpoints.push_str(recovered);
@@ -297,7 +304,10 @@ mod tests {
         );
         assert!(value["spine_digest"].is_u64());
         // A recovered generation's lines are preserved first, byte for byte.
-        state.recovered_checkpoints = Some(b"recovered line\n".to_vec());
+        let recovered = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(recovered.path(), b"recovered line\n").unwrap();
+        let file = std::fs::File::open(recovered.path()).unwrap();
+        state.recovered_checkpoints = Some(std::cell::RefCell::new(file));
         let lines = checkpoint_lines(&state).expect("the current line encodes");
         let mut written = lines.lines();
         assert_eq!(written.next(), Some("recovered line"));
