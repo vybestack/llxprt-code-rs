@@ -126,6 +126,14 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
         *loaded = load_state(dir, &loaded.state.session_id)?;
         return Ok(());
     }
+    if file
+        .metadata()
+        .map_err(|_| StoreError::Io("stat active session segment failed".into()))?
+        .len()
+        == loaded.cursor.offset
+    {
+        return Ok(());
+    }
     let mut candidate = loaded.state.clone();
     let result = log::replay_from_with_dir(
         dir,

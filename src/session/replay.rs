@@ -677,6 +677,9 @@ fn publish_render(
     publication: &crate::context_gateway::RenderPublication,
 ) -> Result<(), StoreError> {
     pending(state, branch, owner)?;
+    publication
+        .validate()
+        .map_err(|error| StoreError::Corrupt(error.to_string()))?;
     if state.render_contracts.last() != Some(publication) {
         state.render_contracts.push(publication.clone());
     }

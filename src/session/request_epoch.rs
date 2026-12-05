@@ -131,6 +131,7 @@ impl SessionStore {
         };
         let mut requests = load(state, &prefix)?;
         requests.extend(tail(parent)?);
+        state.request_prefix_encoding.replace(None);
         state
             .request_prefixes
             .insert(reserved.branch_id.clone(), prefix);
@@ -217,6 +218,7 @@ impl SessionStore {
         };
         retire(state, &reserved.branch_id, prior.as_ref(), &next)?;
         // Keep parent segments: branches can legitimately fork from that prefix.
+        state.request_prefix_encoding.replace(None);
         state
             .request_prefixes
             .insert(reserved.branch_id.clone(), next);

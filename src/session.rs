@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 29;
+pub const STORE_VERSION: u32 = 30;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -552,6 +552,13 @@ impl SessionStore {
     /// Read and validate the current state under the exclusive file lock. The per-handle
     /// cursor consumes only frames committed since the preceding operation.
     fn read(&self) -> Result<SessionState, StoreError> {
+        self.with_read(|state| Ok(state.clone()))
+    }
+
+    fn with_read<T>(
+        &self,
+        f: impl FnOnce(&SessionState) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let mut cache = self
             .cache
             .lock()
@@ -568,7 +575,7 @@ impl SessionStore {
             .expect("store observations mutex")
             .repaired_tail |= loaded.repaired_tail;
         self.add_profile_metrics(input, 0);
-        Ok(loaded.state.clone())
+        f(&loaded.state)
     }
 
     fn append_event(&self, event: log::Event) -> Result<(), StoreError> {

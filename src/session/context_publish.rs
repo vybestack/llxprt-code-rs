@@ -50,9 +50,21 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
     let epochs = serde_json::to_vec(state.policy.epoch_cache())
         .map_err(|error| format!("encode context epochs failed: {error}"))?;
     write_artifact(&dir, &stage, "epochs.json", &epochs)?;
-    let prefixes = serde_json::to_vec(&state.request_prefixes)
-        .map_err(|error| format!("encode request prefixes failed: {error}"))?;
-    write_artifact(&dir, &stage, "request-prefixes.json", &prefixes)?;
+    if state.request_prefix_encoding.borrow().is_none() {
+        *state.request_prefix_encoding.borrow_mut() = Some(
+            serde_json::to_vec(&state.request_prefixes)
+                .map_err(|error| format!("encode request prefixes failed: {error}"))?,
+        );
+    }
+    let prefixes = state.request_prefix_encoding.borrow();
+    write_artifact(
+        &dir,
+        &stage,
+        "request-prefixes.json",
+        prefixes
+            .as_deref()
+            .expect("request prefix encoding initialized"),
+    )?;
     // The recorded kernel chain (132): the next sequence and head checksum the
     // session's executor reached, so a recovered process resumes the chain
     // instead of re-minting used sequence numbers.
@@ -169,7 +181,7 @@ fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
     // generation's own, read after the events that produced the spine, so it
     // is the true time of the position the line names and never a hoisted time
     // stamped onto historical positions (108).
-    let checkpoint = DurableCheckpoint::at(spine, records, logical_time);
+    let checkpoint = DurableCheckpoint::at(spine, records, logical_time, &state.checkpoint_cache);
     // A serialization failure is propagated rather than silently dropping the
     // current line: the caller would otherwise report a successful publication
     // whose `checkpoints` artifact still names the previous generation's

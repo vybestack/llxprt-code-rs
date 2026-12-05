@@ -3,6 +3,7 @@
 //! phase-2 context persistence submodule of the session store: it lives under
 //! `src/session/` so the session module owns the context-store coupling gate.
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -121,6 +122,8 @@ pub(crate) struct ContextState {
     /// unchanged one is linked from the committed generation instead of being
     /// re-encoded. In memory only; a recovered state starts empty.
     pub(crate) published: std::cell::Cell<Option<PublishedMarks>>,
+    pub(crate) checkpoint_cache: Cell<Option<(u64, u64, u64)>>,
+    pub(crate) request_prefix_encoding: std::cell::RefCell<Option<Vec<u8>>>,
 }
 
 /// Change markers of the large artifacts in the committed generation.
@@ -214,12 +217,24 @@ impl DurableCheckpoint {
         spine: &crate::context_store::spine::Spine,
         applied: u64,
         logical_time: u64,
+        cache: &Cell<Option<(u64, u64, u64)>>,
     ) -> Self {
-        let covered = encoded_spine_prefix(spine, applied);
+        let (cached_applied, spine_len, spine_digest) = match cache.get() {
+            Some((cached_applied, spine_len, spine_digest)) if cached_applied == applied => {
+                (cached_applied, spine_len, spine_digest)
+            }
+            _ => {
+                let covered = encoded_spine_prefix(spine, applied);
+                let spine_len = covered.len() as u64;
+                let spine_digest = crate::context_kernel::canonical::digest(&covered);
+                cache.set(Some((applied, spine_len, spine_digest)));
+                (applied, spine_len, spine_digest)
+            }
+        };
         Self {
-            applied,
-            spine_len: covered.len() as u64,
-            spine_digest: crate::context_kernel::canonical::digest(&covered),
+            applied: cached_applied,
+            spine_len,
+            spine_digest,
             logical_time,
         }
     }
@@ -322,6 +337,8 @@ pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> C
         recovered_checkpoints: None,
         request_prefixes: Default::default(),
         published: std::cell::Cell::new(None),
+        checkpoint_cache: Cell::new(None),
+        request_prefix_encoding: std::cell::RefCell::new(None),
     }
 }
 

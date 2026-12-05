@@ -32,10 +32,6 @@ impl SessionState {
     /// (unreadable/wrong-version) problems are caught before this is called.
     pub(super) fn validate(&self) -> Result<(), StoreError> {
         self.validate_header()?;
-        for p in &self.render_contracts {
-            p.validate()
-                .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        }
         let index = self.branch_index()?;
         for branch in &self.branches {
             self.validate_branch(branch, &index)?;
