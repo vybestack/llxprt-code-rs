@@ -90,27 +90,35 @@ impl ChatBackend for BoundBackend {
         tools: &'a [crate::tools::ToolSpec],
     ) -> ModelFuture<'a> {
         Box::pin(async move {
-            // The host carries the binding as private response metadata. Check before
-            // touching the transport, then remove it from provider-visible blocks.
-            let mut requests = requests.to_vec();
-            for part in requests.iter_mut().flat_map(|r| &mut r.parts) {
-                if let ModelRequestPart::ModelResponse(response) = part {
-                    if let Some(details) = &mut response.vendor_details {
-                        if let Some(binding) = details.get("host_reasoning_binding") {
-                            if binding.as_str() != Some(&self.binding) {
-                                return Err(
-                                    "reasoning continuation route/model mismatch; no request sent"
-                                        .into(),
-                                );
+            // Most requests carry no host binding, so pass those through without
+            // cloning the complete history. Bound continuations need a private wire
+            // projection with the host-only marker removed.
+            let has_binding = requests.iter().flat_map(|r| &r.parts).any(|part| {
+                matches!(part, ModelRequestPart::ModelResponse(response)
+                    if response.vendor_details.as_ref().is_some_and(|details| details.get("host_reasoning_binding").is_some()))
+            });
+            let mut projected = has_binding.then(|| requests.to_vec());
+            if let Some(projected) = &mut projected {
+                for part in projected.iter_mut().flat_map(|r| &mut r.parts) {
+                    if let ModelRequestPart::ModelResponse(response) = part {
+                        if let Some(details) = &mut response.vendor_details {
+                            if let Some(binding) = details.get("host_reasoning_binding") {
+                                if binding.as_str() != Some(&self.binding) {
+                                    return Err(
+                                        "reasoning continuation route/model mismatch; no request sent"
+                                            .into(),
+                                    );
+                                }
                             }
-                        }
-                        if let Some(details) = details.as_object_mut() {
-                            details.remove("host_reasoning_binding");
+                            if let Some(details) = details.as_object_mut() {
+                                details.remove("host_reasoning_binding");
+                            }
                         }
                     }
                 }
             }
-            let mut result = self.inner.request(&requests, tools).await?;
+            let requests = projected.as_deref().unwrap_or(requests);
+            let mut result = self.inner.request(requests, tools).await?;
             if let Some(state) = &mut result.continuation {
                 state.bind(&self.binding);
             }
