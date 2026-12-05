@@ -271,6 +271,76 @@ fn uncommitted_round_sidecar_tail_is_removed_during_recovery() {
 }
 
 #[test]
+fn read_round_through_accepts_only_verified_unpublished_ordinals() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, loaded) = loaded_reserved_session(root.path());
+    let round = indexed_test_round();
+    let event = checkpoint_event(round.clone());
+    let sequence = loaded.cursor.seq + 1;
+    let (stored_events, references) =
+        bind_round_references(&dir, true, sequence, loaded.cursor.digest, &[event]).unwrap();
+    let frame = log::encode_frame(sequence, loaded.cursor.digest, &stored_events).unwrap();
+    log::append_frame(
+        &dir,
+        &loaded.manifest.current.segment,
+        loaded.cursor.offset,
+        &frame,
+    )
+    .unwrap();
+    let reference = &references[0];
+    assert!(
+        log::round_archive::lookup_round(&dir, reference.branch, reference.ordinal)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut replayed = loaded.state.clone();
+    let mut segment =
+        crate::session::open_regular_at(&dir, &loaded.manifest.current.segment, libc::O_RDONLY, 0)
+            .unwrap();
+    log::replay_read_mode_with_dir(
+        &dir,
+        &mut segment,
+        &mut replayed,
+        loaded.cursor,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(replayed.branches[0].round_count, 1);
+
+    let before = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (path.clone(), std::fs::read(path).unwrap_or_default())
+        })
+        .collect::<Vec<_>>();
+    for _mode in ["human", "json"] {
+        let bytes = log::round_archive::read_round_through(
+            &dir,
+            reference.branch,
+            reference.ordinal,
+            replayed.branches[0].round_count as u64,
+        )
+        .unwrap();
+        let rendered_round: RoundRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(rendered_round).unwrap(),
+            serde_json::to_value(&round).unwrap()
+        );
+    }
+    let after = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (path.clone(), std::fs::read(path).unwrap_or_default())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+}
+
+#[test]
 fn committed_round_reference_recovers_before_head_publication() {
     let root = tempfile::tempdir().unwrap();
     let (dir, loaded) = loaded_reserved_session(root.path());

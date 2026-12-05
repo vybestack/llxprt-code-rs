@@ -394,7 +394,35 @@ pub(in crate::session) fn lookup_round(
     Ok(Some(page.entries[index].record))
 }
 
-pub(super) fn read_round(
+pub(in crate::session) fn read_round_through(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    ordinal: u64,
+    committed_count: u64,
+) -> Result<Vec<u8>, StoreError> {
+    if ordinal >= committed_count {
+        return Err(StoreError::Corrupt(
+            "round ordinal exceeds the verified transcript boundary".into(),
+        ));
+    }
+    let page_number = ordinal / RoundIndexPage::MAX_ENTRIES as u64;
+    let last_page = (committed_count - 1) / RoundIndexPage::MAX_ENTRIES as u64;
+    let expected_count = if page_number == last_page {
+        ((committed_count - 1) % RoundIndexPage::MAX_ENTRIES as u64 + 1) as usize
+    } else {
+        RoundIndexPage::MAX_ENTRIES
+    };
+    let page = read_page(dir, branch, page_number, expected_count)?;
+    let index = (ordinal % RoundIndexPage::MAX_ENTRIES as u64) as usize;
+    let entry = page
+        .entries
+        .get(index)
+        .filter(|entry| entry.ordinal == ordinal)
+        .ok_or_else(|| StoreError::Corrupt("verified round index entry is missing".into()))?;
+    read_payload_at(dir, branch, ordinal, entry.record)
+}
+
+pub(in crate::session) fn read_round(
     dir: &openat::Dir,
     branch: RecordHandle,
     ordinal: u64,

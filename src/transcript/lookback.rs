@@ -51,11 +51,15 @@ pub struct Options {
 impl Options {
     /// Read the manifest-selected state and render after releasing its read lock.
     pub fn render(&self) -> Result<String, Error> {
-        let session =
-            SessionId::parse(&self.session).map_err(|e| Error::new(Code::Usage, "session", e))?;
         let root = crate::config::std_profile_dir()
             .map_err(|e| Error::new(Code::Config, "config-home", e))?;
-        let state = SessionStore::read_transcript_at(&session, &root)
+        self.render_at(&root)
+    }
+
+    fn render_at(&self, root: &Path) -> Result<String, Error> {
+        let session =
+            SessionId::parse(&self.session).map_err(|e| Error::new(Code::Usage, "session", e))?;
+        let state = SessionStore::read_transcript_at(&session, root)
             .map_err(|e| Error::new(Code::Session, "transcript", e.to_string()))?;
         let selected: Vec<_> = state
             .branches
@@ -106,7 +110,7 @@ impl Options {
                 &branches,
                 &cancellations,
                 &session,
-                &root,
+                root,
                 &cursor,
             );
         }
@@ -131,7 +135,7 @@ impl Options {
             }
             for index in 0..round_count {
                 let round = cursor
-                    .read_round_at(&session, &root, branch_index, index)
+                    .read_round_at(&session, root, branch_index, index)
                     .map_err(|error| Error::new(Code::Session, "transcript", error.to_string()))?;
                 writeln!(output, "  Round {}\n{}", index + 1, round.assistant)
                     .expect("String write");
@@ -261,4 +265,93 @@ fn render_json(
     }
     output.push_str("]}\n");
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{Lifecycle, ToolCallRecord};
+
+    fn files(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut output = Vec::new();
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let item = entry.path();
+            if item.is_dir() {
+                output.extend(files(&item));
+            } else {
+                output.push((item.clone(), std::fs::read(item).unwrap()));
+            }
+        }
+        output.sort_by(|left, right| left.0.cmp(&right.0));
+        output
+    }
+
+    #[test]
+    fn read_only_transcript_shows_synced_round_before_head_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let session = SessionId::fresh();
+        let store = SessionStore::load_at(&session, root.path()).unwrap();
+        let reserved = store
+            .start_request(None, None, "prompt", root.path())
+            .unwrap();
+        let round = RoundRecord {
+            thinking: "thinking".into(),
+            continuation: None,
+            assistant: "synced response".into(),
+            calls: vec![ToolCallRecord {
+                id: "call-1".into(),
+                name: "write_file".into(),
+                args: r#"{"path":"x","content":"y"}"#.into(),
+                ok: true,
+                refused: false,
+                result: "written".into(),
+                result_live: "written".into(),
+            }],
+        };
+        store
+            .checkpoint(&reserved, std::slice::from_ref(&round))
+            .unwrap();
+        let session_dir = store.session_dir().to_path_buf();
+        drop(store);
+
+        let head_path = std::fs::read_dir(&session_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with("-head.json"))
+            })
+            .unwrap();
+        let mut head: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&head_path).unwrap()).unwrap();
+        head["round_count"] = json!(0);
+        std::fs::write(&head_path, serde_json::to_vec(&head).unwrap()).unwrap();
+        let before = files(root.path());
+
+        for json_mode in [false, true] {
+            let output = Options {
+                session: session.id.clone(),
+                turn: None,
+                json: json_mode,
+                max_bytes: 4096,
+            }
+            .render_at(root.path())
+            .unwrap_or_else(|error| panic!("{}", error.message));
+            if json_mode {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&output).unwrap()["turns"][0]
+                        ["rounds"][0]["text"],
+                    "synced response"
+                );
+            } else {
+                assert!(output.contains("Round 1"));
+                assert!(output.contains("synced response"));
+            }
+        }
+        assert_eq!(files(root.path()), before);
+        let state = SessionStore::read_transcript_at(&session, root.path()).unwrap();
+        assert_eq!(state.branches[0].lifecycle, Lifecycle::Pending);
+        assert_eq!(state.branches[0].round_count, 1);
+    }
 }
