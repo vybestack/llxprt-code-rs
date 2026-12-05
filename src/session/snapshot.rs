@@ -741,9 +741,7 @@ fn read_optional(dir: &openat::Dir, name: &str, cap: usize) -> Result<Option<Vec
 
 fn check_logical_read(state: &SessionState) -> Result<(), StoreError> {
     state.validate()?;
-    let bytes = serde_json::to_vec(state)
-        .map_err(|_| StoreError::Corrupt("serialize materialized session state failed".into()))?;
-    if bytes.len() > MAX_SESSION_BYTES {
+    if encoded_len(state)? > MAX_SESSION_BYTES {
         return Err(StoreError::Corrupt(
             "session state exceeds the session byte cap".into(),
         ));
@@ -751,13 +749,27 @@ fn check_logical_read(state: &SessionState) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn check_logical_write(state: &SessionState) -> Result<(), StoreError> {
-    let mut state = state.clone();
-    state.restore_round_count_total()?;
-    state.validate()?;
-    let bytes = serde_json::to_vec(&state)
+/// Serialized size of `state` without building the encoding.
+fn encoded_len(state: &SessionState) -> Result<usize, StoreError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, state)
         .map_err(|_| StoreError::Corrupt("serialize materialized session state failed".into()))?;
-    if bytes.len() > MAX_SESSION_BYTES {
+    Ok(count.0)
+}
+
+fn check_logical_write(state: &SessionState) -> Result<(), StoreError> {
+    state.validate()?;
+    if encoded_len(state)? > MAX_SESSION_BYTES {
         return Err(StoreError::Invalid(format!(
             "session state exceeds the {MAX_SESSION_BYTES} byte cap"
         )));

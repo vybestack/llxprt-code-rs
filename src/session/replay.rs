@@ -159,28 +159,28 @@ pub(super) fn apply_committed_batch(
             ));
         }
     }
-    let mut candidate = state.clone();
-    apply_running_totals(&mut candidate, position, totals)?;
+    // Replay state is discarded on any error, so this applies in place.
+    apply_running_totals(state, position, totals)?;
     let materialized_batch = EventBatch {
         txn_id: batch.txn_id.clone(),
         events: vec![(**event).clone()],
     };
-    apply_batch(&mut candidate, &materialized_batch)?;
-    *state = candidate;
+    apply_batch(state, &materialized_batch)?;
     Ok((round_references.clone(), None))
 }
 
+/// Applies one committed transaction in place. On error `state` may be
+/// partly changed, so every caller applies to a candidate it discards on
+/// failure: the writer clones once per append, and replay drops the whole
+/// state it was rebuilding.
 pub(super) fn apply_batch(state: &mut SessionState, batch: &EventBatch) -> Result<(), StoreError> {
     if batch.events.len() != 1 {
         return Err(corrupt(
             "a transaction must contain exactly one logical event",
         ));
     }
-    let mut candidate = state.clone();
-    apply_event(&mut candidate, &batch.events[0])?;
-    candidate.validate()?;
-    *state = candidate;
-    Ok(())
+    apply_event(state, &batch.events[0])?;
+    state.validate()
 }
 
 fn apply_event(state: &mut SessionState, event: &Event) -> Result<(), StoreError> {
