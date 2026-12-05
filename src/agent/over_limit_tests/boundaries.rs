@@ -33,7 +33,7 @@ pub(super) fn append_live(requests: &mut Vec<serdes_ai::core::ModelRequest>, rou
 
 #[test]
 fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
-    let (cwd, store, mut reserved) = recovery_store("measured-current");
+    let (cwd, store, reserved) = recovery_store("measured-current");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().to_path_buf(),
@@ -50,7 +50,7 @@ fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
     let original = request_total_bytes(&requests, &tools);
     let rounds = vec![old, latest];
     assert!(turn
-        .compact_provider_context(&store, &mut reserved, &mut requests, &rounds)
+        .compact_provider_context(&store, &reserved, &mut requests, &rounds)
         .unwrap());
     let after = request_total_bytes(&requests, &tools);
     println!("controlled source request bytes: before={original} after={after}");
@@ -72,14 +72,14 @@ fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
     assert!(json.contains("current prompt verbatim"));
     assert!(json.contains("CTXDIGEST v1"));
     assert!(!turn
-        .compact_provider_context(&store, &mut reserved, &mut requests, &rounds)
+        .compact_provider_context(&store, &reserved, &mut requests, &rounds)
         .unwrap());
     assert_eq!(request_total_bytes(&requests, &tools), after);
 }
 
 #[test]
 fn latest_mandatory_mass_fails_without_dropping_new_calls() {
-    let (cwd, store, mut reserved) = recovery_store("mandatory-mass");
+    let (cwd, store, reserved) = recovery_store("mandatory-mass");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().to_path_buf(),
@@ -97,7 +97,7 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
     let error = turn
         .recover_request_budget(
             &store,
-            &mut reserved,
+            &reserved,
             &mut requests,
             &crate::tools::tool_specs(false),
             std::slice::from_ref(&round),
@@ -140,7 +140,7 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
 fn compacted_history_keeps_semantic_summary_and_tool_pairs() {
     let (cwd, store) = super::store_at("semantic-history");
     let round = admitted_round(&store, "prior-call", &"prior evidence\n".repeat(100));
-    let mut reserved = super::reserve_after_prior(
+    let reserved = super::reserve_after_prior(
         &cwd,
         &store,
         "prior routing",
@@ -156,7 +156,7 @@ fn compacted_history_keeps_semantic_summary_and_tool_pairs() {
     let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     let turn = Turn::new(&agent).unwrap();
     assert!(turn
-        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
         .unwrap());
     let json = serde_json::to_string(&requests).unwrap();
     assert!(json.contains("Completed task and test status verbatim"));

@@ -105,7 +105,7 @@ impl super::Turn<'_> {
     pub(super) fn preflight_recovery(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
     ) -> Result<Vec<serdes_ai::core::ModelRequest>, AgentError> {
         self.renew(store, reserved)?;
         let mut requests = store
@@ -130,7 +130,7 @@ impl super::Turn<'_> {
             .map_err(AgentError::from_store)?;
         let tools = crate::tools::tool_specs(self.allow_shell);
         if self.checkpoint_requested
-            && self.compact_provider_context(store, &mut reserved.clone(), &mut requests, &[])?
+            && self.compact_provider_context(store, reserved, &mut requests, &[])?
         {
             self.checkpoint_pending.set(Some(
                 crate::context_policy::cache::CutTrigger::ExplicitRequest,
@@ -156,7 +156,7 @@ impl super::Turn<'_> {
     pub(super) fn provider_round_with_recovery(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         attempt: &mut AttemptState,
         phases: (&'static str, &'static str),
@@ -229,7 +229,7 @@ impl super::Turn<'_> {
     pub(super) fn compact_provider_context(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         requests: &mut Vec<serdes_ai::core::ModelRequest>,
         rounds: &[RoundRecord],
     ) -> Result<bool, AgentError> {
@@ -334,7 +334,7 @@ impl super::Turn<'_> {
     pub(super) fn recover_request_budget(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         requests: &mut Vec<serdes_ai::core::ModelRequest>,
         tools: &[crate::tools::ToolSpec],
         rounds: &[RoundRecord],

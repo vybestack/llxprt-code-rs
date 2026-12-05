@@ -266,7 +266,7 @@ fn naming_failures_obey_existing_round_and_time_limits() {
     let cwd = tempfile::tempdir().unwrap();
     let _config = shared_config_home();
     let store = SessionStore::load(&SessionId::parse("naming-time").unwrap()).unwrap();
-    let mut reserved = store.start_request(None, None, "P", cwd.path()).unwrap();
+    let reserved = store.start_request(None, None, "P", cwd.path()).unwrap();
     let agent = CodingAgent::with_backend(
         Box::new(MockBackend::new(vec![reply(vec![call(
             "one",
@@ -290,7 +290,7 @@ fn naming_failures_obey_existing_round_and_time_limits() {
     let config = agent.tools_config(false).unwrap();
     let requests = agent.materialize_requests(&store, &reserved).unwrap();
     let mut attempt = turn
-        .begin_attempt(&store, &mut reserved, requests, &tools)
+        .begin_attempt(&store, &reserved, requests, &tools)
         .unwrap();
     turn.execute_tool_round(&store, &reserved, &config, &mut attempt)
         .unwrap();

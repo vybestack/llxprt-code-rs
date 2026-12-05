@@ -6,7 +6,7 @@ impl Turn<'_> {
     pub(super) fn resolve_summary(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<String, AgentError> {
@@ -59,7 +59,7 @@ impl Turn<'_> {
     fn forced_summary(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<String, AgentError> {
@@ -91,7 +91,7 @@ impl Turn<'_> {
     fn run_final_round(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<LlmResult, AgentError> {

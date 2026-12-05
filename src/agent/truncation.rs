@@ -48,7 +48,7 @@ impl super::Turn<'_> {
     pub(super) fn first_completion(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         requests: &mut Vec<serdes_ai::core::ModelRequest>,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, AgentError> {

@@ -50,13 +50,13 @@ fn mandatory_history_rejection_calls_backend_exactly_once() {
     timestamps(&mut requests, "2026-10-04T03:12:08.269228001Z");
     let before = requests.clone();
     assert!(!turn
-        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
         .unwrap());
     assert_eq!(requests, before, "unaffected creation metadata stays exact");
     let error = turn
         .first_completion(
             &store,
-            &mut reserved,
+            &reserved,
             &mut requests,
             &crate::tools::tool_specs(false),
         )
@@ -68,7 +68,7 @@ fn mandatory_history_rejection_calls_backend_exactly_once() {
 
 #[test]
 fn genuine_history_shrink_retains_unaffected_metadata_and_is_idempotent() {
-    let (cwd, store, mut reserved) = recovery_store_with_prior(
+    let (cwd, store, reserved) = recovery_store_with_prior(
         "history-metadata",
         "current prompt verbatim",
         "Full completed summary retained",
@@ -84,14 +84,14 @@ fn genuine_history_shrink_retains_unaffected_metadata_and_is_idempotent() {
     timestamps(&mut requests, "2026-10-04T03:12:08.269228001Z");
     let before = requests.clone();
     assert!(turn
-        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
         .unwrap());
     assert_eq!(requests[0], before[0]);
     assert_eq!(requests[1], before[1]);
     assert_eq!(requests.last(), before.last());
     let reduced = requests.clone();
     assert!(!turn
-        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
         .unwrap());
     assert_eq!(requests, reduced);
 }

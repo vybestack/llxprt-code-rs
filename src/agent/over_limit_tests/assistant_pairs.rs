@@ -26,7 +26,7 @@ fn append_batch(requests: &mut Vec<serdes_ai::core::ModelRequest>, reply: &LlmRe
 
 #[test]
 fn one_recovery_keeps_reducing_oldest_batches_until_the_complete_guard_fits() {
-    let (cwd, store, mut reserved) = isolated_store_with_prior(
+    let (cwd, store, reserved) = isolated_store_with_prior(
         "assistant-batches",
         "Full completed summary retained",
         super::compactable_round(),
@@ -47,7 +47,7 @@ fn one_recovery_keeps_reducing_oldest_batches_until_the_complete_guard_fits() {
     let tools = crate::tools::tool_specs(false);
     assert!(request_total_bytes(&requests, &tools) > 60_000);
     assert!(turn
-        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
         .unwrap());
     assert!(request_total_bytes(&requests, &tools) <= 60_000);
     assert!(requests.ends_with(&latest));
@@ -74,7 +74,7 @@ fn malformed_or_ambiguous_pairs_are_not_partially_elided() {
         "wrong-name",
         "mixed-return",
     ] {
-        let (cwd, store, mut reserved) = isolated_store(&format!("assistant-{defect}"));
+        let (cwd, store, reserved) = isolated_store(&format!("assistant-{defect}"));
         let agent = CodingAgent::with_backend(
             Box::new(RecoveryBackend::new(vec![])),
             cwd.path().into(),
@@ -103,7 +103,7 @@ fn malformed_or_ambiguous_pairs_are_not_partially_elided() {
         let before = requests.clone();
         assert!(
             !turn
-                .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+                .compact_provider_context(&store, &reserved, &mut requests, &[])
                 .unwrap(),
             "{defect}"
         );

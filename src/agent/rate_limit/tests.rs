@@ -66,7 +66,7 @@ fn run(
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::parse("rate-limit").unwrap();
     let store = SessionStore::load_at(&id, root.path()).unwrap();
-    let mut reserved = store.start_request(None, None, "P", root.path()).unwrap();
+    let reserved = store.start_request(None, None, "P", root.path()).unwrap();
     let inputs = Rc::new(RefCell::new(Vec::new()));
     let agent = CodingAgent::with_backend(
         Box::new(Script {
@@ -85,7 +85,7 @@ fn run(
         .block_on(async { tokio::time::pause() });
     let _entered = turn.runtime.as_ref().unwrap().enter();
     let start = tokio::time::Instant::now();
-    let result = turn.run_reserved(&store, &mut reserved);
+    let result = turn.run_reserved(&store, &reserved);
     let elapsed = start.elapsed();
     let captured = inputs.borrow().clone();
     (

@@ -109,7 +109,7 @@ fn no_eligible_history_reports_actual_excess_and_retained_prompt() {
 
 #[test]
 fn reduced_but_oversized_preflight_names_both_estimates() {
-    let (cwd, store, mut reserved) = recovery_store_with_prior(
+    let (cwd, store, reserved) = recovery_store_with_prior(
         "diagnostic-reduced",
         &"x".repeat(60_000),
         "Full completed summary retained",
@@ -122,7 +122,7 @@ fn reduced_but_oversized_preflight_names_both_estimates() {
     )
     .with_context_limit(Some(10_000));
     let turn = Turn::new(&agent).unwrap();
-    let error = turn.preflight_recovery(&store, &mut reserved).unwrap_err();
+    let error = turn.preflight_recovery(&store, &reserved).unwrap_err();
     let (before, after) = reported_estimates(&error.message);
     assert!(after < before);
     assert!(after > reserved.prompt.len());
@@ -137,7 +137,7 @@ fn reduced_but_oversized_preflight_names_both_estimates() {
 
 #[test]
 fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
-    let (cwd, store, mut reserved) = recovery_store("diagnostic-live");
+    let (cwd, store, reserved) = recovery_store("diagnostic-live");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),
@@ -156,7 +156,7 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
     let before = request_total_bytes(&requests, &tools);
     let error = Turn::new(&agent)
         .unwrap()
-        .recover_request_budget(&store, &mut reserved, &mut requests, &tools, &rounds)
+        .recover_request_budget(&store, &reserved, &mut requests, &tools, &rounds)
         .unwrap_err();
     let after = request_total_bytes(&requests, &tools);
     assert!(after < before);

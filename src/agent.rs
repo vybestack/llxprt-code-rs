@@ -415,7 +415,6 @@ impl CodingAgent {
             .lock()
             .expect("transcript mutex poisoned")
             .reset();
-        let mut reserved = reserved.clone();
         store
             .verify_workspace_identity(self.workspace.identity())
             .map_err(AgentError::from_store)?;
@@ -429,7 +428,7 @@ impl CodingAgent {
                     ..Default::default()
                 },
             )?;
-            let mut run = self.replayed_run(store, &reserved)?;
+            let mut run = self.replayed_run(store, reserved)?;
             let mut telemetry = crate::telemetry::Telemetry::default();
             store.observe_store(&mut telemetry);
             run.telemetry = Some(Box::new(telemetry));
@@ -447,9 +446,9 @@ impl CodingAgent {
                 turn.observations.borrow_mut().materialized_history_bytes =
                     estimate_history_bytes(store, &reserved.history)
                         .map_err(AgentError::from_store)? as u64;
-                let mut result = turn.run_reserved(store, &mut reserved);
+                let mut result = turn.run_reserved(store, reserved);
                 let telemetry = turn.snapshot_observations(store);
-                if let Err(error) = store.record_telemetry(&reserved, &telemetry) {
+                if let Err(error) = store.record_telemetry(reserved, &telemetry) {
                     result = Err(AgentError::from_store(error));
                 }
                 match &mut result {
@@ -460,7 +459,7 @@ impl CodingAgent {
             }
             Err(error) => {
                 let mut error =
-                    self.dead_coded(store, &reserved, error.code, error.key, &error.message, &[]);
+                    self.dead_coded(store, reserved, error.code, error.key, &error.message, &[]);
                 let mut telemetry = crate::telemetry::Telemetry::default();
                 store.observe_store(&mut telemetry);
                 error.telemetry = Some(Box::new(telemetry));
@@ -473,7 +472,7 @@ impl Turn<'_> {
     pub(super) fn run_reserved(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
     ) -> Result<CompletedRun, AgentError> {
         self.run_live(store, reserved).map_err(|mut error| {
             error.retry_attempts = Some(self.retry_attempts.get());
@@ -484,7 +483,7 @@ impl Turn<'_> {
     fn run_live(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
     ) -> Result<CompletedRun, AgentError> {
         self.restore_calibration(store)
             .map_err(AgentError::from_store)?;
@@ -518,7 +517,7 @@ impl Turn<'_> {
     fn begin_attempt(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         mut requests: Vec<serdes_ai::core::ModelRequest>,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
@@ -550,7 +549,7 @@ impl Turn<'_> {
     fn run_tool_rounds(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         config: &crate::tools::ToolConfig,
         attempt: &mut AttemptState,
@@ -660,7 +659,7 @@ impl Turn<'_> {
     fn request_next_round(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<(), AgentError> {

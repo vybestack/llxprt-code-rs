@@ -161,7 +161,7 @@ impl Fixture {
             .expect("the turn runtime outlives every provider round");
         runtime.block_on(async { tokio::time::pause() });
         let _entered = runtime.enter();
-        let result = turn.run_reserved(&self.store, &mut self.reserved);
+        let result = turn.run_reserved(&self.store, &self.reserved);
         if let Some(budget) = self.agent.turn_time_budget {
             assert!(
                 turn.started.elapsed() < budget + Duration::from_secs(1),
@@ -426,7 +426,7 @@ fn timed_out_turn_teardown_cancels_spawned_transport_work() {
             .with_turn_time(Some(Duration::from_millis(100)));
     let store =
         SessionStore::load_at(&SessionId::parse("spawned-reader").unwrap(), root.path()).unwrap();
-    let mut reserved = store.start_request(None, None, "P", root.path()).unwrap();
+    let reserved = store.start_request(None, None, "P", root.path()).unwrap();
     let mut turn = Turn::new(&agent).unwrap();
     // Pause before preflight so synchronous setup cannot exhaust the budget
     // before the backend is polled. Tokio advances directly to the deadline
@@ -439,7 +439,7 @@ fn timed_out_turn_teardown_cancels_spawned_transport_work() {
     {
         let _entered = turn.runtime.as_ref().unwrap().enter();
         assert_eq!(
-            turn.run_reserved(&store, &mut reserved).unwrap_err().key,
+            turn.run_reserved(&store, &reserved).unwrap_err().key,
             "turn-time-exhausted"
         );
     }

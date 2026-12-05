@@ -207,13 +207,15 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
-            let old: Vec<_> = self
-                .replay_committed_provider_turns()?
-                .into_iter()
-                .filter(|r| {
-                    r.intent.branch == reserved.branch_id && r.intent.owner != reserved.owner
-                })
-                .collect();
+            let old: Vec<_> = self.with_provider_turns(|turns| {
+                Ok(turns
+                    .iter()
+                    .filter(|r| {
+                        r.intent.branch == reserved.branch_id && r.intent.owner != reserved.owner
+                    })
+                    .cloned()
+                    .collect())
+            })?;
             if old.is_empty() {
                 return Ok(Recovery {
                     rounds: Vec::new(),

@@ -92,7 +92,7 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
 
 #[test]
 fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
-    let (cwd, store, mut reserved) = isolated_store("assistant-reasoning");
+    let (cwd, store, reserved) = isolated_store("assistant-reasoning");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),
@@ -120,13 +120,13 @@ fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
     requests.push(user_request("mandatory correction"));
     let latest = requests[requests.len() - 3..].to_vec();
     assert!(turn
-        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
         .unwrap());
     assert!(requests.ends_with(&latest));
     let json = serde_json::to_string(&requests).unwrap();
     assert!(!json.contains("old-reasoning"));
     assert!(json.contains("signature-latest-reasoning"));
     assert!(!turn
-        .compact_provider_context(&store, &mut reserved, &mut requests, &[])
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
         .unwrap());
 }

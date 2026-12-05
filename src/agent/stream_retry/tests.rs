@@ -64,7 +64,7 @@ fn run(
 ) {
     let root = tempfile::tempdir().unwrap();
     let store = SessionStore::load_at(&SessionId::parse("retry").unwrap(), root.path()).unwrap();
-    let mut reserved = store.start_request(None, None, "P", root.path()).unwrap();
+    let reserved = store.start_request(None, None, "P", root.path()).unwrap();
     let inputs = std::rc::Rc::new(RefCell::new(Vec::new()));
     let agent = CodingAgent::with_backend(
         Box::new(Script {
@@ -82,7 +82,7 @@ fn run(
     let rt = turn.runtime.as_ref().unwrap();
     rt.block_on(async { tokio::time::pause() });
     let _entered = rt.enter();
-    let result = turn.run_reserved(&store, &mut reserved);
+    let result = turn.run_reserved(&store, &reserved);
     let calls = agent.model_calls();
     // Reopen through the read-only path to prove retry evidence survives process state.
     let state =
