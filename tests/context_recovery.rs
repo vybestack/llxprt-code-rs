@@ -1012,7 +1012,6 @@ fn unreadable_spine_fails_recovery_instead_of_resetting() {
 /// A symlinked vault artifact must fail recovery, never be read as absence: the
 /// sealed slots stay sealed and no fresh vault is minted over them (issue 102).
 #[test]
-#[ignore = "lazy-context regression: recovery reports a slot-specific unreadable message instead of the required vault-unreadable diagnostic"]
 fn symlinked_vault_artifact_fails_recovery() {
     let cwd = workspace();
     let first = store("symlink-vault");

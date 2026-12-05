@@ -238,7 +238,7 @@ fn recover_manifest_artifacts(
             }
             let vault_dir = dir
                 .sub_dir("vault")
-                .map_err(|error| format!("context vault slot directory unreadable: {error}"))?;
+                .map_err(|error| format!("context vault unreadable: slot directory: {error}"))?;
             let mut files = std::collections::HashMap::new();
             for item in manifest.slots.iter().filter(|item| !item.erased) {
                 if !crate::context_store::vault::validate_handle(&item.handle) {
@@ -248,10 +248,10 @@ fn recover_manifest_artifacts(
                 let file =
                     crate::safe_file::read_artifact(&vault_dir, &name, VAULT_SLOT_RELOAD_MAX)
                         .map_err(|error| {
-                            format!("context vault slot {name} unreadable: {error}")
+                            format!("context vault unreadable: slot {name}: {error}")
                         })?;
                 if file.len() < 28 {
-                    return Err(format!("context vault slot {name} is truncated"));
+                    return Err(format!("context vault corrupt: slot {name} is truncated"));
                 }
                 files.insert(item.handle.clone(), file);
             }

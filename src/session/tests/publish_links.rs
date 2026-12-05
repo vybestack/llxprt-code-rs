@@ -128,8 +128,13 @@ fn missing_or_truncated_vault_slot_fails_recovery() {
         let error = context_recover::recover_context_state(&store)
             .err()
             .expect("corrupt slot is refused");
+        let expected = if truncated {
+            "context vault corrupt: slot "
+        } else {
+            "context vault unreadable: slot "
+        };
         assert!(
-            error.contains("context vault slot"),
+            error.contains(expected),
             "typed vault slot corruption: {error}"
         );
     }
