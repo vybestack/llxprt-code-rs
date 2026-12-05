@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 30;
+pub const STORE_VERSION: u32 = 31;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -280,6 +280,13 @@ pub struct SessionStore {
     operation_metrics: Mutex<StoreMetrics>,
     observations: Mutex<telemetry::Observations>,
     pub(crate) context: Mutex<Option<context_persist::ContextState>>,
+    /// Provider-turn records replayed from the ledger, with the ledger position
+    /// they reflect. Used only under the session lock and brought up to date
+    /// from that position before every use.
+    provider_turns: Mutex<(
+        provider_turn::ledger::ReplayCursor,
+        Vec<crate::context_gateway::TurnRecord>,
+    )>,
 }
 
 fn now_secs() -> u64 {
@@ -434,6 +441,7 @@ impl SessionStore {
             operation_metrics: Mutex::new(StoreMetrics::default()),
             observations: Mutex::new(telemetry::Observations::default()),
             context: Mutex::new(None),
+            provider_turns: Mutex::new(Default::default()),
         })
     }
 

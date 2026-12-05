@@ -422,13 +422,49 @@ pub(crate) fn append(dir: &openat::Dir, entry: &LedgerEntry) -> Result<(), Store
 }
 
 /// Replay validated committed entries in order without retaining the ledger.
+/// Position just after a validated ledger prefix: the next frame must start at
+/// `offset`, carry sequence `sequence + 1` and chain from `previous`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReplayCursor {
+    pub(crate) offset: u64,
+    pub(crate) sequence: u64,
+    pub(crate) previous: [u8; DIGEST_LEN],
+}
+
+#[cfg(test)]
 pub(crate) fn replay(
     dir: &openat::Dir,
-    mut visit: impl FnMut(&LedgerEntry) -> Result<(), StoreError>,
+    visit: impl FnMut(&LedgerEntry) -> Result<(), StoreError>,
 ) -> Result<u64, StoreError> {
+    replay_from(dir, ReplayCursor::default(), visit).map(|cursor| cursor.sequence)
+}
+
+/// Replays committed frames after `from`, which must be a cursor this function
+/// returned earlier for the same ledger (or the default for a full replay).
+/// The ledger is append-only and hash-chained, so the frames before `from`
+/// are already validated; the chain check on the first new frame and the
+/// manifest check at the end bind the new tail to that prefix.
+pub(crate) fn replay_from(
+    dir: &openat::Dir,
+    from: ReplayCursor,
+    mut visit: impl FnMut(&LedgerEntry) -> Result<(), StoreError>,
+) -> Result<ReplayCursor, StoreError> {
     let Some(manifest) = read_manifest(dir)? else {
-        return Ok(0);
+        if from != ReplayCursor::default() {
+            return Err(StoreError::Corrupt(
+                "provider ledger manifest disappeared".into(),
+            ));
+        }
+        return Ok(from);
     };
+    if manifest.committed_offset == from.offset {
+        if manifest.sequence != from.sequence || manifest.digest != from.previous {
+            return Err(StoreError::Corrupt(
+                "provider ledger manifest cursor is inconsistent".into(),
+            ));
+        }
+        return Ok(from);
+    }
     let mut file = open_log(dir, libc::O_RDONLY)?;
     let length = file
         .metadata()
@@ -439,9 +475,14 @@ pub(crate) fn replay(
             "provider ledger is shorter than its manifest".into(),
         ));
     }
-    let mut offset = 0u64;
-    let mut sequence = 0u64;
-    let mut previous = [0u8; DIGEST_LEN];
+    if manifest.committed_offset < from.offset {
+        return Err(StoreError::Corrupt(
+            "provider ledger moved behind a replayed position".into(),
+        ));
+    }
+    let mut offset = from.offset;
+    let mut sequence = from.sequence;
+    let mut previous = from.previous;
     let mut last_entry = None;
     while offset < manifest.committed_offset {
         let mut header = [0u8; HEADER_LEN];
@@ -515,7 +556,11 @@ pub(crate) fn replay(
             "provider ledger manifest cursor is inconsistent".into(),
         ));
     }
-    Ok(sequence)
+    Ok(ReplayCursor {
+        offset,
+        sequence,
+        previous,
+    })
 }
 
 fn initialize(dir: &openat::Dir) -> Result<LedgerManifest, StoreError> {

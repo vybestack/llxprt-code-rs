@@ -220,3 +220,86 @@ fn identity_bounds_and_cross_branch_commands_fail_closed() {
         Status::Pending
     );
 }
+
+#[test]
+fn cached_turns_follow_appends_from_another_handle() {
+    let (root, store, reserved) = fixture();
+    let permit = store
+        .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+        .unwrap();
+    let id = permit.intent().identity.clone();
+    // The first handle has now cached one record; a second handle on the same
+    // session appends to the ledger behind its back.
+    let (other, new) = reclaim(&root, &store);
+    let second = other
+        .provider_intent(&new, intent(&new, TurnKind::Conversation))
+        .unwrap();
+    let seen = store.committed_provider_turns().unwrap();
+    assert_eq!(seen.len(), 2, "the cache reads frames appended elsewhere");
+    assert_eq!(seen[0].intent.identity, id);
+    assert_eq!(seen[1].intent.identity, second.intent().identity);
+    assert_eq!(
+        seen.iter()
+            .map(|r| r.intent.identity.clone())
+            .collect::<Vec<_>>(),
+        reopen(&root, &store)
+            .committed_provider_turns()
+            .unwrap()
+            .iter()
+            .map(|r| r.intent.identity.clone())
+            .collect::<Vec<_>>(),
+        "incremental and full replay agree"
+    );
+    // Conversation identities keep counting committed turns across handles.
+    assert!(second.intent().identity.ends_with(":2"));
+}
+
+#[test]
+fn a_rejected_command_does_not_change_cached_turns() {
+    let (_root, store, reserved) = fixture();
+    let permit = store
+        .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+        .unwrap();
+    let id = permit.intent().identity.clone();
+    let oversized = Command::Stage {
+        identity: id.clone(),
+        bytes: vec![0; 4097],
+    };
+    assert!(store.provider_command(&reserved, oversized).is_err());
+    let unknown = Command::Reject {
+        identity: "never-sent".into(),
+    };
+    assert!(store.provider_command(&reserved, unknown).is_err());
+    let turns = store.committed_provider_turns().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, Status::Intent);
+    assert!(turns[0].response.is_none());
+}
+
+#[test]
+fn ledger_damage_after_caching_fails_closed() {
+    let (root, store, reserved) = fixture();
+    let permit = store
+        .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+        .unwrap();
+    store
+        .provider_command(
+            &reserved,
+            Command::Stage {
+                identity: permit.intent().identity.clone(),
+                bytes: b"reply".to_vec(),
+            },
+        )
+        .unwrap();
+    let session_dir = store.session_dir.clone();
+    let log = session_dir.join("provider-turn-ledger.log");
+    let mut bytes = std::fs::read(&log).unwrap();
+    // Truncating the committed tail while the manifest still names it.
+    bytes.truncate(bytes.len() - 1);
+    std::fs::write(&log, &bytes).unwrap();
+    assert!(matches!(
+        store.committed_provider_turns(),
+        Err(StoreError::Corrupt(_))
+    ));
+    drop(root);
+}

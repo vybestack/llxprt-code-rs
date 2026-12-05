@@ -74,6 +74,7 @@ fn session_lock_timeout_does_not_execute_or_mutate_and_later_recovers() {
         operation_metrics: Mutex::new(StoreMetrics::default()),
         observations: Mutex::new(telemetry::Observations::default()),
         context: Mutex::new(None),
+        provider_turns: Mutex::new(Default::default()),
     };
     let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
