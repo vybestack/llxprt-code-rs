@@ -130,6 +130,15 @@ pub(crate) struct ContextState {
     pub(crate) request_prefix_encoding: std::cell::RefCell<Option<Vec<u8>>>,
     /// Live vault slots present in the last committed generation, empty after recovery.
     pub(crate) published_vault_slots: std::cell::RefCell<std::collections::HashSet<String>>,
+    pub(crate) published_spine_identity: Cell<Option<ArtifactIdentity>>,
+    pub(crate) published_vault_identities:
+        std::cell::RefCell<std::collections::HashMap<String, ArtifactIdentity>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ArtifactIdentity {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
 }
 
 /// Change markers of the large artifacts in the committed generation.
@@ -345,6 +354,8 @@ pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> C
         checkpoint_cache: Cell::new(None),
         request_prefix_encoding: std::cell::RefCell::new(None),
         published_vault_slots: std::cell::RefCell::new(std::collections::HashSet::new()),
+        published_spine_identity: Cell::new(None),
+        published_vault_identities: std::cell::RefCell::new(std::collections::HashMap::new()),
     }
 }
 

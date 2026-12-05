@@ -2,6 +2,7 @@
 //! persistence submodule. Pure moves from that submodule; the session store
 //! keeps one-line wrappers at the old call sites.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::session::context_persist::{
@@ -34,9 +35,17 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
     let committed = context.join(CONTEXT_COMMITTED_DIR);
     let spine_unchanged = previous
         .is_some_and(|p| p.spine_len == marks.spine_len && p.spine_records == marks.spine_records);
-    if !(spine_unchanged && link_committed(&committed, &stage, "sanitized")) {
+    if !(spine_unchanged
+        && link_committed(
+            &committed,
+            &stage,
+            "sanitized",
+            state.published_spine_identity.get(),
+        ))
+    {
         write_artifact(&dir, &stage, "sanitized", &state.store.spine_bytes())?;
     }
+    let spine_identity = artifact_identity(&stage.join("sanitized"))?;
     let vault_manifest = state.store.vault_manifest();
     let vault_bytes = serde_json::to_vec(&vault_manifest)
         .map_err(|error| format!("encode vault manifest failed: {error}"))?;
@@ -47,12 +56,18 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
         .map_err(|error| format!("open vault staging directory failed: {error}"))?;
     let committed_vault = committed.join("vault");
     let prior_slots = state.published_vault_slots.borrow();
+    let prior_identities = state.published_vault_identities.borrow();
     let mut published_slots = std::collections::HashSet::new();
+    let mut published_identities = std::collections::HashMap::new();
     for item in vault_manifest.slots.iter().filter(|item| !item.erased) {
         let name = crate::context_store::vault::slot_file_name(&item.handle);
         let linked = prior_slots.contains(&item.handle)
-            && std::fs::hard_link(committed_vault.join(&name), stage.join("vault").join(&name))
-                .is_ok();
+            && link_committed(
+                &committed_vault,
+                &stage.join("vault"),
+                &name,
+                prior_identities.get(&item.handle).copied(),
+            );
         if !linked {
             let bytes = state
                 .store
@@ -61,6 +76,10 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
             write_artifact(&stage_vault, &stage.join("vault"), &name, &bytes)?;
         }
         published_slots.insert(item.handle.clone());
+        published_identities.insert(
+            item.handle.clone(),
+            artifact_identity(&stage.join("vault").join(&name))?,
+        );
     }
     stage_vault
         .open_file(".")
@@ -69,6 +88,7 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
     dir.open_file(".")
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("sync context staging directory failed: {error}"))?;
+    drop(prior_identities);
     drop(prior_slots);
     write_artifact(&dir, &stage, "events.log", policy_events(state)?.as_bytes())?;
     let checkpoints = checkpoint_lines(state)?;
@@ -118,7 +138,9 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
     // The marks advance only after every artifact they describe is published,
     // so a failed publication never lets a later one skip what it left behind.
     state.published.set(Some(marks));
+    state.published_spine_identity.set(Some(spine_identity));
     *state.published_vault_slots.borrow_mut() = published_slots;
+    *state.published_vault_identities.borrow_mut() = published_identities;
     Ok(())
 }
 
@@ -126,7 +148,32 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
 /// stage. The committed file was fully written and synced when it was first
 /// published; the stage's directory rename and sync commit the new link.
 /// Returns false (so the caller re-encodes) when the committed copy is absent.
-fn link_committed(committed: &Path, stage: &Path, name: &str) -> bool {
+fn artifact_identity(
+    path: &Path,
+) -> Result<crate::session::context_persist::ArtifactIdentity, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("inspect context artifact identity failed: {error}"))?;
+    if !metadata.is_file() {
+        return Err("context artifact is not a regular file".into());
+    }
+    Ok(crate::session::context_persist::ArtifactIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+fn link_committed(
+    committed: &Path,
+    stage: &Path,
+    name: &str,
+    expected: Option<crate::session::context_persist::ArtifactIdentity>,
+) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    if artifact_identity(&committed.join(name)).ok() != Some(expected) {
+        return false;
+    }
     std::fs::hard_link(committed.join(name), stage.join(name)).is_ok()
 }
 

@@ -93,6 +93,30 @@ fn changed_vault_slots_are_written_and_unchanged_slots_are_linked() {
 }
 
 #[test]
+fn alternating_live_siblings_never_mix_prefix_metadata_and_vault_slots() {
+    let (root, store, parent) = prepared_store("alternating-live-siblings");
+    context_publish::persist_context(&store, &parent).unwrap();
+    let id = SessionId::parse(&store.session_id).unwrap();
+    let store_b = SessionStore::load_at(&id, root.path()).unwrap();
+
+    let mut a = context_recover::recover_context_state(&store).unwrap();
+    let mut b = context_recover::recover_context_state(&store_b).unwrap();
+    let a_handle = a.store.vault_put(b"A prefix", "request-prefix").unwrap();
+    let b_handle = b.store.vault_put(b"B prefix", "request-prefix").unwrap();
+    assert_eq!(
+        a_handle, b_handle,
+        "sibling contexts allocate the same slot"
+    );
+
+    context_publish::persist_context(&store, &a).unwrap();
+    context_publish::persist_context(&store_b, &b).unwrap();
+    context_publish::persist_context(&store, &a).unwrap();
+
+    let cold = context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(cold.store.vault_get(&a_handle).unwrap(), b"A prefix");
+}
+
+#[test]
 fn recovered_process_writes_each_live_slot_before_linking_it() {
     let (_root, store, mut state) = prepared_store("publish-links-restart");
     let handle = state.store.vault_put(b"retained", "probe").unwrap();
