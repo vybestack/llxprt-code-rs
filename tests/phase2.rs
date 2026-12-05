@@ -455,7 +455,7 @@ fn u32_max_turn_state_cannot_panic() {
     let state = SessionState {
         provider_epoch: 0,
         tool_entry_count: 0,
-        round_count_total: 0,
+        round_count_total: 1,
         render_contracts: Vec::new(),
         version: llxprt_code_rs::session::STORE_VERSION,
         session_id: "s9max".into(),
@@ -499,7 +499,7 @@ fn child_of_failed_parent_is_corrupt() {
     let state = SessionState {
         provider_epoch: 0,
         tool_entry_count: 0,
-        round_count_total: 0,
+        round_count_total: 3,
         render_contracts: Vec::new(),
         version: llxprt_code_rs::session::STORE_VERSION,
         session_id: "failedparent".into(),
@@ -537,7 +537,7 @@ fn turn1_child_of_turn2_parent_is_corrupt() {
     let st: SessionState = SessionState {
         provider_epoch: 0,
         tool_entry_count: 0,
-        round_count_total: 0,
+        round_count_total: 1,
         render_contracts: Vec::new(),
         version: llxprt_code_rs::session::STORE_VERSION,
         session_id: "turn1child2".into(),
@@ -1457,13 +1457,18 @@ fn admitted_live_bytes_are_digest_only_after_authenticated_reopen() {
         .iter()
         .find(|branch| branch.branch_id == r.branch_id)
         .expect("published branch");
-    let resident_round = st
-        .read_archived_round(&resident_branch.branch_id, 0)
-        .unwrap();
-    let resident_call = &resident_round.calls[0];
+    let resident_rounds = (0..resident_branch.round_count)
+        .map(|ordinal| {
+            st.read_archived_round(&resident_branch.branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
     assert!(
-        resident_call.result_live.is_empty(),
-        "the resident transcript retains no admitted live bytes"
+        resident_rounds
+            .iter()
+            .flat_map(|round| &round.calls)
+            .all(|call| call.result_live.is_empty()),
+        "the resident transcript retains no admitted live bytes in any archived round"
     );
 
     // The durable side is the ONE bounded CTXDIGEST record. Reopen ONLY through the
@@ -1479,8 +1484,14 @@ fn admitted_live_bytes_are_digest_only_after_authenticated_reopen() {
         .find(|b| b.branch_id == r.branch_id)
         .unwrap();
     assert_eq!(branch.lifecycle, Lifecycle::Completed);
-    let archived = st2.read_archived_round(&branch.branch_id, 0).unwrap();
-    let call = &archived.calls[0];
+    let archived_rounds = (0..branch.round_count)
+        .map(|ordinal| st2.read_archived_round(&branch.branch_id, ordinal).unwrap())
+        .collect::<Vec<_>>();
+    assert!(archived_rounds.iter().all(|round| {
+        round.calls.iter().all(|call| call.result_live.is_empty())
+            && !serde_json::to_string(round).unwrap().contains(&fixture)
+    }));
+    let call = &archived_rounds[0].calls[0];
     assert!(
         call.result.starts_with("CTXDIGEST v1 tool=read_file "),
         "the bulk result is retained as a digest record: {}",
@@ -1958,8 +1969,13 @@ fn oversized_search_output_is_bounded_before_retention() {
         .iter()
         .find(|branch| branch.branch_id == reserved.branch_id)
         .unwrap();
-    let archived = st.read_archived_round(&branch.branch_id, 0).unwrap();
-    let retained = &archived.calls[0].result;
+    let archived_rounds = (0..branch.round_count)
+        .map(|ordinal| st.read_archived_round(&branch.branch_id, ordinal).unwrap())
+        .collect::<Vec<_>>();
+    assert!(archived_rounds
+        .iter()
+        .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) }));
+    let retained = &archived_rounds[0].calls[0].result;
     assert!(
         retained.starts_with("CTXDIGEST v1 tool=search_file_content "),
         "the oversized result is retained as a digest record: {retained}"
@@ -2076,10 +2092,13 @@ fn checkpoint_extends_lease() {
     assert_eq!(b.lifecycle, Lifecycle::Pending, "checkpoint leaves pending");
     assert_eq!(b.round_count, 1);
     assert!(
-        st.read_archived_round(&b.branch_id, 0).unwrap().calls[0]
-            .result_live
-            .is_empty(),
-        "checkpoint's resident transcript releases live payloads"
+        (0..b.round_count).all(|ordinal| st
+            .read_archived_round(&b.branch_id, ordinal)
+            .unwrap()
+            .calls
+            .iter()
+            .all(|call| call.result_live.is_empty())),
+        "checkpoint's resident transcript releases live payloads from every archived round"
     );
     assert_eq!(b.owner, r.owner);
 }
@@ -2139,14 +2158,20 @@ fn store_publication_releases_resident_live_bytes_without_mutating_agent_rounds(
         .find(|branch| branch.branch_id == checkpoint_reservation.branch_id)
         .expect("completed branch");
     assert_eq!(completed_branch.lifecycle, Lifecycle::Completed);
+    let completed_rounds = (0..completed_branch.round_count)
+        .map(|ordinal| {
+            checkpoint_store
+                .read_archived_round(&completed_branch.branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(completed_rounds[0].calls[0].result, "persisted tool result");
     assert!(
-        checkpoint_store
-            .read_archived_round(&completed_branch.branch_id, 0)
-            .unwrap()
-            .calls[0]
-            .result_live
-            .is_empty(),
-        "completed resident state releases the live provider allocation"
+        completed_rounds
+            .iter()
+            .flat_map(|round| &round.calls)
+            .all(|call| call.result_live.is_empty()),
+        "completed resident state releases live provider allocations from every archived round"
     );
 
     let failed_store = store("live-publication-failed");
@@ -2179,14 +2204,23 @@ fn store_publication_releases_resident_live_bytes_without_mutating_agent_rounds(
         .find(|branch| branch.branch_id == failed_reservation.branch_id)
         .expect("failed branch");
     assert_eq!(failed_branch.lifecycle, Lifecycle::Failed);
+    let failed_rounds = (0..failed_branch.round_count)
+        .map(|ordinal| {
+            failed_store
+                .read_archived_round(&failed_branch.branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        failed_rounds[0].calls[0].result,
+        "persisted failure-prefix result"
+    );
     assert!(
-        failed_store
-            .read_archived_round(&failed_branch.branch_id, 0)
-            .unwrap()
-            .calls[0]
-            .result_live
-            .is_empty(),
-        "failed resident state releases the live provider allocation"
+        failed_rounds
+            .iter()
+            .flat_map(|round| &round.calls)
+            .all(|call| call.result_live.is_empty()),
+        "failed resident state releases live provider allocations from every archived round"
     );
 }
 

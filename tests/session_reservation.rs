@@ -523,11 +523,10 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     let cwd = new_cwd();
     let _root = shared_root();
 
-    // Build a substantial completed chain through committed round events so its
-    // indexed pages are valid. Fill the rest of the near-limit state with failed,
-    // roundless branches to keep this validation fixture bounded in runtime.
-    const COMMITTED_CHAIN_LEN: usize = 128;
+    // Build a substantial completed chain, then fill the branch cap with failed,
+    // roundless records so archive publication remains bounded.
     let store_ok = SessionStore::load(&SessionId::parse("resv-chain").unwrap()).unwrap();
+    const COMMITTED_CHAIN_LEN: usize = 128;
     let rounds = [RoundRecord {
         thinking: String::new(),
         continuation: None,
@@ -536,23 +535,18 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     }];
     for index in 0..COMMITTED_CHAIN_LEN {
         let prompt = format!("P{}", index + 1);
-        let requested_turn = (index != 0).then_some(1);
         let reserved = store_ok
-            .start_request(requested_turn, None, &prompt, &cwd)
+            .start_request((index != 0).then_some(1), None, &prompt, &cwd)
             .unwrap();
         store_ok.finalize(&reserved, "done", &rounds).unwrap();
     }
 
-    // The ordinary reservation path creates the indexed rounds. Adjust only the
-    // committed branches' lineage metadata, then add roundless terminal branches
-    // to exercise the near-MAX_BRANCHES bound without thousands of full rewrites.
     let mut valid = store_ok.snapshot().unwrap();
     let branch_ids = valid
         .branches
         .iter()
         .map(|branch| branch.branch_id.clone())
         .collect::<Vec<_>>();
-    assert_eq!(branch_ids.len(), COMMITTED_CHAIN_LEN);
     for (index, branch) in valid.branches.iter_mut().enumerate() {
         branch.turn = (index as u32) + 1;
         branch.attempt = 1;
@@ -581,14 +575,12 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     store_ok.snapshot().unwrap();
 
     // A chain cap violation is the early hard cap, not a panic and not a hang.
-    let chain = store_ok.snapshot().unwrap();
-    let mut cycle_state = chain;
+    let mut cycle_state = store_ok.snapshot().unwrap();
     cycle_state.session_id = "resv-cycle".into();
     // A cycle-shaped graph is rejected as corruption (the +1 turn contract makes the
     // parent cycle itself inconsistent, so the rejection is always deterministic).
     cycle_state.branches[COMMITTED_CHAIN_LEN - 1].parent_branch = Some("b1".to_string());
     let store_cy = SessionStore::load(&SessionId::parse("resv-cycle").unwrap()).unwrap();
-    // Corruption is rejected when the snapshot is installed.
     match store_cy
         .replace_snapshot(&cycle_state)
         .and_then(|()| store_cy.snapshot())
@@ -602,13 +594,13 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
         let valid_again = SessionState {
             provider_epoch: 0,
             tool_entry_count: 0,
-            round_count_total: 0,
+            round_count_total: valid.round_count_total,
             render_contracts: Vec::new(),
             version: llxprt_code_rs::session::STORE_VERSION,
             session_id: "resv-over".into(),
-            cwd: None,
-            cwd_dev: 0,
-            cwd_ino: 0,
+            cwd: valid.cwd.clone(),
+            cwd_dev: valid.cwd_dev,
+            cwd_ino: valid.cwd_ino,
             branches: cycle_state.branches.clone(),
             next_branch_seq: MAX_BRANCHES as u64,
         };

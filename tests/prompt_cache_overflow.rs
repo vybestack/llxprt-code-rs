@@ -208,6 +208,13 @@ fn run_case(off: bool, cached_overflow: bool) {
         .calls
         .is_empty());
     let persisted = serde_json::to_vec(&state).unwrap();
+    let archived_before = (0..branch.round_count)
+        .map(|ordinal| {
+            store
+                .read_archived_round(&branch.branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
     std::fs::remove_file(work.path().join("cache.jsonl")).unwrap();
     let replay = invoke();
     assert!(
@@ -225,6 +232,18 @@ fn run_case(off: bool, cached_overflow: bool) {
     assert_eq!(
         serde_json::to_vec(&store.snapshot().unwrap()).unwrap(),
         persisted
+    );
+    let replay_state = store.snapshot().unwrap();
+    let archived_after = (0..replay_state.branches[0].round_count)
+        .map(|ordinal| {
+            store
+                .read_archived_round(&replay_state.branches[0].branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        serde_json::to_value(&archived_after).unwrap(),
+        serde_json::to_value(&archived_before).unwrap()
     );
     assert_eq!(
         std::fs::read_to_string(work.path().join("fixture.txt")).unwrap(),

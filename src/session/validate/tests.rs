@@ -98,7 +98,7 @@ fn completed(rounds: Vec<RoundRecord>, summary: &str) -> Result<SessionState, St
 
 fn reject_completed(rounds: Vec<RoundRecord>, summary: &str, expected: &str) {
     let mut state = pending_state();
-    let error = apply_round_event(
+    match apply_round_event(
         &mut state,
         Event::BranchCompleted {
             branch_id: "b1".into(),
@@ -106,9 +106,10 @@ fn reject_completed(rounds: Vec<RoundRecord>, summary: &str, expected: &str) {
             rounds,
             summary: summary.into(),
         },
-    )
-    .expect_err("invalid round history must be rejected");
-    assert!(error.to_string().contains(expected), "{error}");
+    ) {
+        Err(StoreError::Corrupt(message)) => assert!(message.contains(expected), "{message}"),
+        other => panic!("expected corrupt state, got {other:?}"),
+    }
     assert_eq!(state.branches[0].round_count, 0, "rejection is atomic");
     assert_eq!(state.branches[0].lifecycle, Lifecycle::Pending);
 }
@@ -118,6 +119,51 @@ fn valid_rounds() -> Vec<RoundRecord> {
         round("working", vec![call("call-1")]),
         round("done", vec![]),
     ]
+}
+
+#[test]
+fn metadata_only_maximum_depth_branch_chain_validates_and_cycle_is_corrupt() {
+    let mut state = SessionState::empty("max-depth");
+    state.next_branch_seq = crate::session::MAX_BRANCHES as u64;
+    state.round_count_total = crate::session::MAX_BRANCHES;
+    let mut base = pending_state().branches.remove(0);
+    base.lifecycle = Lifecycle::Completed;
+    base.owner.clear();
+    base.reserved_at = 0;
+    base.lease_expiry = 0;
+    base.round_count = 1;
+    base.summary = "done".into();
+    base.final_round_assistant_digest = Sha256::digest(b"done").into();
+    state.branches = (0..crate::session::MAX_BRANCHES)
+        .map(|index| {
+            let mut branch = base.clone();
+            branch.branch_id = format!("b{}", index + 1);
+            branch.turn = (index as u32) + 1;
+            branch.parent_branch = index
+                .checked_sub(1)
+                .map(|parent| format!("b{}", parent + 1));
+            branch.parent_turn = index as u32;
+            branch.parent_attempt = u32::from(index != 0);
+            branch
+        })
+        .collect();
+    state.validate().unwrap();
+
+    let mut cycle = state.clone();
+    cycle.branches[crate::session::MAX_BRANCHES - 1].parent_branch = Some("b1".into());
+    assert!(matches!(cycle.validate(), Err(StoreError::Corrupt(_))));
+
+    let mut over = state;
+    let mut extra = base;
+    extra.branch_id = format!("b{}", crate::session::MAX_BRANCHES + 1);
+    extra.lifecycle = Lifecycle::Failed;
+    extra.round_count = 0;
+    extra.summary.clear();
+    extra.error = "fixture failure".into();
+    over.branches.push(extra);
+    assert!(
+        matches!(over.validate(), Err(StoreError::Corrupt(message)) if message.contains("too many branches"))
+    );
 }
 
 #[test]
@@ -216,15 +262,28 @@ fn unknown_tools_and_impossible_completed_transcripts_are_rejected() {
     );
 
     reject_completed(
-        vec![round("intermediate", vec![]), round("done", vec![])],
-        "done",
-        "only a completed branch may have a final no-tool round",
+        vec![round("working", vec![call("call-1")])],
+        "working",
+        "final no-tool round",
     );
 
     reject_completed(
-        vec![round("only tool call", vec![call("call-1")])],
-        "summary does not match",
-        "completed summary disagrees with the final no-tool round",
+        vec![
+            round("working", vec![call("call-1")]),
+            round("done", vec![]),
+        ],
+        "different",
+        "final no-tool round",
+    );
+
+    reject_completed(
+        vec![
+            round("working", vec![call("call-1")]),
+            round("impossible early stop", vec![]),
+            round("done", vec![]),
+        ],
+        "done",
+        "only a completed branch",
     );
 }
 
@@ -506,7 +565,7 @@ fn prompt_summary_error_lease_and_lifecycle_fields_are_enforced() {
     ));
 
     let mut state = pending_state();
-    let error = apply_round_event(
+    match apply_round_event(
         &mut state,
         Event::BranchFailed {
             branch_id: "b1".into(),
@@ -514,9 +573,10 @@ fn prompt_summary_error_lease_and_lifecycle_fields_are_enforced() {
             rounds: vec![],
             error: "e".repeat(crate::redact::MAX_ERROR_TEXT_BYTES + 1),
         },
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("error exceeds"));
+    ) {
+        Err(StoreError::Corrupt(message)) => assert!(message.contains("error exceeds")),
+        other => panic!("expected corrupt state, got {other:?}"),
+    }
 }
 
 #[test]
