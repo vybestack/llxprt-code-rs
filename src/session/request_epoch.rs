@@ -5,6 +5,7 @@ use crate::session::{HistoryTurn, ReservedRequest, SessionStore, StoreError};
 use serde::{Deserialize, Serialize};
 use serdes_ai::core::ModelRequest;
 use sha2::{Digest, Sha256};
+use std::io::{self, Write};
 
 pub(crate) type RequestPrefixes = std::collections::BTreeMap<String, RequestPrefix>;
 
@@ -37,6 +38,37 @@ fn encode(requests: &[ModelRequest]) -> Result<Vec<u8>, StoreError> {
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
+struct HashWriter {
+    hasher: Sha256,
+    bytes: usize,
+}
+
+impl Write for HashWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.hasher.update(buffer);
+        self.bytes = self
+            .bytes
+            .checked_add(buffer.len())
+            .ok_or_else(|| io::Error::other("serialized request length overflow"))?;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encoded_digest(requests: &[ModelRequest]) -> Result<(String, usize), StoreError> {
+    let mut writer = HashWriter {
+        hasher: Sha256::new(),
+        bytes: 0,
+    };
+    serde_json::to_writer(&mut writer, requests)
+        .map_err(|e| StoreError::Invalid(format!("encode request prefix: {e}")))?;
+    Ok((format!("{:x}", writer.hasher.finalize()), writer.bytes))
+}
+
 /// Opens one segment and checks its digest; the bytes are what was sealed.
 fn open_segment(
     state: &super::context_persist::ContextState,
@@ -168,15 +200,14 @@ impl SessionStore {
                 return Err(StoreError::Invalid(EpochError::GovernorRefused.to_string()));
             }
         }
-        let bytes = encode(requests)?;
-        let head_digest = digest(&bytes);
+        let (head_digest, bytes_len) = encoded_digest(requests)?;
         let epoch = if let Some(trigger) = trigger {
             // Checkpoints are rare; only they need the old prefix's full size.
             let old_bytes = prior
                 .as_ref()
-                .map(|prefix| load(state, prefix).and_then(|old| encode(&old)))
+                .map(|prefix| load(state, prefix).and_then(|old| encoded_digest(&old)))
                 .transpose()?
-                .map_or(0, |b| b.len() as u64);
+                .map_or(0, |(_, len)| len as u64);
             state
                 .policy
                 .checkpoint(CheckpointCut {
@@ -184,7 +215,7 @@ impl SessionStore {
                     head_requests: requests.len(),
                     trigger,
                     armed: trigger == CutTrigger::BudgetPressure,
-                    bytes_reclaimed: old_bytes.saturating_sub(bytes.len() as u64),
+                    bytes_reclaimed: old_bytes.saturating_sub(bytes_len as u64),
                     bytes_invalidated: old_bytes,
                     tokens_invalidated: None,
                 })
@@ -198,7 +229,6 @@ impl SessionStore {
                 .start(head_digest.clone(), requests.len())
                 .map_err(|e| StoreError::Invalid(e.to_string()))?
         };
-        drop(bytes);
         let segments = match prior.as_ref().filter(|_| trigger.is_none()) {
             // An append shares every earlier segment and seals only the new tail.
             Some(prior) => {
@@ -334,10 +364,42 @@ fn is_append(prior: Option<&RequestPrefix>, requests: &[ModelRequest]) -> Result
     let mut start = 0usize;
     for segment in &prior.segments {
         let end = start + segment.requests;
-        if digest(&encode(&requests[start..end])?) != segment.digest {
+        if encoded_digest(&requests[start..end])?.0 != segment.digest {
             return Ok(false);
         }
         start = end;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serdes_ai::core::{ModelRequestPart, ToolReturnPart, UserPromptPart};
+
+    #[test]
+    fn streaming_request_digest_matches_vec_encoding() {
+        let requests = [
+            Vec::new(),
+            vec![ModelRequest::with_parts(vec![
+                ModelRequestPart::UserPrompt(UserPromptPart::new("plain request")),
+            ])],
+            vec![
+                ModelRequest::with_parts(vec![ModelRequestPart::UserPrompt(UserPromptPart::new(
+                    "こんにちは, café 🌱",
+                ))]),
+                ModelRequest::with_parts(vec![ModelRequestPart::ToolReturn(
+                    ToolReturnPart::success("read_file", "résumé contents")
+                        .with_tool_call_id("call-1"),
+                )]),
+            ],
+        ];
+
+        for requests in &requests {
+            let bytes = serde_json::to_vec(requests).unwrap();
+            let (streamed_digest, streamed_len) = encoded_digest(requests).unwrap();
+            assert_eq!(streamed_digest, digest(&bytes));
+            assert_eq!(streamed_len, bytes.len());
+        }
+    }
 }
