@@ -122,7 +122,11 @@ pub(super) fn apply_committed_batch(
         .try_into()
         .map_err(|_| corrupt("indexed round count overflow"))?;
     let mut totals = RunningTotals::from(&state.branches[position]);
-    let mut ids = std::collections::HashSet::new();
+    let mut ids = committed_tool_ids(
+        dir,
+        &state.branches[position].branch_id,
+        state.branches[position].round_count,
+    )?;
     for (offset, reference) in round_references.iter().enumerate() {
         let ordinal = start
             .checked_add(offset as u64)
@@ -532,6 +536,43 @@ fn validate_round(
     totals.final_round_has_calls = !round.calls.is_empty();
     totals.final_round_assistant_digest = assistant_digest(&round.assistant);
     Ok(())
+}
+
+pub(super) fn validate_tool_id_suffix(
+    dir: &openat::Dir,
+    branch: &BranchRecord,
+    suffix: &[RoundRecord],
+) -> Result<(), StoreError> {
+    let mut ids = committed_tool_ids(dir, &branch.branch_id, branch.round_count)?;
+    for call in suffix.iter().flat_map(|round| &round.calls) {
+        if call.id.is_empty() || !ids.insert(call.id.clone()) {
+            return Err(StoreError::Invalid(
+                "empty or duplicate tool call id in branch".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn committed_tool_ids(
+    dir: &openat::Dir,
+    branch_id: &str,
+    round_count: usize,
+) -> Result<std::collections::HashSet<String>, StoreError> {
+    let handle = log::round_archive::branch_handle(branch_id);
+    let mut ids = std::collections::HashSet::new();
+    for ordinal in 0..round_count {
+        let bytes = log::round_archive::read_round(dir, handle, ordinal as u64)?
+            .ok_or_else(|| corrupt("committed round is missing from archive"))?;
+        let round: RoundRecord = serde_json::from_slice(&bytes)
+            .map_err(|_| corrupt("committed round payload is invalid"))?;
+        for call in round.calls {
+            if !ids.insert(call.id) {
+                return Err(corrupt("duplicate tool call id in committed branch"));
+            }
+        }
+    }
+    Ok(ids)
 }
 
 fn append_rounds(

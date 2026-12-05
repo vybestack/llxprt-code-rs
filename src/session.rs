@@ -125,7 +125,13 @@ impl HistoryCursor {
                 "history cursor round ordinal is out of bounds".to_string(),
             ));
         }
-        SessionStore::read_archived_round_at(session, config_root, &turn.branch_id, ordinal)
+        SessionStore::read_archived_round_at(
+            session,
+            config_root,
+            &turn.branch_id,
+            ordinal,
+            turn.round_count,
+        )
     }
 }
 
@@ -818,13 +824,30 @@ impl SessionStore {
             .map_err(|_| StoreError::Corrupt("archived round payload is invalid".into()))
     }
 
-    /// Read one committed transcript round using existing files only. This path does not
-    /// open a writable SessionStore, create a lock, repair a tail, or publish archive heads.
+    fn read_archived_round_through_from_dir(
+        dir: &openat::Dir,
+        branch_id: &str,
+        ordinal: usize,
+        committed_count: usize,
+    ) -> Result<RoundRecord, StoreError> {
+        let branch = log::round_archive::branch_handle(branch_id);
+        let ordinal = u64::try_from(ordinal)
+            .map_err(|_| StoreError::Corrupt("round ordinal overflow".into()))?;
+        let committed_count = u64::try_from(committed_count)
+            .map_err(|_| StoreError::Corrupt("round count overflow".into()))?;
+        let bytes = log::round_archive::read_round_through(dir, branch, ordinal, committed_count)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError::Corrupt("archived round payload is invalid".into()))
+    }
+
+    /// Read one committed transcript round using the count verified by read-only replay.
+    /// This path does not publish a head or repair the archive.
     pub(crate) fn read_archived_round_at(
         session: &SessionId,
         config_root: &Path,
         branch_id: &str,
         ordinal: usize,
+        committed_count: usize,
     ) -> Result<RoundRecord, StoreError> {
         let config = crate::tools::open_root(config_root).map_err(StoreError::Io)?;
         let sessions = config
@@ -833,7 +856,7 @@ impl SessionStore {
         let dir = sessions
             .sub_dir(&session.id)
             .map_err(|_| StoreError::Io("open existing session directory failed".into()))?;
-        Self::read_archived_round_from_dir(&dir, branch_id, ordinal)
+        Self::read_archived_round_through_from_dir(&dir, branch_id, ordinal, committed_count)
     }
 
     /// Persist retry metadata before sleeping or reissuing; never model input.
@@ -877,6 +900,10 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             let branch = self.live_branch(&state, reserved)?;
+            let suffix = rounds.get(branch.round_count..).ok_or_else(|| {
+                StoreError::Invalid("persisted rounds are not a prefix of supplied rounds".into())
+            })?;
+            replay::validate_tool_id_suffix(&self.dir, branch, suffix)?;
             let rounds = self.context_exchange(rounds)?;
             let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
             self.append_event(log::Event::Checkpoint {
@@ -900,13 +927,12 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             let branch = self.branch_for_terminal(&state, reserved)?;
-            let rounds = self.context_exchange(rounds)?;
             if branch.lifecycle == Lifecycle::Completed {
                 if branch.owner != reserved.owner {
                     return Err(StoreError::Stale);
                 }
                 if branch.summary == summary
-                    && self.archived_rounds_equal(&branch.branch_id, &rounds)?
+                    && self.archived_rounds_equal(&branch.branch_id, rounds)?
                 {
                     return Ok(());
                 }
@@ -919,6 +945,11 @@ impl SessionStore {
                     "cannot complete a failed branch".into(),
                 ));
             }
+            let suffix = rounds.get(branch.round_count..).ok_or_else(|| {
+                StoreError::Invalid("persisted rounds are not a prefix of supplied rounds".into())
+            })?;
+            replay::validate_tool_id_suffix(&self.dir, branch, suffix)?;
+            let rounds = self.context_exchange(rounds)?;
             let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
             // The context artifacts are durable before BranchCompleted is
             // appended: the event is what makes completion observable to a
@@ -946,14 +977,11 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             let branch = self.branch_for_terminal(&state, reserved)?;
-            let rounds = self.context_exchange(rounds)?;
             if branch.lifecycle == Lifecycle::Failed {
                 if branch.owner != reserved.owner {
                     return Err(StoreError::Stale);
                 }
-                if branch.error == error
-                    && self.archived_rounds_equal(&branch.branch_id, &rounds)?
-                {
+                if branch.error == error && self.archived_rounds_equal(&branch.branch_id, rounds)? {
                     return Ok(());
                 }
                 return Err(StoreError::Invalid(
@@ -963,6 +991,11 @@ impl SessionStore {
             if branch.lifecycle == Lifecycle::Completed {
                 return Err(StoreError::Invalid("cannot fail a completed branch".into()));
             }
+            let suffix = rounds.get(branch.round_count..).ok_or_else(|| {
+                StoreError::Invalid("persisted rounds are not a prefix of supplied rounds".into())
+            })?;
+            replay::validate_tool_id_suffix(&self.dir, branch, suffix)?;
+            let rounds = self.context_exchange(rounds)?;
             let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
             self.append_event(log::Event::BranchFailed {
                 branch_id: branch.branch_id.clone(),
