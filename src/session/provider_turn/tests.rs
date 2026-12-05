@@ -305,6 +305,50 @@ fn ledger_damage_after_caching_fails_closed() {
 }
 
 #[test]
+fn fully_warmed_ledger_refuses_truncation_without_manifest_change() {
+    for damage in ["truncate", "delete", "replace"] {
+        let (root, store, reserved) = fixture();
+        let permit = store
+            .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+            .unwrap();
+        store
+            .provider_command(
+                &reserved,
+                Command::Stage {
+                    identity: permit.intent().identity.clone(),
+                    bytes: b"reply".to_vec(),
+                },
+            )
+            .unwrap();
+        assert_eq!(store.committed_provider_turns().unwrap().len(), 1);
+        let log = store.session_dir.join("provider-turn-ledger.log");
+        match damage {
+            "truncate" => {
+                let mut bytes = std::fs::read(&log).unwrap();
+                bytes.truncate(bytes.len() - 1);
+                std::fs::write(&log, bytes).unwrap();
+            }
+            "delete" => std::fs::remove_file(&log).unwrap(),
+            "replace" => {
+                let replacement = store.session_dir.join("replacement-ledger");
+                let bytes = std::fs::read(&log).unwrap();
+                std::fs::write(&replacement, bytes).unwrap();
+                std::fs::rename(replacement, &log).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                store.committed_provider_turns(),
+                Err(StoreError::Corrupt(_)) | Err(StoreError::Io(_))
+            ),
+            "{damage} must invalidate a fully warmed cursor"
+        );
+        drop(root);
+    }
+}
+
+#[test]
 fn commands_cannot_target_a_previous_owners_intent() {
     let (root, store, reserved) = fixture();
     let old = store

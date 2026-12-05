@@ -429,6 +429,7 @@ pub(crate) struct ReplayCursor {
     pub(crate) offset: u64,
     pub(crate) sequence: u64,
     pub(crate) previous: [u8; DIGEST_LEN],
+    pub(crate) file_identity: Option<(u64, u64)>,
 }
 
 #[cfg(test)]
@@ -457,19 +458,41 @@ pub(crate) fn replay_from(
         }
         return Ok(from);
     };
+    let mut file = open_log(dir, libc::O_RDONLY)?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| StoreError::Io("inspect provider ledger failed".into()))?;
+    use std::os::unix::fs::MetadataExt as _;
+    let identity = (metadata.dev(), metadata.ino());
     if manifest.committed_offset == from.offset {
         if manifest.sequence != from.sequence || manifest.digest != from.previous {
             return Err(StoreError::Corrupt(
                 "provider ledger manifest cursor is inconsistent".into(),
             ));
         }
-        return Ok(from);
+        if from.file_identity.is_some_and(|cached| cached != identity) {
+            return Err(StoreError::Corrupt(
+                "provider ledger file identity changed".into(),
+            ));
+        }
+        let mut cursor = from;
+        cursor.file_identity = Some(identity);
+        if metadata.len() < manifest.committed_offset {
+            return Err(StoreError::Corrupt(
+                "provider ledger is shorter than its manifest".into(),
+            ));
+        }
+        return Ok(cursor);
     }
-    let mut file = open_log(dir, libc::O_RDONLY)?;
-    let length = file
-        .metadata()
-        .map_err(|_| StoreError::Io("inspect provider ledger failed".into()))?
-        .len();
+    let length = metadata.len();
+    if from
+        .file_identity
+        .is_some_and(|previous| previous != identity)
+    {
+        return Err(StoreError::Corrupt(
+            "provider ledger file identity changed".into(),
+        ));
+    }
     if length < manifest.committed_offset {
         return Err(StoreError::Corrupt(
             "provider ledger is shorter than its manifest".into(),
@@ -560,6 +583,7 @@ pub(crate) fn replay_from(
         offset,
         sequence,
         previous,
+        file_identity: Some(identity),
     })
 }
 
