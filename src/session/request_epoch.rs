@@ -17,8 +17,79 @@ pub(crate) type RequestPrefixes = std::collections::BTreeMap<String, RequestPref
 #[serde(deny_unknown_fields)]
 pub(crate) struct RequestPrefix {
     pub epoch: u64,
+    pub base: Option<(String, usize)>,
     pub segments: Vec<PrefixSegment>,
     pub requests: usize,
+}
+
+fn resolve_segments<'a>(
+    prefixes: &'a RequestPrefixes,
+    branch: &str,
+    visiting: &mut std::collections::BTreeSet<String>,
+) -> Result<Vec<&'a PrefixSegment>, StoreError> {
+    if !visiting.insert(branch.to_string()) {
+        return Err(StoreError::Corrupt(
+            "context request prefix base cycle".into(),
+        ));
+    }
+    let prefix = prefixes
+        .get(branch)
+        .ok_or_else(|| StoreError::Corrupt("context request prefix base is missing".into()))?;
+    let mut segments = if let Some((base, count)) = &prefix.base {
+        let mut inherited = resolve_segments(prefixes, base, visiting)?;
+        let inherited_requests = inherited
+            .iter()
+            .map(|segment| segment.requests)
+            .sum::<usize>();
+        if *count > inherited_requests {
+            return Err(StoreError::Corrupt(
+                "context request prefix base exceeds its segment count".into(),
+            ));
+        }
+        let mut remaining = *count;
+        let mut take = 0;
+        for segment in &inherited {
+            if remaining == 0 {
+                break;
+            }
+            if segment.requests > remaining {
+                return Err(StoreError::Corrupt(
+                    "context request prefix base splits a segment".into(),
+                ));
+            }
+            remaining -= segment.requests;
+            take += 1;
+        }
+        if remaining != 0 {
+            return Err(StoreError::Corrupt(
+                "context request prefix base count mismatch".into(),
+            ));
+        }
+        inherited.truncate(take);
+        inherited
+    } else {
+        Vec::new()
+    };
+    visiting.remove(branch);
+    segments.extend(prefix.segments.iter());
+    if segments
+        .iter()
+        .map(|segment| segment.requests)
+        .sum::<usize>()
+        != prefix.requests
+    {
+        return Err(StoreError::Corrupt(
+            "context request prefix length mismatch".into(),
+        ));
+    }
+    Ok(segments)
+}
+
+fn resolved_segments<'a>(
+    prefixes: &'a RequestPrefixes,
+    branch: &str,
+) -> Result<Vec<&'a PrefixSegment>, StoreError> {
+    resolve_segments(prefixes, branch, &mut std::collections::BTreeSet::new())
 }
 
 /// One sealed slice of a prefix: the JSON array encoding of `requests`
@@ -88,10 +159,15 @@ fn open_segment(
 
 fn load(
     state: &super::context_persist::ContextState,
-    prefix: &RequestPrefix,
+    branch: &str,
 ) -> Result<Vec<ModelRequest>, StoreError> {
+    let prefix = state
+        .request_prefixes
+        .get(branch)
+        .ok_or_else(|| StoreError::Corrupt("context request prefix is missing".into()))?;
+    let segments = resolved_segments(&state.request_prefixes, branch)?;
     let mut requests = Vec::with_capacity(prefix.requests);
-    for segment in &prefix.segments {
+    for segment in segments {
         let bytes = open_segment(state, segment)?;
         let slice: Vec<ModelRequest> = serde_json::from_slice(&bytes)
             .map_err(|e| StoreError::Corrupt(format!("context request prefix corrupt: {e}")))?;
@@ -161,12 +237,18 @@ impl SessionStore {
                 "completed request prefix is missing".into(),
             ));
         };
-        let mut requests = load(state, &prefix)?;
+        let mut requests = load(state, &parent.branch_id)?;
         requests.extend(tail(parent)?);
         state.request_prefix_encoding.replace(None);
-        state
-            .request_prefixes
-            .insert(reserved.branch_id.clone(), prefix);
+        state.request_prefixes.insert(
+            reserved.branch_id.clone(),
+            RequestPrefix {
+                epoch: prefix.epoch,
+                base: Some((parent.branch_id.clone(), prefix.requests)),
+                segments: Vec::new(),
+                requests: prefix.requests,
+            },
+        );
         Ok(requests)
     }
 
@@ -191,7 +273,7 @@ impl SessionStore {
             .as_mut()
             .ok_or_else(|| StoreError::Lock("context state missing".into()))?;
         let prior = state.request_prefixes.get(&reserved.branch_id).cloned();
-        let append = is_append(prior.as_ref(), requests)?;
+        let append = is_append(&state.request_prefixes, &reserved.branch_id, requests)?;
         if !append && trigger.is_none() {
             return Err(StoreError::Invalid(EpochError::PrefixChanged.to_string()));
         }
@@ -205,7 +287,7 @@ impl SessionStore {
             // Checkpoints are rare; only they need the old prefix's full size.
             let old_bytes = prior
                 .as_ref()
-                .map(|prefix| load(state, prefix).and_then(|old| encoded_digest(&old)))
+                .map(|_| load(state, &reserved.branch_id).and_then(|old| encoded_digest(&old)))
                 .transpose()?
                 .map_or(0, |(_, len)| len as u64);
             state
@@ -229,20 +311,21 @@ impl SessionStore {
                 .start(head_digest.clone(), requests.len())
                 .map_err(|e| StoreError::Invalid(e.to_string()))?
         };
-        let segments = match prior.as_ref().filter(|_| trigger.is_none()) {
-            // An append shares every earlier segment and seals only the new tail.
+        let (base, segments) = match prior.as_ref().filter(|_| trigger.is_none()) {
+            // An append seals only the new tail; inherited segments stay in the base chain.
             Some(prior) => {
                 let mut segments = prior.segments.clone();
                 if requests.len() > prior.requests {
                     segments.push(seal(state, &requests[prior.requests..])?);
                 }
-                segments
+                (prior.base.clone(), segments)
             }
             // A first prefix or a checkpoint starts a new chain.
-            None => vec![seal(state, requests)?],
+            None => (None, vec![seal(state, requests)?]),
         };
         let next = RequestPrefix {
             epoch,
+            base,
             segments,
             requests: requests.len(),
         };
@@ -280,8 +363,7 @@ impl SessionStore {
     }
 }
 
-/// Erases the prior prefix's segments that neither the replacement nor any
-/// other branch still names.
+/// Erases prior segments that no remaining branch prefix reaches.
 fn retire(
     state: &mut super::context_persist::ContextState,
     branch: &str,
@@ -291,25 +373,29 @@ fn retire(
     let Some(old) = prior else {
         return Ok(());
     };
+    let reachable = next
+        .segments
+        .iter()
+        .map(|segment| segment.handle.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
     for segment in &old.segments {
-        let named = |prefix: &RequestPrefix| {
-            prefix
-                .segments
-                .iter()
-                .any(|other| other.handle == segment.handle)
-        };
-        if named(next)
-            || state
-                .request_prefixes
-                .iter()
-                .any(|(other, prefix)| other != branch && named(prefix))
-        {
+        if reachable.contains(segment.handle.as_str()) {
             continue;
         }
-        state
-            .store
-            .vault_erase(&segment.handle)
-            .map_err(|_| StoreError::Invalid("context prefix retirement failed".into()))?;
+        let retained = state
+            .request_prefixes
+            .iter()
+            .filter(|(other, _)| other.as_str() != branch)
+            .any(|(other, _)| {
+                resolved_segments(&state.request_prefixes, other)
+                    .is_ok_and(|segments| segments.iter().any(|item| item.handle == segment.handle))
+            });
+        if !retained {
+            state
+                .store
+                .vault_erase(&segment.handle)
+                .map_err(|_| StoreError::Invalid("context prefix retirement failed".into()))?;
+        }
     }
     Ok(())
 }
@@ -332,14 +418,16 @@ pub(crate) fn validate(state: &super::context_persist::ContextState) -> Result<(
         {
             return Err("context request prefix names an unknown epoch".into());
         }
-        if prefix.segments.is_empty()
-            || prefix.segments.iter().map(|s| s.requests).sum::<usize>() != prefix.requests
-        {
+        if prefix.segments.is_empty() && prefix.base.is_none() {
             return Err(
                 StoreError::Corrupt("context request prefix length mismatch".into()).to_string(),
             );
         }
-        for segment in &prefix.segments {
+    }
+    for branch in state.request_prefixes.keys() {
+        for segment in
+            resolved_segments(&state.request_prefixes, branch).map_err(|error| error.to_string())?
+        {
             if checked.insert(segment.handle.as_str()) {
                 open_segment(state, segment).map_err(|e| e.to_string())?;
             }
@@ -354,15 +442,19 @@ pub(crate) fn validate(state: &super::context_persist::ContextState) -> Result<(
 /// is element-wise, so two lists encode equally exactly when every slice does.
 /// Equality of serialized projections excludes non-wire metadata skipped by
 /// serde (e.g. provider continuation metadata). Object PartialEq does not.
-fn is_append(prior: Option<&RequestPrefix>, requests: &[ModelRequest]) -> Result<bool, StoreError> {
-    let Some(prior) = prior else {
+fn is_append(
+    prefixes: &RequestPrefixes,
+    branch: &str,
+    requests: &[ModelRequest],
+) -> Result<bool, StoreError> {
+    let Some(prior) = prefixes.get(branch) else {
         return Ok(true);
     };
     if requests.len() < prior.requests {
         return Ok(false);
     }
     let mut start = 0usize;
-    for segment in &prior.segments {
+    for segment in resolved_segments(prefixes, branch)? {
         let end = start + segment.requests;
         if encoded_digest(&requests[start..end])?.0 != segment.digest {
             return Ok(false);
@@ -376,6 +468,111 @@ fn is_append(prior: Option<&RequestPrefix>, requests: &[ModelRequest]) -> Result
 mod tests {
     use super::*;
     use serdes_ai::core::{ModelRequestPart, ToolReturnPart, UserPromptPart};
+
+    fn segment(handle: &str) -> PrefixSegment {
+        PrefixSegment {
+            handle: handle.into(),
+            digest: String::new(),
+            requests: 1,
+        }
+    }
+
+    #[test]
+    fn missing_base_is_corrupt() {
+        let prefixes = [(
+            "child".into(),
+            RequestPrefix {
+                epoch: 1,
+                base: Some(("missing".into(), 1)),
+                segments: vec![],
+                requests: 1,
+            },
+        )]
+        .into();
+        assert!(resolved_segments(&prefixes, "child").is_err());
+    }
+
+    #[test]
+    fn cyclic_base_is_corrupt() {
+        let prefixes = [
+            (
+                "a".into(),
+                RequestPrefix {
+                    epoch: 1,
+                    base: Some(("b".into(), 1)),
+                    segments: vec![],
+                    requests: 1,
+                },
+            ),
+            (
+                "b".into(),
+                RequestPrefix {
+                    epoch: 1,
+                    base: Some(("a".into(), 1)),
+                    segments: vec![],
+                    requests: 1,
+                },
+            ),
+        ]
+        .into();
+        assert!(resolved_segments(&prefixes, "a").is_err());
+    }
+
+    #[test]
+    fn oversized_base_count_is_corrupt() {
+        let prefixes = [
+            (
+                "parent".into(),
+                RequestPrefix {
+                    epoch: 1,
+                    base: None,
+                    segments: vec![segment("s")],
+                    requests: 1,
+                },
+            ),
+            (
+                "child".into(),
+                RequestPrefix {
+                    epoch: 1,
+                    base: Some(("parent".into(), 2)),
+                    segments: vec![],
+                    requests: 2,
+                },
+            ),
+        ]
+        .into();
+        assert!(resolved_segments(&prefixes, "child").is_err());
+    }
+
+    #[test]
+    fn stored_segments_grow_linearly_across_a_branch_chain() {
+        let count = 80;
+        let mut prefixes = RequestPrefixes::new();
+        for index in 0..count {
+            let branch = format!("branch-{index}");
+            let base = (index > 0).then(|| (format!("branch-{}", index - 1), index));
+            prefixes.insert(
+                branch.clone(),
+                RequestPrefix {
+                    epoch: 1,
+                    base,
+                    segments: vec![segment(&format!("segment-{index}"))],
+                    requests: index + 1,
+                },
+            );
+        }
+        assert_eq!(
+            prefixes
+                .values()
+                .map(|prefix| prefix.segments.len())
+                .sum::<usize>(),
+            count
+        );
+        assert_eq!(
+            resolved_segments(&prefixes, "branch-79").unwrap().len(),
+            count
+        );
+    }
 
     #[test]
     fn streaming_request_digest_matches_vec_encoding() {
