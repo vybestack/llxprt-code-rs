@@ -34,9 +34,12 @@ impl SessionStore {
         publication: gateway::RenderPublication,
     ) -> Result<bool, StoreError> {
         self.locked(|| {
-            let should_publish = self.with_read(|state| {
+            let (should_publish, had_contract) = self.with_read(|state| {
                 self.live_branch(state, reserved)?;
-                Ok(state.render_contracts.last() != Some(&publication))
+                Ok((
+                    state.render_contracts.last() != Some(&publication),
+                    !state.render_contracts.is_empty(),
+                ))
             })?;
             if !should_publish {
                 return Ok(false);
@@ -46,7 +49,7 @@ impl SessionStore {
                 owner: reserved.owner.clone(),
                 publication,
             })?;
-            Ok(true)
+            Ok(had_contract)
         })
     }
     pub(crate) fn provider_intent(
