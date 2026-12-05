@@ -303,3 +303,41 @@ fn ledger_damage_after_caching_fails_closed() {
     ));
     drop(root);
 }
+
+#[test]
+fn commands_cannot_target_a_previous_owners_intent() {
+    let (root, store, reserved) = fixture();
+    let old = store
+        .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+        .unwrap()
+        .consume()
+        .identity;
+    let (fresh, new) = reclaim(&root, &store);
+    assert_eq!(new.branch_id, reserved.branch_id);
+    assert_ne!(new.owner, reserved.owner);
+    let ledger = fresh.session_dir.join("provider-turn-ledger.log");
+    let before = std::fs::read(&ledger).unwrap();
+    for command in [
+        Command::Stage {
+            identity: old.clone(),
+            bytes: b"reply".to_vec(),
+        },
+        Command::Reject {
+            identity: old.clone(),
+        },
+    ] {
+        let error = fresh.provider_command(&new, command).unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Corrupt(message) if message.contains("crosses owner or branch fence")),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&ledger).unwrap(),
+        before,
+        "refusal appends nothing"
+    );
+    let turns = reopen(&root, &fresh).committed_provider_turns().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, Status::Intent);
+}

@@ -37,6 +37,7 @@ impl SessionStore {
             .map_err(|_| StoreError::Lock("provider turn cache poisoned".into()))?;
         let (cursor, turns) = &mut *guard;
         let caught_up = ledger::replay_from(&self.dir, *cursor, |entry| {
+            owner_fence(turns, &entry.branch, &entry.owner, &entry.command)?;
             gateway::apply(turns, &entry.command).map_err(protocol_error)
         });
         match caught_up {
@@ -96,7 +97,7 @@ impl SessionStore {
                     gateway::digest(intent.identity.as_bytes())
                 ),
             };
-            self.check_provider_command(&Command::Intent(intent.clone()))?;
+            self.check_provider_command(reserved, &Command::Intent(intent.clone()))?;
             self.append_event(log::Event::Provider {
                 branch_id: reserved.branch_id.clone(),
                 owner: reserved.owner.clone(),
@@ -134,7 +135,7 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
-            self.check_provider_command(&command)?;
+            self.check_provider_command(reserved, &command)?;
             self.append_event(log::Event::Provider {
                 branch_id: reserved.branch_id.clone(),
                 owner: reserved.owner.clone(),
@@ -296,8 +297,13 @@ mod tests;
 impl SessionStore {
     /// Checks that `command` is a legal transition from the committed turns
     /// without changing them; the ledger append is the only commit.
-    fn check_provider_command(&self, command: &Command) -> Result<(), StoreError> {
+    fn check_provider_command(
+        &self,
+        reserved: &ReservedRequest,
+        command: &Command,
+    ) -> Result<(), StoreError> {
         self.with_provider_turns(|turns| {
+            owner_fence(turns, &reserved.branch_id, &reserved.owner, command)?;
             let mut probe = probe_records(turns, command);
             gateway::apply(&mut probe, command).map_err(protocol_error)
         })
@@ -322,4 +328,32 @@ fn probe_records(turns: &[gateway::TurnRecord], command: &Command) -> Vec<gatewa
         .filter(|r| r.intent.identity == identity)
         .cloned()
         .collect()
+}
+
+/// A command that names an earlier intent may only act on an intent of the
+/// same branch and owner: a reservation must not stage, admit, reject or
+/// complete another branch's send or its previous owner's send. Checked when
+/// writing and again when replaying each committed ledger entry.
+fn owner_fence(
+    turns: &[gateway::TurnRecord],
+    branch: &str,
+    owner: &str,
+    command: &Command,
+) -> Result<(), StoreError> {
+    let identity = match command {
+        Command::Stage { identity, .. }
+        | Command::Admit { identity, .. }
+        | Command::Reject { identity }
+        | Command::Complete { identity, .. } => identity,
+        Command::Intent(_) | Command::Recover { .. } => return Ok(()),
+    };
+    if turns.iter().any(|r| {
+        r.intent.identity == *identity && r.intent.branch == branch && r.intent.owner == owner
+    }) {
+        Ok(())
+    } else {
+        Err(StoreError::Corrupt(
+            "provider command crosses owner or branch fence".into(),
+        ))
+    }
 }
