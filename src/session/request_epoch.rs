@@ -125,6 +125,7 @@ fn encode(requests: &[ModelRequest]) -> Result<Vec<u8>, StoreError> {
     serde_json::to_vec(requests)
         .map_err(|e| StoreError::Invalid(format!("encode request prefix: {e}")))
 }
+#[cfg(test)]
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -159,7 +160,43 @@ fn encoded_digest(requests: &[ModelRequest]) -> Result<(String, usize), StoreErr
     Ok((format!("{:x}", writer.hasher.finalize()), writer.bytes))
 }
 
-/// Opens one segment and checks its digest; the bytes are what was sealed.
+/// Keyed digest of one sealed segment. The vault handle is part of the input,
+/// so equal content sealed in two segments gets two unrelated digests and the
+/// plaintext metadata does not show which segments hold the same requests.
+fn segment_digest(
+    key: &[u8],
+    handle: &str,
+    write: impl FnOnce(&mut super::keyed_digest::Hmac) -> Result<(), StoreError>,
+) -> Result<String, StoreError> {
+    let mut hmac = super::keyed_digest::Hmac::new(key);
+    hmac.update(&(handle.len() as u64).to_le_bytes());
+    hmac.update(handle.as_bytes());
+    write(&mut hmac)?;
+    Ok(hmac.finalize_hex())
+}
+
+/// `segment_digest` over the JSON encoding of `requests`, streamed without
+/// building the encoding.
+fn keyed_encoded_digest(
+    key: &[u8],
+    handle: &str,
+    requests: &[ModelRequest],
+) -> Result<String, StoreError> {
+    segment_digest(key, handle, |hmac| {
+        serde_json::to_writer(hmac, requests)
+            .map_err(|e| StoreError::Invalid(format!("encode request prefix: {e}")))
+    })
+}
+
+fn keyed_bytes_digest(key: &[u8], handle: &str, bytes: &[u8]) -> String {
+    segment_digest(key, handle, |hmac| {
+        hmac.update(bytes);
+        Ok(())
+    })
+    .expect("hashing bytes cannot fail")
+}
+
+/// Opens one segment and checks its keyed digest; the bytes are what was sealed.
 fn open_segment(
     state: &super::context_persist::ContextState,
     segment: &PrefixSegment,
@@ -168,7 +205,8 @@ fn open_segment(
         .store
         .vault_get(&segment.handle)
         .map_err(|_| StoreError::Corrupt("context request prefix vault refused read".into()))?;
-    if digest(&bytes) != segment.digest {
+    let expected = keyed_bytes_digest(&state.prefix_digest_key, &segment.handle, &bytes);
+    if !super::keyed_digest::constant_time_eq(expected.as_bytes(), segment.digest.as_bytes()) {
         return Err(StoreError::Corrupt(
             "context request prefix digest mismatch".into(),
         ));
@@ -211,11 +249,11 @@ fn seal(
     requests: &[ModelRequest],
 ) -> Result<PrefixSegment, StoreError> {
     let bytes = encode(requests)?;
-    let digest = digest(&bytes);
     let handle = state
         .store
         .vault_put(&bytes, "request-prefix")
         .map_err(|_| StoreError::Invalid("context request prefix vault refused write".into()))?;
+    let digest = keyed_bytes_digest(&state.prefix_digest_key, &handle, &bytes);
     Ok(PrefixSegment {
         handle,
         digest,
@@ -292,7 +330,12 @@ impl SessionStore {
             .as_mut()
             .ok_or_else(|| StoreError::Lock("context state missing".into()))?;
         let prior = state.request_prefixes.get(&reserved.branch_id).cloned();
-        let append = is_append(&state.request_prefixes, &reserved.branch_id, requests)?;
+        let append = is_append(
+            &state.request_prefixes,
+            &state.prefix_digest_key,
+            &reserved.branch_id,
+            requests,
+        )?;
         if !append && trigger.is_none() {
             return Err(StoreError::Invalid(EpochError::PrefixChanged.to_string()));
         }
@@ -488,6 +531,7 @@ pub(crate) fn validate(state: &super::context_persist::ContextState) -> Result<(
 /// serde (e.g. provider continuation metadata). Object PartialEq does not.
 fn is_append(
     prefixes: &RequestPrefixes,
+    digest_key: &[u8],
     branch: &str,
     requests: &[ModelRequest],
 ) -> Result<bool, StoreError> {
@@ -500,7 +544,10 @@ fn is_append(
     let mut start = 0usize;
     for segment in resolved_segments(prefixes, branch)? {
         let end = start + segment.requests;
-        if encoded_digest(&requests[start..end])?.0 != segment.digest {
+        if !super::keyed_digest::constant_time_eq(
+            keyed_encoded_digest(digest_key, &segment.handle, &requests[start..end])?.as_bytes(),
+            segment.digest.as_bytes(),
+        ) {
             return Ok(false);
         }
         start = end;
@@ -751,5 +798,75 @@ mod tests {
             assert_eq!(streamed_digest, digest(&bytes));
             assert_eq!(streamed_len, bytes.len());
         }
+    }
+
+    #[test]
+    fn prefix_metadata_has_no_unkeyed_suffix_fingerprint() {
+        let request = |text: &str| {
+            ModelRequest::with_parts(vec![ModelRequestPart::UserPrompt(UserPromptPart::new(
+                text,
+            ))])
+        };
+        let mut state = super::super::context_persist::new_context_state([7; 32].into());
+        let suffix = vec![request("shared short suffix")];
+        let plain = digest(&encode(&suffix).unwrap());
+        let first = seal(&mut state, &suffix).unwrap();
+        let second = seal(&mut state, &suffix).unwrap();
+        assert_ne!(first.digest, plain);
+        assert_ne!(second.digest, plain);
+        assert_ne!(
+            first.digest, second.digest,
+            "equal content must not share a digest"
+        );
+        for (branch, head, sealed) in [("a", "head a", &first), ("b", "head b", &second)] {
+            let head = seal(&mut state, &[request(head)]).unwrap();
+            state.request_prefixes.insert(
+                branch.into(),
+                RequestPrefix {
+                    epoch: 1,
+                    base: None,
+                    segments: vec![head, sealed.clone()],
+                    requests: 2,
+                },
+            );
+        }
+        let metadata = serde_json::to_string(&state.request_prefixes).unwrap();
+        assert!(
+            !metadata.contains(&plain),
+            "plain suffix digest leaked: {metadata}"
+        );
+        // The keyed digests still authenticate loads and append matching.
+        assert_eq!(load(&state, "a").unwrap()[1], suffix[0]);
+        let mut extended = load(&state, "b").unwrap();
+        assert!(is_append(
+            &state.request_prefixes,
+            &state.prefix_digest_key,
+            "b",
+            &extended
+        )
+        .unwrap());
+        extended[1] = request("different suffix");
+        assert!(!is_append(
+            &state.request_prefixes,
+            &state.prefix_digest_key,
+            "b",
+            &extended
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn tampered_or_unkeyed_segment_digest_is_refused() {
+        let mut state = super::super::context_persist::new_context_state([7; 32].into());
+        let requests = vec![ModelRequest::with_parts(vec![
+            ModelRequestPart::UserPrompt(UserPromptPart::new("sealed")),
+        ])];
+        let mut sealed = seal(&mut state, &requests).unwrap();
+        assert!(open_segment(&state, &sealed).is_ok());
+        sealed.digest = digest(&encode(&requests).unwrap());
+        assert!(matches!(
+            open_segment(&state, &sealed),
+            Err(StoreError::Corrupt(_))
+        ));
     }
 }

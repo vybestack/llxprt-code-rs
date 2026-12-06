@@ -124,6 +124,9 @@ pub(crate) struct ContextState {
     /// (issue 102 restart).
     pub(crate) recovered_checkpoints: Option<Vec<u8>>,
     pub(crate) request_prefixes: super::request_epoch::RequestPrefixes,
+    /// Key for digests of sealed request-prefix segments kept in plaintext
+    /// metadata, derived from the vault key; never persisted.
+    pub(crate) prefix_digest_key: [u8; 32],
     /// What this process last committed for the two large artifacts, so an
     /// unchanged one is linked from the committed generation instead of being
     /// re-encoded. In memory only; a recovered state starts empty.
@@ -336,7 +339,10 @@ pub(crate) fn ensure_vault_key(
 }
 
 pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> ContextState {
+    let prefix_digest_key =
+        super::keyed_digest::derive_key(key.as_slice(), b"llxprt request-prefix segment digest v1");
     ContextState {
+        prefix_digest_key,
         store: crate::context_store::store::ContextStore::open(&key),
         generation: 0,
         filters: crate::context_ingress::filter::FilterRegistry::new(),

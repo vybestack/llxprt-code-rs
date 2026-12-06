@@ -57,6 +57,7 @@ pub(crate) mod interruption;
 mod log;
 mod output_ownership;
 pub(crate) use output_ownership::validate_diagnostic_destination;
+pub(crate) mod keyed_digest;
 mod replay;
 pub(crate) mod request_epoch;
 mod reserve;
