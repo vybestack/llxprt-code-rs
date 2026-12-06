@@ -641,6 +641,7 @@ fn loose_mode_keeps_forwarded_keys_but_refuses_unapplied_known_keys() {
     )
     .unwrap();
     // Unknown values remain forwardable, but known unapplied declarations fail.
+    // `top_k` applies to Chat (sent as a top-level body field), so only `stop` fails.
     assert!(profile
         .model_params
         .forwarded
@@ -652,7 +653,7 @@ fn loose_mode_keeps_forwarded_keys_but_refuses_unapplied_known_keys() {
             .unwrap_err();
     assert_eq!(
         error,
-        "provider openai API chat cannot apply modelParams key(s): stop, top_k"
+        "provider openai API chat cannot apply modelParams key(s): stop"
     );
 }
 
@@ -722,4 +723,29 @@ fn known_model_mode_accepts_registry_keys_and_refuses_unknown() {
     )
     .unwrap_err();
     assert!(err.contains("definitely_not_a_param"), "{err}");
+}
+
+#[test]
+fn chat_penalties_are_refused_on_messages() {
+    let profile = crate::profile::parse_profile_value(
+        &serde_json::json!({
+            "provider": "anthropic",
+            "model": "claude-3-5",
+            "modelParams": {"presence_penalty": 0.5, "frequency_penalty": 0.5},
+            "ephemeralSettings": {
+                "base-url": "https://api.anthropic.com",
+                "auth-key": "anthropic-secret"
+            }
+        }),
+        "anthropic",
+    )
+    .unwrap();
+    let resolved = crate::model_api::interpret::ResolvedProfile::interpret(&profile).unwrap();
+    let error =
+        apply_model_params_policy(&profile, &resolved, crate::settings::ModelParamsMode::Loose)
+            .unwrap_err();
+    assert_eq!(
+        error,
+        "provider anthropic API anthropic-messages cannot apply modelParams key(s): frequency_penalty, presence_penalty"
+    );
 }

@@ -43,8 +43,9 @@ fn issue33_known_unapplied_keys_fail_without_request_or_value_leak() {
                 "anthropic",
                 &["seed", "chat_template_kwargs"][..],
             ),
-            ("openai", "openai", &["top_k"][..]),
-            ("openai-compatible", "openai-compatible", &["top_k"][..]),
+            // OpenAI Chat applies seed, top_k (a top-level body field for
+            // OpenAI-compatible servers) and chat_template_kwargs, so it has no
+            // typed key left to refuse here; tests/chat_sampling_wire.rs covers it.
             (
                 "codex",
                 "codex",

@@ -24,7 +24,20 @@ pub(super) fn apply_model_params_policy(
         (
             "top_k",
             params.top_k.is_some(),
-            target.api == ModelApi::AnthropicMessages,
+            matches!(
+                target.api,
+                ModelApi::AnthropicMessages | ModelApi::ChatCompletions
+            ),
+        ),
+        (
+            "presence_penalty",
+            params.presence_penalty.is_some(),
+            target.api == ModelApi::ChatCompletions,
+        ),
+        (
+            "frequency_penalty",
+            params.frequency_penalty.is_some(),
+            target.api == ModelApi::ChatCompletions,
         ),
         (
             "chat_template_kwargs",

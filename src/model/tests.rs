@@ -277,6 +277,8 @@ fn unknown_output_setting_fails() {
             temperature: None,
             top_p: None,
             top_k: None,
+            presence_penalty: None,
+            frequency_penalty: None,
             seed: None,
             max_output_tokens: None,
             chat_template_kwargs: None,

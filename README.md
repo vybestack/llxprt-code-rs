@@ -289,11 +289,12 @@ to exactly one API suffix. A base whose path already repeats the chat/completion
 suffix, or that carries an empty path segment, fails with a fixed
 `model-config` error before credential lookup or a request. Userinfo, query, and fragment are
 rejected. The redacted
-`scheme://host:port` rendering is never substituted for the request URL. OpenAI Chat has no
-`top_k` field, so a profile that sets it is rejected instead of being silently dropped.
-Anthropic Messages accepts `top_k` and sends it on the request; it rejects `seed` and
-`chat_template_kwargs`. Chat targets support `seed` and (except OpenAI Vercel)
-`chat_template_kwargs`. Codex and public Responses retain their provider-specific
+`scheme://host:port` rendering is never substituted for the request URL. OpenAI Chat
+targets send `top_k` as a top-level request field, which OpenAI-compatible local servers
+(llama.cpp, vLLM and similar) accept; OpenAI's own API rejects it. Chat targets also send
+`presence_penalty`, `frequency_penalty` and `seed`, and (except OpenAI Vercel)
+`chat_template_kwargs`. Anthropic Messages accepts `top_k` and sends it on the request; it
+rejects `seed`, the penalties and `chat_template_kwargs`. Codex and public Responses retain their provider-specific
 parameter restrictions.
 
 `--model-params-mode loose|known-model|strict` (also `LLXPRT_MODEL_PARAMS_MODE`)
@@ -358,15 +359,19 @@ request encrypted reasoning, and replay returned private continuation state. Rea
 thinking is emitted and persisted by default, separate from that private state. Anthropic
 signed/redacted blocks and compatible Chat `reasoning_content` are retained for tool
 continuation; no opaque fields enter transcript display. Public Responses also supports
-validated text verbosity. OpenAI Chat sends non-streaming Chat Completions and does not set a
-reasoning field; compatible `dsflash*` reasoning effort is represented by a local prompt note.
+validated text verbosity. OpenAI Chat sends non-streaming Chat Completions. With
+`reasoning.effortWireFormat: "openai"` it sends `reasoning.effort` (one of `none`, `minimal`,
+`low`, `medium`, `high`, `xhigh`, `max`) as the top-level `reasoning_effort` field; otherwise it
+sets no reasoning field and the effort is a local prompt note. `socket-timeout` (milliseconds)
+sets the provider request timeout and must agree with `stream-first-response-timeout-ms` when
+both are present.
 Request-side keys the Chat path cannot apply are rejected unless existing `dsflash` compatibility
 requires retaining them as local flags. Those compatibility-only fields are not forwarded: `shell-replacement`, `emojifilter`,
 `stream-idle-timeout-ms`, `requires-auth`, `streamIdleTimeoutMs`, `maxRetrywait`,
 `reasoning.maxTokens`, `reasoning.budgetTokens`, `autokimi-style`, `sandbox-base-url`,
 `default-tools`, `tool-format`, `reasoning.enabled`, `reasoning.includeInResponse`,
-`reasoning.includeInContext`, `reasoning.stripFromContext`, `reasoning.effortWireFormat`,
-`reasoning.enabledWireFormat`, `reasoning.enabledMap`, `reasoning.effortMap`,
+`reasoning.includeInContext`, `reasoning.stripFromContext`, `reasoning.effortWireFormat`
+(other than `"openai"`), `reasoning.enabledWireFormat`, `reasoning.enabledMap`, `reasoning.effortMap`,
 `reasoning.format`, `reasoning.fieldName`, `reasoning.update`, and `reasoning.display`.
 
 ## Scope and platform
@@ -659,7 +664,8 @@ all pass.
 - The parity harness preserves the CLI's raw stdout/stderr bytes on disk with an explicit
   truncation flag from the bounded runner; a captured stream larger than the cap is
   truncated, never spliced.
-- OpenAI Chat does not forward Responses reasoning or `top_k`. Responses targets forward only
+- OpenAI Chat does not forward Responses reasoning; it forwards `reasoning_effort` only with
+  `reasoning.effortWireFormat: "openai"`. Responses targets forward only
   their validated reasoning fields. Chat-compatible `dsflash` flags remain prompt notes or
   documented local compatibility fields.
 

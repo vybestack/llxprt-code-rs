@@ -272,9 +272,10 @@ impl SerdeAiSettings<'_> {
             if let Some(tp) = mp.top_p {
                 s.top_p = Some(tp);
             }
-            // `top_k` is deliberately NOT mapped: the OpenAI Chat Completions request has no
-            // top_k field, so a profile that sets it is rejected up front as an unsupported
-            // setting rather than silently dropped.
+            // `top_k` has no typed Chat Completions field; the Chat constructor sends it
+            // as a top-level body field, which OpenAI-compatible local servers accept.
+            s.presence_penalty = mp.presence_penalty;
+            s.frequency_penalty = mp.frequency_penalty;
             if let Some(seed) = mp.seed {
                 s.seed = Some(seed);
             }
@@ -479,7 +480,6 @@ impl ModelConfig {
             .iter()
             .cloned()
             .chain(profile.model_params.unsupported.iter().cloned())
-            .chain(profile.model_params.top_k.map(|_| "top_k".to_string()))
             .collect();
         if !unsupported.is_empty() {
             return Err(ModelError::UnsupportedSetting(unsupported.join(", ")));

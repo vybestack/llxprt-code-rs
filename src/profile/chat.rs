@@ -16,8 +16,6 @@ const MODELPARAM_OUTPUT_AFFECTING: &[&str] = &[
     "topK",
     "seed",
     "stop",
-    "frequency_penalty",
-    "presence_penalty",
     "n",
     "best_of",
 ];
@@ -44,6 +42,8 @@ pub(super) fn parse_chat(
     // `ephemeralSettings` spelling must agree, and either one alone applies.
     fold_model_output(&mut ephemeral, &mut model_params, name)?;
 
+    take_chat_effort_wire(obj, &mut ephemeral, discriminator, name)?;
+
     if discriminator {
         // Dsflash variant: the ephemeral effort must be one of the six wire values
         // and must agree with the kwargs effort (one or the other becomes the wire
@@ -54,6 +54,51 @@ pub(super) fn parse_chat(
     }
 
     Ok((ephemeral, model_params, chat_missing_discriminator))
+}
+
+/// `reasoning.effortWireFormat` is a Chat-only setting, so the shared ephemeral
+/// parser leaves it unsupported (Responses and Anthropic keep refusing it) and
+/// the Standard Chat parse claims it here. `"openai"` moves `reasoning.effort`
+/// from the prompt note onto the request as `reasoning_effort`.
+fn take_chat_effort_wire(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    ephemeral: &mut EphemeralSettings,
+    discriminator: bool,
+    name: &str,
+) -> Result<(), String> {
+    const KEY: &str = "reasoning.effortWireFormat";
+    let Some(value) = obj
+        .get("ephemeralSettings")
+        .and_then(|settings| settings.get(KEY))
+    else {
+        return Ok(());
+    };
+    // Any other value stays unsupported, so target settings refuse it.
+    if value.as_str() != Some("openai") {
+        return Ok(());
+    }
+    if discriminator {
+        return Err(format!(
+            "profile {name:?}: '{KEY}' cannot be combined with 'chat_template_kwargs'"
+        ));
+    }
+    let effort = ephemeral
+        .reasoning_effort
+        .as_deref()
+        .filter(|effort| !effort.is_empty())
+        .ok_or_else(|| format!("profile {name:?}: '{KEY}' requires 'reasoning.effort'"))?;
+    if !matches!(
+        effort,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        return Err(format!(
+            "profile {name:?}: 'reasoning.effort' must be one of none, minimal, low, medium, high, xhigh, max to go on the wire"
+        ));
+    }
+    ephemeral.unsupported.retain(|key| key != KEY);
+    ephemeral.prompt_notes.remove("reasoning:reasoning.effort");
+    ephemeral.chat_reasoning_effort_on_wire = true;
+    Ok(())
 }
 
 /// The dsflash marker key names present on a parsed profile (unsorted; the caller
@@ -581,6 +626,15 @@ pub(super) fn parse_model_params(
                 m.top_k = Some(nonneg_u64(v).ok_or_else(|| {
                     format!("profile {name:?}: 'top_k' must be a non-negative integer")
                 })?);
+            }
+            "presence_penalty" | "frequency_penalty" => {
+                let f = numeric_setting(v)
+                    .ok_or_else(|| format!("profile {name:?}: '{k}' must be a number"))?;
+                if k == "presence_penalty" {
+                    m.presence_penalty = Some(f);
+                } else {
+                    m.frequency_penalty = Some(f);
+                }
             }
             "seed" => {
                 let n = nonneg_u64(v).ok_or_else(|| {

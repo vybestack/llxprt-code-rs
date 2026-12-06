@@ -1,5 +1,6 @@
 use super::*;
 
+mod chat_wire_settings;
 mod codex_settings;
 mod codex_task_timeouts;
 mod codex_tools;

@@ -55,6 +55,9 @@ pub struct ModelParams {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
     pub top_k: Option<u64>,
+    /// OpenAI Chat Completions penalties; only the Chat wire carries them.
+    pub presence_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
     pub seed: Option<u64>,
     /// The max-output family declared inside `modelParams`: an alias of the
     /// `ephemeralSettings` max-output spellings, folded into the single resolved
@@ -360,6 +363,10 @@ pub struct EphemeralSettings {
     /// Raw `reasoning.effort` (bounded); the dsflash variant validates it against
     /// the six-value enum, Standard Chat keeps the legacy effort prompt note.
     pub reasoning_effort: Option<String>,
+    /// `reasoning.effortWireFormat: "openai"` on a Standard Chat profile: send
+    /// `reasoning.effort` as the top-level Chat Completions `reasoning_effort`
+    /// field instead of a prompt note.
+    pub chat_reasoning_effort_on_wire: bool,
     /// Raw `tool-format`/`toolFormat` (equal-value aliases); normalized value
     /// `auto`/`openai` is accepted, anything else rejects at target-settings time.
     pub tool_format: Option<String>,
@@ -408,6 +415,10 @@ impl std::fmt::Debug for EphemeralSettings {
                 &self.reasoning_strip_from_context_none,
             )
             .field("reasoning_effort", &self.reasoning_effort)
+            .field(
+                "chat_reasoning_effort_on_wire",
+                &self.chat_reasoning_effort_on_wire,
+            )
             .field("tool_format", &self.tool_format)
             .finish()
     }

@@ -124,6 +124,17 @@ fn construct_chat(
         .forwarded;
     // The session owns this routing field, not arbitrary model parameters.
     forwarded.remove("prompt_cache_key");
+    if let Some(top_k) = profile.model_params.top_k {
+        forwarded.insert("top_k".to_string(), serde_json::json!(top_k));
+    }
+    if profile.ephemeral.chat_reasoning_effort_on_wire {
+        let effort = profile
+            .ephemeral
+            .reasoning_effort
+            .clone()
+            .expect("the Chat parse requires reasoning.effort for the wire format");
+        forwarded.insert("reasoning_effort".to_string(), serde_json::json!(effort));
+    }
     if profile.ephemeral.prompt_caching
         != Some(crate::profile::provider_settings::PromptCachingSetting::Off)
     {
