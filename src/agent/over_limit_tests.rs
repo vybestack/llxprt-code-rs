@@ -91,10 +91,10 @@ fn store_at(name: &str) -> (tempfile::TempDir, SessionStore) {
 
 pub(super) fn completed_history_rounds(summary: &str, rounds: &[RoundRecord]) -> Vec<RoundRecord> {
     let mut completed = rounds.to_vec();
-    if !matches!(
-        completed.last(),
-        Some(round) if round.calls.is_empty() && round.assistant == summary
-    ) {
+    let ends_with_summary = completed
+        .last()
+        .is_some_and(|round| round.calls.is_empty() && round.assistant == summary);
+    if !ends_with_summary {
         completed.push(RoundRecord {
             thinking: String::new(),
             continuation: None,
