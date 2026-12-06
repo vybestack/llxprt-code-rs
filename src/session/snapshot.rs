@@ -172,17 +172,11 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
 
 pub(super) fn append(
     dir: &openat::Dir,
-    loaded: &mut LoadedStore,
+    mut loaded: LoadedStore,
     events: Vec<log::Event>,
-) -> Result<(), StoreError> {
-    let session_id = loaded.state.session_id.clone();
-    match append_inner(dir, loaded, events) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            *loaded = load_state(dir, &session_id)?;
-            Err(error)
-        }
-    }
+) -> Result<LoadedStore, StoreError> {
+    append_inner(dir, &mut loaded, events)?;
+    Ok(loaded)
 }
 
 fn append_inner(

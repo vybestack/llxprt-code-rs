@@ -57,7 +57,7 @@ fn oversize_current_segment_recovers_retained_previous_set() {
     let base = SessionState::empty("fallback");
     let first = initial_manifest(&dir, &base, 0, [0; 16], None).unwrap();
     let mut loaded = load_set(&dir, &first, &first.current, true).unwrap();
-    append(&dir, &mut loaded, vec![reservation_event("committed")]).unwrap();
+    loaded = append(&dir, loaded, vec![reservation_event("committed")]).unwrap();
     compact(&dir, &mut loaded).unwrap();
 
     let current_segment = root.path().join(&loaded.manifest.current.segment);
@@ -83,7 +83,7 @@ fn compaction_error_is_returned_after_committed_append() {
     loaded.cursor.events = log::EVENT_THRESHOLD - 1;
 
     std::fs::create_dir(root.path().join("snapshot-1-1.json")).unwrap();
-    let result = append(&dir, &mut loaded, vec![reservation_event("committed")]);
+    let result = append(&dir, loaded, vec![reservation_event("committed")]);
 
     assert!(matches!(result, Err(StoreError::CommittedMaintenance(_))));
     std::fs::remove_dir(root.path().join("snapshot-1-1.json")).unwrap();
@@ -107,9 +107,9 @@ fn reclaim_event_replaces_prompt_and_digest() {
     let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
 
-    append(
+    loaded = append(
         &dir,
-        &mut loaded,
+        loaded,
         vec![log::Event::BranchReclaimed {
             branch_id: "b1".into(),
             prompt: "different prompt".into(),
@@ -136,7 +136,7 @@ fn replaced_snapshot_retains_a_loadable_previous_set() {
     let state = SessionState::empty("replace-fallback");
     let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
-    append(&dir, &mut loaded, vec![reservation_event("retained")]).unwrap();
+    loaded = append(&dir, loaded, vec![reservation_event("retained")]).unwrap();
 
     let loaded = replace_materialized(&dir, &loaded.state).unwrap();
     std::fs::write(
@@ -157,8 +157,8 @@ fn failed_catch_up_does_not_partially_mutate_cached_state() {
     let state = SessionState::empty("atomic-catch-up");
     let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
     let mut cached = load_set(&dir, &manifest, &manifest.current, true).unwrap();
-    let mut writer = load_set(&dir, &manifest, &manifest.current, true).unwrap();
-    append(&dir, &mut writer, vec![reservation_event("once")]).unwrap();
+    let writer = load_set(&dir, &manifest, &manifest.current, true).unwrap();
+    let writer = append(&dir, writer, vec![reservation_event("once")]).unwrap();
     let committed_len = writer.cursor.offset;
     let segment = root.path().join(&manifest.current.segment);
     let mut file = std::fs::OpenOptions::new()
@@ -191,7 +191,7 @@ fn dual_recovery_failure_preserves_causes_and_io_semantics() {
     let state = SessionState::empty("dual-failure");
     let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
-    append(&dir, &mut loaded, vec![reservation_event("retained")]).unwrap();
+    loaded = append(&dir, loaded, vec![reservation_event("retained")]).unwrap();
     compact(&dir, &mut loaded).unwrap();
 
     let current_snapshot = root.path().join(&loaded.manifest.current.snapshot);
@@ -240,7 +240,7 @@ fn loaded_reserved_session(root: &std::path::Path) -> (openat::Dir, LoadedStore)
     let state = SessionState::empty("round-crash");
     let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
-    append(&dir, &mut loaded, vec![reservation_event("prompt")]).unwrap();
+    loaded = append(&dir, loaded, vec![reservation_event("prompt")]).unwrap();
     (dir, loaded)
 }
 
@@ -537,9 +537,9 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
         kind: TurnKind::Conversation,
         allowance: 4096,
     };
-    append(
+    loaded = append(
         &dir,
-        &mut loaded,
+        loaded,
         vec![log::Event::Provider {
             branch_id: "b1".into(),
             owner: "owner".into(),
@@ -547,9 +547,9 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
         }],
     )
     .unwrap();
-    append(
+    loaded = append(
         &dir,
-        &mut loaded,
+        loaded,
         vec![log::Event::Provider {
             branch_id: "b1".into(),
             owner: "owner".into(),
@@ -560,9 +560,9 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
         }],
     )
     .unwrap();
-    append(
+    loaded = append(
         &dir,
-        &mut loaded,
+        loaded,
         vec![log::Event::Provider {
             branch_id: "b1".into(),
             owner: "owner".into(),
@@ -583,9 +583,9 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
     let marker = "UNIQUE_LAZY_CONTEXT_LARGE_PROVIDER_RESULT_MARKER_7f1c9a";
     let result = marker.repeat(5_500);
     assert!(result.len() >= 256 * 1024);
-    append(
+    let _loaded = append(
         &dir,
-        &mut loaded,
+        loaded,
         vec![log::Event::Provider {
             branch_id: "b1".into(),
             owner: "owner".into(),
@@ -641,30 +641,176 @@ fn large_provider_completion_payload_stays_out_of_session_log_segments() {
 }
 
 #[test]
-fn failed_append_reloads_cached_state_from_disk() {
+fn failed_append_discards_cache_without_reloading() {
     let root = tempfile::tempdir().unwrap();
-    let dir = open(root.path());
-    let state = SessionState::empty("failed-append-reload");
-    let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
-    let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
+    let session = SessionId::fresh();
+    let store = SessionStore::load_at(&session, root.path()).unwrap();
+    store
+        .start_request(None, None, "prompt", root.path())
+        .unwrap();
 
-    let result = append(
-        &dir,
-        &mut loaded,
-        vec![log::Event::BranchReclaimed {
-            branch_id: "missing".into(),
-            prompt: "changed".into(),
-            owner: "new-owner".into(),
-            reserved_at: 2,
-            lease_expiry: 3,
-        }],
-    );
-
+    let result = store.append_event(log::Event::BranchReclaimed {
+        branch_id: "missing".into(),
+        prompt: "changed".into(),
+        owner: "new-owner".into(),
+        reserved_at: 2,
+        lease_expiry: 3,
+    });
     assert!(result.is_err());
-    let fresh = load_state(&dir, "failed-append-reload").unwrap();
-    assert_eq!(
-        serde_json::to_vec(&loaded.state).unwrap(),
-        serde_json::to_vec(&fresh.state).unwrap()
-    );
-    assert!(loaded.state.branches.is_empty());
+    assert_eq!(store.profile_branch_count(), None);
+
+    let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+    assert_eq!(fresh.read().unwrap().branches.len(), 1);
+}
+
+#[test]
+fn complete_frame_sync_failure_cannot_publish_sidecar() {
+    use crate::context_gateway::{Command, ProviderClass, SendIntent, TurnKind};
+
+    for provider in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, mut loaded) = loaded_reserved_session(root.path());
+        let identity = "sync-failure";
+        let intent = SendIntent {
+            identity: identity.into(),
+            branch: "b1".into(),
+            owner: "owner".into(),
+            epoch: loaded.state.provider_epoch,
+            context_version: 1,
+            request_hash: crate::context_gateway::digest(b"request"),
+            contract_hash: crate::context_gateway::digest(b"contract"),
+            class: ProviderClass::AtMostOneAttempt,
+            kind: TurnKind::Conversation,
+            allowance: 4096,
+        };
+        if provider {
+            loaded = append(
+                &dir,
+                loaded,
+                vec![log::Event::Provider {
+                    branch_id: "b1".into(),
+                    owner: "owner".into(),
+                    command: Command::Intent(intent),
+                }],
+            )
+            .unwrap();
+        }
+        let event = if provider {
+            log::Event::Provider {
+                branch_id: "b1".into(),
+                owner: "owner".into(),
+                command: Command::Stage {
+                    identity: identity.into(),
+                    bytes: b"provider response".to_vec(),
+                },
+            }
+        } else {
+            checkpoint_event(indexed_test_round())
+        };
+        let sidecars = || {
+            std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    (path.clone(), std::fs::read(path).unwrap_or_default())
+                })
+                .filter(|(path, _)| {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    name.ends_with("-head.json") || name == "provider-turn-ledger.manifest"
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = sidecars();
+        let cursor = log::ReplayCursor {
+            seq: loaded.cursor.seq,
+            offset: loaded.cursor.offset,
+            digest: loaded.cursor.digest,
+            events: loaded.cursor.events,
+        };
+        let _guard = log::AppendSyncFailureGuard::install();
+        let result = append(&dir, loaded, vec![event]);
+        assert!(matches!(
+            result,
+            Err(StoreError::AppendDurabilityUnknown(_))
+        ));
+        assert_eq!(sidecars(), before);
+
+        let segment = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("segment-")
+            })
+            .unwrap();
+        let bytes = std::fs::read(segment).unwrap();
+        let frame = &bytes[cursor.offset as usize..];
+        log::validate_complete_frame(frame, &cursor).unwrap();
+    }
+}
+
+#[test]
+fn append_sync_failure_discards_cached_store() {
+    let root = tempfile::tempdir().unwrap();
+    let session = SessionId::fresh();
+    let store = SessionStore::load_at(&session, root.path()).unwrap();
+    let reserved = store
+        .start_request(None, None, "prompt", root.path())
+        .unwrap();
+    let (cursor, segment) = {
+        let cache = store.cache.lock().unwrap();
+        let loaded = cache.as_ref().unwrap();
+        (
+            log::ReplayCursor {
+                seq: loaded.cursor.seq,
+                offset: loaded.cursor.offset,
+                digest: loaded.cursor.digest,
+                events: loaded.cursor.events,
+            },
+            loaded.manifest.current.segment.clone(),
+        )
+    };
+    let dir = store.session_dir();
+    let sidecars_before = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (path.clone(), std::fs::read(path).unwrap_or_default())
+        })
+        .filter(|(path, _)| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-head.json")
+        })
+        .collect::<Vec<_>>();
+
+    let _guard = log::AppendSyncFailureGuard::install();
+    let result = store.checkpoint(&reserved, &[indexed_test_round()]);
+    assert!(matches!(
+        result,
+        Err(StoreError::AppendDurabilityUnknown(_))
+    ));
+    assert_eq!(store.profile_branch_count(), None);
+    let sidecars_after = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (path.clone(), std::fs::read(path).unwrap_or_default())
+        })
+        .filter(|(path, _)| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-head.json")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sidecars_after, sidecars_before);
+    let bytes = std::fs::read(dir.join(segment)).unwrap();
+    log::validate_complete_frame(&bytes[cursor.offset as usize..], &cursor).unwrap();
+
+    let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+    assert_eq!(fresh.read().unwrap().branches[0].round_count, 1);
 }

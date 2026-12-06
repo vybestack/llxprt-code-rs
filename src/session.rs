@@ -219,6 +219,8 @@ pub enum StoreError {
     LockTimeout,
     /// A state-slot update completed, but retained-directory durability was not confirmed.
     InstalledDurabilityUnknown,
+    /// A session append may have reached the log; recovery must resolve it before retry.
+    AppendDurabilityUnknown(String),
     /// The event is durable, but post-commit snapshot maintenance failed.
     CommittedMaintenance(String),
 }
@@ -239,6 +241,9 @@ impl std::fmt::Display for StoreError {
             StoreError::InstalledDurabilityUnknown => {
                 "session state was installed but directory durability is unconfirmed".to_string()
             }
+            StoreError::AppendDurabilityUnknown(m) => format!(
+                "session append durability is unknown; the transaction may exist and must be resolved before retry: {m}"
+            ),
             StoreError::CommittedMaintenance(m) => {
                 format!("session event committed but maintenance failed: {m}")
             }
@@ -590,13 +595,12 @@ impl SessionStore {
         if cache.is_none() {
             *cache = Some(snapshot::load_state(&self.dir, &self.session_id)?);
         }
-        let loaded = cache.as_mut().expect("session cache initialized");
+        let loaded = cache.take().expect("session cache initialized");
         let before = loaded.cursor.offset;
-        if let Err(error) = snapshot::append(&self.dir, loaded, vec![event]) {
-            *cache = None;
-            return Err(error);
-        }
-        self.add_profile_metrics(0, loaded.cursor.offset.saturating_sub(before));
+        let loaded = snapshot::append(&self.dir, loaded, vec![event])?;
+        let appended = loaded.cursor.offset.saturating_sub(before);
+        *cache = Some(loaded);
+        self.add_profile_metrics(0, appended);
         Ok(())
     }
 

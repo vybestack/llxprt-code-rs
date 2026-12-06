@@ -15,6 +15,33 @@ const HEADER_LEN: usize = 56;
 pub(super) const DIGEST_LEN: usize = 16;
 const MAX_FRAME_PAYLOAD: usize = MAX_SESSION_BYTES + 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static APPEND_SYNC_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) struct AppendSyncFailureGuard(bool);
+
+#[cfg(test)]
+impl AppendSyncFailureGuard {
+    pub(super) fn install() -> Self {
+        Self(APPEND_SYNC_FAILURE.with(|failure| failure.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for AppendSyncFailureGuard {
+    fn drop(&mut self) {
+        APPEND_SYNC_FAILURE.with(|failure| failure.set(self.0));
+    }
+}
+
+#[cfg(test)]
+fn fail_append_sync() -> bool {
+    APPEND_SYNC_FAILURE.with(|failure| failure.replace(false))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct EventBatch {
     pub txn_id: String,
@@ -169,6 +196,7 @@ pub(super) fn encode_frame(
     let payload_len = u32::try_from(payload.len()).map_err(|_| {
         StoreError::Invalid("session transaction exceeds the frame byte cap".into())
     })?;
+
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(MAGIC);
     header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -187,6 +215,23 @@ pub(super) fn encode_frame(
         digest,
         batch,
     })
+}
+
+#[cfg(test)]
+pub(super) fn validate_complete_frame(
+    bytes: &[u8],
+    cursor: &ReplayCursor,
+) -> Result<(), StoreError> {
+    if bytes.len() < HEADER_LEN + DIGEST_LEN {
+        return Err(corrupt("test frame is incomplete"));
+    }
+    let payload_len = validate_header(&bytes[..HEADER_LEN], cursor)?;
+    if bytes.len() != HEADER_LEN + payload_len + DIGEST_LEN {
+        return Err(corrupt("test frame length is incomplete"));
+    }
+    validate_frame(bytes, payload_len)?;
+    decode_batch(bytes, payload_len, &bytes[..HEADER_LEN])?;
+    Ok(())
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -511,19 +556,17 @@ pub(super) fn append_frame(
     }
     file.seek(std::io::SeekFrom::Start(expected_offset))
         .map_err(|_| StoreError::Io("seek active session segment failed".into()))?;
-    file.write_all(&frame.bytes).map_err(|_| {
-        StoreError::Io(format!(
-            "append session transaction {} failed",
-            frame.batch.txn_id
-        ))
-    })?;
+    file.write_all(&frame.bytes)
+        .map_err(|_| StoreError::AppendDurabilityUnknown("write outcome is unknown".into()))?;
     crate::telemetry::store_io::artifact("segment.log", frame.bytes.len(), true);
-    file.sync_all().map_err(|_| {
-        StoreError::Io(format!(
-            "sync session transaction {} failed",
-            frame.batch.txn_id
-        ))
-    })?;
+    #[cfg(test)]
+    if fail_append_sync() {
+        return Err(StoreError::AppendDurabilityUnknown(
+            "append sync failed".into(),
+        ));
+    }
+    file.sync_all()
+        .map_err(|_| StoreError::AppendDurabilityUnknown("append sync failed".into()))?;
     let installed = super::open_regular_at(dir, name, libc::O_RDONLY, 0)
         .map_err(|_| StoreError::Io("verify appended session segment failed".into()))?;
     let expected_len = expected_offset
