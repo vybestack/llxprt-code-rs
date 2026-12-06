@@ -13,6 +13,10 @@ pub(crate) mod round_index;
 
 const MANIFEST: &str = "session.manifest.json";
 const MANIFEST_TEMP: &str = ".session.manifest.tmp";
+const MAX_SNAPSHOT_BYTES: usize = MAX_SESSION_BYTES
+    + 4096
+    + 4 * 1024 * 1024
+    + crate::session::MAX_TOOL_ENTRIES * (6 * crate::limits::MAX_TOOL_CALL_ID_BYTES + 3);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SnapshotFile {
@@ -21,6 +25,7 @@ struct SnapshotFile {
     last_seq: u64,
     last_frame_digest: [u8; 16],
     state: SessionState,
+    sidecar_frontier: crate::session::records::SidecarFrontier,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -49,6 +54,7 @@ pub(super) struct LoadedStore {
     manifest: Manifest,
     pub state: SessionState,
     pub cursor: ReplayCursor,
+    pub sidecar_frontier: crate::session::records::SidecarFrontier,
     segment_identity: (u64, u64),
     pub repaired_tail: bool,
 }
@@ -89,7 +95,14 @@ pub(super) fn load_state(dir: &openat::Dir, session_id: &str) -> Result<LoadedSt
             }
             let state = SessionState::empty(session_id);
             check_logical_read(&state)?;
-            let manifest = initial_manifest(dir, &state, 0, [0; 16], None)?;
+            let manifest = initial_manifest(
+                dir,
+                &state,
+                &crate::session::records::SidecarFrontier::empty(&state),
+                0,
+                [0; 16],
+                None,
+            )?;
             load_set(dir, &manifest, &manifest.current, true)
         }
     }
@@ -100,10 +113,14 @@ pub(super) fn replace_materialized(
     state: &SessionState,
 ) -> Result<LoadedStore, StoreError> {
     let loaded = load_state(dir, &state.session_id)?;
+    state.validate()?;
+    check_logical_write(state)?;
+    let frontier = remap_frontier(&loaded.state, state, &loaded.sidecar_frontier)?;
     let previous = seal_current(dir, &loaded)?;
     let manifest = initial_manifest(
         dir,
         state,
+        &frontier,
         loaded.cursor.seq,
         loaded.cursor.digest,
         Some(previous),
@@ -135,10 +152,12 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
         return Ok(());
     }
     let mut candidate = loaded.state.clone();
-    let result = log::replay_from_with_dir(
+    let mut candidate_frontier = loaded.sidecar_frontier.clone();
+    let result = log::replay_read_mode_with_dir(
         dir,
         &mut file,
         &mut candidate,
+        &mut candidate_frontier,
         ReplayCursor {
             seq: loaded.cursor.seq,
             offset: loaded.cursor.offset,
@@ -146,10 +165,12 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
             events: loaded.cursor.events,
         },
         true,
+        true,
     );
     match result {
         Ok(result) => {
             loaded.state = candidate;
+            loaded.sidecar_frontier = candidate_frontier;
             loaded.cursor = result.cursor;
             loaded.repaired_tail |= result.repaired_tail;
             Ok(())
@@ -214,6 +235,38 @@ fn append_inner(
         bind_round_references(dir, round_branch_exists, seq, previous_digest, &events)?;
     let (stored_events, provider_reference) =
         bind_provider_ledger_reference(dir, provider_epoch, seq, previous_digest, &stored_events)?;
+    loaded.sidecar_frontier.sync_branches(&loaded.state)?;
+    if let Some(reference) = &provider_reference {
+        crate::session::records::advance_ledger_frontier(
+            &mut loaded.sidecar_frontier.ledger,
+            reference,
+        )?;
+    }
+    if let Some(reference) = round_references.first() {
+        let frontier = loaded
+            .sidecar_frontier
+            .branches
+            .iter_mut()
+            .find(|branch| branch.branch == reference.branch)
+            .ok_or_else(|| StoreError::Corrupt("round reference has no branch frontier".into()))?;
+        let rounds = match &events[0] {
+            log::Event::Checkpoint { rounds, .. }
+            | log::Event::BranchCompleted { rounds, .. }
+            | log::Event::BranchFailed { rounds, .. } => rounds,
+            _ => unreachable!("round references were bound only for round events"),
+        };
+        for (round, reference) in rounds.iter().zip(&round_references) {
+            crate::session::records::advance_round_frontier(
+                reference.branch,
+                &mut frontier.rounds,
+                reference.location,
+            )?;
+            frontier
+                .tool_call_ids
+                .extend(round.calls.iter().map(|call| call.id.clone()));
+        }
+        frontier.tool_call_ids.sort();
+    }
     let frame = log::encode_frame(seq, previous_digest, &stored_events)?;
     let offset = loaded
         .cursor
@@ -406,6 +459,7 @@ fn recover_previous(
     let manifest = initial_manifest(
         dir,
         &loaded.state,
+        &loaded.sidecar_frontier,
         loaded.cursor.seq,
         loaded.cursor.digest,
         Some(previous),
@@ -449,18 +503,28 @@ pub(super) fn test_initial_manifest(
     dir: &openat::Dir,
     state: &SessionState,
 ) -> Result<(), StoreError> {
-    initial_manifest(dir, state, 0, [0; 16], None).map(|_| ())
+    initial_manifest(
+        dir,
+        state,
+        &crate::session::records::SidecarFrontier::empty(state),
+        0,
+        [0; 16],
+        None,
+    )
+    .map(|_| ())
 }
 
 fn initial_manifest(
     dir: &openat::Dir,
     state: &SessionState,
+    sidecar_frontier: &crate::session::records::SidecarFrontier,
     seq: u64,
     frame_digest: [u8; 16],
     previous: Option<RecoverySet>,
 ) -> Result<Manifest, StoreError> {
     state.validate()?;
     check_logical_write(state)?;
+    validate_frontier(state, sidecar_frontier)?;
     let generation = match read_manifest(dir)? {
         Some(value) => value
             .generation
@@ -470,7 +534,8 @@ fn initial_manifest(
     };
     let snapshot = format!("snapshot-{generation}-{seq}.json");
     let segment = format!("segment-{generation}-{}.log", seq.saturating_add(1));
-    let snapshot_digest = write_snapshot(dir, &snapshot, state, seq, frame_digest)?;
+    let snapshot_digest =
+        write_snapshot(dir, &snapshot, state, sidecar_frontier, seq, frame_digest)?;
     create_empty(dir, &segment)?;
     let current = RecoverySet {
         snapshot,
@@ -511,6 +576,7 @@ fn compact(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<(), StoreError
         dir,
         &snapshot,
         &loaded.state,
+        &loaded.sidecar_frontier,
         loaded.cursor.seq,
         loaded.cursor.digest,
     )?;
@@ -559,7 +625,7 @@ fn load_set_mode(
             "unsupported or inconsistent session manifest".into(),
         ));
     }
-    let snapshot_bytes = read_artifact(dir, &set.snapshot, MAX_SESSION_BYTES + 4096)?;
+    let snapshot_bytes = read_artifact(dir, &set.snapshot, MAX_SNAPSHOT_BYTES)?;
     if log::full_digest(&snapshot_bytes) != set.snapshot_digest {
         return Err(StoreError::Corrupt(
             "session snapshot digest mismatch".into(),
@@ -576,6 +642,8 @@ fn load_set_mode(
         ));
     }
     let mut state = snapshot.state;
+    validate_frontier(&state, &snapshot.sidecar_frontier)?;
+    let mut sidecar_frontier = snapshot.sidecar_frontier;
     state.restore_round_count_total()?;
     check_logical_read(&state)?;
     let mut segment = open_segment(dir, set, active && writable)?;
@@ -603,6 +671,7 @@ fn load_set_mode(
         dir,
         &mut segment,
         &mut state,
+        &mut sidecar_frontier,
         ReplayCursor {
             seq: snapshot.last_seq,
             offset: 0,
@@ -621,6 +690,7 @@ fn load_set_mode(
         manifest: manifest.clone(),
         state,
         cursor,
+        sidecar_frontier,
         segment_identity: identity,
         repaired_tail,
     })
@@ -645,20 +715,28 @@ fn write_snapshot(
     dir: &openat::Dir,
     name: &str,
     state: &SessionState,
+    sidecar_frontier: &crate::session::records::SidecarFrontier,
     seq: u64,
     digest: [u8; 16],
 ) -> Result<String, StoreError> {
     state.validate()?;
     check_logical_write(state)?;
+    validate_frontier(state, sidecar_frontier)?;
     let value = SnapshotFile {
         format_version: log::FORMAT_VERSION,
         base_seq: seq,
         last_seq: seq,
         last_frame_digest: digest,
         state: state.clone(),
+        sidecar_frontier: sidecar_frontier.clone(),
     };
     let bytes = serde_json::to_vec(&value)
         .map_err(|error| StoreError::Corrupt(format!("serialize snapshot: {error}")))?;
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Err(StoreError::Invalid(
+            "session snapshot exceeds its byte cap".into(),
+        ));
+    }
     let temp = format!(".{name}.tmp");
     write_temp_rename(dir, &temp, name, &bytes)?;
     Ok(log::full_digest(&bytes))
@@ -848,6 +926,108 @@ fn sync_dir(dir: &openat::Dir) -> Result<(), StoreError> {
         return Err(StoreError::InstalledDurabilityUnknown);
     }
     Ok(())
+}
+
+fn validate_frontier(
+    state: &SessionState,
+    frontier: &crate::session::records::SidecarFrontier,
+) -> Result<(), StoreError> {
+    let ledger = &frontier.ledger;
+    if (ledger.sequence == 0
+        && (ledger.end_offset != 0 || ledger.head_digest != [0; 16] || ledger.head_frame_len != 0))
+        || (ledger.sequence != 0
+            && (ledger.end_offset == 0
+                || ledger.head_frame_len == 0
+                || u64::from(ledger.head_frame_len) > ledger.end_offset))
+        || frontier.branches.len() != state.branches.len()
+    {
+        return Err(StoreError::Corrupt(
+            "snapshot sidecar frontier shape is invalid".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(frontier.branches.len());
+    for (branch, entry) in state.branches.iter().zip(&frontier.branches) {
+        let handle = log::round_archive::branch_handle(&branch.branch_id);
+        let round_count = u64::try_from(branch.round_count)
+            .map_err(|_| StoreError::Corrupt("branch round count overflow".into()))?;
+        if entry.branch != handle
+            || !seen.insert(entry.branch)
+            || entry.rounds.round_count != round_count
+            || (round_count == 0) != entry.rounds.last_location.is_none()
+            || (round_count == 0 && entry.rounds.index_digest != [0; 16])
+            || entry.tool_call_ids.len() != branch.tool_entry_count
+            || entry
+                .tool_call_ids
+                .iter()
+                .any(|id| id.is_empty() || id.len() > crate::limits::MAX_TOOL_CALL_ID_BYTES)
+            || entry.tool_call_ids.windows(2).any(|ids| ids[0] >= ids[1])
+        {
+            return Err(StoreError::Corrupt(
+                "snapshot sidecar frontier disagrees with branch state".into(),
+            ));
+        }
+        if let Some(location) = entry.rounds.last_location {
+            location.validate()?;
+        }
+    }
+    Ok(())
+}
+
+fn remap_frontier(
+    previous_state: &SessionState,
+    state: &SessionState,
+    previous: &crate::session::records::SidecarFrontier,
+) -> Result<crate::session::records::SidecarFrontier, StoreError> {
+    validate_frontier(previous_state, previous)?;
+    let mut by_handle: std::collections::HashMap<_, _> = previous
+        .branches
+        .iter()
+        .cloned()
+        .map(|branch| (branch.branch, branch))
+        .collect();
+    let mut frontier = crate::session::records::SidecarFrontier {
+        ledger: previous.ledger.clone(),
+        branches: Vec::with_capacity(state.branches.len()),
+    };
+    for branch in &state.branches {
+        let handle = log::round_archive::branch_handle(&branch.branch_id);
+        let entry = match by_handle.remove(&handle) {
+            Some(entry) => {
+                if usize::try_from(entry.rounds.round_count).ok() != Some(branch.round_count)
+                    || entry.tool_call_ids.len() != branch.tool_entry_count
+                {
+                    return Err(StoreError::Corrupt(
+                        "materialized state changes committed branch history".into(),
+                    ));
+                }
+                entry
+            }
+            None if branch.round_count == 0 && branch.tool_entry_count == 0 => {
+                crate::session::records::BranchFrontier {
+                    branch: handle,
+                    rounds: crate::session::records::RoundFrontier {
+                        round_count: 0,
+                        index_digest: [0; 16],
+                        last_location: None,
+                    },
+                    tool_call_ids: Vec::new(),
+                }
+            }
+            None => {
+                return Err(StoreError::Corrupt(
+                    "materialized state imports committed history".into(),
+                ))
+            }
+        };
+        frontier.branches.push(entry);
+    }
+    if !by_handle.is_empty() {
+        return Err(StoreError::Corrupt(
+            "materialized state removes a committed branch".into(),
+        ));
+    }
+    validate_frontier(state, &frontier)?;
+    Ok(frontier)
 }
 
 #[cfg(test)]

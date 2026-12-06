@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const PINNED_VERSION: u32 = 10;
-const PINNED_SHA256: &str = "15c914eb58aa2361f2c627b8ce47e30019d1bff53b4cf4604b69562e6dd4587a";
+// Same-version format correction on this feature branch: snapshots without a frontier are invalid.
+const PINNED_SHA256: &str = "f91fa27432ee70be76f6495593947ede067a53c1c8abbc12228f17938336592d";
 
 fn storage_sources(path: &Path, files: &mut Vec<PathBuf>) {
     if path.is_dir() {

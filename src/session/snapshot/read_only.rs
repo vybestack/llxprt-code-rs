@@ -55,7 +55,7 @@ pub(crate) fn persisted_version(session_id: &str) -> Option<u32> {
     let sessions = config.sub_dir("code-rs-sessions").ok()?;
     let dir = sessions.sub_dir(&session.id).ok()?;
     let manifest = read_manifest(&dir).ok()??;
-    let bytes = read_artifact(&dir, &manifest.current.snapshot, MAX_SESSION_BYTES + 4096).ok()?;
+    let bytes = read_artifact(&dir, &manifest.current.snapshot, MAX_SNAPSHOT_BYTES).ok()?;
     if log::full_digest(&bytes) != manifest.current.snapshot_digest {
         return None;
     }

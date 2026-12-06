@@ -22,7 +22,7 @@ const ROUND_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 struct BranchRoundHead {
     format_version: u32,
     branch: RecordHandle,
-    round_count: u64,
+    frontier: crate::session::records::RoundFrontier,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -120,9 +120,13 @@ fn append_round_with_segment_limit(
     let mut head = read_head(dir, branch)?.unwrap_or(BranchRoundHead {
         format_version: RoundIndexPage::FORMAT_VERSION,
         branch,
-        round_count: 0,
+        frontier: crate::session::records::RoundFrontier {
+            round_count: 0,
+            index_digest: [0; 16],
+            last_location: None,
+        },
     });
-    if head.round_count > ordinal {
+    if head.frontier.round_count > ordinal {
         let existing = lookup_round(dir, branch, ordinal)?.ok_or_else(|| {
             StoreError::Corrupt("round head count disagrees with its index page".into())
         })?;
@@ -134,12 +138,12 @@ fn append_round_with_segment_limit(
             "round ordinal is already committed with different content".into(),
         ));
     }
-    if head.round_count > ordinal {
+    if head.frontier.round_count > ordinal {
         return Err(StoreError::Invalid(
             "round ordinals must be appended contiguously".into(),
         ));
     }
-    for pending in head.round_count..ordinal {
+    for pending in head.frontier.round_count..ordinal {
         if lookup_staged_round(dir, branch, pending)?.is_none() {
             return Err(StoreError::Invalid(
                 "round ordinals must be staged contiguously".into(),
@@ -167,9 +171,11 @@ fn append_round_with_segment_limit(
                     "uncommitted round frame conflicts with the retry".into(),
                 ));
             }
-            head.round_count = ordinal
-                .checked_add(1)
-                .ok_or_else(|| StoreError::Corrupt("round count overflow".into()))?;
+            crate::session::records::advance_round_frontier(
+                branch,
+                &mut head.frontier,
+                candidate.record,
+            )?;
             if publish {
                 publish_head(dir, &head)?;
             }
@@ -278,9 +284,7 @@ fn append_round_with_segment_limit(
     crate::session::snapshot::round_index::publish_round_index_page(dir, &name, &page_bytes)?;
 
     if publish {
-        head.round_count = ordinal
-            .checked_add(1)
-            .ok_or_else(|| StoreError::Corrupt("round count overflow".into()))?;
+        crate::session::records::advance_round_frontier(branch, &mut head.frontier, location)?;
         publish_head(dir, &head)?;
     }
     Ok(location)
@@ -295,9 +299,13 @@ pub(in crate::session) fn publish_staged_round(
     let mut head = read_head(dir, branch)?.unwrap_or(BranchRoundHead {
         format_version: RoundIndexPage::FORMAT_VERSION,
         branch,
-        round_count: 0,
+        frontier: crate::session::records::RoundFrontier {
+            round_count: 0,
+            index_digest: [0; 16],
+            last_location: None,
+        },
     });
-    if head.round_count > ordinal {
+    if head.frontier.round_count > ordinal {
         if lookup_round(dir, branch, ordinal)? == Some(location) {
             return Ok(());
         }
@@ -305,7 +313,7 @@ pub(in crate::session) fn publish_staged_round(
             "published round head conflicts with its committed reference".into(),
         ));
     }
-    if head.round_count != ordinal {
+    if head.frontier.round_count != ordinal {
         return Err(StoreError::Corrupt(
             "round head is not at the staged reference boundary".into(),
         ));
@@ -324,9 +332,7 @@ pub(in crate::session) fn publish_staged_round(
         ));
     }
     read_payload_at(dir, branch, ordinal, location)?;
-    head.round_count = ordinal
-        .checked_add(1)
-        .ok_or_else(|| StoreError::Corrupt("round count overflow".into()))?;
+    crate::session::records::advance_round_frontier(branch, &mut head.frontier, location)?;
     publish_head(dir, &head)
 }
 
@@ -368,7 +374,7 @@ pub(in crate::session) fn round_count(
     dir: &openat::Dir,
     branch: RecordHandle,
 ) -> Result<u64, StoreError> {
-    Ok(read_head(dir, branch)?.map_or(0, |head| head.round_count))
+    Ok(read_head(dir, branch)?.map_or(0, |head| head.frontier.round_count))
 }
 
 pub(in crate::session) fn lookup_round(
@@ -379,13 +385,13 @@ pub(in crate::session) fn lookup_round(
     let Some(head) = read_head(dir, branch)? else {
         return Ok(None);
     };
-    if ordinal >= head.round_count {
+    if ordinal >= head.frontier.round_count {
         return Ok(None);
     }
     let page_number = ordinal / RoundIndexPage::MAX_ENTRIES as u64;
-    let last_page = (head.round_count - 1) / RoundIndexPage::MAX_ENTRIES as u64;
+    let last_page = (head.frontier.round_count - 1) / RoundIndexPage::MAX_ENTRIES as u64;
     let expected_count = if page_number == last_page {
-        ((head.round_count - 1) % RoundIndexPage::MAX_ENTRIES as u64 + 1) as usize
+        ((head.frontier.round_count - 1) % RoundIndexPage::MAX_ENTRIES as u64 + 1) as usize
     } else {
         RoundIndexPage::MAX_ENTRIES
     };
@@ -781,6 +787,11 @@ pub(in crate::session) fn reconcile_branch(
 ) -> Result<(), StoreError> {
     let expected_pages = committed_count.div_ceil(RoundIndexPage::MAX_ENTRIES as u64);
     let mut last_location = None;
+    let mut proved_frontier = crate::session::records::RoundFrontier {
+        round_count: 0,
+        index_digest: [0; 16],
+        last_location: None,
+    };
     for page_number in 0..expected_pages {
         let first = page_number
             .checked_mul(RoundIndexPage::MAX_ENTRIES as u64)
@@ -811,6 +822,11 @@ pub(in crate::session) fn reconcile_branch(
                     "committed round index identity disagrees with its ordinal".into(),
                 ));
             }
+            crate::session::records::advance_round_frontier(
+                branch,
+                &mut proved_frontier,
+                entry.record,
+            )?;
             last_location = Some(entry.record);
         }
     }
@@ -823,10 +839,14 @@ pub(in crate::session) fn reconcile_branch(
     let mut head = read_head(dir, branch)?.unwrap_or(BranchRoundHead {
         format_version: RoundIndexPage::FORMAT_VERSION,
         branch,
-        round_count: 0,
+        frontier: crate::session::records::RoundFrontier {
+            round_count: 0,
+            index_digest: [0; 16],
+            last_location: None,
+        },
     });
-    if head.round_count != committed_count {
-        head.round_count = committed_count;
+    if head.frontier != proved_frontier {
+        head.frontier = proved_frontier;
         publish_head(dir, &head)?;
     }
     match last_location {

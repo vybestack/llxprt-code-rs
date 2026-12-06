@@ -231,6 +231,144 @@ pub(crate) struct RecordLocation {
     pub digest: [u8; 16],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LedgerFrontier {
+    pub end_offset: u64,
+    pub sequence: u64,
+    pub head_digest: [u8; 16],
+    pub head_frame_len: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RoundFrontier {
+    pub round_count: u64,
+    pub index_digest: [u8; 16],
+    pub last_location: Option<RecordLocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BranchFrontier {
+    pub branch: RecordHandle,
+    pub rounds: RoundFrontier,
+    pub tool_call_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SidecarFrontier {
+    pub ledger: LedgerFrontier,
+    pub branches: Vec<BranchFrontier>,
+}
+
+impl SidecarFrontier {
+    pub(crate) fn empty(state: &SessionState) -> Self {
+        Self {
+            ledger: LedgerFrontier {
+                end_offset: 0,
+                sequence: 0,
+                head_digest: [0; 16],
+                head_frame_len: 0,
+            },
+            branches: state
+                .branches
+                .iter()
+                .map(|branch| BranchFrontier {
+                    branch: crate::session::log::round_archive::branch_handle(&branch.branch_id),
+                    rounds: RoundFrontier {
+                        round_count: 0,
+                        index_digest: [0; 16],
+                        last_location: None,
+                    },
+                    tool_call_ids: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn sync_branches(
+        &mut self,
+        state: &SessionState,
+    ) -> Result<(), crate::session::StoreError> {
+        if self.branches.len() > state.branches.len()
+            || self
+                .branches
+                .iter()
+                .zip(&state.branches)
+                .any(|(frontier, record)| {
+                    frontier.branch
+                        != crate::session::log::round_archive::branch_handle(&record.branch_id)
+                })
+        {
+            return Err(crate::session::StoreError::Corrupt(
+                "branch frontier order disagrees with session state".into(),
+            ));
+        }
+        self.branches
+            .extend(
+                state.branches[self.branches.len()..]
+                    .iter()
+                    .map(|record| BranchFrontier {
+                        branch: crate::session::log::round_archive::branch_handle(
+                            &record.branch_id,
+                        ),
+                        rounds: RoundFrontier {
+                            round_count: 0,
+                            index_digest: [0; 16],
+                            last_location: None,
+                        },
+                        tool_call_ids: Vec::new(),
+                    }),
+            );
+        Ok(())
+    }
+}
+pub(in crate::session) fn advance_ledger_frontier(
+    frontier: &mut LedgerFrontier,
+    reference: &crate::session::provider_turn::ledger::LedgerReference,
+) -> Result<(), crate::session::StoreError> {
+    if frontier.sequence.checked_add(1) != Some(reference.sequence)
+        || frontier.end_offset != reference.offset
+        || frontier.head_digest != reference.previous_digest
+    {
+        return Err(crate::session::StoreError::Corrupt(
+            "provider ledger reference is not at the frontier boundary".into(),
+        ));
+    }
+    let end_offset = reference
+        .offset
+        .checked_add(u64::from(reference.frame_len))
+        .ok_or_else(|| {
+            crate::session::StoreError::Corrupt("provider ledger frontier offset overflow".into())
+        })?;
+    frontier.end_offset = end_offset;
+    frontier.sequence = reference.sequence;
+    frontier.head_digest = reference.digest;
+    frontier.head_frame_len = reference.frame_len;
+    Ok(())
+}
+
+pub(crate) fn advance_round_frontier(
+    branch: RecordHandle,
+    frontier: &mut RoundFrontier,
+    location: RecordLocation,
+) -> Result<(), crate::session::StoreError> {
+    let ordinal = frontier.round_count;
+    let mut bytes = b"llxprt-round-frontier-v1".to_vec();
+    bytes.extend_from_slice(&frontier.index_digest);
+    bytes.extend_from_slice(&branch.0);
+    bytes.extend_from_slice(&ordinal.to_le_bytes());
+    bytes.extend_from_slice(&location.handle.0);
+    bytes.extend_from_slice(&location.segment.to_le_bytes());
+    bytes.extend_from_slice(&location.offset.to_le_bytes());
+    bytes.extend_from_slice(&location.frame_len.to_le_bytes());
+    bytes.extend_from_slice(&location.digest);
+    frontier.index_digest = crate::session::log::digest_prefix(&bytes);
+    frontier.round_count = ordinal.checked_add(1).ok_or_else(|| {
+        crate::session::StoreError::Corrupt("round frontier count overflow".into())
+    })?;
+    frontier.last_location = Some(location);
+    Ok(())
+}
+
 #[allow(dead_code)]
 impl RecordLocation {
     pub(crate) fn validate(&self) -> Result<(), crate::session::StoreError> {
@@ -309,6 +447,44 @@ pub(crate) struct ProviderTurnIndexEntry {
 pub(crate) struct ProviderTurnIndexPage {
     pub format_version: u32,
     pub entries: Vec<ProviderTurnIndexEntry>,
+}
+
+#[test]
+fn round_frontier_digest_binds_earlier_page_locations() {
+    let branch = RecordHandle([0x44; 16]);
+    let location = |offset, id| RecordLocation {
+        handle: RecordHandle([id; 16]),
+        segment: 0,
+        offset,
+        frame_len: 64,
+        digest: [id; 16],
+    };
+    let locations = (0..130)
+        .map(|ordinal| location(ordinal * 64, ordinal as u8))
+        .collect::<Vec<_>>();
+    let mut original = RoundFrontier {
+        round_count: 0,
+        index_digest: [0; 16],
+        last_location: None,
+    };
+    for location in &locations {
+        advance_round_frontier(branch, &mut original, *location).unwrap();
+    }
+    let mut changed = RoundFrontier {
+        round_count: 0,
+        index_digest: [0; 16],
+        last_location: None,
+    };
+    for (ordinal, location) in locations.iter().enumerate() {
+        let mut location = *location;
+        if ordinal == 0 {
+            location.segment = 1;
+        }
+        advance_round_frontier(branch, &mut changed, location).unwrap();
+    }
+    assert_eq!(original.round_count, changed.round_count);
+    assert_eq!(original.last_location, changed.last_location);
+    assert_ne!(original.index_digest, changed.index_digest);
 }
 
 #[allow(dead_code)]

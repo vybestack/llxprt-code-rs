@@ -256,24 +256,6 @@ pub(super) fn replay_from(
     replay_read_mode(file, state, cursor, permit_tail_repair, true)
 }
 
-pub(super) fn replay_from_with_dir(
-    dir: &openat::Dir,
-    file: &mut std::fs::File,
-    state: &mut SessionState,
-    cursor: ReplayCursor,
-    permit_tail_repair: bool,
-) -> Result<ReplayResult, StoreError> {
-    replay_read_mode_inner(
-        Some(dir),
-        file,
-        state,
-        cursor,
-        permit_tail_repair,
-        true,
-        false,
-    )
-}
-
 #[cfg(test)]
 pub(super) fn replay_read_mode(
     file: &mut std::fs::File,
@@ -286,9 +268,31 @@ pub(super) fn replay_read_mode(
         None,
         file,
         state,
+        None,
         cursor,
         permit_tail_repair,
         writable,
+        false,
+    )
+}
+
+#[allow(dead_code)]
+pub(super) fn replay_from_with_dir(
+    dir: &openat::Dir,
+    file: &mut std::fs::File,
+    state: &mut SessionState,
+    cursor: ReplayCursor,
+    permit_tail_repair: bool,
+) -> Result<ReplayResult, StoreError> {
+    let mut frontier = crate::session::records::SidecarFrontier::empty(state);
+    replay_read_mode_inner(
+        Some(dir),
+        file,
+        state,
+        Some(&mut frontier),
+        cursor,
+        permit_tail_repair,
+        true,
         false,
     )
 }
@@ -297,6 +301,7 @@ pub(super) fn replay_read_mode_with_dir(
     dir: &openat::Dir,
     file: &mut std::fs::File,
     state: &mut SessionState,
+    frontier: &mut crate::session::records::SidecarFrontier,
     cursor: ReplayCursor,
     permit_tail_repair: bool,
     writable: bool,
@@ -305,17 +310,19 @@ pub(super) fn replay_read_mode_with_dir(
         Some(dir),
         file,
         state,
+        Some(frontier),
         cursor,
         permit_tail_repair,
         writable,
         true,
     )
 }
-
+#[allow(clippy::too_many_arguments)]
 fn replay_read_mode_inner(
     round_dir: Option<&openat::Dir>,
     file: &mut std::fs::File,
     state: &mut SessionState,
+    mut frontier: Option<&mut crate::session::records::SidecarFrontier>,
     mut cursor: ReplayCursor,
     permit_tail_repair: bool,
     writable: bool,
@@ -379,7 +386,16 @@ fn replay_read_mode_inner(
             .try_into()
             .expect("fixed session frame header");
         let references = if let Some(dir) = round_dir {
-            super::replay::apply_committed_batch(dir, state, &batch, sequence, previous_digest)?
+            super::replay::apply_committed_batch(
+                dir,
+                state,
+                frontier
+                    .as_deref_mut()
+                    .ok_or_else(|| corrupt("indexed event replay requires its sidecar frontier"))?,
+                &batch,
+                sequence,
+                previous_digest,
+            )?
         } else {
             if matches!(
                 batch.events.first(),
@@ -396,6 +412,9 @@ fn replay_read_mode_inner(
             super::replay::apply_batch(state, &batch)?;
             (Vec::new(), None)
         };
+        if let Some(frontier) = frontier.as_deref_mut() {
+            frontier.sync_branches(state)?;
+        }
         if writable {
             if let Some(dir) = round_dir {
                 for reference in &references.0 {

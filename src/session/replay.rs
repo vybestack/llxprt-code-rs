@@ -23,6 +23,7 @@ use log::{Event, EventBatch};
 pub(super) fn apply_committed_batch(
     dir: &openat::Dir,
     state: &mut SessionState,
+    frontier: &mut crate::session::records::SidecarFrontier,
     batch: &EventBatch,
     sequence: u64,
     previous_digest: [u8; log::DIGEST_LEN],
@@ -57,6 +58,16 @@ pub(super) fn apply_committed_batch(
             ));
         }
         provider_event(state, branch_id, owner, &entry.command)?;
+        let end_offset = ledger_reference
+            .offset
+            .checked_add(u64::from(ledger_reference.frame_len))
+            .ok_or_else(|| corrupt("provider ledger frontier offset overflow"))?;
+        frontier.ledger = crate::session::records::LedgerFrontier {
+            end_offset,
+            sequence: ledger_reference.sequence,
+            head_digest: ledger_reference.digest,
+            head_frame_len: ledger_reference.frame_len,
+        };
         return Ok((Vec::new(), Some(ledger_reference.clone())));
     }
     let log::Event::IndexedHistory {
@@ -121,6 +132,11 @@ pub(super) fn apply_committed_batch(
         .round_count
         .try_into()
         .map_err(|_| corrupt("indexed round count overflow"))?;
+    let frontier_position = frontier
+        .branches
+        .iter()
+        .position(|entry| entry.branch == branch_id_handle)
+        .ok_or_else(|| corrupt("snapshot is missing a branch frontier"))?;
     let mut totals = RunningTotals::from(&state.branches[position]);
     let mut ids = committed_tool_ids(
         dir,
@@ -163,6 +179,16 @@ pub(super) fn apply_committed_batch(
             ));
         }
     }
+    for reference in round_references {
+        crate::session::records::advance_round_frontier(
+            branch_id_handle,
+            &mut frontier.branches[frontier_position].rounds,
+            reference.location,
+        )?;
+    }
+    let mut sorted_ids: Vec<String> = ids.into_iter().collect();
+    sorted_ids.sort();
+    frontier.branches[frontier_position].tool_call_ids = sorted_ids;
     // Replay state is discarded on any error, so this applies in place.
     apply_running_totals(state, position, totals)?;
     let materialized_batch = EventBatch {

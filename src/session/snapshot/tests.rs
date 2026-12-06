@@ -39,9 +39,32 @@ fn reservation_event(prompt: &str) -> log::Event {
 }
 
 #[test]
+fn missing_frontier_is_not_inferred_from_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = open(root.path());
+    load_state(&dir, "missing-frontier").unwrap();
+    let manifest = read_manifest(&dir).unwrap().unwrap();
+    let snapshot_path = root.path().join(&manifest.current.snapshot);
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+    snapshot.as_object_mut().unwrap().remove("sidecar_frontier");
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    std::fs::write(&snapshot_path, &bytes).unwrap();
+    let mut updated_manifest = manifest;
+    updated_manifest.current.snapshot_digest = log::full_digest(&bytes);
+    publish_manifest(&dir, &updated_manifest).unwrap();
+
+    assert!(matches!(
+        load_state(&dir, "missing-frontier"),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
 fn flat_session_without_manifest_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
+
     let flat = serde_json::to_vec(&SessionState::empty("flat")).unwrap();
     std::fs::write(root.path().join("session.json"), &flat).unwrap();
     assert!(matches!(
@@ -55,7 +78,15 @@ fn oversize_current_segment_recovers_retained_previous_set() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
     let base = SessionState::empty("fallback");
-    let first = initial_manifest(&dir, &base, 0, [0; 16], None).unwrap();
+    let first = initial_manifest(
+        &dir,
+        &base,
+        &crate::session::records::SidecarFrontier::empty(&base),
+        0,
+        [0; 16],
+        None,
+    )
+    .unwrap();
     let mut loaded = load_set(&dir, &first, &first.current, true).unwrap();
     loaded = append(&dir, loaded, vec![reservation_event("committed")]).unwrap();
     compact(&dir, &mut loaded).unwrap();
@@ -78,7 +109,15 @@ fn compaction_error_is_returned_after_committed_append() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
     let state = SessionState::empty("compact-error");
-    let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
+    let manifest = initial_manifest(
+        &dir,
+        &state,
+        &crate::session::records::SidecarFrontier::empty(&state),
+        0,
+        [0; 16],
+        None,
+    )
+    .unwrap();
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
     loaded.cursor.events = log::EVENT_THRESHOLD - 1;
 
@@ -104,7 +143,15 @@ fn reclaim_event_replaces_prompt_and_digest() {
         },
     )
     .unwrap();
-    let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
+    let manifest = initial_manifest(
+        &dir,
+        &state,
+        &crate::session::records::SidecarFrontier::empty(&state),
+        0,
+        [0; 16],
+        None,
+    )
+    .unwrap();
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
 
     loaded = append(
@@ -134,7 +181,15 @@ fn replaced_snapshot_retains_a_loadable_previous_set() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
     let state = SessionState::empty("replace-fallback");
-    let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
+    let manifest = initial_manifest(
+        &dir,
+        &state,
+        &crate::session::records::SidecarFrontier::empty(&state),
+        0,
+        [0; 16],
+        None,
+    )
+    .unwrap();
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
     loaded = append(&dir, loaded, vec![reservation_event("retained")]).unwrap();
 
@@ -155,7 +210,15 @@ fn failed_catch_up_does_not_partially_mutate_cached_state() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
     let state = SessionState::empty("atomic-catch-up");
-    let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
+    let manifest = initial_manifest(
+        &dir,
+        &state,
+        &crate::session::records::SidecarFrontier::empty(&state),
+        0,
+        [0; 16],
+        None,
+    )
+    .unwrap();
     let mut cached = load_set(&dir, &manifest, &manifest.current, true).unwrap();
     let writer = load_set(&dir, &manifest, &manifest.current, true).unwrap();
     let writer = append(&dir, writer, vec![reservation_event("once")]).unwrap();
@@ -189,7 +252,15 @@ fn dual_recovery_failure_preserves_causes_and_io_semantics() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
     let state = SessionState::empty("dual-failure");
-    let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
+    let manifest = initial_manifest(
+        &dir,
+        &state,
+        &crate::session::records::SidecarFrontier::empty(&state),
+        0,
+        [0; 16],
+        None,
+    )
+    .unwrap();
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
     loaded = append(&dir, loaded, vec![reservation_event("retained")]).unwrap();
     compact(&dir, &mut loaded).unwrap();
@@ -238,10 +309,120 @@ fn checkpoint_event(round: RoundRecord) -> log::Event {
 fn loaded_reserved_session(root: &std::path::Path) -> (openat::Dir, LoadedStore) {
     let dir = open(root);
     let state = SessionState::empty("round-crash");
-    let manifest = initial_manifest(&dir, &state, 0, [0; 16], None).unwrap();
+    let manifest = initial_manifest(
+        &dir,
+        &state,
+        &crate::session::records::SidecarFrontier::empty(&state),
+        0,
+        [0; 16],
+        None,
+    )
+    .unwrap();
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
     loaded = append(&dir, loaded, vec![reservation_event("prompt")]).unwrap();
     (dir, loaded)
+}
+
+#[test]
+fn rotation_carries_exact_sidecar_ends() {
+    use sha2::{Digest as _, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let (dir, mut loaded) = loaded_reserved_session(root.path());
+    loaded = append(
+        &dir,
+        loaded,
+        vec![log::Event::Checkpoint {
+            branch_id: "b1".into(),
+            owner: "owner".into(),
+            rounds: vec![indexed_test_round(), indexed_test_round()],
+            lease_expiry: 4,
+        }],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        loaded = append(
+            &dir,
+            loaded,
+            vec![log::Event::Provider {
+                branch_id: "b1".into(),
+                owner: "owner".into(),
+                command: crate::context_gateway::Command::Recover {
+                    branch: "b1".into(),
+                },
+            }],
+        )
+        .unwrap();
+    }
+    compact(&dir, &mut loaded).unwrap();
+    let mut metadata = loaded.state.clone();
+    metadata.branches[0].prompt = "metadata-only change".into();
+    metadata.branches[0].digest = crate::limits::prompt_digest("metadata-only change");
+    loaded = replace_materialized(&dir, &metadata).unwrap();
+
+    let branch = loaded.sidecar_frontier.branches[0].branch;
+    let mut digest = [0; 16];
+    for ordinal in 0..2 {
+        let location = log::round_archive::lookup_round(&dir, branch, ordinal)
+            .unwrap()
+            .unwrap();
+        let mut bytes = b"llxprt-round-frontier-v1".to_vec();
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(&branch.0);
+        bytes.extend_from_slice(&ordinal.to_le_bytes());
+        bytes.extend_from_slice(&location.handle.0);
+        bytes.extend_from_slice(&location.segment.to_le_bytes());
+        bytes.extend_from_slice(&location.offset.to_le_bytes());
+        bytes.extend_from_slice(&location.frame_len.to_le_bytes());
+        bytes.extend_from_slice(&location.digest);
+        let full = Sha256::digest(&bytes);
+        digest.copy_from_slice(&full[..16]);
+    }
+    let round_frontier = &loaded.sidecar_frontier.branches[0].rounds;
+    assert_eq!(round_frontier.round_count, 2);
+    assert_eq!(round_frontier.index_digest, digest);
+
+    let snapshot_bytes =
+        std::fs::read(root.path().join(&loaded.manifest.current.snapshot)).unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(&snapshot_bytes).unwrap();
+    let snapshot_frontier = &snapshot["sidecar_frontier"];
+    assert_eq!(snapshot_frontier["ledger"]["sequence"], 2);
+    assert_eq!(
+        snapshot_frontier["ledger"]["end_offset"],
+        loaded.sidecar_frontier.ledger.end_offset
+    );
+    assert_eq!(
+        snapshot_frontier["branches"][0]["rounds"]["index_digest"],
+        serde_json::to_value(digest).unwrap()
+    );
+
+    let head_name = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with("round-index-") && name.ends_with("-head.json"))
+        .unwrap();
+    let head: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.path().join(head_name)).unwrap()).unwrap();
+    assert_eq!(
+        head["frontier"]["index_digest"],
+        serde_json::to_value(digest).unwrap()
+    );
+
+    let retained = load_set(
+        &dir,
+        &loaded.manifest,
+        loaded.manifest.previous.as_ref().unwrap(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        retained.sidecar_frontier.ledger,
+        loaded.sidecar_frontier.ledger
+    );
+    assert_eq!(
+        retained.sidecar_frontier.branches,
+        loaded.sidecar_frontier.branches
+    );
 }
 
 #[test]
@@ -295,6 +476,7 @@ fn read_round_through_accepts_only_verified_unpublished_ordinals() {
     );
 
     let mut replayed = loaded.state.clone();
+    let mut replayed_frontier = loaded.sidecar_frontier.clone();
     let mut segment =
         crate::session::open_regular_at(&dir, &loaded.manifest.current.segment, libc::O_RDONLY, 0)
             .unwrap();
@@ -302,6 +484,7 @@ fn read_round_through_accepts_only_verified_unpublished_ordinals() {
         &dir,
         &mut segment,
         &mut replayed,
+        &mut replayed_frontier,
         loaded.cursor,
         true,
         false,
