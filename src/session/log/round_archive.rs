@@ -110,7 +110,6 @@ pub(in crate::session) fn round_handle(branch: RecordHandle, ordinal: u64) -> Re
 }
 
 #[cfg(test)]
-#[cfg(test)]
 fn append_round(
     dir: &openat::Dir,
     branch: RecordHandle,

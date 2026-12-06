@@ -313,17 +313,19 @@ pub(super) fn validate_frontier(
     frontier: &crate::session::records::SidecarFrontier,
 ) -> Result<(), StoreError> {
     let ledger = &frontier.ledger;
-    if (ledger.generation != 0 && ledger.sequence == 0)
-        || (ledger.sequence == 0
-            && (ledger.end_offset != 0
-                || ledger.head_digest != [0; 16]
-                || ledger.head_frame_len != 0))
-        || (ledger.sequence != 0
-            && (ledger.end_offset == 0
-                || ledger.head_frame_len == 0
-                || u64::from(ledger.head_frame_len) > ledger.end_offset))
-        || frontier.branches.len() != state.branches.len()
-    {
+    // An empty ledger end is all zeros in generation 0; a nonempty end names a
+    // head frame that fits inside the committed bytes.
+    let ledger_shape_ok = if ledger.sequence == 0 {
+        ledger.generation == 0
+            && ledger.end_offset == 0
+            && ledger.head_digest == [0; 16]
+            && ledger.head_frame_len == 0
+    } else {
+        ledger.end_offset != 0
+            && ledger.head_frame_len != 0
+            && u64::from(ledger.head_frame_len) <= ledger.end_offset
+    };
+    if !ledger_shape_ok || frontier.branches.len() != state.branches.len() {
         return Err(StoreError::Corrupt(
             "snapshot sidecar frontier shape is invalid".into(),
         ));
