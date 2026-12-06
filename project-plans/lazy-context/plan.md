@@ -1,5 +1,20 @@
 # Lazy context storage redesign
 
+## Status at merge
+
+Shipped: provider wire fixtures; the session log, round archive and provider-turn ledger
+cutover; separate vault slot files; branch-delta request prefixes; and the measured
+history-memory reductions. The available benchmark covers 5, 20, 80 and 160 turns.
+
+Deferred: encrypted round, ledger and spine payloads; durable nonce reservation; the
+bounded provider serialization spool; disk-backed B-trees and a bounded shared page cache;
+full on-demand spine and policy history; and complete crash-frontier and cleared-reply
+compaction follow-ups. See [session storage](../../docs/session-storage.md) for current
+limits.
+
+The merged store format is one bump from 9 to 10. Intermediate per-commit version bumps
+were consolidated for the merge.
+
 ## 1. Target and baseline priorities
 
 Keep historical session, context, provider-turn, and request-prefix payloads on disk. Memory must depend on bounded working data, not on total session history. Let:

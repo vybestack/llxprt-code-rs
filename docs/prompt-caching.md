@@ -6,7 +6,7 @@ content is appended after that head. Changing cwd, shell enablement, configured 
 budget, reasoning notes, or tool definitions deliberately invalidates the head. The
 compiled `prompt_cache` test compares actual serialized HTTP substrings across two
 rounds and two process-per-turn invocations, with mutation and tool-order controls.
-There is no epoch-summary prompt API wired into this pre-kernel runtime.
+The session saves the outgoing request prefix as immutable segments with per-branch deltas. On a later process invocation, the selected branch reuses its saved prefix and adds only the new suffix when the request identity still matches. If no saved prefix applies, the agent reconstructs requests from selected branch history, reading rounds from the round archive on demand. The saved prefix preserves the request and cache epoch chosen for that branch; it is not a separate epoch-summary prompt API.
 
 ## Settings
 
