@@ -2,7 +2,7 @@
 use super::*;
 use crate::session::log::{round_archive, ReplayScan, SidecarAdvance};
 use crate::session::provider_turn::ledger;
-use crate::session::records::{RecordHandle, RoundFrontier, SidecarFrontier};
+use crate::session::records::{RoundFrontier, SidecarFrontier};
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt as _;
@@ -80,7 +80,7 @@ impl Truncation {
 
 #[derive(PartialEq, Eq)]
 enum Publication<'a> {
-    Round(RecordHandle, &'a RoundFrontier),
+    Round(round_archive::BranchRepair),
     Ledger(&'a records::LedgerFrontier, &'a ledger::LedgerReference),
 }
 
@@ -105,9 +105,7 @@ impl RepairPlan<'_> {
         }
         for (_, publication) in self.publications {
             match publication {
-                Publication::Round(branch, end) => {
-                    round_archive::publish_recovered_head(dir, branch, end)?
-                }
+                Publication::Round(repair) => round_archive::reconcile_branch(dir, repair)?,
                 Publication::Ledger(end, reference) => {
                     ledger::publish_recovered_end(dir, end, reference)?
                 }
@@ -189,11 +187,12 @@ pub(super) fn preflight<'a>(
             boundaries,
             inventory.remove(&entry.branch).unwrap_or_default(),
         )?;
-        if advance {
-            publish_round.insert(entry.branch, entry.rounds.round_count);
-        }
         if let Some(repair) = repair {
-            branches.push(repair);
+            if advance {
+                publish_round.insert((entry.branch, entry.rounds.round_count), repair);
+            } else {
+                branches.push(repair);
+            }
         }
     }
     round_archive::check_unproved_heads(dir, inventory)?;
@@ -206,8 +205,12 @@ pub(super) fn preflight<'a>(
                 } if after.sequence > installed_ledger => Publication::Ledger(after, reference),
                 SidecarAdvance::Round {
                     reference, after, ..
-                } if publish_round.get(&reference.branch) == Some(&after.round_count) => {
-                    Publication::Round(reference.branch, after)
+                } => {
+                    let Some(repair) = publish_round.remove(&(reference.branch, after.round_count))
+                    else {
+                        continue;
+                    };
+                    Publication::Round(repair)
                 }
                 _ => continue,
             };

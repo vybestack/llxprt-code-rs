@@ -9,6 +9,9 @@ use crate::session::records::{
 };
 use crate::session::snapshot::recovery::{inspect_file, FileEvidence, Truncation};
 use serde::{Deserialize, Serialize};
+
+mod probe;
+use probe::{ProbeFiles, RoundProbe};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -23,11 +26,41 @@ const DESCRIPTOR_CHUNK_INDEX: u32 = u32::MAX;
 const MAX_ROUND_FRAME_BYTES: usize = ROUND_HEADER_LEN + MAX_ROUND_CHUNK_BYTES + ROUND_DIGEST_LEN;
 const ROUND_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BranchRoundHead {
     format_version: u32,
     branch: RecordHandle,
-    frontier: crate::session::records::RoundFrontier,
+    frontier: RoundFrontier,
+    probe: RoundProbe,
+}
+
+impl BranchRoundHead {
+    fn empty(branch: RecordHandle) -> Self {
+        Self {
+            format_version: RoundIndexPage::FORMAT_VERSION,
+            branch,
+            frontier: RoundFrontier::default(),
+            probe: RoundProbe::default(),
+        }
+    }
+
+    fn publish_next(
+        mut self,
+        dir: &openat::Dir,
+        location: RecordLocation,
+    ) -> Result<(), StoreError> {
+        let previous = self.frontier.clone();
+        crate::session::records::advance_round_frontier(self.branch, &mut self.frontier, location)?;
+        let mut files = ProbeFiles {
+            dir,
+            branch: self.branch,
+            name: &mut String::new(),
+        };
+        if !files.update(&mut self.probe, &previous, &self.frontier)? {
+            return Err(files.missing());
+        }
+        publish_head(dir, &self)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -113,15 +146,10 @@ pub(in crate::session) fn stage_round(
     handle: RecordHandle,
     payload: &[u8],
 ) -> Result<RecordLocation, StoreError> {
-    append_round_with_segment_limit(
-        dir,
-        branch,
-        ordinal,
-        handle,
-        payload,
-        ROUND_SEGMENT_BYTES,
-        false,
-    )
+    let segment_limit = ROUND_SEGMENT_BYTES;
+    #[cfg(test)]
+    let segment_limit = TEST_SEGMENT_LIMIT.get().unwrap_or(segment_limit);
+    append_round_with_segment_limit(dir, branch, ordinal, handle, payload, segment_limit, false)
 }
 
 fn append_round_with_segment_limit(
@@ -143,15 +171,7 @@ fn append_round_with_segment_limit(
             "round segment limit must be nonzero".into(),
         ));
     }
-    let mut head = read_head(dir, branch)?.unwrap_or(BranchRoundHead {
-        format_version: RoundIndexPage::FORMAT_VERSION,
-        branch,
-        frontier: crate::session::records::RoundFrontier {
-            round_count: 0,
-            index_digest: [0; 16],
-            last_location: None,
-        },
-    });
+    let head = read_head(dir, branch)?.unwrap_or_else(|| BranchRoundHead::empty(branch));
     if head.frontier.round_count > ordinal {
         let existing = lookup_round(dir, branch, ordinal)?.ok_or_else(|| {
             StoreError::Corrupt("round head count disagrees with its index page".into())
@@ -197,13 +217,8 @@ fn append_round_with_segment_limit(
                     "uncommitted round frame conflicts with the retry".into(),
                 ));
             }
-            crate::session::records::advance_round_frontier(
-                branch,
-                &mut head.frontier,
-                candidate.record,
-            )?;
             if publish {
-                publish_head(dir, &head)?;
+                head.publish_next(dir, candidate.record)?;
             }
             return Ok(candidate.record);
         }
@@ -310,8 +325,7 @@ fn append_round_with_segment_limit(
     crate::session::snapshot::round_index::publish_round_index_page(dir, &name, &page_bytes)?;
 
     if publish {
-        crate::session::records::advance_round_frontier(branch, &mut head.frontier, location)?;
-        publish_head(dir, &head)?;
+        head.publish_next(dir, location)?;
     }
     Ok(location)
 }
@@ -322,15 +336,7 @@ pub(in crate::session) fn publish_staged_round(
     ordinal: u64,
     location: RecordLocation,
 ) -> Result<(), StoreError> {
-    let mut head = read_head(dir, branch)?.unwrap_or(BranchRoundHead {
-        format_version: RoundIndexPage::FORMAT_VERSION,
-        branch,
-        frontier: crate::session::records::RoundFrontier {
-            round_count: 0,
-            index_digest: [0; 16],
-            last_location: None,
-        },
-    });
+    let head = read_head(dir, branch)?.unwrap_or_else(|| BranchRoundHead::empty(branch));
     if head.frontier.round_count > ordinal {
         if lookup_round(dir, branch, ordinal)? == Some(location) {
             return Ok(());
@@ -358,8 +364,7 @@ pub(in crate::session) fn publish_staged_round(
         ));
     }
     read_payload_at(dir, branch, ordinal, location)?;
-    crate::session::records::advance_round_frontier(branch, &mut head.frontier, location)?;
-    publish_head(dir, &head)
+    head.publish_next(dir, location)
 }
 
 pub(in crate::session) fn read_round_at(
@@ -462,12 +467,37 @@ pub(in crate::session) fn read_round(
     read_payload_at(dir, branch, ordinal, location).map(Some)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SEGMENT_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static PAYLOAD_READS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(in crate::session) fn with_test_segment_limit<T>(limit: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SEGMENT_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_SEGMENT_LIMIT.replace(Some(limit)));
+    f()
+}
+
+#[cfg(test)]
+pub(in crate::session) fn take_payload_reads() -> Vec<u64> {
+    PAYLOAD_READS.take()
+}
+
 fn read_payload_at(
     dir: &openat::Dir,
     branch: RecordHandle,
     ordinal: u64,
     location: RecordLocation,
 ) -> Result<Vec<u8>, StoreError> {
+    #[cfg(test)]
+    PAYLOAD_READS.with_borrow_mut(|reads| reads.push(ordinal));
     let frame = read_round_frame(dir, branch, ordinal, location)?;
     if frame.chunk_index == 0 && frame.chunk_count == 1 {
         return Ok(frame.payload);
@@ -896,6 +926,7 @@ pub(in crate::session) struct BranchRepair {
     pages_to_remove: Vec<(String, FileEvidence)>,
     tail: Option<Truncation>,
     segments_to_remove: Vec<(String, FileEvidence)>,
+    head: Option<Box<BranchRoundHead>>,
 }
 
 pub(in crate::session) struct BranchInspection<'a> {
@@ -945,11 +976,11 @@ impl<'a> BranchInspection<'a> {
                     "installed round head disappeared".into(),
                 ));
             }
-            decode_head(&self.bytes, branch)?.frontier
+            decode_head(&self.bytes, branch)?
         } else {
-            RoundFrontier::default()
+            BranchRoundHead::empty(branch)
         };
-        let count = installed.round_count;
+        let count = installed.frontier.round_count;
         if count < base.round_count
             || count > proved.round_count
             || (retained && count != proved.round_count)
@@ -966,17 +997,35 @@ impl<'a> BranchInspection<'a> {
                 StoreError::Corrupt("published round head is not at a proved boundary".into())
             })?
         };
-        if &installed != boundary {
+        if &installed.frontier != boundary {
             return Err(StoreError::Corrupt(
                 "published round head digest or location disagrees with replay".into(),
             ));
         }
 
         let advance = count != proved.round_count;
-        if retained || advance {
+        let mut probe = RoundProbe::default();
+        let mut files = ProbeFiles {
+            dir,
+            branch,
+            name: &mut self.name,
+        };
+        let covered = files.update(&mut probe, &RoundFrontier::default(), proved)?;
+        let audit = retained || advance || !covered || probe != installed.probe;
+        if audit {
             audit_branch(dir, branch, proved)?;
         }
+        if !covered {
+            return Err(files.missing());
+        }
         let mut repair = BranchRepair::default();
+        if !retained && audit {
+            repair.head = Some(Box::new(BranchRoundHead {
+                frontier: proved.clone(),
+                probe,
+                ..installed
+            }));
+        }
         let page_size = RoundIndexPage::MAX_ENTRIES as u64;
         let page_count = proved.round_count.div_ceil(page_size);
         if let Some(last) = proved.last_location {
@@ -1054,11 +1103,12 @@ impl<'a> BranchInspection<'a> {
         repair
             .segments_to_remove
             .sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let has_cleanup = repair.page.is_some()
+        let has_repair = repair.head.is_some()
+            || repair.page.is_some()
             || repair.tail.is_some()
             || !repair.pages_to_remove.is_empty()
             || !repair.segments_to_remove.is_empty();
-        Ok((advance, has_cleanup.then_some(repair)))
+        Ok((advance, has_repair.then_some(repair)))
     }
 }
 
@@ -1152,25 +1202,11 @@ fn audit_branch(
     Ok(())
 }
 
-pub(in crate::session) fn publish_recovered_head(
-    dir: &openat::Dir,
-    branch: RecordHandle,
-    end: &RoundFrontier,
-) -> Result<(), StoreError> {
-    publish_head(
-        dir,
-        &BranchRoundHead {
-            format_version: RoundIndexPage::FORMAT_VERSION,
-            branch,
-            frontier: end.clone(),
-        },
-    )
-}
-
 pub(in crate::session) fn reconcile_branch(
     dir: &openat::Dir,
     repair: BranchRepair,
 ) -> Result<(), StoreError> {
+    let tail_changed = repair.page.is_some() || repair.tail.is_some();
     if let Some((name, evidence, bytes)) = repair.page {
         let _file = evidence.open_checked(dir, &name, libc::O_RDONLY)?;
         crate::session::snapshot::round_index::publish_round_index_page(dir, &name, &bytes)?;
@@ -1185,6 +1221,17 @@ pub(in crate::session) fn reconcile_branch(
     for (name, evidence) in repair.segments_to_remove {
         let _file = evidence.open_checked(dir, &name, libc::O_RDONLY)?;
         unlink_artifact(dir, &name)?;
+    }
+    if let Some(mut head) = repair.head {
+        let mut files = ProbeFiles {
+            dir,
+            branch: head.branch,
+            name: &mut String::new(),
+        };
+        if tail_changed && !files.refresh_tail(&mut head.probe, &head.frontier)? {
+            return Err(files.missing());
+        }
+        publish_head(dir, &head)?;
     }
     Ok(())
 }

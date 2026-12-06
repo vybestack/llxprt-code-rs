@@ -110,10 +110,10 @@ pub(super) fn apply_committed_batch(
         .position(|entry| entry.branch == branch_id_handle)
         .ok_or_else(|| corrupt("snapshot is missing a branch frontier"))?;
     let mut totals = RunningTotals::from(&state.branches[position]);
-    let mut ids = read_committed_tool_ids(start, |ordinal| {
-        log::round_archive::read_round_through(dir, branch_id_handle, ordinal, start)
-    })
-    .map_err(log::ReplayError::Sidecar)?;
+    let mut ids: std::collections::HashSet<String> =
+        std::mem::take(&mut frontier.branches[frontier_position].tool_call_ids)
+            .into_iter()
+            .collect();
     for (offset, reference) in round_references.iter().enumerate() {
         let ordinal = start
             .checked_add(offset as u64)
