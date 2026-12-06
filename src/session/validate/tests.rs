@@ -161,13 +161,22 @@ fn metadata_only_maximum_depth_branch_chain_validates_and_cycle_is_corrupt() {
     extra.summary.clear();
     extra.error = "fixture failure".into();
     over.branches.push(extra);
-    assert!(
-        matches!(over.validate(), Err(StoreError::Corrupt(message)) if message.contains("too many branches"))
-    );
+    let too_many_branches = match over.validate() {
+        Err(StoreError::Corrupt(message)) => message.contains("too many branches"),
+        _ => false,
+    };
+    assert!(too_many_branches);
 }
 
 #[test]
 fn writer_updates_and_validation_checks_running_totals() {
+    fn has_total_error(result: Result<(), StoreError>) -> bool {
+        match result {
+            Err(StoreError::Corrupt(message)) => message.contains("session tool entry total"),
+            _ => false,
+        }
+    }
+
     let mut state = pending_state();
     let mut first = round("working", vec![call("call-1")]);
     first.calls[0].ok = false;
@@ -205,16 +214,10 @@ fn writer_updates_and_validation_checks_running_totals() {
 
     let mut corrupt = state.clone();
     corrupt.tool_entry_count += 1;
-    assert!(matches!(
-        corrupt.validate(),
-        Err(StoreError::Corrupt(message)) if message.contains("session tool entry total")
-    ));
+    assert!(has_total_error(corrupt.validate()));
     let mut corrupt = state;
     corrupt.branches[0].tool_entry_count += 1;
-    assert!(matches!(
-        corrupt.validate(),
-        Err(StoreError::Corrupt(message)) if message.contains("session tool entry total")
-    ));
+    assert!(has_total_error(corrupt.validate()));
 }
 
 #[test]
@@ -391,15 +394,19 @@ fn valid_history_and_failed_terminal_events_update_only_aggregate_metadata() {
 fn branch_metadata_invariants_remain_checked_without_resident_rounds() {
     let mut state = completed(valid_rounds(), "done").unwrap();
     state.branches[0].owner = "o".repeat(MAX_RENDERED_FIELD_BYTES + 1);
-    assert!(
-        matches!(state.validate(), Err(StoreError::Corrupt(message)) if message.contains("owner"))
-    );
+    let invalid_owner = match state.validate() {
+        Err(StoreError::Corrupt(message)) => message.contains("owner"),
+        _ => false,
+    };
+    assert!(invalid_owner);
 
     let mut state = completed(valid_rounds(), "done").unwrap();
     state.branches[0].round_count += 1;
-    assert!(
-        matches!(state.validate(), Err(StoreError::Corrupt(message)) if message.contains("round total"))
-    );
+    let invalid_round_total = match state.validate() {
+        Err(StoreError::Corrupt(message)) => message.contains("round total"),
+        _ => false,
+    };
+    assert!(invalid_round_total);
 }
 
 #[test]
@@ -523,46 +530,44 @@ fn refused_calls_never_count_as_executed() {
 
 #[test]
 fn prompt_summary_error_lease_and_lifecycle_fields_are_enforced() {
+    fn has_corrupt_message(result: Result<(), StoreError>, expected: &str) -> bool {
+        match result {
+            Err(StoreError::Corrupt(message)) => message.contains(expected),
+            _ => false,
+        }
+    }
+
     let mut state = completed(valid_rounds(), "done").unwrap();
     state.branches[0].prompt = "p".repeat(MAX_PROMPT_BYTES + 1);
     state.branches[0].digest = crate::limits::prompt_digest(&state.branches[0].prompt);
-    assert!(matches!(
-        state.validate(),
-        Err(StoreError::Corrupt(message)) if message.contains("prompt exceeds")
-    ));
+    assert!(has_corrupt_message(state.validate(), "prompt exceeds"));
 
     let mut state = completed(valid_rounds(), "done").unwrap();
     state.branches[0].reserved_at = 2;
     state.branches[0].lease_expiry = 2;
-    assert!(matches!(
-        state.validate(),
-        Err(StoreError::Corrupt(message)) if message.contains("reservation lease")
-    ));
+    assert!(has_corrupt_message(state.validate(), "reservation lease"));
 
     // A terminal branch must not retain a live lease.
     let mut state = completed(valid_rounds(), "done").unwrap();
     state.branches[0].reserved_at = 1;
     state.branches[0].lease_expiry = 2;
-    assert!(matches!(
+    assert!(has_corrupt_message(
         state.validate(),
-        Err(StoreError::Corrupt(message)) if message.contains("terminal branch retains")
+        "terminal branch retains"
     ));
 
     // A pending branch must carry a live lease.
     let mut state = pending_state();
     state.branches[0].reserved_at = 0;
     state.branches[0].lease_expiry = 0;
-    assert!(matches!(
+    assert!(has_corrupt_message(
         state.validate(),
-        Err(StoreError::Corrupt(message)) if message.contains("invalid reservation lease")
+        "invalid reservation lease"
     ));
 
     let mut state = pending_state();
     state.branches[0].owner = "o".repeat(MAX_RENDERED_FIELD_BYTES + 1);
-    assert!(matches!(
-        state.validate(),
-        Err(StoreError::Corrupt(message)) if message.contains("owner token exceeds")
-    ));
+    assert!(has_corrupt_message(state.validate(), "owner token exceeds"));
 
     let mut state = pending_state();
     match apply_round_event(

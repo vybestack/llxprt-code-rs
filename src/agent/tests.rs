@@ -457,10 +457,11 @@ fn tool_output_is_scrubbed_before_model_return_and_persistence() {
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    assert!(archived_rounds.iter().all(|round| {
+    let rounds_are_redacted = archived_rounds.iter().all(|round| {
         !serde_json::to_string(round).unwrap().contains(secret)
             && round.calls.iter().all(|call| call.result_live.is_empty())
-    }));
+    });
+    assert!(rounds_are_redacted);
     assert!(archived_rounds[0].calls[0].result.contains("[redacted]"));
 }
 

@@ -371,10 +371,11 @@ fn commands_cannot_target_a_previous_owners_intent() {
         },
     ] {
         let error = fresh.provider_command(&new, command).unwrap_err();
-        assert!(
-            matches!(&error, StoreError::Corrupt(message) if message.contains("crosses owner or branch fence")),
-            "{error}"
-        );
+        let crosses_fence = match &error {
+            StoreError::Corrupt(message) => message.contains("crosses owner or branch fence"),
+            _ => false,
+        };
+        assert!(crosses_fence, "{error}");
     }
     assert_eq!(
         std::fs::read(&ledger).unwrap(),
@@ -436,14 +437,12 @@ fn cleared_staged_reply_is_absent_after_recovery_sets_rotate() {
         };
         let turns = store.committed_provider_turns().unwrap();
         assert_eq!(turns.len(), 1);
-        assert_eq!(
-            turns[0].status,
-            if recover {
-                Status::Indeterminate
-            } else {
-                Status::Rejected
-            }
-        );
+        let expected_status = if recover {
+            Status::Indeterminate
+        } else {
+            Status::Rejected
+        };
+        assert_eq!(turns[0].status, expected_status);
         assert!(turns[0].response.is_none());
         let expected = serde_json::to_vec(&turns).unwrap();
         let snapshot = store.snapshot().unwrap();

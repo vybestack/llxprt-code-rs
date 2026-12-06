@@ -216,11 +216,14 @@ fn context_publication_never_accepts_a_generation_its_reader_refuses() {
     slot_limits.slot = slot_len - 1;
     let error = context_publish::persist_context_with_limits_for_test(&store, &state, slot_limits)
         .expect_err("a slot larger than its read bound is refused");
-    assert!(matches!(
-        error,
-        context_publish::ContextPublishError::ArtifactLimit { ref artifact, limit }
-            if artifact.starts_with("vault/") && limit == slot_len - 1
-    ));
+    let exceeded_slot_limit = match error {
+        context_publish::ContextPublishError::ArtifactLimit {
+            ref artifact,
+            limit,
+        } => artifact.starts_with("vault/") && limit == slot_len - 1,
+        _ => false,
+    };
+    assert!(exceeded_slot_limit);
     assert!(!store.session_dir.join("context/.stage").exists());
     let reopened = context_recover::recover_context_state(&store).unwrap();
     assert_eq!(
@@ -230,6 +233,23 @@ fn context_publication_never_accepts_a_generation_its_reader_refuses() {
     assert!(reopened.store.vault_get(&extra).is_err());
     assert!(reopened.store.vault_get(&oversized).is_err());
 
+    check_exact_publication_bounds();
+
+    let (_tombstone_root, tombstone_store, mut tombstones) =
+        prepared_store("context-publication-tombstones");
+    for _ in 0..100_001 {
+        let handle = tombstones.store.vault_put(b"x", "probe").unwrap();
+        tombstones.store.vault_erase(&handle).unwrap();
+    }
+    context_publish::persist_context(&tombstone_store, &tombstones).unwrap();
+    let reopened = context_recover::recover_context_state(&tombstone_store)
+        .expect("short tombstones are bounded by manifest bytes, not the live-slot count");
+    let manifest = reopened.store.vault_manifest();
+    assert_eq!(manifest.slots.len(), 100_001);
+    assert!(manifest.slots.iter().all(|slot| slot.erased));
+}
+
+fn check_exact_publication_bounds() {
     let (_exact_root, exact_store, mut exact_state) =
         prepared_store("context-publication-exact-bounds");
     exact_state
@@ -286,19 +306,6 @@ fn context_publication_never_accepts_a_generation_its_reader_refuses() {
             .bytes,
         spine
     );
-
-    let (_tombstone_root, tombstone_store, mut tombstones) =
-        prepared_store("context-publication-tombstones");
-    for _ in 0..100_001 {
-        let handle = tombstones.store.vault_put(b"x", "probe").unwrap();
-        tombstones.store.vault_erase(&handle).unwrap();
-    }
-    context_publish::persist_context(&tombstone_store, &tombstones).unwrap();
-    let reopened = context_recover::recover_context_state(&tombstone_store)
-        .expect("short tombstones are bounded by manifest bytes, not the live-slot count");
-    let manifest = reopened.store.vault_manifest();
-    assert_eq!(manifest.slots.len(), 100_001);
-    assert!(manifest.slots.iter().all(|slot| slot.erased));
 }
 
 #[test]

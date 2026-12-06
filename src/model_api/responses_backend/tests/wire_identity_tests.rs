@@ -33,8 +33,7 @@ fn parse_request(request: Vec<u8>) -> CapturedRequest {
     }
 }
 
-fn response_stream(index: usize) -> String {
-    let tool_call = index == 0;
+fn response_items(index: usize, tool_call: bool) -> (Value, Value) {
     let reasoning_id = format!("wire-reasoning-{index}");
     let reasoning_summary = if index == 0 {
         json!([])
@@ -67,6 +66,12 @@ fn response_stream(index: usize) -> String {
             "status":"completed"
         })
     };
+    (reasoning, second_item)
+}
+
+fn response_stream(index: usize) -> String {
+    let tool_call = index == 0;
+    let (reasoning, second_item) = response_items(index, tool_call);
 
     let created = json!({
         "id":format!("wire-response-{index}"),
@@ -81,8 +86,28 @@ fn response_stream(index: usize) -> String {
         "sequence_number":0,
         "response":created
     })];
-    for (output_index, item) in [&reasoning, &second_item].iter().enumerate() {
-        let mut start = (*item).clone();
+    push_output_events(&mut events, index, tool_call, [&reasoning, &second_item]);
+    events.push(json!({
+        "type":"response.completed",
+        "sequence_number":events.len(),
+        "response":{
+            "id":format!("wire-response-{index}"),
+            "object":"response",
+            "created_at":1,
+            "status":"completed",
+            "model":"gpt-6-astra",
+            "output":[]
+        }
+    }));
+    events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
+}
+
+fn push_output_events(events: &mut Vec<Value>, index: usize, tool_call: bool, items: [&Value; 2]) {
+    for (output_index, item) in items.into_iter().enumerate() {
+        let mut start = item.clone();
         if output_index == 0 {
             start["summary"] = json!([]);
             start.as_object_mut().unwrap().remove("encrypted_content");
@@ -134,22 +159,6 @@ fn response_stream(index: usize) -> String {
             "item":item
         }));
     }
-    events.push(json!({
-        "type":"response.completed",
-        "sequence_number":events.len(),
-        "response":{
-            "id":format!("wire-response-{index}"),
-            "object":"response",
-            "created_at":1,
-            "status":"completed",
-            "model":"gpt-6-astra",
-            "output":[]
-        }
-    }));
-    events
-        .iter()
-        .map(|event| format!("data: {event}\n\n"))
-        .collect()
 }
 
 // Match the earlier CLI fixtures: normalize only the one canonical workspace
@@ -233,54 +242,7 @@ fn production_codex_wire_bodies_match_fixtures_across_agent_restart() {
         requests
     });
 
-    let session_id = SessionId::parse("wire-identity-codex").unwrap();
-    {
-        let store = SessionStore::load_at(&session_id, root.path()).unwrap();
-        let reserved = store
-            .start_request(
-                None,
-                None,
-                "Read input.txt with read_file and report its contents.",
-                root.path(),
-            )
-            .unwrap();
-        let backend = super::super::ResponsesBackend::new(
-            codex_wire_fixture_model(port),
-            serdes_ai::ModelSettings {
-                timeout: Some(std::time::Duration::from_secs(10)),
-                ..Default::default()
-            },
-        );
-        let agent = CodingAgent::with_backend(Box::new(backend), root.path().to_owned(), false)
-            .with_max_tool_calls(Some(1));
-        let run = agent.run(&store, &reserved).unwrap();
-        assert_eq!(run.tool_count, 1);
-        assert_eq!(run.summary, "fixture answer 1");
-    }
-    {
-        // Reload through SessionStore and construct a fresh production agent/backend:
-        // the third request must use the durable conversation prefix from turn one.
-        let store = SessionStore::load_at(&session_id, root.path()).unwrap();
-        let reserved = store
-            .start_request(
-                None,
-                None,
-                "Continue and summarize the earlier result.",
-                root.path(),
-            )
-            .unwrap();
-        let backend = super::super::ResponsesBackend::new(
-            codex_wire_fixture_model(port),
-            serdes_ai::ModelSettings {
-                timeout: Some(std::time::Duration::from_secs(10)),
-                ..Default::default()
-            },
-        );
-        let agent = CodingAgent::with_backend(Box::new(backend), root.path().to_owned(), false);
-        let run = agent.run(&store, &reserved).unwrap();
-        assert_eq!(run.tool_count, 0);
-        assert_eq!(run.summary, "fixture answer 2");
-    }
+    run_codex_fixture_turns(root.path(), port);
 
     let requests = server.join().expect("Codex fixture server");
     assert_eq!(requests.len(), 3);
@@ -302,6 +264,104 @@ fn production_codex_wire_bodies_match_fixtures_across_agent_restart() {
         );
     }
 
+    assert_codex_request_history(&requests);
+    assert_wire_fixtures(project, root.path(), &requests);
+}
+
+fn assert_wire_fixtures(
+    project: &std::path::Path,
+    workspace: &std::path::Path,
+    requests: &[CapturedRequest],
+) {
+    let cases = [
+        "turn-1-first.json",
+        "turn-1-tool-followup.json",
+        "turn-2-first.json",
+    ];
+    let bless =
+        std::env::var_os("WIRE_IDENTITY_BLESS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let fixture_dir = project.join("tests/fixtures/wire-identity/codex");
+    if bless {
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+    }
+    for (request, case) in requests.iter().zip(cases) {
+        let fixture = fixture_dir.join(case);
+        let actual = portable_body(&request.body, workspace);
+        if bless {
+            std::fs::write(&fixture, &actual).unwrap();
+        }
+        let expected = std::fs::read(&fixture).unwrap_or_else(|error| {
+            panic!(
+                "missing fixture {}: {error}; run with WIRE_IDENTITY_BLESS=1",
+                fixture.display()
+            )
+        });
+        let expected = portable_body(&expected, workspace);
+        let first_difference = actual
+            .iter()
+            .zip(&expected)
+            .position(|(actual, expected)| actual != expected);
+        assert!(
+            actual == expected,
+            "wire bytes differ for codex/{case}: actual={} bytes, fixture={} bytes, first differing offset={first_difference:?}",
+            actual.len(),
+            expected.len()
+        );
+    }
+}
+
+fn run_codex_fixture_turns(workspace: &std::path::Path, port: u16) {
+    let session_id = SessionId::parse("wire-identity-codex").unwrap();
+    {
+        let store = SessionStore::load_at(&session_id, workspace).unwrap();
+        let reserved = store
+            .start_request(
+                None,
+                None,
+                "Read input.txt with read_file and report its contents.",
+                workspace,
+            )
+            .unwrap();
+        let backend = super::super::ResponsesBackend::new(
+            codex_wire_fixture_model(port),
+            serdes_ai::ModelSettings {
+                timeout: Some(std::time::Duration::from_secs(10)),
+                ..Default::default()
+            },
+        );
+        let agent = CodingAgent::with_backend(Box::new(backend), workspace.to_owned(), false)
+            .with_max_tool_calls(Some(1));
+        let run = agent.run(&store, &reserved).unwrap();
+        assert_eq!(run.tool_count, 1);
+        assert_eq!(run.summary, "fixture answer 1");
+    }
+    {
+        // Reload through SessionStore and construct a fresh production agent/backend:
+        // the third request must use the durable conversation prefix from turn one.
+        let store = SessionStore::load_at(&session_id, workspace).unwrap();
+        let reserved = store
+            .start_request(
+                None,
+                None,
+                "Continue and summarize the earlier result.",
+                workspace,
+            )
+            .unwrap();
+        let backend = super::super::ResponsesBackend::new(
+            codex_wire_fixture_model(port),
+            serdes_ai::ModelSettings {
+                timeout: Some(std::time::Duration::from_secs(10)),
+                ..Default::default()
+            },
+        );
+        let agent = CodingAgent::with_backend(Box::new(backend), workspace.to_owned(), false);
+        let run = agent.run(&store, &reserved).unwrap();
+        assert_eq!(run.tool_count, 0);
+        assert_eq!(run.summary, "fixture answer 2");
+    }
+}
+
+fn assert_codex_request_history(requests: &[CapturedRequest]) {
     let first: Value = serde_json::from_slice(&requests[0].body).unwrap();
     let followup: Value = serde_json::from_slice(&requests[1].body).unwrap();
     let restarted: Value = serde_json::from_slice(&requests[2].body).unwrap();
@@ -327,43 +387,8 @@ fn production_codex_wire_bodies_match_fixtures_across_agent_restart() {
     assert_replayed_reasoning(&restarted, 0);
     assert_replayed_reasoning(&restarted, 1);
     let restarted_input = restarted["input"].as_array().unwrap();
-    assert!(restarted_input.iter().any(|item| {
-        item["type"] == "function_call_output" && item["call_id"] == "wire-call-0"
-    }));
-
-    let cases = [
-        "turn-1-first.json",
-        "turn-1-tool-followup.json",
-        "turn-2-first.json",
-    ];
-    let bless =
-        std::env::var_os("WIRE_IDENTITY_BLESS").as_deref() == Some(std::ffi::OsStr::new("1"));
-    let fixture_dir = project.join("tests/fixtures/wire-identity/codex");
-    if bless {
-        std::fs::create_dir_all(&fixture_dir).unwrap();
-    }
-    for (request, case) in requests.iter().zip(cases) {
-        let fixture = fixture_dir.join(case);
-        let actual = portable_body(&request.body, root.path());
-        if bless {
-            std::fs::write(&fixture, &actual).unwrap();
-        }
-        let expected = std::fs::read(&fixture).unwrap_or_else(|error| {
-            panic!(
-                "missing fixture {}: {error}; run with WIRE_IDENTITY_BLESS=1",
-                fixture.display()
-            )
-        });
-        let expected = portable_body(&expected, root.path());
-        let first_difference = actual
-            .iter()
-            .zip(&expected)
-            .position(|(actual, expected)| actual != expected);
-        assert!(
-            actual == expected,
-            "wire bytes differ for codex/{case}: actual={} bytes, fixture={} bytes, first differing offset={first_difference:?}",
-            actual.len(),
-            expected.len()
-        );
-    }
+    let replayed_output = restarted_input
+        .iter()
+        .any(|item| item["type"] == "function_call_output" && item["call_id"] == "wire-call-0");
+    assert!(replayed_output);
 }
