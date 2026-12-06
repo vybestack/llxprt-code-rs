@@ -3,21 +3,6 @@
 use super::*;
 use sha2::{Digest as _, Sha256};
 
-pub(in crate::session) fn reconcile_round_archive(
-    dir: &openat::Dir,
-    state: &SessionState,
-) -> Result<(), StoreError> {
-    for branch in &state.branches {
-        let count = u64::try_from(branch.round_count)
-            .map_err(|_| StoreError::Corrupt("round count overflow".into()))?;
-        log::round_archive::reconcile_branch(
-            dir,
-            log::round_archive::branch_handle(&branch.branch_id),
-            count,
-        )?;
-    }
-    Ok(())
-}
 use log::{Event, EventBatch};
 
 pub(super) fn apply_committed_batch(
@@ -27,17 +12,9 @@ pub(super) fn apply_committed_batch(
     batch: &EventBatch,
     sequence: u64,
     previous_digest: [u8; log::DIGEST_LEN],
-) -> Result<
-    (
-        Vec<log::RoundReference>,
-        Option<provider_turn::ledger::LedgerReference>,
-    ),
-    StoreError,
-> {
+) -> Result<Vec<log::SidecarAdvance>, log::ReplayError> {
     if batch.events.len() != 1 {
-        return Err(corrupt(
-            "a transaction must contain exactly one logical event",
-        ));
+        return Err(corrupt("a transaction must contain exactly one logical event").into());
     }
     if let log::Event::IndexedProvider {
         sequence: bound_sequence,
@@ -48,27 +25,22 @@ pub(super) fn apply_committed_batch(
     } = &batch.events[0]
     {
         if *bound_sequence != sequence || *bound_previous != previous_digest {
-            return Err(corrupt("indexed provider log binding is inconsistent"));
+            return Err(corrupt("indexed provider log binding is inconsistent").into());
         }
-        let entry = provider_turn::ledger::read_reference(dir, ledger_reference)?;
+        let entry = provider_turn::ledger::read_reference(dir, ledger_reference)
+            .map_err(log::ReplayError::Sidecar)?;
         if entry.branch != *branch_id || entry.owner != *owner || entry.epoch > state.provider_epoch
         {
-            return Err(corrupt(
-                "provider ledger reference disagrees with its log event",
-            ));
+            return Err(corrupt("provider ledger reference disagrees with its log event").into());
         }
         provider_event(state, branch_id, owner, &entry.command)?;
-        let end_offset = ledger_reference
-            .offset
-            .checked_add(u64::from(ledger_reference.frame_len))
-            .ok_or_else(|| corrupt("provider ledger frontier offset overflow"))?;
-        frontier.ledger = crate::session::records::LedgerFrontier {
-            end_offset,
-            sequence: ledger_reference.sequence,
-            head_digest: ledger_reference.digest,
-            head_frame_len: ledger_reference.frame_len,
-        };
-        return Ok((Vec::new(), Some(ledger_reference.clone())));
+        let before = frontier.ledger.clone();
+        records::advance_ledger_frontier(&mut frontier.ledger, ledger_reference)?;
+        return Ok(vec![log::SidecarAdvance::Ledger {
+            reference: ledger_reference.clone(),
+            before,
+            after: frontier.ledger.clone(),
+        }]);
     }
     let log::Event::IndexedHistory {
         sequence: bound_sequence,
@@ -86,18 +58,20 @@ pub(super) fn apply_committed_batch(
         ) {
             return Err(corrupt(
                 "round records must be materialized through indexed history references",
-            ));
+            )
+            .into());
         }
         if matches!(batch.events.first(), Some(log::Event::Provider { .. })) {
             return Err(corrupt(
                 "provider commands must be materialized through ledger references",
-            ));
+            )
+            .into());
         }
         apply_batch(state, batch)?;
-        return Ok((Vec::new(), None));
+        return Ok(Vec::new());
     };
     if *bound_sequence != sequence || *bound_previous != previous_digest {
-        return Err(corrupt("indexed history log binding is inconsistent"));
+        return Err(corrupt("indexed history log binding is inconsistent").into());
     }
     let (branch_id, completion_summary) = match &**event {
         log::Event::Checkpoint {
@@ -110,9 +84,7 @@ pub(super) fn apply_committed_batch(
             branch_id, rounds, ..
         } => {
             if !rounds.is_empty() {
-                return Err(corrupt(
-                    "indexed history event contains materialized rounds",
-                ));
+                return Err(corrupt("indexed history event contains materialized rounds").into());
             }
             let summary = match &**event {
                 log::Event::BranchCompleted { summary, .. } => Some(summary.as_str()),
@@ -120,7 +92,7 @@ pub(super) fn apply_committed_batch(
             };
             (branch_id.clone(), summary)
         }
-        _ => return Err(corrupt("indexed history does not wrap a round event")),
+        _ => return Err(corrupt("indexed history does not wrap a round event").into()),
     };
     let branch_id_handle = log::round_archive::branch_handle(&branch_id);
     let position = state
@@ -138,11 +110,10 @@ pub(super) fn apply_committed_batch(
         .position(|entry| entry.branch == branch_id_handle)
         .ok_or_else(|| corrupt("snapshot is missing a branch frontier"))?;
     let mut totals = RunningTotals::from(&state.branches[position]);
-    let mut ids = committed_tool_ids(
-        dir,
-        &state.branches[position].branch_id,
-        state.branches[position].round_count,
-    )?;
+    let mut ids = read_committed_tool_ids(start, |ordinal| {
+        log::round_archive::read_round_through(dir, branch_id_handle, ordinal, start)
+    })
+    .map_err(log::ReplayError::Sidecar)?;
     for (offset, reference) in round_references.iter().enumerate() {
         let ordinal = start
             .checked_add(offset as u64)
@@ -153,10 +124,11 @@ pub(super) fn apply_committed_batch(
             || reference.location.handle
                 != log::round_archive::round_handle(branch_id_handle, ordinal)
         {
-            return Err(corrupt("indexed round reference identity is inconsistent"));
+            return Err(corrupt("indexed round reference identity is inconsistent").into());
         }
         let bytes =
-            log::round_archive::read_round_at(dir, branch_id_handle, ordinal, reference.location)?;
+            log::round_archive::read_round_at(dir, branch_id_handle, ordinal, reference.location)
+                .map_err(log::ReplayError::Sidecar)?;
         let round: RoundRecord = serde_json::from_slice(&bytes)
             .map_err(|_| corrupt("indexed round payload is invalid"))?;
         let completed_final = completion_summary.is_some() && offset + 1 == round_references.len();
@@ -165,7 +137,8 @@ pub(super) fn apply_committed_batch(
             return Err(corrupt(&format!(
                 "too many tool entries (limit {})",
                 crate::session::MAX_TOOL_ENTRIES
-            )));
+            ))
+            .into());
         }
     }
     if let Some(summary) = completion_summary {
@@ -176,15 +149,20 @@ pub(super) fn apply_committed_batch(
             return Err(round_corrupt(
                 &branch_id,
                 "completed summary disagrees with the final no-tool round",
-            ));
+            )
+            .into());
         }
     }
+    let rounds = &mut frontier.branches[frontier_position].rounds;
+    let mut advances = Vec::with_capacity(round_references.len());
     for reference in round_references {
-        crate::session::records::advance_round_frontier(
-            branch_id_handle,
-            &mut frontier.branches[frontier_position].rounds,
-            reference.location,
-        )?;
+        let before = rounds.clone();
+        records::advance_round_frontier(branch_id_handle, rounds, reference.location)?;
+        advances.push(log::SidecarAdvance::Round {
+            reference: reference.clone(),
+            before,
+            after: rounds.clone(),
+        });
     }
     let mut sorted_ids: Vec<String> = ids.into_iter().collect();
     sorted_ids.sort();
@@ -196,7 +174,7 @@ pub(super) fn apply_committed_batch(
         events: vec![(**event).clone()],
     };
     apply_batch(state, &materialized_batch)?;
-    Ok((round_references.clone(), None))
+    Ok(advances)
 }
 
 /// Applies one committed transaction in place. On error `state` may be
@@ -586,10 +564,19 @@ pub(super) fn committed_tool_ids(
     round_count: usize,
 ) -> Result<std::collections::HashSet<String>, StoreError> {
     let handle = log::round_archive::branch_handle(branch_id);
+    read_committed_tool_ids(round_count as u64, |ordinal| {
+        log::round_archive::read_round(dir, handle, ordinal)?
+            .ok_or_else(|| corrupt("committed round is missing from archive"))
+    })
+}
+
+fn read_committed_tool_ids(
+    round_count: u64,
+    mut read_round: impl FnMut(u64) -> Result<Vec<u8>, StoreError>,
+) -> Result<std::collections::HashSet<String>, StoreError> {
     let mut ids = std::collections::HashSet::new();
     for ordinal in 0..round_count {
-        let bytes = log::round_archive::read_round(dir, handle, ordinal as u64)?
-            .ok_or_else(|| corrupt("committed round is missing from archive"))?;
+        let bytes = read_round(ordinal)?;
         let round: RoundRecord = serde_json::from_slice(&bytes)
             .map_err(|_| corrupt("committed round payload is invalid"))?;
         for call in round.calls {

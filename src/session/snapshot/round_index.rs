@@ -11,7 +11,9 @@ pub(crate) fn read_index_artifact(
     name: &str,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     validate_local_name(name)?;
-    super::read_optional(dir, name, INDEX_ARTIFACT_CAP)
+    recovery::inspect_file(dir, name)?
+        .map(|file| super::read_bounded(file, name, INDEX_ARTIFACT_CAP))
+        .transpose()
 }
 
 pub(crate) fn publish_immutable_index_artifact(

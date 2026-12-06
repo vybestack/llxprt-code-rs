@@ -431,8 +431,14 @@ fn uncommitted_round_sidecar_tail_is_removed_during_recovery() {
     let (dir, loaded) = loaded_reserved_session(root.path());
     let event = checkpoint_event(indexed_test_round());
     let sequence = loaded.cursor.seq + 1;
-    let (_stored, references) =
-        bind_round_references(&dir, true, sequence, loaded.cursor.digest, &[event]).unwrap();
+    let (_stored, references) = bind_round_references(
+        &dir,
+        &loaded.sidecar_frontier,
+        sequence,
+        loaded.cursor.digest,
+        &[event],
+    )
+    .unwrap();
     let reference = &references[0];
     assert!(
         log::round_archive::lookup_round(&dir, reference.branch, reference.ordinal)
@@ -458,8 +464,14 @@ fn read_round_through_accepts_only_verified_unpublished_ordinals() {
     let round = indexed_test_round();
     let event = checkpoint_event(round.clone());
     let sequence = loaded.cursor.seq + 1;
-    let (stored_events, references) =
-        bind_round_references(&dir, true, sequence, loaded.cursor.digest, &[event]).unwrap();
+    let (stored_events, references) = bind_round_references(
+        &dir,
+        &loaded.sidecar_frontier,
+        sequence,
+        loaded.cursor.digest,
+        &[event],
+    )
+    .unwrap();
     let frame = log::encode_frame(sequence, loaded.cursor.digest, &stored_events).unwrap();
     log::append_frame(
         &dir,
@@ -480,14 +492,13 @@ fn read_round_through_accepts_only_verified_unpublished_ordinals() {
     let mut segment =
         crate::session::open_regular_at(&dir, &loaded.manifest.current.segment, libc::O_RDONLY, 0)
             .unwrap();
-    log::replay_read_mode_with_dir(
+    log::scan(
         &dir,
         &mut segment,
         &mut replayed,
         &mut replayed_frontier,
         loaded.cursor,
         true,
-        false,
     )
     .unwrap();
     assert_eq!(replayed.branches[0].round_count, 1);
@@ -530,8 +541,14 @@ fn committed_round_reference_recovers_before_head_publication() {
     let round = indexed_test_round();
     let event = checkpoint_event(round.clone());
     let sequence = loaded.cursor.seq + 1;
-    let (stored_events, references) =
-        bind_round_references(&dir, true, sequence, loaded.cursor.digest, &[event]).unwrap();
+    let (stored_events, references) = bind_round_references(
+        &dir,
+        &loaded.sidecar_frontier,
+        sequence,
+        loaded.cursor.digest,
+        &[event],
+    )
+    .unwrap();
     let frame = log::encode_frame(sequence, loaded.cursor.digest, &stored_events).unwrap();
     log::append_frame(
         &dir,
@@ -548,18 +565,8 @@ fn committed_round_reference_recovers_before_head_publication() {
         "head must remain unpublished at the simulated crash boundary"
     );
 
-    let mut recovered_state = loaded.state.clone();
-    let mut segment =
-        crate::session::open_regular_at(&dir, &loaded.manifest.current.segment, libc::O_RDONLY, 0)
-            .unwrap();
-    log::replay_from_with_dir(
-        &dir,
-        &mut segment,
-        &mut recovered_state,
-        loaded.cursor,
-        true,
-    )
-    .unwrap();
+    let mut loaded = loaded;
+    catch_up(&dir, &mut loaded).unwrap();
     let recovered_round: RoundRecord = serde_json::from_slice(
         &log::round_archive::read_round_at(
             &dir,
@@ -618,6 +625,7 @@ fn uncommitted_provider_ledger_tail_is_removed_during_recovery() {
     let sequence = loaded.cursor.seq + 1;
     let (stored_events, reference) = bind_provider_ledger_reference(
         &dir,
+        &loaded.sidecar_frontier.ledger,
         loaded.state.provider_epoch,
         sequence,
         loaded.cursor.digest,
@@ -660,6 +668,7 @@ fn committed_provider_reference_recovers_before_manifest_publication() {
     let sequence = loaded.cursor.seq + 1;
     let (stored_events, reference) = bind_provider_ledger_reference(
         &dir,
+        &loaded.sidecar_frontier.ledger,
         loaded.state.provider_epoch,
         sequence,
         loaded.cursor.digest,
@@ -999,4 +1008,226 @@ fn append_sync_failure_discards_cached_store() {
 
     let fresh = SessionStore::load_at(&session, root.path()).unwrap();
     assert_eq!(fresh.read().unwrap().branches[0].round_count, 1);
+}
+
+const LEDGER_MANIFEST: &str = "provider-turn-ledger.manifest";
+const LEDGER_LOG: &str = "provider-turn-ledger.log";
+
+fn artifact_inventory(path: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let mut artifacts: Vec<_> = std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect();
+    artifacts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    artifacts
+}
+
+fn recovery_fixture(root: &Path) -> (SessionId, SessionStore, openat::Dir) {
+    let session = SessionId::fresh();
+    let store = SessionStore::load_at(&session, root).unwrap();
+    let dir = open(store.session_dir());
+    store
+        .locked(|| {
+            let loaded = load_state(&dir, &session.id)?;
+            append(&dir, loaded, vec![reservation_event("prompt")])?;
+            Ok(())
+        })
+        .unwrap();
+    (session, store, dir)
+}
+
+fn unrelated_renewal() -> log::Event {
+    log::Event::LeaseRenewed {
+        branch_id: "b1".into(),
+        owner: "owner".into(),
+        lease_expiry: 4,
+    }
+}
+
+fn assert_refusal_preserves_artifacts(store: &SessionStore, case: &str) {
+    let before = artifact_inventory(store.session_dir());
+    let result = store.snapshot();
+    assert!(
+        artifact_inventory(store.session_dir()) == before,
+        "{case}: refusal changed artifacts"
+    );
+    assert!(
+        matches!(result, Err(StoreError::Corrupt(_))),
+        "{case}: expected Corrupt, got {:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn rotated_ledger_manifest_loss_or_rollback_preserves_committed_bytes() {
+    for rollback in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (session, store, dir) = recovery_fixture(root.path());
+        let path = store.session_dir();
+        let manifest = path.join(LEDGER_MANIFEST);
+        let loaded = load_state(&dir, &session.id).unwrap();
+        let segment = path.join(&loaded.manifest.current.segment);
+        let offset = loaded.cursor.offset;
+        {
+            let _guard = log::AppendSyncFailureGuard::install();
+            assert!(matches!(
+                append(&dir, loaded, vec![indexed_provider_intent_event()]),
+                Err(StoreError::AppendDurabilityUnknown(_))
+            ));
+        }
+        let older_manifest = std::fs::read(&manifest).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&segment)
+            .unwrap()
+            .set_len(offset)
+            .unwrap();
+        let loaded = load_state(&dir, &session.id).unwrap();
+        let mut loaded = append(&dir, loaded, vec![indexed_provider_intent_event()]).unwrap();
+        compact(&dir, &mut loaded).unwrap();
+        let mut loaded = append(&dir, loaded, vec![unrelated_renewal()]).unwrap();
+        compact(&dir, &mut loaded).unwrap();
+        assert_eq!(provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(), 1);
+        if rollback {
+            std::fs::write(&manifest, older_manifest).unwrap();
+        } else {
+            std::fs::remove_file(&manifest).unwrap();
+        }
+        let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+        assert_refusal_preserves_artifacts(
+            &fresh,
+            if rollback {
+                "rollback"
+            } else {
+                "manifest loss"
+            },
+        );
+    }
+}
+
+#[test]
+fn active_short_tail_repairs_only_before_sidecar_commit() {
+    for provider in [false, true] {
+        for cut in [0, 5, 100] {
+            for warm in [false, true] {
+                for published in [false, true] {
+                    let root = tempfile::tempdir().unwrap();
+                    let (session, store, dir) = recovery_fixture(root.path());
+                    let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+                    let reader = if warm {
+                        store.snapshot().unwrap();
+                        &store
+                    } else {
+                        &fresh
+                    };
+                    let loaded = load_state(&dir, &session.id).unwrap();
+                    let offset = loaded.cursor.offset as usize;
+                    let segment = store.session_dir().join(&loaded.manifest.current.segment);
+                    let event = if provider {
+                        indexed_provider_intent_event()
+                    } else {
+                        checkpoint_event(indexed_test_round())
+                    };
+                    {
+                        let _guard = log::AppendSyncFailureGuard::install();
+                        assert!(matches!(
+                            append(&dir, loaded, vec![event]),
+                            Err(StoreError::AppendDurabilityUnknown(_))
+                        ));
+                    }
+                    let bytes = std::fs::read(&segment).unwrap();
+                    assert!(bytes.len() > offset + cut);
+                    if published {
+                        let publisher = SessionStore::load_at(&session, root.path()).unwrap();
+                        publisher.snapshot().unwrap();
+                        assert_eq!(std::fs::read(&segment).unwrap(), bytes);
+                    }
+                    std::fs::write(&segment, &bytes[..offset + cut]).unwrap();
+                    let case =
+                        format!("provider={provider} cut={cut} warm={warm} published={published}");
+                    if published {
+                        assert_refusal_preserves_artifacts(reader, &case);
+                    } else {
+                        assert_eq!(
+                            reader.snapshot().unwrap().branches[0].round_count,
+                            0,
+                            "{case}"
+                        );
+                        assert_eq!(std::fs::read(&segment).unwrap(), bytes[..offset], "{case}");
+                        if provider {
+                            assert_eq!(
+                                std::fs::metadata(store.session_dir().join(LEDGER_LOG))
+                                    .unwrap()
+                                    .len(),
+                                0,
+                                "{case}"
+                            );
+                        } else {
+                            assert!(
+                                artifact_inventory(store.session_dir())
+                                    .iter()
+                                    .all(|(name, _)| !name.to_string_lossy().starts_with("round-")),
+                                "{case}: staged rounds remain"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn earlier_valid_reference_does_not_publish_before_later_refusal() {
+    for invalid_frame in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (session, store, dir) = recovery_fixture(root.path());
+        let loaded = load_state(&dir, &session.id).unwrap();
+        {
+            let _guard = log::AppendSyncFailureGuard::install();
+            assert!(matches!(
+                append(&dir, loaded, vec![indexed_provider_intent_event()]),
+                Err(StoreError::AppendDurabilityUnknown(_))
+            ));
+        }
+        let manifest = store.session_dir().join(LEDGER_MANIFEST);
+        let unpublished = std::fs::read(&manifest).unwrap();
+        let loaded = load_state(&dir, &session.id).unwrap();
+        let provider_end = loaded.cursor.offset as usize;
+        let segment = store.session_dir().join(&loaded.manifest.current.segment);
+        append(&dir, loaded, vec![checkpoint_event(indexed_test_round())]).unwrap();
+        std::fs::write(&manifest, unpublished).unwrap();
+        let mut bytes = std::fs::read(&segment).unwrap();
+        if invalid_frame {
+            *bytes.last_mut().unwrap() ^= 1;
+        } else {
+            bytes.truncate(provider_end);
+        }
+        std::fs::write(&segment, bytes).unwrap();
+        let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+        assert_refusal_preserves_artifacts(
+            &fresh,
+            if invalid_frame {
+                "bad later frame"
+            } else {
+                "ahead round head"
+            },
+        );
+    }
+}
+
+#[test]
+fn retained_set_with_older_frontier_is_not_promoted() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, store, dir) = recovery_fixture(root.path());
+    let mut loaded = load_state(&dir, &session.id).unwrap();
+    compact(&dir, &mut loaded).unwrap();
+    let loaded = append(&dir, loaded, vec![checkpoint_event(indexed_test_round())]).unwrap();
+    let current = store.session_dir().join(&loaded.manifest.current.snapshot);
+    std::fs::write(current, b"damaged snapshot").unwrap();
+    let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+    assert_refusal_preserves_artifacts(&fresh, "older retained frontier");
 }

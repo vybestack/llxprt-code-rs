@@ -1,0 +1,237 @@
+//! Read-only sidecar preflight and application of checked recovery actions.
+use super::*;
+use crate::session::log::{round_archive, ReplayScan, SidecarAdvance};
+use crate::session::provider_turn::ledger;
+use crate::session::records::{RecordHandle, RoundFrontier, SidecarFrontier};
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt as _;
+
+pub(in crate::session) fn inspect_file(
+    dir: &openat::Dir,
+    name: &str,
+) -> Result<Option<File>, StoreError> {
+    match open_regular_at(dir, name, libc::O_RDONLY, 0) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if error.kind() == ErrorKind::InvalidInput
+                || error.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            Err(StoreError::Corrupt(format!(
+                "{name} is not a regular recovery artifact"
+            )))
+        }
+        Err(error) => Err(StoreError::Io(format!(
+            "open {name} for inspection: {error}"
+        ))),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::session) struct FileEvidence {
+    identity: (u64, u64),
+    pub len: u64,
+}
+
+impl FileEvidence {
+    pub fn read(file: &File) -> Result<Self, StoreError> {
+        let metadata = file
+            .metadata()
+            .map_err(|e| StoreError::Io(format!("inspect recovery artifact: {e}")))?;
+        Ok(Self {
+            identity: (metadata.dev(), metadata.ino()),
+            len: metadata.len(),
+        })
+    }
+
+    pub fn open_checked(
+        &self,
+        dir: &openat::Dir,
+        name: &str,
+        flags: libc::c_int,
+    ) -> Result<File, StoreError> {
+        let file = open_regular_at(dir, name, flags, 0)
+            .map_err(|e| StoreError::Io(format!("reopen {name} for recovery: {e}")))?;
+        if Self::read(&file)? != *self {
+            return Err(StoreError::Io(format!(
+                "{name} changed after recovery preflight"
+            )));
+        }
+        Ok(file)
+    }
+}
+
+pub(in crate::session) struct Truncation {
+    pub name: String,
+    pub observed: FileEvidence,
+    pub end: u64,
+}
+
+impl Truncation {
+    pub fn apply(self, dir: &openat::Dir) -> Result<(), StoreError> {
+        let file = self.observed.open_checked(dir, &self.name, libc::O_RDWR)?;
+        file.set_len(self.end)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| StoreError::Io(format!("truncate and sync {}: {e}", self.name)))
+    }
+}
+
+enum Publication<'a> {
+    Round(RecordHandle, &'a RoundFrontier),
+    Ledger(&'a records::LedgerFrontier, &'a ledger::LedgerReference),
+}
+
+pub(super) struct RepairPlan<'a> {
+    short_tail: Option<Truncation>,
+    publications: Vec<(log::ReplayCursor, Publication<'a>)>,
+    branches: Vec<round_archive::BranchRepair>,
+    ledger_tail: Option<Truncation>,
+}
+
+impl RepairPlan<'_> {
+    pub(super) fn apply(self, dir: &openat::Dir) -> Result<bool, StoreError> {
+        if !self.publications.is_empty() {
+            confirm_replay_durability(&self);
+        }
+        let repaired_tail = self.short_tail.is_some();
+        if let Some(tail) = self.short_tail {
+            let file = tail.observed.open_checked(dir, &tail.name, libc::O_RDWR)?;
+            log::repair_tail(&file, tail.end)?;
+        }
+        for (_, publication) in self.publications {
+            match publication {
+                Publication::Round(branch, end) => {
+                    round_archive::publish_recovered_head(dir, branch, end)?
+                }
+                Publication::Ledger(end, reference) => {
+                    ledger::publish_recovered_end(dir, end, reference)?
+                }
+            }
+        }
+        for branch in self.branches {
+            round_archive::reconcile_branch(dir, branch)?;
+        }
+        ledger::reconcile_tail(dir, self.ledger_tail)?;
+        Ok(repaired_tail)
+    }
+}
+
+fn confirm_replay_durability(_plan: &RepairPlan<'_>) {
+    // 3b: sync the active log and revalidate the suffix and plan before applying it.
+}
+
+pub(super) fn preflight<'a>(
+    dir: &openat::Dir,
+    base: &SidecarFrontier,
+    proved: &SidecarFrontier,
+    scan: &'a ReplayScan,
+    active: Option<(&str, (u64, u64))>,
+    retained: bool,
+) -> Result<RepairPlan<'a>, StoreError> {
+    let mut ledger_boundaries = Vec::new();
+    let mut round_boundaries: HashMap<_, Vec<_>> = HashMap::new();
+    for frame in &scan.sidecar_frames {
+        for advance in &frame.advances {
+            match advance {
+                SidecarAdvance::Ledger {
+                    before,
+                    after,
+                    reference,
+                } => {
+                    debug_assert_eq!(before.sequence + 1, after.sequence);
+                    ledger_boundaries.push((after, reference));
+                }
+                SidecarAdvance::Round {
+                    before,
+                    after,
+                    reference,
+                } => {
+                    debug_assert_eq!(before.round_count + 1, after.round_count);
+                    round_boundaries
+                        .entry(reference.branch)
+                        .or_default()
+                        .push(after);
+                }
+            }
+        }
+    }
+    let (installed_ledger, ledger_tail) = ledger::inspect_frontier(
+        dir,
+        &base.ledger,
+        &proved.ledger,
+        &ledger_boundaries,
+        retained,
+    )?;
+    let mut inventory = round_archive::inventory(dir)?;
+    let mut branches = Vec::new();
+    let mut publish_round = HashMap::new();
+    let base_rounds: HashMap<_, _> = base
+        .branches
+        .iter()
+        .map(|entry| (entry.branch, &entry.rounds))
+        .collect();
+    let empty = RoundFrontier::default();
+    for entry in &proved.branches {
+        let floor = base_rounds.get(&entry.branch).copied().unwrap_or(&empty);
+        let boundaries = round_boundaries
+            .get(&entry.branch)
+            .map_or(&[][..], Vec::as_slice);
+        let (advance, repair) = round_archive::inspect_branch(
+            dir,
+            entry.branch,
+            floor,
+            &entry.rounds,
+            boundaries,
+            inventory.remove(&entry.branch).unwrap_or_default(),
+            retained,
+        )?;
+        if advance {
+            publish_round.insert(entry.branch, entry.rounds.round_count);
+        }
+        if let Some(repair) = repair {
+            branches.push(repair);
+        }
+    }
+    round_archive::check_unproved_heads(dir, inventory)?;
+    let mut publications = Vec::new();
+    for frame in &scan.sidecar_frames {
+        for advance in &frame.advances {
+            let publication = match advance {
+                SidecarAdvance::Ledger {
+                    reference, after, ..
+                } if after.sequence > installed_ledger => Publication::Ledger(after, reference),
+                SidecarAdvance::Round {
+                    reference, after, ..
+                } if publish_round.get(&reference.branch) == Some(&after.round_count) => {
+                    Publication::Round(reference.branch, after)
+                }
+                _ => continue,
+            };
+            publications.push((frame.end, publication));
+        }
+    }
+    let short_tail = if let (Some(end), Some((name, identity))) = (scan.short_tail_at, active) {
+        let file = inspect_file(dir, name)?
+            .ok_or_else(|| StoreError::Io("active session segment disappeared".into()))?;
+        let observed = FileEvidence::read(&file)?;
+        if observed.identity != identity || observed.len != scan.observed_len {
+            return Err(StoreError::Io(
+                "active session segment changed after scan".into(),
+            ));
+        }
+        Some(Truncation {
+            name: name.into(),
+            observed,
+            end,
+        })
+    } else {
+        None
+    };
+    Ok(RepairPlan {
+        short_tail,
+        publications,
+        branches,
+        ledger_tail,
+    })
+}

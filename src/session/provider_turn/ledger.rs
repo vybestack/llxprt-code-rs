@@ -4,8 +4,11 @@
 //! ledger commit point; bytes past its cursor are uncommitted and ignored by replay.
 use super::super::*;
 use crate::context_gateway::Command;
+use crate::session::records::LedgerFrontier;
+use crate::session::snapshot::recovery::{inspect_file, FileEvidence, Truncation};
 use serde::{Deserialize, Serialize};
 use std::io::{Seek as _, Write as _};
+use std::os::unix::fs::FileExt as _;
 
 const LEDGER_MAGIC: &[u8; 8] = b"LLXPT001";
 const LEDGER_FORMAT: u32 = 1;
@@ -82,12 +85,23 @@ impl LedgerEntry {
 pub(in crate::session) fn stage(
     dir: &openat::Dir,
     entry: &LedgerEntry,
+    expected: &LedgerFrontier,
 ) -> Result<LedgerReference, StoreError> {
     entry.validate()?;
     let manifest = match read_manifest(dir)? {
         Some(manifest) => manifest,
-        None => initialize(dir)?,
+        None if *expected == LedgerFrontier::default() => initialize(dir)?,
+        None => {
+            return Err(StoreError::Corrupt(
+                "required provider ledger manifest is missing".into(),
+            ))
+        }
     };
+    if !matches_frontier(&manifest, expected) {
+        return Err(StoreError::Corrupt(
+            "provider ledger manifest changed before staging".into(),
+        ));
+    }
     let sequence = manifest
         .sequence
         .checked_add(1)
@@ -104,17 +118,10 @@ pub(in crate::session) fn stage(
         .metadata()
         .map_err(|_| StoreError::Io("inspect provider ledger failed".into()))?
         .len();
-    if length < manifest.committed_offset {
+    if length != expected.end_offset {
         return Err(StoreError::Corrupt(
-            "provider ledger shrank below its commit".into(),
+            "provider ledger length disagrees with checked staging end".into(),
         ));
-    }
-    if length > manifest.committed_offset {
-        file.set_len(manifest.committed_offset).map_err(|_| {
-            StoreError::Io("truncate uncommitted provider ledger tail failed".into())
-        })?;
-        file.sync_all()
-            .map_err(|_| StoreError::Io("sync truncated provider ledger failed".into()))?;
     }
     file.seek(std::io::SeekFrom::Start(manifest.committed_offset))
         .map_err(|_| StoreError::Io("seek provider ledger failed".into()))?;
@@ -166,7 +173,8 @@ pub(in crate::session) fn read_reference(
         .offset
         .checked_add(u64::from(reference.frame_len))
         .ok_or_else(|| StoreError::Corrupt("provider ledger reference overflow".into()))?;
-    let mut file = open_log(dir, libc::O_RDONLY)?;
+    let mut file = inspect_file(dir, LOG_NAME)?
+        .ok_or_else(|| StoreError::Corrupt("referenced provider ledger is missing".into()))?;
     if file
         .metadata()
         .map_err(|_| StoreError::Io("inspect provider ledger failed".into()))?
@@ -277,39 +285,151 @@ pub(in crate::session) fn publish_staged(
     publish_manifest(dir, &manifest)
 }
 
-/// Remove staged bytes not named by any committed log event.
-pub(in crate::session) fn reconcile_tail(dir: &openat::Dir) -> Result<(), StoreError> {
-    let Some(manifest) = read_manifest(dir)? else {
-        return Ok(());
-    };
-    let file = open_log(dir, libc::O_RDWR)?;
-    let installed = open_log(dir, libc::O_RDONLY)?;
-    if !super::super::same_file_identity(&file, &installed)? {
-        return Err(StoreError::Io(
-            "provider ledger was replaced during recovery".into(),
-        ));
-    }
-    let length = file
-        .metadata()
-        .map_err(|_| StoreError::Io("inspect provider ledger failed".into()))?
-        .len();
-    if length < manifest.committed_offset {
-        return Err(StoreError::Corrupt(
-            "provider ledger is shorter than its manifest".into(),
-        ));
-    }
-    if length > manifest.committed_offset {
-        file.set_len(manifest.committed_offset).map_err(|_| {
-            StoreError::Io("truncate unreferenced provider ledger tail failed".into())
-        })?;
-        file.sync_all()
-            .map_err(|_| StoreError::Io("sync truncated provider ledger failed".into()))?;
-        let installed = open_log(dir, libc::O_RDONLY)?;
-        if !super::super::same_file_identity(&file, &installed)? {
-            return Err(StoreError::Io(
-                "provider ledger was replaced after recovery".into(),
+fn matches_frontier(manifest: &LedgerManifest, end: &LedgerFrontier) -> bool {
+    manifest.sequence == end.sequence
+        && manifest.committed_offset == end.end_offset
+        && manifest.digest == end.head_digest
+}
+
+pub(in crate::session) fn inspect_frontier(
+    dir: &openat::Dir,
+    base: &LedgerFrontier,
+    proved: &LedgerFrontier,
+    boundaries: &[(&LedgerFrontier, &LedgerReference)],
+    retained: bool,
+) -> Result<(u64, Option<Truncation>), StoreError> {
+    let manifest = read_manifest(dir)?;
+    let file = inspect_file(dir, LOG_NAME)?;
+    let Some(manifest) = manifest else {
+        if *proved != LedgerFrontier::default()
+            || file
+                .as_ref()
+                .map(FileEvidence::read)
+                .transpose()?
+                .is_some_and(|file| file.len != 0)
+        {
+            return Err(StoreError::Corrupt(
+                "provider ledger manifest is missing for a nonempty ledger frontier or log".into(),
             ));
         }
+        return Ok((0, None));
+    };
+    let file = file.ok_or_else(|| StoreError::Corrupt("provider ledger file is missing".into()))?;
+    let observed = FileEvidence::read(&file)?;
+    if manifest.sequence < base.sequence
+        || manifest.sequence > proved.sequence
+        || (retained && manifest.sequence != proved.sequence)
+    {
+        return Err(StoreError::Corrupt(
+            "provider ledger manifest is outside the allowed replay frontier".into(),
+        ));
+    }
+    let installed = if manifest.sequence == base.sequence {
+        base
+    } else {
+        let index = usize::try_from(manifest.sequence - base.sequence - 1).ok();
+        let (end, reference) = index.and_then(|i| boundaries.get(i)).ok_or_else(|| {
+            StoreError::Corrupt("provider ledger manifest is not at a proved boundary".into())
+        })?;
+        if manifest.transaction_id != Some(reference.transaction_id)
+            || manifest.lease_id != Some(reference.lease_id)
+        {
+            return Err(StoreError::Corrupt(
+                "provider ledger manifest disagrees with its reference identity".into(),
+            ));
+        }
+        end
+    };
+    if !matches_frontier(&manifest, installed) || observed.len < proved.end_offset {
+        return Err(StoreError::Corrupt(
+            "provider ledger manifest or length disagrees with its proved frontier".into(),
+        ));
+    }
+    if installed.sequence != 0 {
+        check_head_frame(&file, &manifest, installed)?;
+    }
+    if retained {
+        replay_from(dir, ReplayCursor::default(), |_| Ok(()))?;
+    }
+    let tail = (!retained && observed.len > proved.end_offset).then(|| Truncation {
+        name: LOG_NAME.into(),
+        observed,
+        end: proved.end_offset,
+    });
+    Ok((installed.sequence, tail))
+}
+
+fn check_head_frame(
+    file: &std::fs::File,
+    manifest: &LedgerManifest,
+    end: &LedgerFrontier,
+) -> Result<(), StoreError> {
+    let frame_len = end.head_frame_len as usize;
+    let offset = end
+        .end_offset
+        .checked_sub(u64::from(end.head_frame_len))
+        .filter(|_| {
+            (HEADER_LEN + DIGEST_LEN..=HEADER_LEN + MAX_PAYLOAD + DIGEST_LEN).contains(&frame_len)
+        })
+        .ok_or_else(|| {
+            StoreError::Corrupt("provider ledger head frame length is invalid".into())
+        })?;
+    let mut header = [0; HEADER_LEN];
+    let mut trailer = [0; DIGEST_LEN];
+    file.read_exact_at(&mut header, offset)
+        .and_then(|()| file.read_exact_at(&mut trailer, end.end_offset - DIGEST_LEN as u64))
+        .map_err(|e| {
+            if e.kind() == ErrorKind::UnexpectedEof {
+                StoreError::Corrupt("provider ledger head frame is short".into())
+            } else {
+                StoreError::Io(format!("read provider ledger head frame: {e}"))
+            }
+        })?;
+    if &header[..8] != LEDGER_MAGIC
+        || u32_at(&header, 8) != LEDGER_FORMAT
+        || u32_at(&header, 12) as usize != frame_len - HEADER_LEN - DIGEST_LEN
+        || u64_at(&header, 16) != end.sequence
+        || trailer != end.head_digest
+        || manifest
+            .transaction_id
+            .map(|id| id.0.as_slice() == &header[24..40])
+            != Some(true)
+        || manifest
+            .lease_id
+            .map(|id| id.0.as_slice() == &header[40..56])
+            != Some(true)
+    {
+        return Err(StoreError::Corrupt(
+            "provider ledger head frame disagrees with its manifest or proof".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(in crate::session) fn publish_recovered_end(
+    dir: &openat::Dir,
+    end: &LedgerFrontier,
+    reference: &LedgerReference,
+) -> Result<(), StoreError> {
+    publish_manifest(
+        dir,
+        &LedgerManifest {
+            format_version: LEDGER_FORMAT,
+            sequence: end.sequence,
+            committed_offset: end.end_offset,
+            digest: end.head_digest,
+            transaction_id: Some(reference.transaction_id),
+            lease_id: Some(reference.lease_id),
+        },
+    )
+}
+
+pub(in crate::session) fn reconcile_tail(
+    dir: &openat::Dir,
+    tail: Option<Truncation>,
+) -> Result<(), StoreError> {
+    if let Some(tail) = tail {
+        tail.apply(dir)?;
     }
     Ok(())
 }
@@ -590,9 +710,16 @@ pub(crate) fn replay_from(
 fn initialize(dir: &openat::Dir) -> Result<LedgerManifest, StoreError> {
     match crate::session::open_regular_at(dir, LOG_NAME, libc::O_RDWR, 0) {
         Ok(file) => {
+            let length = file
+                .metadata()
+                .map_err(|_| StoreError::Io("inspect provider ledger failed".into()))?
+                .len();
+            if length != 0 {
+                return Err(StoreError::Corrupt(
+                    "provider ledger manifest is missing for nonempty ledger".into(),
+                ));
+            }
             super::super::fchmod(std::os::fd::AsRawFd::as_raw_fd(&file), 0o600)?;
-            file.set_len(0)
-                .map_err(|_| StoreError::Io("reset uncommitted provider ledger failed".into()))?;
             file.sync_all()
                 .map_err(|_| StoreError::Io("sync new provider ledger failed".into()))?;
         }

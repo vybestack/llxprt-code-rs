@@ -2,9 +2,11 @@
 
 use super::*;
 mod read_only;
-use log::{ReplayCursor, ReplayResult};
+pub(in crate::session) mod recovery;
+use log::{ReplayCursor, ReplayError, ReplayScan};
 pub(crate) use read_only::persisted_version;
 pub(super) use read_only::read_transcript;
+use records::SidecarFrontier;
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
@@ -62,23 +64,13 @@ pub(super) struct LoadedStore {
 pub(super) fn load_state(dir: &openat::Dir, session_id: &str) -> Result<LoadedStore, StoreError> {
     match read_manifest(dir)? {
         Some(manifest) => {
-            let loaded = match load_set(dir, &manifest, &manifest.current, true) {
-                Ok(loaded) => loaded,
-                Err(current_error) => {
-                    let Some(previous) = manifest.previous.as_ref() else {
-                        return Err(current_error);
-                    };
-                    match load_set(dir, &manifest, previous, false) {
-                        Ok(previous_loaded) => {
-                            recover_previous(dir, previous_loaded, previous.clone())?
-                        }
-                        Err(previous_error) => {
-                            return Err(combined_recovery_error(current_error, previous_error));
-                        }
-                    }
+            match load_candidate(dir, &manifest, &manifest.current, true, Some(session_id)) {
+                Ok(candidate) => finish_current(dir, candidate),
+                Err(ReplayError::Candidate(error)) => {
+                    recover_previous(dir, &manifest, session_id, error)
                 }
-            };
-            Ok(loaded)
+                Err(ReplayError::Sidecar(error)) => Err(error),
+            }
         }
         None => {
             // A directory without a manifest is legitimate only before the
@@ -95,15 +87,26 @@ pub(super) fn load_state(dir: &openat::Dir, session_id: &str) -> Result<LoadedSt
             }
             let state = SessionState::empty(session_id);
             check_logical_read(&state)?;
-            let manifest = initial_manifest(
+            let frontier = SidecarFrontier::empty(&state);
+            let cursor = ReplayCursor {
+                seq: 0,
+                offset: 0,
+                digest: [0; 16],
+                events: 0,
+            };
+            recovery::preflight(
                 dir,
-                &state,
-                &crate::session::records::SidecarFrontier::empty(&state),
-                0,
-                [0; 16],
+                &frontier,
+                &frontier,
+                &ReplayScan::at_cursor(cursor, 0),
                 None,
+                false,
             )?;
-            load_set(dir, &manifest, &manifest.current, true)
+            let manifest = initial_manifest(dir, &state, &frontier, 0, [0; 16], None)?;
+            let candidate =
+                load_candidate(dir, &manifest, &manifest.current, true, Some(session_id))
+                    .map_err(ReplayError::into_store)?;
+            finish_current(dir, candidate)
         }
     }
 }
@@ -125,7 +128,17 @@ pub(super) fn replace_materialized(
         loaded.cursor.digest,
         Some(previous),
     )?;
-    load_set(dir, &manifest, &manifest.current, true)
+    finish_current(
+        dir,
+        load_candidate(
+            dir,
+            &manifest,
+            &manifest.current,
+            true,
+            Some(&state.session_id),
+        )
+        .map_err(ReplayError::into_store)?,
+    )
 }
 
 pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<(), StoreError> {
@@ -137,58 +150,46 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
         *loaded = load_state(dir, &loaded.state.session_id)?;
         return Ok(());
     }
-    let mut file = super::open_regular_at(dir, &manifest.current.segment, libc::O_RDWR, 0)
-        .map_err(|_| StoreError::Io("open active session segment failed".into()))?;
+    let mut file = open_segment(dir, &manifest.current)?;
     if log::identity(&file)? != loaded.segment_identity {
         *loaded = load_state(dir, &loaded.state.session_id)?;
         return Ok(());
     }
-    if file
+    let len = file
         .metadata()
         .map_err(|_| StoreError::Io("stat active session segment failed".into()))?
-        .len()
-        == loaded.cursor.offset
-    {
+        .len();
+    let base = &loaded.sidecar_frontier;
+    let active = Some((manifest.current.segment.as_str(), loaded.segment_identity));
+    if len < loaded.cursor.offset {
+        return Err(StoreError::Corrupt(
+            "session segment shrank below its verified cursor".into(),
+        ));
+    }
+    if len == loaded.cursor.offset {
+        let scan = ReplayScan::at_cursor(loaded.cursor, len);
+        let plan = recovery::preflight(dir, base, base, &scan, active, false)?;
+        loaded.repaired_tail |= plan.apply(dir)?;
         return Ok(());
     }
-    let mut candidate = loaded.state.clone();
-    let mut candidate_frontier = loaded.sidecar_frontier.clone();
-    let result = log::replay_read_mode_with_dir(
-        dir,
-        &mut file,
-        &mut candidate,
-        &mut candidate_frontier,
-        ReplayCursor {
-            seq: loaded.cursor.seq,
-            offset: loaded.cursor.offset,
-            digest: loaded.cursor.digest,
-            events: loaded.cursor.events,
-        },
-        true,
-        true,
-    );
-    match result {
-        Ok(result) => {
-            loaded.state = candidate;
-            loaded.sidecar_frontier = candidate_frontier;
-            loaded.cursor = result.cursor;
-            loaded.repaired_tail |= result.repaired_tail;
-            Ok(())
+    let mut state = loaded.state.clone();
+    let mut proved = base.clone();
+    let scan = match log::scan(dir, &mut file, &mut state, &mut proved, loaded.cursor, true) {
+        Ok(scan) => scan,
+        Err(ReplayError::Candidate(error @ StoreError::Corrupt(_))) => {
+            *loaded = recover_previous(dir, &manifest, &loaded.state.session_id, error)?;
+            return Ok(());
         }
-        Err(error @ StoreError::Corrupt(_)) => {
-            let Some(previous) = manifest.previous.as_ref() else {
-                return Err(error);
-            };
-            match load_set(dir, &manifest, previous, false) {
-                Ok(previous_loaded) => {
-                    *loaded = recover_previous(dir, previous_loaded, previous.clone())?;
-                    Ok(())
-                }
-                Err(previous_error) => Err(combined_recovery_error(error, previous_error)),
-            }
-        }
-        Err(error) => Err(error),
-    }
+        Err(error) => return Err(error.into_store()),
+    };
+    validate_frontier(&state, &proved)?;
+    let plan = recovery::preflight(dir, base, &proved, &scan, active, false)?;
+    let repaired = plan.apply(dir)?;
+    loaded.state = state;
+    loaded.sidecar_frontier = proved;
+    loaded.cursor = scan.cursor;
+    loaded.repaired_tail |= repaired;
+    Ok(())
 }
 
 pub(super) fn append(
@@ -213,28 +214,19 @@ fn append_inner(
         .ok_or_else(|| StoreError::Corrupt("session sequence overflow".into()))?;
     let previous_digest = loaded.cursor.digest;
     let provider_epoch = loaded.state.provider_epoch;
-    let round_branch_exists = events.first().is_none_or(|event| {
-        let branch_id = match event {
-            log::Event::Checkpoint { branch_id, .. }
-            | log::Event::BranchCompleted { branch_id, .. }
-            | log::Event::BranchFailed { branch_id, .. } => Some(branch_id),
-            _ => None,
-        };
-        branch_id.is_none_or(|branch_id| {
-            loaded
-                .state
-                .branches
-                .iter()
-                .any(|branch| branch.branch_id == *branch_id)
-        })
-    });
     let logical_frame = log::encode_frame(seq, previous_digest, &events)?;
     replay::apply_batch(&mut loaded.state, &logical_frame.batch)?;
     check_logical_write(&loaded.state)?;
     let (stored_events, round_references) =
-        bind_round_references(dir, round_branch_exists, seq, previous_digest, &events)?;
-    let (stored_events, provider_reference) =
-        bind_provider_ledger_reference(dir, provider_epoch, seq, previous_digest, &stored_events)?;
+        bind_round_references(dir, &loaded.sidecar_frontier, seq, previous_digest, &events)?;
+    let (stored_events, provider_reference) = bind_provider_ledger_reference(
+        dir,
+        &loaded.sidecar_frontier.ledger,
+        provider_epoch,
+        seq,
+        previous_digest,
+        &stored_events,
+    )?;
     loaded.sidecar_frontier.sync_branches(&loaded.state)?;
     if let Some(reference) = &provider_reference {
         crate::session::records::advance_ledger_frontier(
@@ -320,7 +312,7 @@ fn append_inner(
 
 fn bind_round_references(
     dir: &openat::Dir,
-    branch_exists: bool,
+    frontier: &SidecarFrontier,
     sequence: u64,
     previous_digest: [u8; log::DIGEST_LEN],
     events: &[log::Event],
@@ -348,14 +340,15 @@ fn bind_round_references(
         }
         _ => return Ok((vec![event], Vec::new())),
     };
-    if !branch_exists {
-        return Err(StoreError::Corrupt(
-            "round event names unknown branch".into(),
-        ));
-    }
     let branch = log::round_archive::branch_handle(&branch_id);
+    let checked = frontier
+        .branches
+        .iter()
+        .find(|entry| entry.branch == branch)
+        .ok_or_else(|| StoreError::Corrupt("round event names unknown branch".into()))?;
+    log::round_archive::check_staging_head(dir, branch, &checked.rounds)?;
     let mut references = Vec::with_capacity(rounds.len());
-    let first = log::round_archive::round_count(dir, branch)?;
+    let first = checked.rounds.round_count;
     for (offset, round) in rounds.iter().enumerate() {
         let ordinal = first
             .checked_add(offset as u64)
@@ -390,6 +383,7 @@ fn bind_round_references(
 
 fn bind_provider_ledger_reference(
     dir: &openat::Dir,
+    expected: &records::LedgerFrontier,
     provider_epoch: u64,
     sequence: u64,
     previous_digest: [u8; log::DIGEST_LEN],
@@ -438,7 +432,7 @@ fn bind_provider_ledger_reference(
         epoch,
         command: command.clone(),
     };
-    let reference = provider_turn::ledger::stage(dir, &entry)?;
+    let reference = provider_turn::ledger::stage(dir, &entry, expected)?;
     Ok((
         vec![log::Event::IndexedProvider {
             sequence,
@@ -453,19 +447,65 @@ fn bind_provider_ledger_reference(
 
 fn recover_previous(
     dir: &openat::Dir,
-    mut loaded: LoadedStore,
-    previous: RecoverySet,
+    manifest: &Manifest,
+    session_id: &str,
+    current_error: StoreError,
 ) -> Result<LoadedStore, StoreError> {
+    let Some(previous) = manifest.previous.as_ref() else {
+        return Err(current_error);
+    };
+    let mut loaded = load_retained(dir, manifest, previous, session_id, current_error)?;
     let manifest = initial_manifest(
         dir,
         &loaded.state,
         &loaded.sidecar_frontier,
         loaded.cursor.seq,
         loaded.cursor.digest,
-        Some(previous),
+        Some(previous.clone()),
     )?;
-    loaded = load_set(dir, &manifest, &manifest.current, true)?;
+    loaded.segment_identity = log::identity(&open_segment(dir, &manifest.current)?)?;
+    loaded.manifest = manifest;
+    loaded.cursor.offset = 0;
+    loaded.cursor.events = 0;
     Ok(loaded)
+}
+
+fn load_retained(
+    dir: &openat::Dir,
+    manifest: &Manifest,
+    previous: &RecoverySet,
+    session_id: &str,
+    current_error: StoreError,
+) -> Result<LoadedStore, StoreError> {
+    let candidate = match load_candidate(dir, manifest, previous, false, Some(session_id)) {
+        Ok(candidate) => candidate,
+        Err(ReplayError::Candidate(previous_error)) => {
+            return Err(combined_recovery_error(current_error, previous_error))
+        }
+        Err(ReplayError::Sidecar(error)) => {
+            return Err(retained_sidecar_error(current_error, error))
+        }
+    };
+    if let Err(error) = recovery::preflight(
+        dir,
+        &candidate.base,
+        &candidate.loaded.sidecar_frontier,
+        &candidate.scan,
+        None,
+        true,
+    ) {
+        return Err(retained_sidecar_error(current_error, error));
+    }
+    Ok(candidate.loaded)
+}
+
+fn retained_sidecar_error(current: StoreError, error: StoreError) -> StoreError {
+    match error {
+        StoreError::Corrupt(_) => StoreError::Corrupt(format!(
+            "current recovery set failed ({current}); retained sidecar validation failed ({error})"
+        )),
+        error => combined_recovery_error(current, error),
+    }
 }
 
 fn combined_recovery_error(current: StoreError, previous: StoreError) -> StoreError {
@@ -600,36 +640,74 @@ fn compact(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<(), StoreError
     if let Some(old) = old_previous {
         remove_set(dir, &old, &manifest)?;
     }
-    *loaded = load_set(dir, &manifest, &manifest.current, true)?;
+    *loaded = finish_current(
+        dir,
+        load_candidate(
+            dir,
+            &manifest,
+            &manifest.current,
+            true,
+            Some(&loaded.state.session_id),
+        )
+        .map_err(ReplayError::into_store)?,
+    )?;
     Ok(())
 }
 
+struct ScannedCandidate {
+    loaded: LoadedStore,
+    base: SidecarFrontier,
+    scan: ReplayScan,
+}
+
+#[cfg(test)]
 fn load_set(
     dir: &openat::Dir,
     manifest: &Manifest,
     set: &RecoverySet,
     active: bool,
 ) -> Result<LoadedStore, StoreError> {
-    load_set_mode(dir, manifest, set, active, true)
+    let candidate =
+        load_candidate(dir, manifest, set, active, None).map_err(ReplayError::into_store)?;
+    if active {
+        finish_current(dir, candidate)
+    } else {
+        Ok(candidate.loaded)
+    }
 }
 
-fn load_set_mode(
+fn finish_current(
+    dir: &openat::Dir,
+    mut candidate: ScannedCandidate,
+) -> Result<LoadedStore, StoreError> {
+    let loaded = &mut candidate.loaded;
+    let plan = recovery::preflight(
+        dir,
+        &candidate.base,
+        &loaded.sidecar_frontier,
+        &candidate.scan,
+        Some((&loaded.manifest.current.segment, loaded.segment_identity)),
+        false,
+    )?;
+    loaded.repaired_tail = plan.apply(dir)?;
+    Ok(candidate.loaded)
+}
+
+fn load_candidate(
     dir: &openat::Dir,
     manifest: &Manifest,
     set: &RecoverySet,
     active: bool,
-    writable: bool,
-) -> Result<LoadedStore, StoreError> {
+    session_id: Option<&str>,
+) -> Result<ScannedCandidate, ReplayError> {
     if manifest.format_version != log::FORMAT_VERSION || set.base_seq != set.last_seq && active {
-        return Err(StoreError::Corrupt(
-            "unsupported or inconsistent session manifest".into(),
-        ));
+        return Err(
+            StoreError::Corrupt("unsupported or inconsistent session manifest".into()).into(),
+        );
     }
     let snapshot_bytes = read_artifact(dir, &set.snapshot, MAX_SNAPSHOT_BYTES)?;
     if log::full_digest(&snapshot_bytes) != set.snapshot_digest {
-        return Err(StoreError::Corrupt(
-            "session snapshot digest mismatch".into(),
-        ));
+        return Err(StoreError::Corrupt("session snapshot digest mismatch".into()).into());
     }
     let snapshot: SnapshotFile = serde_json::from_slice(&snapshot_bytes)
         .map_err(|_| StoreError::Corrupt("session snapshot is invalid".into()))?;
@@ -637,16 +715,18 @@ fn load_set_mode(
         || snapshot.base_seq != set.base_seq
         || snapshot.last_seq != set.base_seq
     {
-        return Err(StoreError::Corrupt(
-            "session snapshot metadata is inconsistent".into(),
-        ));
+        return Err(StoreError::Corrupt("session snapshot metadata is inconsistent".into()).into());
     }
     let mut state = snapshot.state;
-    validate_frontier(&state, &snapshot.sidecar_frontier)?;
-    let mut sidecar_frontier = snapshot.sidecar_frontier;
+    if session_id.is_some_and(|expected| state.session_id != expected) {
+        return Err(StoreError::Corrupt("session id mismatch".into()).into());
+    }
+    let base = snapshot.sidecar_frontier;
+    validate_frontier(&state, &base)?;
+    let mut sidecar_frontier = base.clone();
     state.restore_round_count_total()?;
     check_logical_read(&state)?;
-    let mut segment = open_segment(dir, set, active && writable)?;
+    let mut segment = open_segment(dir, set)?;
     if let (Some(length), Some(digest)) = (set.sealed_len, set.sealed_digest.as_ref()) {
         let bytes = read_artifact(
             dir,
@@ -654,20 +734,15 @@ fn load_set_mode(
             log::SEGMENT_BYTE_THRESHOLD as usize + MAX_SESSION_BYTES + 4096,
         )?;
         if bytes.len() as u64 != length || log::full_digest(&bytes) != *digest {
-            return Err(StoreError::Corrupt(
-                "sealed session segment digest mismatch".into(),
-            ));
+            return Err(
+                StoreError::Corrupt("sealed session segment digest mismatch".into()).into(),
+            );
         }
     } else if !active {
-        return Err(StoreError::Corrupt(
-            "retained session segment is not sealed".into(),
-        ));
+        return Err(StoreError::Corrupt("retained session segment is not sealed".into()).into());
     }
     let identity = log::identity(&segment)?;
-    let ReplayResult {
-        cursor,
-        repaired_tail,
-    } = log::replay_read_mode_with_dir(
+    let scan = log::scan(
         dir,
         &mut segment,
         &mut state,
@@ -679,30 +754,30 @@ fn load_set_mode(
             events: 0,
         },
         active,
-        writable,
     )?;
+    validate_frontier(&state, &sidecar_frontier)?;
+    let cursor = scan.cursor;
     if !active && cursor.seq != set.last_seq {
-        return Err(StoreError::Corrupt(
-            "retained session segment sequence mismatch".into(),
-        ));
+        return Err(
+            StoreError::Corrupt("retained session segment sequence mismatch".into()).into(),
+        );
     }
-    Ok(LoadedStore {
-        manifest: manifest.clone(),
-        state,
-        cursor,
-        sidecar_frontier,
-        segment_identity: identity,
-        repaired_tail,
+    Ok(ScannedCandidate {
+        loaded: LoadedStore {
+            manifest: manifest.clone(),
+            state,
+            cursor,
+            sidecar_frontier,
+            segment_identity: identity,
+            repaired_tail: false,
+        },
+        base,
+        scan,
     })
 }
 
-fn open_segment(
-    dir: &openat::Dir,
-    set: &RecoverySet,
-    active: bool,
-) -> Result<std::fs::File, StoreError> {
-    let flags = if active { libc::O_RDWR } else { libc::O_RDONLY };
-    super::open_regular_at(dir, &set.segment, flags, 0).map_err(|error| {
+fn open_segment(dir: &openat::Dir, set: &RecoverySet) -> Result<std::fs::File, StoreError> {
+    super::open_regular_at(dir, &set.segment, libc::O_RDONLY, 0).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             StoreError::Corrupt("session segment is missing".into())
         } else {
@@ -831,6 +906,10 @@ fn read_optional(dir: &openat::Dir, name: &str, cap: usize) -> Result<Option<Vec
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(StoreError::Io("open session artifact safely failed".into())),
     };
+    read_bounded(file, name, cap).map(Some)
+}
+
+fn read_bounded(file: std::fs::File, name: &str, cap: usize) -> Result<Vec<u8>, StoreError> {
     let mut bytes = Vec::new();
     file.take(cap as u64 + 1)
         .read_to_end(&mut bytes)
@@ -841,7 +920,7 @@ fn read_optional(dir: &openat::Dir, name: &str, cap: usize) -> Result<Option<Vec
             "session artifact exceeds its byte cap".into(),
         ));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 fn check_logical_read(state: &SessionState) -> Result<(), StoreError> {

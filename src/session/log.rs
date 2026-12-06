@@ -137,6 +137,7 @@ pub(super) struct EncodedFrame {
     pub batch: EventBatch,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ReplayCursor {
     pub seq: u64,
     pub offset: u64,
@@ -144,9 +145,66 @@ pub(super) struct ReplayCursor {
     pub events: u64,
 }
 
+#[cfg(test)]
 pub(super) struct ReplayResult {
     pub cursor: ReplayCursor,
     pub repaired_tail: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum ReplayError {
+    Candidate(StoreError),
+    Sidecar(StoreError),
+}
+
+impl From<StoreError> for ReplayError {
+    fn from(error: StoreError) -> Self {
+        Self::Candidate(error)
+    }
+}
+
+impl ReplayError {
+    pub fn into_store(self) -> StoreError {
+        match self {
+            Self::Candidate(error) | Self::Sidecar(error) => error,
+        }
+    }
+}
+
+pub(super) enum SidecarAdvance {
+    Round {
+        reference: RoundReference,
+        before: records::RoundFrontier,
+        after: records::RoundFrontier,
+    },
+    Ledger {
+        reference: provider_turn::ledger::LedgerReference,
+        before: records::LedgerFrontier,
+        after: records::LedgerFrontier,
+    },
+}
+
+pub(super) struct SidecarFrame {
+    pub end: ReplayCursor,
+    pub advances: Vec<SidecarAdvance>,
+}
+
+pub(super) struct ReplayScan {
+    pub cursor: ReplayCursor,
+    pub observed_len: u64,
+    pub short_tail_at: Option<u64>,
+    pub sidecar_frames: Vec<SidecarFrame>,
+}
+
+impl ReplayScan {
+    pub fn at_cursor(cursor: ReplayCursor, observed_len: u64) -> Self {
+        Self {
+            cursor,
+            observed_len,
+            short_tail_at: None,
+            sidecar_frames: Vec::new(),
+        }
+    }
 }
 
 pub(super) fn full_digest(bytes: &[u8]) -> String {
@@ -264,85 +322,53 @@ pub(super) fn replay_read_mode(
     permit_tail_repair: bool,
     writable: bool,
 ) -> Result<ReplayResult, StoreError> {
-    replay_read_mode_inner(
-        None,
-        file,
-        state,
-        None,
-        cursor,
-        permit_tail_repair,
-        writable,
-        false,
-    )
+    let scan = scan_inner(None, file, state, cursor, permit_tail_repair)
+        .map_err(ReplayError::into_store)?;
+    let repaired_tail = if let (true, Some(at)) = (writable, scan.short_tail_at) {
+        repair_tail(file, at)?;
+        true
+    } else {
+        false
+    };
+    Ok(ReplayResult {
+        cursor: scan.cursor,
+        repaired_tail,
+    })
 }
 
-#[allow(dead_code)]
-pub(super) fn replay_from_with_dir(
+pub(super) fn scan(
     dir: &openat::Dir,
     file: &mut std::fs::File,
     state: &mut SessionState,
+    frontier: &mut records::SidecarFrontier,
     cursor: ReplayCursor,
-    permit_tail_repair: bool,
-) -> Result<ReplayResult, StoreError> {
-    let mut frontier = crate::session::records::SidecarFrontier::empty(state);
-    replay_read_mode_inner(
-        Some(dir),
-        file,
-        state,
-        Some(&mut frontier),
-        cursor,
-        permit_tail_repair,
-        true,
-        false,
-    )
+    active: bool,
+) -> Result<ReplayScan, ReplayError> {
+    scan_inner(Some((dir, frontier)), file, state, cursor, active)
 }
 
-pub(super) fn replay_read_mode_with_dir(
-    dir: &openat::Dir,
+fn scan_inner(
+    mut sidecars: Option<(&openat::Dir, &mut records::SidecarFrontier)>,
     file: &mut std::fs::File,
     state: &mut SessionState,
-    frontier: &mut crate::session::records::SidecarFrontier,
-    cursor: ReplayCursor,
-    permit_tail_repair: bool,
-    writable: bool,
-) -> Result<ReplayResult, StoreError> {
-    replay_read_mode_inner(
-        Some(dir),
-        file,
-        state,
-        Some(frontier),
-        cursor,
-        permit_tail_repair,
-        writable,
-        true,
-    )
-}
-#[allow(clippy::too_many_arguments)]
-fn replay_read_mode_inner(
-    round_dir: Option<&openat::Dir>,
-    file: &mut std::fs::File,
-    state: &mut SessionState,
-    mut frontier: Option<&mut crate::session::records::SidecarFrontier>,
     mut cursor: ReplayCursor,
-    permit_tail_repair: bool,
-    writable: bool,
-    reconcile_tails: bool,
-) -> Result<ReplayResult, StoreError> {
+    active: bool,
+) -> Result<ReplayScan, ReplayError> {
     let file_len = file
         .metadata()
         .map_err(|_| StoreError::Io("inspect session segment failed".into()))?
         .len();
     if cursor.offset > file_len {
-        return Err(corrupt("session segment shrank"));
+        return Err(corrupt("session segment shrank").into());
     }
     let remaining = file_len - cursor.offset;
     if remaining > max_replay_bytes() {
-        return Err(corrupt("active session segment exceeds replay bound"));
+        return Err(corrupt("active session segment exceeds replay bound").into());
     }
     file.seek(std::io::SeekFrom::Start(cursor.offset))
         .map_err(|_| StoreError::Io("seek session segment failed".into()))?;
 
-    let mut repaired = false;
+    let mut scan = ReplayScan::at_cursor(cursor, file_len);
     let mut segment_bytes_read = 0usize;
     while cursor.offset < file_len {
         let frame_offset = cursor.offset;
@@ -351,10 +377,8 @@ fn replay_read_mode_inner(
         let header_read = read_at_most(file, &mut header)?;
         segment_bytes_read = segment_bytes_read.saturating_add(header_read);
         if header_read < HEADER_LEN {
-            if header_read <= MAGIC.len() && header[..header_read] != MAGIC[..header_read] {
-                return Err(corrupt("garbage follows the final session frame"));
-            }
-            repaired = incomplete_tail(file, frame_offset, permit_tail_repair, writable)?;
+            validate_partial_header(&header[..header_read], &cursor)?;
+            scan.short_tail_at = Some(short_tail(frame_offset, active)?);
             break;
         }
 
@@ -366,7 +390,18 @@ fn replay_read_mode_inner(
         let frame_len_u64 =
             u64::try_from(frame_len).map_err(|_| corrupt("session frame length overflow"))?;
         if available < frame_len_u64 {
-            repaired = incomplete_tail(file, frame_offset, permit_tail_repair, writable)?;
+            let mut remaining = available as usize - HEADER_LEN;
+            let mut buffer = [0; 8192];
+            while remaining != 0 {
+                let chunk = remaining.min(buffer.len());
+                let read = read_at_most(file, &mut buffer[..chunk])?;
+                segment_bytes_read += read;
+                remaining -= read;
+                if read < chunk {
+                    break;
+                }
+            }
+            scan.short_tail_at = Some(short_tail(frame_offset, active)?);
             break;
         }
 
@@ -376,7 +411,7 @@ fn replay_read_mode_inner(
         let body_read = read_at_most(file, &mut frame[HEADER_LEN..])?;
         segment_bytes_read = segment_bytes_read.saturating_add(body_read);
         if body_read < body_len {
-            repaired = incomplete_tail(file, frame_offset, permit_tail_repair, writable)?;
+            scan.short_tail_at = Some(short_tail(frame_offset, active)?);
             break;
         }
         let digest = validate_frame(&frame, payload_len)?;
@@ -385,17 +420,17 @@ fn replay_read_mode_inner(
         let previous_digest: [u8; DIGEST_LEN] = header[40..56]
             .try_into()
             .expect("fixed session frame header");
-        let references = if let Some(dir) = round_dir {
-            super::replay::apply_committed_batch(
+        let advances = if let Some((dir, frontier)) = &mut sidecars {
+            let advances = super::replay::apply_committed_batch(
                 dir,
                 state,
-                frontier
-                    .as_deref_mut()
-                    .ok_or_else(|| corrupt("indexed event replay requires its sidecar frontier"))?,
+                frontier,
                 &batch,
                 sequence,
                 previous_digest,
-            )?
+            )?;
+            frontier.sync_branches(state)?;
+            advances
         } else {
             if matches!(
                 batch.events.first(),
@@ -405,42 +440,11 @@ fn replay_read_mode_inner(
                         | Event::Provider { .. }
                 )
             ) {
-                return Err(corrupt(
-                    "indexed event replay requires its sidecar directory",
-                ));
+                return Err(corrupt("indexed event replay requires its sidecar directory").into());
             }
             super::replay::apply_batch(state, &batch)?;
-            (Vec::new(), None)
+            Vec::new()
         };
-        if let Some(frontier) = frontier.as_deref_mut() {
-            frontier.sync_branches(state)?;
-        }
-        if writable {
-            if let Some(dir) = round_dir {
-                for reference in &references.0 {
-                    round_archive::publish_staged_round(
-                        dir,
-                        reference.branch,
-                        reference.ordinal,
-                        reference.location,
-                    )
-                    .map_err(|error| {
-                        StoreError::CommittedMaintenance(format!(
-                            "round archive head recovery failed: {error}"
-                        ))
-                    })?;
-                }
-                if let Some(reference) = &references.1 {
-                    super::provider_turn::ledger::publish_staged(dir, reference).map_err(
-                        |error| {
-                            StoreError::CommittedMaintenance(format!(
-                                "provider ledger manifest recovery failed: {error}"
-                            ))
-                        },
-                    )?;
-                }
-            }
-        }
         cursor.seq = sequence;
         cursor.digest = digest;
         cursor.events = cursor
@@ -450,19 +454,17 @@ fn replay_read_mode_inner(
         cursor.offset = frame_offset
             .checked_add(frame_len_u64)
             .ok_or_else(|| corrupt("session segment offset overflow"))?;
+        if !advances.is_empty() {
+            scan.sidecar_frames.push(SidecarFrame {
+                end: cursor,
+                advances,
+            });
+        }
     }
     crate::telemetry::store_io::artifact("segment.log", segment_bytes_read, false);
     state.validate()?;
-    if writable && reconcile_tails {
-        if let Some(dir) = round_dir {
-            super::replay::reconcile_round_archive(dir, state)?;
-            super::provider_turn::ledger::reconcile_tail(dir)?;
-        }
-    }
-    Ok(ReplayResult {
-        cursor,
-        repaired_tail: repaired,
-    })
+    scan.cursor = cursor;
+    Ok(scan)
 }
 
 pub(super) const fn max_replay_bytes() -> u64 {
@@ -484,19 +486,34 @@ fn read_at_most(file: &mut std::fs::File, buffer: &mut [u8]) -> Result<usize, St
     Ok(read)
 }
 
-fn incomplete_tail(
-    file: &mut std::fs::File,
-    frame_offset: u64,
-    permit_tail_repair: bool,
-    writable: bool,
-) -> Result<bool, StoreError> {
-    if writable {
-        repair_tail(file, frame_offset, permit_tail_repair)
-    } else if permit_tail_repair {
-        Ok(false)
+fn short_tail(frame_offset: u64, active: bool) -> Result<u64, StoreError> {
+    if active {
+        Ok(frame_offset)
     } else {
         Err(corrupt("retained session segment has an incomplete frame"))
     }
+}
+
+fn validate_partial_header(header: &[u8], cursor: &ReplayCursor) -> Result<(), StoreError> {
+    let sequence = cursor
+        .seq
+        .checked_add(1)
+        .ok_or_else(|| corrupt("session sequence overflow"))?;
+    for (offset, expected) in [
+        (0, MAGIC.as_slice()),
+        (8, &FORMAT_VERSION.to_le_bytes()),
+        (16, &sequence.to_le_bytes()),
+        (40, &cursor.digest),
+    ] {
+        let len = header.len().saturating_sub(offset).min(expected.len());
+        if len != 0 && header[offset..offset + len] != expected[..len] {
+            return Err(corrupt("garbage follows the final session frame"));
+        }
+    }
+    if header.len() >= 16 && u32_at(header, 12) as usize > MAX_FRAME_PAYLOAD {
+        return Err(corrupt("session frame exceeds its byte cap"));
+    }
+    Ok(())
 }
 
 fn validate_header(header: &[u8], cursor: &ReplayCursor) -> Result<usize, StoreError> {
@@ -545,15 +562,11 @@ fn decode_batch(frame: &[u8], payload_len: usize, header: &[u8]) -> Result<Event
     Ok(batch)
 }
 
-fn repair_tail(file: &mut std::fs::File, length: u64, permitted: bool) -> Result<bool, StoreError> {
-    if !permitted {
-        return Err(corrupt("retained session segment has an incomplete frame"));
-    }
+pub(super) fn repair_tail(file: &std::fs::File, length: u64) -> Result<(), StoreError> {
     file.set_len(length)
         .map_err(|_| StoreError::Io("truncate incomplete session frame failed".into()))?;
     file.sync_all()
-        .map_err(|_| StoreError::Io("sync repaired session segment failed".into()))?;
-    Ok(true)
+        .map_err(|_| StoreError::Io("sync repaired session segment failed".into()))
 }
 
 pub(super) fn append_frame(

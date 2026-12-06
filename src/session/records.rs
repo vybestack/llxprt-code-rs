@@ -231,7 +231,7 @@ pub(crate) struct RecordLocation {
     pub digest: [u8; 16],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LedgerFrontier {
     pub end_offset: u64,
     pub sequence: u64,
@@ -239,7 +239,7 @@ pub(crate) struct LedgerFrontier {
     pub head_frame_len: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RoundFrontier {
     pub round_count: u64,
     pub index_digest: [u8; 16],
