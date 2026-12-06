@@ -1072,7 +1072,7 @@ impl SessionStore {
         // in-memory rules back and reports the publication failure as itself.
         if let Err(error) = crate::session::context_publish::persist_context(self, state) {
             let _ = state.filters.update_rules(previous);
-            return Err(DigestFloorError::Publish(error));
+            return Err(DigestFloorError::Publish(error.to_string()));
         }
         Ok(())
     }

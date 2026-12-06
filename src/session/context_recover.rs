@@ -8,8 +8,8 @@ use std::path::Path;
 use crate::session::context_persist::{
     context_dir, ensure_vault_key, new_context_state, ContextState, PersistedManifest,
     CHECKPOINT_RELOAD_MAX, CONTEXT_COMMITTED_DIR, CONTEXT_PREV_DIR, CONTEXT_STAGE_DIR,
-    EPOCH_RELOAD_MAX, EVENTS_RELOAD_MAX, MANIFEST_RELOAD_MAX, SPINE_RELOAD_MAX,
-    VAULT_MANIFEST_RELOAD_MAX, VAULT_SLOT_COUNT_MAX, VAULT_SLOT_RELOAD_MAX,
+    EPOCH_RELOAD_MAX, EVENTS_RELOAD_MAX, KERNEL_CHAIN_RELOAD_MAX, MANIFEST_RELOAD_MAX,
+    SPINE_RELOAD_MAX, VAULT_MANIFEST_RELOAD_MAX, VAULT_SLOT_COUNT_MAX, VAULT_SLOT_RELOAD_MAX,
 };
 use crate::session::{open_regular_at, SessionStore};
 
@@ -56,7 +56,7 @@ pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState
     // previous process's executor reached. Recovery reads it back so the
     // session resumes the chain instead of restarting the total order at
     // genesis; an absent artifact is a session that never recorded one.
-    match crate::safe_file::read_artifact(&dir, "kernel-chain", 64) {
+    match crate::safe_file::read_artifact(&dir, "kernel-chain", KERNEL_CHAIN_RELOAD_MAX) {
         Ok(bytes) => {
             let value: serde_json::Value = serde_json::from_slice(&bytes)
                 .map_err(|error| format!("context kernel chain unreadable: {error}"))?;
@@ -226,9 +226,10 @@ fn recover_manifest_artifacts(
             let manifest: crate::context_store::vault::VaultManifest =
                 serde_json::from_slice(&bytes)
                     .map_err(|error| format!("context vault manifest corrupt: {error}"))?;
-            if manifest.slots.len() > VAULT_SLOT_COUNT_MAX {
+            let live_slots = manifest.slots.iter().filter(|slot| !slot.erased).count();
+            if live_slots > VAULT_SLOT_COUNT_MAX {
                 return Err(format!(
-                    "context vault manifest exceeds {VAULT_SLOT_COUNT_MAX} slots"
+                    "context vault manifest exceeds {VAULT_SLOT_COUNT_MAX} live slots"
                 ));
             }
             let vault_dir = dir

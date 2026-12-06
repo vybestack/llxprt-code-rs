@@ -354,7 +354,8 @@ impl SessionStore {
         state
             .request_prefixes
             .insert(reserved.branch_id.clone(), next);
-        super::context_publish::persist_context(self, state).map_err(StoreError::Invalid)?;
+        super::context_publish::persist_context(self, state)
+            .map_err(|error| StoreError::Invalid(error.to_string()))?;
         Ok(epoch)
     }
 
@@ -378,7 +379,8 @@ impl SessionStore {
             .epoch_cache_mut()
             .observe(epoch, input, cached, armed)
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
-        super::context_publish::persist_context(self, state).map_err(StoreError::Invalid)
+        super::context_publish::persist_context(self, state)
+            .map_err(|error| StoreError::Invalid(error.to_string()))
     }
 }
 

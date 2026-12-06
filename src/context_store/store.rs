@@ -270,6 +270,11 @@ impl ContextStore {
         self.vault.manifest()
     }
 
+    /// Number of live (non-erased) vault slots.
+    pub fn vault_live_slots(&self) -> usize {
+        self.vault.live_slots()
+    }
+
     pub fn vault_slot_file(&self, handle: &str) -> Option<Vec<u8>> {
         self.vault.slot_file(handle)
     }

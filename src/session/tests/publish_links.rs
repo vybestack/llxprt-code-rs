@@ -183,3 +183,142 @@ fn invalid_vault_manifest_handle_fails_recovery() {
     );
     assert!(slot_path(&store, &handle).exists());
 }
+
+#[test]
+fn context_publication_never_accepts_a_generation_its_reader_refuses() {
+    let (_root, store, mut state) = prepared_store("context-publication-reader-bounds");
+    let retained = state.store.vault_put(b"prior generation", "probe").unwrap();
+    context_publish::persist_context(&store, &state).unwrap();
+
+    let extra = state.store.vault_put(b"next generation", "probe").unwrap();
+    let mut count_limits = context_publish::TestPublicationLimits::reader();
+    count_limits.live_slots = 1;
+    let error = context_publish::persist_context_with_limits_for_test(&store, &state, count_limits)
+        .expect_err("live count over the reader limit is refused");
+    assert_eq!(
+        error,
+        context_publish::ContextPublishError::SlotCountLimit {
+            artifact: "vault-manifest.json".to_string(),
+            limit: 1,
+        }
+    );
+    assert!(!store.session_dir.join("context/.stage").exists());
+    let reopened = context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(
+        reopened.store.vault_get(&retained).unwrap(),
+        b"prior generation"
+    );
+    assert!(reopened.store.vault_get(&extra).is_err());
+
+    let oversized = state.store.vault_put(&[b'x'; 64], "probe").unwrap();
+    let slot_len = state.store.vault_slot_file(&oversized).unwrap().len();
+    let mut slot_limits = context_publish::TestPublicationLimits::reader();
+    slot_limits.slot = slot_len - 1;
+    let error = context_publish::persist_context_with_limits_for_test(&store, &state, slot_limits)
+        .expect_err("a slot larger than its read bound is refused");
+    assert!(matches!(
+        error,
+        context_publish::ContextPublishError::ArtifactLimit { ref artifact, limit }
+            if artifact.starts_with("vault/") && limit == slot_len - 1
+    ));
+    assert!(!store.session_dir.join("context/.stage").exists());
+    let reopened = context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(
+        reopened.store.vault_get(&retained).unwrap(),
+        b"prior generation"
+    );
+    assert!(reopened.store.vault_get(&extra).is_err());
+    assert!(reopened.store.vault_get(&oversized).is_err());
+
+    let (_exact_root, exact_store, mut exact_state) =
+        prepared_store("context-publication-exact-bounds");
+    exact_state
+        .store
+        .sanitized_append(b"at each configured artifact boundary")
+        .unwrap();
+    let exact_handle = exact_state.store.vault_put(b"exact", "probe").unwrap();
+    context_publish::persist_context(&exact_store, &exact_state).unwrap();
+    let committed = exact_store
+        .session_dir
+        .join("context")
+        .join(context_persist::CONTEXT_COMMITTED_DIR);
+    let mut exact_limits = context_publish::TestPublicationLimits::reader();
+    exact_limits.spine = std::fs::metadata(committed.join("sanitized"))
+        .unwrap()
+        .len() as usize;
+    exact_limits.live_slots = 1;
+    exact_limits.slot = std::fs::metadata(slot_path(&exact_store, &exact_handle))
+        .unwrap()
+        .len() as usize;
+    exact_limits.vault_manifest = std::fs::metadata(committed.join("vault-manifest.json"))
+        .unwrap()
+        .len() as usize;
+    exact_limits.manifest = std::fs::metadata(committed.join("manifest.json"))
+        .unwrap()
+        .len() as usize;
+    exact_limits.events = std::fs::metadata(committed.join("events.log"))
+        .unwrap()
+        .len() as usize;
+    exact_limits.checkpoints = std::fs::metadata(committed.join("checkpoints"))
+        .unwrap()
+        .len() as usize;
+    exact_limits.epochs = std::fs::metadata(committed.join("epochs.json"))
+        .unwrap()
+        .len()
+        .max(
+            std::fs::metadata(committed.join("request-prefixes.json"))
+                .unwrap()
+                .len(),
+        ) as usize;
+    exact_limits.kernel_chain = std::fs::metadata(committed.join("kernel-chain"))
+        .unwrap()
+        .len() as usize;
+    context_publish::persist_context_with_limits_for_test(&exact_store, &exact_state, exact_limits)
+        .expect("artifacts exactly at their read bounds are accepted");
+    let reopened = context_recover::recover_context_state(&exact_store).unwrap();
+    assert_eq!(reopened.store.vault_get(&exact_handle).unwrap(), b"exact");
+    let spine = b"at each configured artifact boundary";
+    assert_eq!(
+        reopened
+            .store
+            .read_page(0..spine.len() as u64, usize::MAX)
+            .unwrap()
+            .bytes,
+        spine
+    );
+
+    let (_tombstone_root, tombstone_store, mut tombstones) =
+        prepared_store("context-publication-tombstones");
+    for _ in 0..100_001 {
+        let handle = tombstones.store.vault_put(b"x", "probe").unwrap();
+        tombstones.store.vault_erase(&handle).unwrap();
+    }
+    context_publish::persist_context(&tombstone_store, &tombstones).unwrap();
+    let reopened = context_recover::recover_context_state(&tombstone_store)
+        .expect("short tombstones are bounded by manifest bytes, not the live-slot count");
+    let manifest = reopened.store.vault_manifest();
+    assert_eq!(manifest.slots.len(), 100_001);
+    assert!(manifest.slots.iter().all(|slot| slot.erased));
+}
+
+#[test]
+fn oversized_vault_slot_is_refused_at_the_real_reader_limit() {
+    // A slot file is nonce (12) + ciphertext (plaintext + 16-byte tag). One byte
+    // over the reader's slot limit must be refused before it is committed.
+    let (_root, store, mut state) = prepared_store("oversized-slot");
+    let kept = state.store.vault_put(b"kept evidence", "probe").unwrap();
+    context_publish::persist_context(&store, &state).unwrap();
+    let plaintext = context_persist::VAULT_SLOT_RELOAD_MAX - 28 + 1;
+    state
+        .store
+        .vault_put(&vec![b'x'; plaintext], "probe")
+        .unwrap();
+    assert!(
+        context_publish::persist_context(&store, &state).is_err(),
+        "a slot the reader refuses must not be published"
+    );
+    assert!(!store.session_dir.join("context/.stage").exists());
+    let recovered = context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(recovered.store.vault_get(&kept).unwrap(), b"kept evidence");
+    assert_eq!(recovered.store.vault_live_slots(), 1);
+}

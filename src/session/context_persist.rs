@@ -46,6 +46,8 @@ pub(crate) const EVENTS_RELOAD_MAX: usize = 8 << 20;
 pub(crate) const EPOCH_RELOAD_MAX: usize = 8 << 20;
 /// Read bound for reloaded durable checkpoint lines.
 pub(crate) const CHECKPOINT_RELOAD_MAX: usize = 8 << 20;
+/// Read bound for the recorded kernel-chain artifact.
+pub(crate) const KERNEL_CHAIN_RELOAD_MAX: usize = 64;
 
 /// The two projections of one bulk tool result, both derived from the SAME
 /// successful ingress record (#66).
@@ -1166,6 +1168,7 @@ pub(crate) fn record_quiesce_manifest(store: &SessionStore, state: &ContextState
 /// reload and publication halves live in their own modules.
 pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Result<(), String> {
     crate::session::context_publish::persist_context(store, state)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState, String> {
