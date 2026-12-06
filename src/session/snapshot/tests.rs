@@ -1390,3 +1390,54 @@ fn retained_set_with_older_frontier_is_not_promoted() {
     let fresh = SessionStore::load_at(&session, root.path()).unwrap();
     assert_refusal_preserves_artifacts(&fresh, "older retained frontier");
 }
+
+#[test]
+fn retained_set_cannot_truncate_newer_committed_archive() {
+    for case in ["existing branch", "new branch", "ledger only"] {
+        let root = tempfile::tempdir().unwrap();
+        let (session, store, dir) = recovery_fixture(root.path());
+        let mut loaded = load_state(&dir, &session.id).unwrap();
+        loaded = append(&dir, loaded, vec![checkpoint_event(indexed_test_round())]).unwrap();
+        compact(&dir, &mut loaded).unwrap();
+        let event = match case {
+            "existing branch" => checkpoint_event(indexed_test_round()),
+            "new branch" => {
+                let mut event = reservation_event("new branch");
+                if let log::Event::BranchReserved {
+                    branch,
+                    next_branch_seq,
+                    ..
+                } = &mut event
+                {
+                    branch.branch_id = "b2".into();
+                    *next_branch_seq = 2;
+                }
+                loaded = append(&dir, loaded, vec![event]).unwrap();
+                let mut event = checkpoint_event(indexed_test_round());
+                if let log::Event::Checkpoint { branch_id, .. } = &mut event {
+                    *branch_id = "b2".into();
+                }
+                event
+            }
+            _ => indexed_provider_intent_event(),
+        };
+        let loaded = append(&dir, loaded, vec![event]).unwrap();
+        std::fs::write(
+            store.session_dir().join(&loaded.manifest.current.snapshot),
+            b"damaged snapshot",
+        )
+        .unwrap();
+        let before = artifact_inventory(store.session_dir());
+        let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+        assert_refusal_preserves_artifacts(&fresh, case);
+        assert!(
+            matches!(read_transcript(&session, root.path()), Err(StoreError::Corrupt(ref message))
+            if message.contains("current recovery set failed") && message.contains("retained sidecar validation failed")),
+            "{case}"
+        );
+        assert!(
+            artifact_inventory(store.session_dir()) == before,
+            "{case}: read-only selection changed artifacts"
+        );
+    }
+}
