@@ -10,10 +10,21 @@ pub(crate) fn read_index_artifact(
     dir: &openat::Dir,
     name: &str,
 ) -> Result<Option<Vec<u8>>, StoreError> {
+    let mut bytes = Vec::new();
+    Ok(read_index_artifact_into(dir, name, &mut bytes)?.then_some(bytes))
+}
+
+pub(in crate::session) fn read_index_artifact_into(
+    dir: &openat::Dir,
+    name: &str,
+    bytes: &mut Vec<u8>,
+) -> Result<bool, StoreError> {
     validate_local_name(name)?;
-    recovery::inspect_file(dir, name)?
-        .map(|file| super::read_bounded(file, name, INDEX_ARTIFACT_CAP))
-        .transpose()
+    let Some(file) = recovery::inspect_file(dir, name)? else {
+        return Ok(false);
+    };
+    super::read_bounded_into(file, name, INDEX_ARTIFACT_CAP, bytes)?;
+    Ok(true)
 }
 
 pub(crate) fn publish_immutable_index_artifact(

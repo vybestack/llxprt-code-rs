@@ -165,26 +165,29 @@ pub(super) fn preflight<'a>(
     )?;
     let mut inventory = round_archive::inventory(dir)?;
     let mut branches = Vec::new();
+    let mut inspection = round_archive::BranchInspection::new(dir, retained);
     let mut publish_round = HashMap::new();
-    let base_rounds: HashMap<_, _> = base
-        .branches
-        .iter()
-        .map(|entry| (entry.branch, &entry.rounds))
-        .collect();
+    let base_rounds = (!std::ptr::eq(base, proved)).then(|| {
+        base.branches
+            .iter()
+            .map(|entry| (entry.branch, &entry.rounds))
+            .collect::<HashMap<_, _>>()
+    });
     let empty = RoundFrontier::default();
     for entry in &proved.branches {
-        let floor = base_rounds.get(&entry.branch).copied().unwrap_or(&empty);
+        let floor = match &base_rounds {
+            Some(rounds) => rounds.get(&entry.branch).copied().unwrap_or(&empty),
+            None => &entry.rounds,
+        };
         let boundaries = round_boundaries
             .get(&entry.branch)
             .map_or(&[][..], Vec::as_slice);
-        let (advance, repair) = round_archive::inspect_branch(
-            dir,
+        let (advance, repair) = inspection.inspect_branch(
             entry.branch,
             floor,
             &entry.rounds,
             boundaries,
             inventory.remove(&entry.branch).unwrap_or_default(),
-            retained,
         )?;
         if advance {
             publish_round.insert(entry.branch, entry.rounds.round_count);

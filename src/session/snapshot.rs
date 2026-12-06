@@ -1033,8 +1033,19 @@ fn read_optional(dir: &openat::Dir, name: &str, cap: usize) -> Result<Option<Vec
 
 fn read_bounded(file: std::fs::File, name: &str, cap: usize) -> Result<Vec<u8>, StoreError> {
     let mut bytes = Vec::new();
+    read_bounded_into(file, name, cap, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_bounded_into(
+    file: std::fs::File,
+    name: &str,
+    cap: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<(), StoreError> {
+    bytes.clear();
     file.take(cap as u64 + 1)
-        .read_to_end(&mut bytes)
+        .read_to_end(bytes)
         .map_err(|_| StoreError::Io("read session artifact failed".into()))?;
     crate::telemetry::store_io::artifact(name, bytes.len(), false);
     if bytes.len() > cap {
@@ -1042,7 +1053,7 @@ fn read_bounded(file: std::fs::File, name: &str, cap: usize) -> Result<Vec<u8>, 
             "session artifact exceeds its byte cap".into(),
         ));
     }
-    Ok(bytes)
+    Ok(())
 }
 
 fn check_logical_read(state: &SessionState) -> Result<(), StoreError> {

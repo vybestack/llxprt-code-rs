@@ -392,11 +392,11 @@ impl RecordLocation {
 /// Bounded ordered page mapping one branch's round ordinals to immutable frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)]
-pub(crate) struct RoundIndexPage {
+pub(crate) struct RoundIndexPage<Entries = Vec<RoundIndexEntry>> {
     pub format_version: u32,
     pub branch: RecordHandle,
     pub page_number: u64,
-    pub entries: Vec<RoundIndexEntry>,
+    pub entries: Entries,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,15 +410,20 @@ pub(crate) struct RoundIndexEntry {
 impl RoundIndexPage {
     pub(crate) const FORMAT_VERSION: u32 = 1;
     pub(crate) const MAX_ENTRIES: usize = 128;
+}
 
+impl<Entries: AsRef<[RoundIndexEntry]>> RoundIndexPage<Entries> {
     pub(crate) fn validate(&self) -> Result<(), crate::session::StoreError> {
-        if self.format_version != Self::FORMAT_VERSION || self.entries.len() > Self::MAX_ENTRIES {
+        let entries = self.entries.as_ref();
+        if self.format_version != RoundIndexPage::FORMAT_VERSION
+            || entries.len() > RoundIndexPage::MAX_ENTRIES
+        {
             return Err(crate::session::StoreError::Corrupt(
                 "round index page has an unsupported version or size".into(),
             ));
         }
         let mut previous = None;
-        for entry in &self.entries {
+        for entry in entries {
             entry.record.validate()?;
             if previous.is_some_and(|ordinal: u64| ordinal.checked_add(1) != Some(entry.ordinal)) {
                 return Err(crate::session::StoreError::Corrupt(

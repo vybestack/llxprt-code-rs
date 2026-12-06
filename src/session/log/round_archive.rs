@@ -10,6 +10,7 @@ use crate::session::records::{
 use crate::session::snapshot::recovery::{inspect_file, FileEvidence, Truncation};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 const ROUND_MAGIC: &[u8; 8] = b"LLXRR002";
 const ROUND_FRAME_VERSION: u32 = 2;
@@ -630,14 +631,18 @@ fn read_head(
     else {
         return Ok(None);
     };
-    let head: BranchRoundHead = serde_json::from_slice(&bytes)
+    decode_head(&bytes, branch).map(Some)
+}
+
+fn decode_head(bytes: &[u8], branch: RecordHandle) -> Result<BranchRoundHead, StoreError> {
+    let head: BranchRoundHead = serde_json::from_slice(bytes)
         .map_err(|_| StoreError::Corrupt("branch round-index head is invalid".into()))?;
     if head.format_version != RoundIndexPage::FORMAT_VERSION || head.branch != branch {
         return Err(StoreError::Corrupt(
             "branch round-index head metadata is inconsistent".into(),
         ));
     }
-    Ok(Some(head))
+    Ok(head)
 }
 
 fn publish_head(dir: &openat::Dir, head: &BranchRoundHead) -> Result<(), StoreError> {
@@ -697,7 +702,7 @@ fn read_page(
 }
 
 fn validate_page_identity(
-    page: &RoundIndexPage,
+    page: &RoundIndexPage<impl AsRef<[RoundIndexEntry]>>,
     branch: RecordHandle,
     page_number: u64,
 ) -> Result<(), StoreError> {
@@ -712,6 +717,7 @@ fn validate_page_identity(
         .ok_or_else(|| StoreError::Corrupt("round page ordinal overflow".into()))?;
     if page
         .entries
+        .as_ref()
         .first()
         .is_some_and(|entry| entry.ordinal != first)
     {
@@ -830,11 +836,7 @@ pub(in crate::session) fn inventory(
         let Some((hex, suffix)) = rest.split_once('-') else {
             continue;
         };
-        if hex.len() != 32
-            || !hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if hex.len() != 32 || !hex.bytes().all(is_lower_hex) {
             continue;
         }
         let mut branch = RecordHandle([0; 16]);
@@ -843,25 +845,33 @@ pub(in crate::session) fn inventory(
         }
         if prefix == "index" && suffix == "head.json" {
             inventory.entry(branch).or_default().head = true;
-        } else if let Some(page) = suffix
-            .strip_prefix('p')
-            .and_then(|s| s.strip_suffix(".json"))
-            .and_then(|s| u64::from_str_radix(s, 16).ok())
-        {
-            if name == page_name(branch, page) {
+        } else if prefix == "index" {
+            if let Some(page) = artifact_number(suffix, 'p', ".json", 16) {
                 inventory.entry(branch).or_default().pages.push(page);
             }
-        } else if let Some(segment) = suffix
-            .strip_prefix('s')
-            .and_then(|s| s.strip_suffix(".dat"))
-            .and_then(|s| u32::from_str_radix(s, 16).ok())
-        {
-            if name == segment_name(branch, segment) {
-                inventory.entry(branch).or_default().segments.push(segment);
+        } else if prefix == "data" {
+            if let Some(segment) = artifact_number(suffix, 's', ".dat", 8) {
+                inventory
+                    .entry(branch)
+                    .or_default()
+                    .segments
+                    .push(segment as u32);
             }
         }
     }
     Ok(inventory)
+}
+
+fn artifact_number(suffix: &str, marker: char, extension: &str, width: usize) -> Option<u64> {
+    let digits = suffix.strip_prefix(marker)?.strip_suffix(extension)?;
+    if digits.len() != width || !digits.bytes().all(is_lower_hex) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+fn is_lower_hex(byte: u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
 pub(in crate::session) fn check_unproved_heads(
@@ -888,121 +898,223 @@ pub(in crate::session) struct BranchRepair {
     segments_to_remove: Vec<(String, FileEvidence)>,
 }
 
-pub(in crate::session) fn inspect_branch(
-    dir: &openat::Dir,
-    branch: RecordHandle,
-    base: &RoundFrontier,
-    proved: &RoundFrontier,
-    boundaries: &[&RoundFrontier],
-    artifacts: BranchArtifacts,
+pub(in crate::session) struct BranchInspection<'a> {
+    dir: &'a openat::Dir,
     retained: bool,
-) -> Result<(bool, Option<BranchRepair>), StoreError> {
-    let installed = if artifacts.head {
-        read_head(dir, branch)?
-            .ok_or_else(|| StoreError::Corrupt("installed round head disappeared".into()))?
-            .frontier
-    } else {
-        RoundFrontier::default()
-    };
-    let count = installed.round_count;
-    if count < base.round_count
-        || count > proved.round_count
-        || (retained && count != proved.round_count)
-    {
-        return Err(StoreError::Corrupt(
-            "published round head is outside the allowed replay frontier".into(),
-        ));
-    }
-    let boundary = if count == base.round_count {
-        base
-    } else {
-        let i = usize::try_from(count - base.round_count - 1).ok();
-        i.and_then(|i| boundaries.get(i)).copied().ok_or_else(|| {
-            StoreError::Corrupt("published round head is not at a proved boundary".into())
-        })?
-    };
-    if &installed != boundary {
-        return Err(StoreError::Corrupt(
-            "published round head digest or location disagrees with replay".into(),
-        ));
+    name: String,
+    bytes: Vec<u8>,
+}
+
+impl<'a> BranchInspection<'a> {
+    pub(in crate::session) fn new(dir: &'a openat::Dir, retained: bool) -> Self {
+        Self {
+            dir,
+            retained,
+            name: String::new(),
+            bytes: Vec::new(),
+        }
     }
 
-    let advance = count != proved.round_count;
-    if retained || advance {
-        audit_branch(dir, branch, proved)?;
+    fn set_name(&mut self, branch: RecordHandle, artifact: ArchiveArtifact) {
+        self.name.clear();
+        write!(self.name, "{}", artifact.name(branch)).expect("format into a string");
     }
-    let mut repair = BranchRepair::default();
-    let page_size = RoundIndexPage::MAX_ENTRIES as u64;
-    let page_count = proved.round_count.div_ceil(page_size);
-    if let Some(last) = proved.last_location {
-        let ordinal = proved.round_count - 1;
-        let number = ordinal / page_size;
-        let in_page = (ordinal % page_size) as usize;
-        let mut page = read_page_if_present(dir, branch, number)?
-            .ok_or_else(|| StoreError::Corrupt("last committed round page is missing".into()))?;
-        if !page.entries.get(in_page).is_some_and(|entry| {
-            entry.ordinal == ordinal
-                && entry.record == last
-                && last.handle == round_handle(branch, ordinal)
-        }) {
-            return Err(StoreError::Corrupt(
-                "last committed round location disagrees with its index".into(),
-            ));
-        }
-        if !retained && page.entries.len() > in_page + 1 {
-            page.entries.truncate(in_page + 1);
-            let name = page_name(branch, number);
-            let evidence = required_evidence(dir, &name)?;
-            let bytes = serde_json::to_vec(&page)
-                .map_err(|e| StoreError::Corrupt(format!("encode checked round page: {e}")))?;
-            repair.page = Some((name, evidence, bytes));
-        }
-        let name = segment_name(branch, last.segment);
-        let observed = required_evidence(dir, &name)?;
-        let end = last
-            .offset
-            .checked_add(u64::from(last.frame_len))
-            .ok_or_else(|| StoreError::Corrupt("round segment offset overflow".into()))?;
-        if observed.len < end {
-            return Err(StoreError::Corrupt(
-                "committed round segment is shorter than its index".into(),
-            ));
-        }
-        if !retained && observed.len > end {
-            repair.tail = Some(Truncation {
-                name,
-                observed,
-                end,
-            });
-        }
+
+    fn read(&mut self) -> Result<bool, StoreError> {
+        crate::session::snapshot::round_index::read_index_artifact_into(
+            self.dir,
+            &self.name,
+            &mut self.bytes,
+        )
     }
-    if !retained {
-        for number in artifacts.pages.into_iter().filter(|&n| n >= page_count) {
-            let name = page_name(branch, number);
-            let evidence = required_evidence(dir, &name)?;
-            repair.pages_to_remove.push((name, evidence));
-        }
-        for number in artifacts
-            .segments
-            .into_iter()
-            .filter(|&n| proved.last_location.is_none_or(|last| n > last.segment))
+
+    pub(in crate::session) fn inspect_branch(
+        &mut self,
+        branch: RecordHandle,
+        base: &RoundFrontier,
+        proved: &RoundFrontier,
+        boundaries: &[&RoundFrontier],
+        artifacts: BranchArtifacts,
+    ) -> Result<(bool, Option<BranchRepair>), StoreError> {
+        let dir = self.dir;
+        let retained = self.retained;
+        let installed = if artifacts.head {
+            self.set_name(branch, ArchiveArtifact::Head);
+            if !self.read()? {
+                return Err(StoreError::Corrupt(
+                    "installed round head disappeared".into(),
+                ));
+            }
+            decode_head(&self.bytes, branch)?.frontier
+        } else {
+            RoundFrontier::default()
+        };
+        let count = installed.round_count;
+        if count < base.round_count
+            || count > proved.round_count
+            || (retained && count != proved.round_count)
         {
-            let name = segment_name(branch, number);
-            let evidence = required_evidence(dir, &name)?;
-            repair.segments_to_remove.push((name, evidence));
+            return Err(StoreError::Corrupt(
+                "published round head is outside the allowed replay frontier".into(),
+            ));
         }
+        let boundary = if count == base.round_count {
+            base
+        } else {
+            let i = usize::try_from(count - base.round_count - 1).ok();
+            i.and_then(|i| boundaries.get(i)).copied().ok_or_else(|| {
+                StoreError::Corrupt("published round head is not at a proved boundary".into())
+            })?
+        };
+        if &installed != boundary {
+            return Err(StoreError::Corrupt(
+                "published round head digest or location disagrees with replay".into(),
+            ));
+        }
+
+        let advance = count != proved.round_count;
+        if retained || advance {
+            audit_branch(dir, branch, proved)?;
+        }
+        let mut repair = BranchRepair::default();
+        let page_size = RoundIndexPage::MAX_ENTRIES as u64;
+        let page_count = proved.round_count.div_ceil(page_size);
+        if let Some(last) = proved.last_location {
+            let ordinal = proved.round_count - 1;
+            let number = ordinal / page_size;
+            let in_page = (ordinal % page_size) as usize;
+            self.set_name(branch, ArchiveArtifact::Page(number));
+            if !self.read()? {
+                return Err(StoreError::Corrupt(
+                    "last committed round page is missing".into(),
+                ));
+            }
+            let page: RoundIndexPage<InlinePageEntries> = serde_json::from_slice(&self.bytes)
+                .map_err(|_| StoreError::Corrupt("round index page is invalid".into()))?;
+            validate_page_identity(&page, branch, number)?;
+            let entries = page.entries.as_ref();
+            if !entries.get(in_page).is_some_and(|entry| {
+                entry.ordinal == ordinal
+                    && entry.record == last
+                    && last.handle == round_handle(branch, ordinal)
+            }) {
+                return Err(StoreError::Corrupt(
+                    "last committed round location disagrees with its index".into(),
+                ));
+            }
+            if !retained && entries.len() > in_page + 1 {
+                let evidence = required_evidence(dir, &self.name)?;
+                let bytes = serde_json::to_vec(&RoundIndexPage {
+                    format_version: page.format_version,
+                    branch: page.branch,
+                    page_number: page.page_number,
+                    entries: &entries[..=in_page],
+                })
+                .map_err(|e| StoreError::Corrupt(format!("encode checked round page: {e}")))?;
+                repair.page = Some((self.name.clone(), evidence, bytes));
+            }
+            self.set_name(branch, ArchiveArtifact::Segment(last.segment));
+            let observed = required_evidence(dir, &self.name)?;
+            let end = last
+                .offset
+                .checked_add(u64::from(last.frame_len))
+                .ok_or_else(|| StoreError::Corrupt("round segment offset overflow".into()))?;
+            if observed.len < end {
+                return Err(StoreError::Corrupt(
+                    "committed round segment is shorter than its index".into(),
+                ));
+            }
+            if !retained && observed.len > end {
+                repair.tail = Some(Truncation {
+                    name: self.name.clone(),
+                    observed,
+                    end,
+                });
+            }
+        }
+        if !retained {
+            for number in artifacts.pages.into_iter().filter(|&n| n >= page_count) {
+                let name = page_name(branch, number);
+                let evidence = required_evidence(dir, &name)?;
+                repair.pages_to_remove.push((name, evidence));
+            }
+            for number in artifacts
+                .segments
+                .into_iter()
+                .filter(|&n| proved.last_location.is_none_or(|last| n > last.segment))
+            {
+                let name = segment_name(branch, number);
+                let evidence = required_evidence(dir, &name)?;
+                repair.segments_to_remove.push((name, evidence));
+            }
+        }
+        repair
+            .pages_to_remove
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        repair
+            .segments_to_remove
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let has_cleanup = repair.page.is_some()
+            || repair.tail.is_some()
+            || !repair.pages_to_remove.is_empty()
+            || !repair.segments_to_remove.is_empty();
+        Ok((advance, has_cleanup.then_some(repair)))
     }
-    repair
-        .pages_to_remove
-        .sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    repair
-        .segments_to_remove
-        .sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let has_cleanup = repair.page.is_some()
-        || repair.tail.is_some()
-        || !repair.pages_to_remove.is_empty()
-        || !repair.segments_to_remove.is_empty();
-    Ok((advance, has_cleanup.then_some(repair)))
+}
+
+struct InlinePageEntries {
+    entries: [RoundIndexEntry; RoundIndexPage::MAX_ENTRIES],
+    len: usize,
+}
+
+impl AsRef<[RoundIndexEntry]> for InlinePageEntries {
+    fn as_ref(&self) -> &[RoundIndexEntry] {
+        &self.entries[..self.len]
+    }
+}
+
+impl<'de> Deserialize<'de> for InlinePageEntries {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct EntriesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EntriesVisitor {
+            type Value = InlinePageEntries;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a bounded sequence of round index entries")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                const EMPTY_ENTRY: RoundIndexEntry = RoundIndexEntry {
+                    ordinal: 0,
+                    record: RecordLocation {
+                        handle: RecordHandle([0; 16]),
+                        segment: 0,
+                        offset: 0,
+                        frame_len: 0,
+                        digest: [0; 16],
+                    },
+                };
+                let mut page = InlinePageEntries {
+                    entries: [EMPTY_ENTRY; RoundIndexPage::MAX_ENTRIES],
+                    len: 0,
+                };
+                while let Some(entry) = seq.next_element()? {
+                    let slot = page
+                        .entries
+                        .get_mut(page.len)
+                        .ok_or_else(|| serde::de::Error::invalid_length(page.len + 1, &self))?;
+                    *slot = entry;
+                    page.len += 1;
+                }
+                Ok(page)
+            }
+        }
+        de.deserialize_seq(EntriesVisitor)
+    }
 }
 
 fn required_evidence(dir: &openat::Dir, name: &str) -> Result<FileEvidence, StoreError> {
@@ -1202,20 +1314,60 @@ fn digest_prefix(bytes: &[u8]) -> [u8; ROUND_DIGEST_LEN] {
     prefix
 }
 
-fn branch_hex(branch: RecordHandle) -> String {
-    branch.0.iter().map(|byte| format!("{byte:02x}")).collect()
+struct BranchHex([u8; 32]);
+
+impl std::fmt::Display for BranchHex {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(std::str::from_utf8(&self.0).expect("hex is ASCII"))
+    }
+}
+
+fn branch_hex(branch: RecordHandle) -> BranchHex {
+    let alphabet = b"0123456789abcdef";
+    let mut hex = [0; 32];
+    for (pair, byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(branch.0) {
+        pair[0] = alphabet[usize::from(byte >> 4)];
+        pair[1] = alphabet[usize::from(byte & 15)];
+    }
+    BranchHex(hex)
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveArtifact {
+    Head,
+    Page(u64),
+    Segment(u32),
+}
+
+impl ArchiveArtifact {
+    fn name(self, branch: RecordHandle) -> ArchiveName {
+        ArchiveName(self, branch_hex(branch))
+    }
+}
+
+struct ArchiveName(ArchiveArtifact, BranchHex);
+
+impl std::fmt::Display for ArchiveName {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hex = &self.1;
+        match self.0 {
+            ArchiveArtifact::Head => write!(fmt, "round-index-{hex}-head.json"),
+            ArchiveArtifact::Page(page) => write!(fmt, "round-index-{hex}-p{page:016x}.json"),
+            ArchiveArtifact::Segment(segment) => write!(fmt, "round-data-{hex}-s{segment:08x}.dat"),
+        }
+    }
 }
 
 fn head_name(branch: RecordHandle) -> String {
-    format!("round-index-{}-head.json", branch_hex(branch))
+    ArchiveArtifact::Head.name(branch).to_string()
 }
 
 fn page_name(branch: RecordHandle, page: u64) -> String {
-    format!("round-index-{}-p{page:016x}.json", branch_hex(branch))
+    ArchiveArtifact::Page(page).name(branch).to_string()
 }
 
 fn segment_name(branch: RecordHandle, segment: u32) -> String {
-    format!("round-data-{}-s{segment:08x}.dat", branch_hex(branch))
+    ArchiveArtifact::Segment(segment).name(branch).to_string()
 }
 
 #[cfg(test)]
