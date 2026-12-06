@@ -233,6 +233,7 @@ pub(crate) struct RecordLocation {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LedgerFrontier {
+    pub generation: u64,
     pub end_offset: u64,
     pub sequence: u64,
     pub head_digest: [u8; 16],
@@ -262,12 +263,7 @@ pub(crate) struct SidecarFrontier {
 impl SidecarFrontier {
     pub(crate) fn empty(state: &SessionState) -> Self {
         Self {
-            ledger: LedgerFrontier {
-                end_offset: 0,
-                sequence: 0,
-                head_digest: [0; 16],
-                head_frame_len: 0,
-            },
+            ledger: LedgerFrontier::default(),
             branches: state
                 .branches
                 .iter()
@@ -325,7 +321,8 @@ pub(in crate::session) fn advance_ledger_frontier(
     frontier: &mut LedgerFrontier,
     reference: &crate::session::provider_turn::ledger::LedgerReference,
 ) -> Result<(), crate::session::StoreError> {
-    if frontier.sequence.checked_add(1) != Some(reference.sequence)
+    if frontier.generation != reference.generation
+        || frontier.sequence.checked_add(1) != Some(reference.sequence)
         || frontier.end_offset != reference.offset
         || frontier.head_digest != reference.previous_digest
     {

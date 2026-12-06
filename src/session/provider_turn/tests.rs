@@ -385,3 +385,83 @@ fn commands_cannot_target_a_previous_owners_intent() {
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].status, Status::Intent);
 }
+
+#[test]
+fn cleared_staged_reply_is_absent_after_recovery_sets_rotate() {
+    fn marker_files(store: &SessionStore, marker: &[u8]) -> Vec<std::ffi::OsString> {
+        let encoded = String::from_utf8(serde_json::to_vec(marker).unwrap()).unwrap();
+        std::fs::read_dir(store.session_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                // A frame's JSON can be surrounded by binary headers and digests.
+                bytes.windows(marker.len()).any(|window| window == marker)
+                    || bytes.windows(encoded.len()).any(|window| {
+                        window == encoded.as_bytes()
+                            && serde_json::from_slice::<Vec<u8>>(window).unwrap() == marker
+                    })
+            })
+            .map(|entry| entry.file_name())
+            .collect()
+    }
+
+    let mut leaks = Vec::new();
+    for recover in [false, true] {
+        let (root, store, reserved) = fixture();
+        let marker = format!("cleared-provider-reply-{}", SessionId::fresh().id);
+        let identity = store
+            .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+            .unwrap()
+            .consume()
+            .identity;
+        store
+            .provider_command(
+                &reserved,
+                Command::Stage {
+                    identity: identity.clone(),
+                    bytes: marker.as_bytes().to_vec(),
+                },
+            )
+            .unwrap();
+        let store = if recover {
+            let (fresh, new) = reclaim(&root, &store);
+            assert!(fresh.recover_provider_turns(&new).is_err());
+            fresh
+        } else {
+            store
+                .provider_command(&reserved, Command::Reject { identity })
+                .unwrap();
+            store
+        };
+        let turns = store.committed_provider_turns().unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].status,
+            if recover {
+                Status::Indeterminate
+            } else {
+                Status::Rejected
+            }
+        );
+        assert!(turns[0].response.is_none());
+        let expected = serde_json::to_vec(&turns).unwrap();
+        let snapshot = store.snapshot().unwrap();
+        store.replace_snapshot(&snapshot).unwrap();
+        assert!(!marker_files(&store, marker.as_bytes()).is_empty());
+        store.replace_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&reopen(&root, &store).committed_provider_turns().unwrap()).unwrap(),
+            expected
+        );
+        leaks.extend(
+            marker_files(&store, marker.as_bytes())
+                .into_iter()
+                .map(|name| (recover, name)),
+        );
+    }
+    assert!(
+        leaks.is_empty(),
+        "cleared staged reply remains on disk (reclaim, file): {leaks:?}"
+    );
+}

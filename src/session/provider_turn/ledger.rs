@@ -1,13 +1,14 @@
-//! Append-only provider-turn ledger foundation, kept beside the active event protocol.
+//! Hash-chained provider-turn ledger, rotated with session snapshots.
 //!
 //! The session writer lock serializes callers. A small atomic manifest is the
 //! ledger commit point; bytes past its cursor are uncommitted and ignored by replay.
 use super::super::*;
-use crate::context_gateway::Command;
+use crate::context_gateway::{self as gateway, Command, TurnRecord};
 use crate::session::records::LedgerFrontier;
 use crate::session::snapshot::recovery::{inspect_file, FileEvidence, Truncation};
 use serde::{Deserialize, Serialize};
-use std::io::{Seek as _, Write as _};
+use sha2::{Digest as _, Sha256};
+use std::io::{BufReader, BufWriter, Seek as _, Write as _};
 use std::os::unix::fs::FileExt as _;
 
 const LEDGER_MAGIC: &[u8; 8] = b"LLXPT001";
@@ -17,6 +18,22 @@ const DIGEST_LEN: usize = 16;
 const MAX_PAYLOAD: usize = crate::session::MAX_SESSION_BYTES + 1024 * 1024;
 const LOG_NAME: &str = "provider-turn-ledger.log";
 const MANIFEST_NAME: &str = "provider-turn-ledger.manifest";
+
+fn log_name(generation: u64) -> String {
+    if generation == 0 {
+        LOG_NAME.into()
+    } else {
+        format!("provider-turn-ledger-{generation:016x}.log")
+    }
+}
+
+pub(in crate::session) fn manifest_name(generation: u64) -> String {
+    if generation == 0 {
+        MANIFEST_NAME.into()
+    } else {
+        format!("provider-turn-ledger-{generation:016x}.manifest")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TransactionId(pub(crate) [u8; 16]);
@@ -37,6 +54,7 @@ pub(crate) struct LedgerEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::session) struct LedgerReference {
+    pub generation: u64,
     pub sequence: u64,
     pub offset: u64,
     pub frame_len: u32,
@@ -51,6 +69,7 @@ pub(in crate::session) struct LedgerReference {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LedgerManifest {
+    generation: u64,
     format_version: u32,
     sequence: u64,
     committed_offset: u64,
@@ -88,7 +107,8 @@ pub(in crate::session) fn stage(
     expected: &LedgerFrontier,
 ) -> Result<LedgerReference, StoreError> {
     entry.validate()?;
-    let manifest = match read_manifest(dir)? {
+    let generation = expected.generation;
+    let manifest = match read_manifest(dir, generation)? {
         Some(manifest) => manifest,
         None if *expected == LedgerFrontier::default() => initialize(dir)?,
         None => {
@@ -109,8 +129,8 @@ pub(in crate::session) fn stage(
     let encoded = encode(sequence, manifest.digest, entry)?;
     let frame_len = u32::try_from(encoded.bytes.len())
         .map_err(|_| StoreError::Invalid("provider ledger frame exceeds its byte cap".into()))?;
-    let mut file = open_log(dir, libc::O_RDWR)?;
-    let installed = open_log(dir, libc::O_RDONLY)?;
+    let mut file = open_log(dir, generation, libc::O_RDWR)?;
+    let installed = open_log(dir, generation, libc::O_RDONLY)?;
     if !super::super::same_file_identity(&file, &installed)? {
         return Err(StoreError::Io("provider ledger was replaced".into()));
     }
@@ -129,7 +149,7 @@ pub(in crate::session) fn stage(
         .map_err(|_| StoreError::Io("append provider ledger transaction failed".into()))?;
     file.sync_all()
         .map_err(|_| StoreError::Io("sync provider ledger transaction failed".into()))?;
-    let installed = open_log(dir, libc::O_RDONLY)?;
+    let installed = open_log(dir, generation, libc::O_RDONLY)?;
     let end = manifest
         .committed_offset
         .checked_add(encoded.bytes.len() as u64)
@@ -142,6 +162,7 @@ pub(in crate::session) fn stage(
         ));
     }
     Ok(LedgerReference {
+        generation,
         sequence,
         offset: manifest.committed_offset,
         frame_len,
@@ -173,7 +194,7 @@ pub(in crate::session) fn read_reference(
         .offset
         .checked_add(u64::from(reference.frame_len))
         .ok_or_else(|| StoreError::Corrupt("provider ledger reference overflow".into()))?;
-    let mut file = inspect_file(dir, LOG_NAME)?
+    let mut file = inspect_file(dir, &log_name(reference.generation))?
         .ok_or_else(|| StoreError::Corrupt("referenced provider ledger is missing".into()))?;
     if file
         .metadata()
@@ -217,7 +238,7 @@ pub(in crate::session) fn read_reference(
             "referenced provider ledger digest mismatch".into(),
         ));
     }
-    let installed = open_log(dir, libc::O_RDONLY)?;
+    let installed = open_log(dir, reference.generation, libc::O_RDONLY)?;
     if !super::super::same_file_identity(&file, &installed)? {
         return Err(StoreError::Io(
             "provider ledger was replaced during reference read".into(),
@@ -248,7 +269,7 @@ pub(in crate::session) fn publish_staged(
     dir: &openat::Dir,
     reference: &LedgerReference,
 ) -> Result<(), StoreError> {
-    let mut manifest = read_manifest(dir)?
+    let mut manifest = read_manifest(dir, reference.generation)?
         .ok_or_else(|| StoreError::Corrupt("provider ledger manifest is missing".into()))?;
     let entry = read_reference(dir, reference)?;
     if manifest.sequence >= reference.sequence {
@@ -286,7 +307,8 @@ pub(in crate::session) fn publish_staged(
 }
 
 fn matches_frontier(manifest: &LedgerManifest, end: &LedgerFrontier) -> bool {
-    manifest.sequence == end.sequence
+    manifest.generation == end.generation
+        && manifest.sequence == end.sequence
         && manifest.committed_offset == end.end_offset
         && manifest.digest == end.head_digest
 }
@@ -298,8 +320,14 @@ pub(in crate::session) fn inspect_frontier(
     boundaries: &[(&LedgerFrontier, &LedgerReference)],
     retained: bool,
 ) -> Result<(u64, Option<Truncation>), StoreError> {
-    let manifest = read_manifest(dir)?;
-    let file = inspect_file(dir, LOG_NAME)?;
+    if base.generation != proved.generation {
+        return Err(StoreError::Corrupt(
+            "provider ledger generation changed during replay".into(),
+        ));
+    }
+    let name = log_name(proved.generation);
+    let manifest = read_manifest(dir, proved.generation)?;
+    let file = inspect_file(dir, &name)?;
     let Some(manifest) = manifest else {
         if *proved != LedgerFrontier::default()
             || file
@@ -348,11 +376,8 @@ pub(in crate::session) fn inspect_frontier(
     if installed.sequence != 0 {
         check_head_frame(&file, &manifest, installed)?;
     }
-    if retained {
-        replay_from(dir, ReplayCursor::default(), |_| Ok(()))?;
-    }
-    let tail = (!retained && observed.len > proved.end_offset).then(|| Truncation {
-        name: LOG_NAME.into(),
+    let tail = (!retained && observed.len > proved.end_offset).then_some(Truncation {
+        name,
         observed,
         end: proved.end_offset,
     });
@@ -368,8 +393,10 @@ fn check_head_frame(
     let offset = end
         .end_offset
         .checked_sub(u64::from(end.head_frame_len))
-        .filter(|_| {
-            (HEADER_LEN + DIGEST_LEN..=HEADER_LEN + MAX_PAYLOAD + DIGEST_LEN).contains(&frame_len)
+        .filter(|offset| {
+            frame_len >= HEADER_LEN + DIGEST_LEN
+                && (is_base_position(end.generation, *offset)
+                    || frame_len <= HEADER_LEN + MAX_PAYLOAD + DIGEST_LEN)
         })
         .ok_or_else(|| {
             StoreError::Corrupt("provider ledger head frame length is invalid".into())
@@ -385,19 +412,20 @@ fn check_head_frame(
                 StoreError::Io(format!("read provider ledger head frame: {e}"))
             }
         })?;
+    let ids = if is_base_position(end.generation, offset) {
+        (None, None)
+    } else {
+        (manifest.transaction_id, manifest.lease_id)
+    };
     if &header[..8] != LEDGER_MAGIC
         || u32_at(&header, 8) != LEDGER_FORMAT
         || u32_at(&header, 12) as usize != frame_len - HEADER_LEN - DIGEST_LEN
         || u64_at(&header, 16) != end.sequence
         || trailer != end.head_digest
-        || manifest
-            .transaction_id
-            .map(|id| id.0.as_slice() == &header[24..40])
-            != Some(true)
-        || manifest
-            .lease_id
-            .map(|id| id.0.as_slice() == &header[40..56])
-            != Some(true)
+        || ids != (manifest.transaction_id, manifest.lease_id)
+        || header[24..40] != ids.0.map_or([0; 16], |id| id.0)
+        || header[40..56] != ids.1.map_or([0; 16], |id| id.0)
+        || (ids.0.is_none() && header[56..72] != [0; DIGEST_LEN])
     {
         return Err(StoreError::Corrupt(
             "provider ledger head frame disagrees with its manifest or proof".into(),
@@ -414,6 +442,7 @@ pub(in crate::session) fn publish_recovered_end(
     publish_manifest(
         dir,
         &LedgerManifest {
+            generation: end.generation,
             format_version: LEDGER_FORMAT,
             sequence: end.sequence,
             committed_offset: end.end_offset,
@@ -439,7 +468,7 @@ pub(in crate::session) fn reconcile_tail(
 #[cfg(test)]
 pub(crate) fn append(dir: &openat::Dir, entry: &LedgerEntry) -> Result<(), StoreError> {
     entry.validate()?;
-    let mut manifest = match read_manifest(dir)? {
+    let mut manifest = match read_manifest(dir, 0)? {
         Some(manifest) => manifest,
         None => initialize(dir)?,
     };
@@ -473,8 +502,8 @@ pub(crate) fn append(dir: &openat::Dir, entry: &LedgerEntry) -> Result<(), Store
         .checked_add(1)
         .ok_or_else(|| StoreError::Corrupt("provider ledger sequence overflow".into()))?;
     let encoded = encode(sequence, manifest.digest, entry)?;
-    let mut file = open_log(dir, libc::O_RDWR)?;
-    let installed = open_log(dir, libc::O_RDONLY)?;
+    let mut file = open_log(dir, 0, libc::O_RDWR)?;
+    let installed = open_log(dir, 0, libc::O_RDONLY)?;
     if !super::super::same_file_identity(&file, &installed)? {
         return Err(StoreError::Io("provider ledger was replaced".into()));
     }
@@ -500,7 +529,7 @@ pub(crate) fn append(dir: &openat::Dir, entry: &LedgerEntry) -> Result<(), Store
         .map_err(|_| StoreError::Io("append provider ledger transaction failed".into()))?;
     file.sync_all()
         .map_err(|_| StoreError::Io("sync provider ledger transaction failed".into()))?;
-    let installed = open_log(dir, libc::O_RDONLY)?;
+    let installed = open_log(dir, 0, libc::O_RDONLY)?;
     let expected_file_len = manifest
         .committed_offset
         .checked_add(encoded.bytes.len() as u64)
@@ -525,7 +554,7 @@ pub(crate) fn append(dir: &openat::Dir, entry: &LedgerEntry) -> Result<(), Store
         Ok(()) => Ok(()),
         Err(error) => {
             // Resolve a publication error by transaction ID before reporting it.
-            match read_manifest(dir)? {
+            match read_manifest(dir, 0)? {
                 Some(installed)
                     if installed.sequence == sequence
                         && installed.committed_offset == new_offset
@@ -546,6 +575,7 @@ pub(crate) fn append(dir: &openat::Dir, entry: &LedgerEntry) -> Result<(), Store
 /// `offset`, carry sequence `sequence + 1` and chain from `previous`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReplayCursor {
+    pub(crate) generation: u64,
     pub(crate) offset: u64,
     pub(crate) sequence: u64,
     pub(crate) previous: [u8; DIGEST_LEN],
@@ -555,9 +585,16 @@ pub(crate) struct ReplayCursor {
 #[cfg(test)]
 pub(crate) fn replay(
     dir: &openat::Dir,
-    visit: impl FnMut(&LedgerEntry) -> Result<(), StoreError>,
+    mut visit: impl FnMut(&LedgerEntry) -> Result<(), StoreError>,
 ) -> Result<u64, StoreError> {
-    replay_from(dir, ReplayCursor::default(), visit).map(|cursor| cursor.sequence)
+    replay_from(
+        dir,
+        0,
+        ReplayCursor::default(),
+        &mut Vec::new(),
+        &mut |_, entry| visit(entry),
+    )
+    .map(|cursor| cursor.sequence)
 }
 
 /// Replays committed frames after `from`, which must be a cursor this function
@@ -567,18 +604,21 @@ pub(crate) fn replay(
 /// manifest check at the end bind the new tail to that prefix.
 pub(crate) fn replay_from(
     dir: &openat::Dir,
+    generation: u64,
     from: ReplayCursor,
-    mut visit: impl FnMut(&LedgerEntry) -> Result<(), StoreError>,
+    turns: &mut Vec<TurnRecord>,
+    visit: &mut impl FnMut(&mut Vec<TurnRecord>, &LedgerEntry) -> Result<(), StoreError>,
 ) -> Result<ReplayCursor, StoreError> {
-    let Some(manifest) = read_manifest(dir)? else {
-        if from != ReplayCursor::default() {
+    debug_assert!(from == ReplayCursor::default() || from.generation == generation);
+    let Some(manifest) = read_manifest(dir, generation)? else {
+        if generation != 0 || from != ReplayCursor::default() {
             return Err(StoreError::Corrupt(
                 "provider ledger manifest disappeared".into(),
             ));
         }
         return Ok(from);
     };
-    let mut file = open_log(dir, libc::O_RDONLY)?;
+    let mut file = open_log(dir, generation, libc::O_RDONLY)?;
     let metadata = file
         .metadata()
         .map_err(|_| StoreError::Io("inspect provider ledger failed".into()))?;
@@ -626,16 +666,19 @@ pub(crate) fn replay_from(
     let mut offset = from.offset;
     let mut sequence = from.sequence;
     let mut previous = from.previous;
-    let mut last_entry = None;
+    let mut last_ids = (None, None);
     while offset < manifest.committed_offset {
         let mut header = [0u8; HEADER_LEN];
         file.seek(std::io::SeekFrom::Start(offset))
             .map_err(|_| StoreError::Io("seek provider ledger failed".into()))?;
         file.read_exact(&mut header)
             .map_err(|_| StoreError::Corrupt("committed provider ledger header is torn".into()))?;
+        let is_base = is_base_position(generation, offset);
+        let next_sequence = u64_at(&header, 16);
         if &header[..8] != LEDGER_MAGIC
             || u32_at(&header, 8) != LEDGER_FORMAT
-            || u64_at(&header, 16) != sequence.saturating_add(1)
+            || (is_base && next_sequence == 0)
+            || (!is_base && sequence.checked_add(1) != Some(next_sequence))
             || header[56..72] != previous
         {
             return Err(StoreError::Corrupt(
@@ -643,7 +686,7 @@ pub(crate) fn replay_from(
             ));
         }
         let payload_len = u32_at(&header, 12) as usize;
-        if payload_len > MAX_PAYLOAD {
+        if !is_base && payload_len > MAX_PAYLOAD {
             return Err(StoreError::Corrupt(
                 "provider ledger frame exceeds its byte cap".into(),
             ));
@@ -659,6 +702,14 @@ pub(crate) fn replay_from(
             return Err(StoreError::Corrupt(
                 "manifest commits a partial provider ledger frame".into(),
             ));
+        }
+        if is_base {
+            let (base, digest) = read_base(&mut file, &header, payload_len as u64)?;
+            *turns = base;
+            sequence = next_sequence;
+            offset = end;
+            previous = digest;
+            continue;
         }
         let mut frame = vec![0u8; frame_len];
         frame[..HEADER_LEN].copy_from_slice(&header);
@@ -681,30 +732,268 @@ pub(crate) fn replay_from(
                 "provider ledger transaction or lease ID mismatch".into(),
             ));
         }
-        visit(&entry)?;
-        last_entry = Some(entry);
-        sequence = sequence
-            .checked_add(1)
-            .ok_or_else(|| StoreError::Corrupt("provider ledger sequence overflow".into()))?;
+        visit(turns, &entry)?;
+        last_ids = (Some(entry.transaction_id), Some(entry.lease_id));
+        sequence = next_sequence;
         offset = end;
         previous = digest;
     }
     if offset != manifest.committed_offset
         || sequence != manifest.sequence
         || previous != manifest.digest
-        || manifest.transaction_id != last_entry.as_ref().map(|entry| entry.transaction_id)
-        || manifest.lease_id != last_entry.as_ref().map(|entry| entry.lease_id)
+        || (manifest.transaction_id, manifest.lease_id) != last_ids
     {
         return Err(StoreError::Corrupt(
             "provider ledger manifest cursor is inconsistent".into(),
         ));
     }
     Ok(ReplayCursor {
+        generation,
         offset,
         sequence,
         previous,
         file_identity: Some(identity),
     })
+}
+
+pub(in crate::session) fn inspect_obsolete(
+    dir: &openat::Dir,
+    current: u64,
+    previous: Option<u64>,
+) -> Result<Vec<(String, FileEvidence)>, StoreError> {
+    let mut obsolete = Vec::new();
+    for entry in dir
+        .list_dir(".")
+        .map_err(|e| StoreError::Io(format!("list provider ledger generations: {e}")))?
+    {
+        let entry =
+            entry.map_err(|e| StoreError::Io(format!("list provider ledger artifact: {e}")))?;
+        let Some(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let artifact = name
+            .strip_prefix('.')
+            .and_then(|name| name.strip_suffix(".manifest.tmp"));
+        let generation = if matches!(
+            name,
+            LOG_NAME | MANIFEST_NAME | ".provider-turn-ledger.manifest.tmp"
+        ) {
+            0
+        } else {
+            let Some((hex, suffix)) = (if let Some(artifact) = artifact {
+                artifact
+                    .strip_prefix("provider-turn-ledger-")
+                    .map(|hex| (hex, "manifest"))
+            } else {
+                name.strip_prefix("provider-turn-ledger-")
+                    .and_then(|rest| rest.split_once('.'))
+            }) else {
+                continue;
+            };
+            if !matches!(suffix, "log" | "manifest")
+                || hex.len() != 16
+                || !hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                continue;
+            }
+            let generation = u64::from_str_radix(hex, 16).expect("validated generation");
+            if generation == 0 {
+                continue;
+            }
+            generation
+        };
+        if generation != current && Some(generation) != previous {
+            if let Some(file) = inspect_file(dir, name)? {
+                obsolete.push((name.to_owned(), FileEvidence::read(&file)?));
+            }
+        }
+    }
+    obsolete.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    Ok(obsolete)
+}
+
+pub(in crate::session) fn remove_obsolete(
+    dir: &openat::Dir,
+    obsolete: Vec<(String, FileEvidence)>,
+) -> Result<(), StoreError> {
+    if obsolete.is_empty() {
+        return Ok(());
+    }
+    // Recovery may have observed a manifest rename whose directory sync failed.
+    sync_parent(dir)?;
+    for (name, observed) in obsolete {
+        observed.open_checked(dir, &name, libc::O_RDONLY)?;
+        dir.remove_file(&name).map_err(|e| {
+            StoreError::Io(format!("remove obsolete provider ledger artifact: {e}"))
+        })?;
+    }
+    sync_parent(dir)
+}
+
+fn is_base_position(generation: u64, offset: u64) -> bool {
+    generation != 0 && offset == 0
+}
+
+pub(in crate::session) fn audit(dir: &openat::Dir, generation: u64) -> Result<(), StoreError> {
+    replay_from(
+        dir,
+        generation,
+        ReplayCursor::default(),
+        &mut Vec::new(),
+        &mut super::apply_ledger_entry,
+    )?;
+    Ok(())
+}
+
+pub(in crate::session) fn stage_generation(
+    dir: &openat::Dir,
+    from: &LedgerFrontier,
+    generation: u64,
+) -> Result<LedgerFrontier, StoreError> {
+    let mut turns = Vec::new();
+    let cursor = replay_from(
+        dir,
+        from.generation,
+        ReplayCursor::default(),
+        &mut turns,
+        &mut super::apply_ledger_entry,
+    )?;
+    if (cursor.offset, cursor.sequence, cursor.previous)
+        != (from.end_offset, from.sequence, from.head_digest)
+    {
+        return Err(StoreError::Corrupt(
+            "provider ledger changed before rotation".into(),
+        ));
+    }
+    let name = log_name(generation);
+    let mut file = open_regular_at(
+        dir,
+        &name,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )
+    .map_err(|e| StoreError::Io(format!("create provider ledger generation: {e}")))?;
+    fchmod(std::os::fd::AsRawFd::as_raw_fd(&file), 0o600)?;
+    let sequence = from.sequence.max(1);
+    let (frame_len, digest) = write_base(&mut file, sequence, &turns)
+        .map_err(|e| StoreError::Io(format!("stage provider ledger base: {e}")))?;
+    let frontier = LedgerFrontier {
+        generation,
+        sequence,
+        end_offset: u64::from(frame_len),
+        head_digest: digest,
+        head_frame_len: frame_len,
+    };
+    // Publishing the head also syncs both names before the session manifest can refer to them.
+    publish_manifest(
+        dir,
+        &LedgerManifest {
+            generation,
+            format_version: LEDGER_FORMAT,
+            sequence,
+            committed_offset: frontier.end_offset,
+            digest,
+            transaction_id: None,
+            lease_id: None,
+        },
+    )?;
+    Ok(frontier)
+}
+
+fn write_base(
+    file: &mut std::fs::File,
+    sequence: u64,
+    turns: &[TurnRecord],
+) -> std::io::Result<(u32, [u8; DIGEST_LEN])> {
+    file.seek(std::io::SeekFrom::Start(HEADER_LEN as u64))?;
+    let mut writer = BufWriter::new(&mut *file);
+    serde_json::to_writer(&mut writer, turns)?;
+    writer.flush()?;
+    drop(writer);
+    let body_end = file.stream_position()?;
+    let frame_len = u32::try_from(body_end + DIGEST_LEN as u64).map_err(|_| {
+        std::io::Error::other("provider ledger base exceeds its frame length bound")
+    })?;
+    let payload_len = frame_len - (HEADER_LEN + DIGEST_LEN) as u32;
+    let mut header = [0; HEADER_LEN];
+    header[..8].copy_from_slice(LEDGER_MAGIC);
+    header[8..12].copy_from_slice(&LEDGER_FORMAT.to_le_bytes());
+    header[12..16].copy_from_slice(&payload_len.to_le_bytes());
+    header[16..24].copy_from_slice(&sequence.to_le_bytes());
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.write_all(&header)?;
+    let digest = digest_base(file, &header, u64::from(payload_len))?;
+    file.write_all(&digest)?;
+    file.sync_all()?;
+    Ok((frame_len, digest))
+}
+
+fn read_base(
+    file: &mut std::fs::File,
+    header: &[u8; HEADER_LEN],
+    payload_len: u64,
+) -> Result<(Vec<TurnRecord>, [u8; DIGEST_LEN]), StoreError> {
+    if header[24..56] != [0; 32] {
+        return Err(StoreError::Corrupt(
+            "provider ledger base has transaction or lease IDs".into(),
+        ));
+    }
+    let payload_start = HEADER_LEN as u64;
+    let digest = (|| {
+        let digest = digest_base(file, header, payload_len)?;
+        let mut trailer = [0; DIGEST_LEN];
+        file.read_exact(&mut trailer)?;
+        Ok::<_, std::io::Error>((digest, trailer))
+    })()
+    .map_err(|e| {
+        if e.kind() == ErrorKind::UnexpectedEof {
+            StoreError::Corrupt("provider ledger base is torn".into())
+        } else {
+            StoreError::Io(format!("read provider ledger base: {e}"))
+        }
+    })?;
+    if digest.0 != digest.1 {
+        return Err(StoreError::Corrupt(
+            "provider ledger base digest mismatch".into(),
+        ));
+    }
+    file.seek(std::io::SeekFrom::Start(payload_start))
+        .map_err(|e| StoreError::Io(format!("seek provider ledger base: {e}")))?;
+    let reader = BufReader::new((&mut *file).take(payload_len));
+    let turns: Vec<TurnRecord> = serde_json::from_reader(reader)
+        .map_err(|e| StoreError::Corrupt(format!("invalid provider ledger base: {e}")))?;
+    gateway::validate_records(&turns)
+        .map_err(|e| StoreError::Corrupt(format!("invalid provider ledger base: {e}")))?;
+    if turns
+        .iter()
+        .any(|turn| turn.intent.identity.is_empty() || turn.intent.identity.len() > 256)
+    {
+        return Err(StoreError::Corrupt(
+            "provider ledger base identity is invalid".into(),
+        ));
+    }
+    Ok((turns, digest.0))
+}
+
+fn digest_base(
+    file: &mut std::fs::File,
+    header: &[u8; HEADER_LEN],
+    mut remaining: u64,
+) -> std::io::Result<[u8; DIGEST_LEN]> {
+    let mut hash = Sha256::new();
+    hash.update(header);
+    let mut buffer = [0; 8192];
+    while remaining != 0 {
+        let n = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..n])?;
+        hash.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hash.finalize()[..DIGEST_LEN]
+        .try_into()
+        .expect("fixed digest prefix"))
 }
 
 fn initialize(dir: &openat::Dir) -> Result<LedgerManifest, StoreError> {
@@ -739,6 +1028,7 @@ fn initialize(dir: &openat::Dir) -> Result<LedgerManifest, StoreError> {
         Err(_) => return Err(StoreError::Io("open provider ledger safely failed".into())),
     }
     let manifest = LedgerManifest {
+        generation: 0,
         format_version: LEDGER_FORMAT,
         sequence: 0,
         committed_offset: 0,
@@ -781,24 +1071,27 @@ fn encode(
     })
 }
 
-fn read_manifest(dir: &openat::Dir) -> Result<Option<LedgerManifest>, StoreError> {
-    let Some(bytes) =
-        crate::session::snapshot::round_index::read_index_artifact(dir, MANIFEST_NAME)?
+fn read_manifest(dir: &openat::Dir, generation: u64) -> Result<Option<LedgerManifest>, StoreError> {
+    let Some(bytes) = crate::session::snapshot::round_index::read_index_artifact(
+        dir,
+        &manifest_name(generation),
+    )?
     else {
         return Ok(None);
     };
     let manifest: LedgerManifest = serde_json::from_slice(&bytes)
         .map_err(|_| StoreError::Corrupt("provider ledger manifest is invalid".into()))?;
-    if manifest.format_version != LEDGER_FORMAT
+    if manifest.generation != generation
+        || manifest.format_version != LEDGER_FORMAT
         || (manifest.sequence == 0
             && (manifest.committed_offset != 0
                 || manifest.digest != [0; DIGEST_LEN]
                 || manifest.transaction_id.is_some()
                 || manifest.lease_id.is_some()))
-        || (manifest.sequence != 0
-            && (manifest.committed_offset == 0
-                || manifest.transaction_id.is_none()
-                || manifest.lease_id.is_none()))
+        || (manifest.sequence == 0 && generation != 0)
+        || (manifest.sequence != 0 && manifest.committed_offset == 0)
+        || manifest.transaction_id.is_some() != manifest.lease_id.is_some()
+        || (manifest.sequence != 0 && generation == 0 && manifest.transaction_id.is_none())
     {
         return Err(StoreError::Corrupt(
             "provider ledger manifest metadata is invalid".into(),
@@ -810,13 +1103,21 @@ fn read_manifest(dir: &openat::Dir) -> Result<Option<LedgerManifest>, StoreError
 fn publish_manifest(dir: &openat::Dir, manifest: &LedgerManifest) -> Result<(), StoreError> {
     let bytes = serde_json::to_vec(manifest)
         .map_err(|_| StoreError::Corrupt("provider ledger manifest encoding failed".into()))?;
-    crate::session::snapshot::round_index::publish_round_index_head(dir, MANIFEST_NAME, &bytes)
+    crate::session::snapshot::round_index::publish_round_index_head(
+        dir,
+        &manifest_name(manifest.generation),
+        &bytes,
+    )
 }
 
-fn open_log(dir: &openat::Dir, flags: libc::c_int) -> Result<std::fs::File, StoreError> {
-    crate::session::open_regular_at(dir, LOG_NAME, flags, 0).map_err(|error| {
+fn open_log(
+    dir: &openat::Dir,
+    generation: u64,
+    flags: libc::c_int,
+) -> Result<std::fs::File, StoreError> {
+    crate::session::open_regular_at(dir, &log_name(generation), flags, 0).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            StoreError::Io("provider ledger file is missing".into())
+            StoreError::Corrupt("provider ledger file is missing".into())
         } else {
             StoreError::Io("open provider ledger safely failed".into())
         }
@@ -834,8 +1135,7 @@ fn sync_parent(dir: &openat::Dir) -> Result<(), StoreError> {
 }
 
 fn digest_prefix(bytes: &[u8]) -> [u8; DIGEST_LEN] {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(bytes);
+    let digest = Sha256::digest(bytes);
     let mut result = [0; DIGEST_LEN];
     result.copy_from_slice(&digest[..DIGEST_LEN]);
     result
@@ -997,7 +1297,7 @@ mod tests {
             None,
         );
         append(&dir, &first).unwrap();
-        let manifest = read_manifest(&dir).unwrap().unwrap();
+        let manifest = read_manifest(&dir, 0).unwrap().unwrap();
         let orphan = encode(
             2,
             manifest.digest,
@@ -1011,7 +1311,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut file = open_log(&dir, libc::O_RDWR).unwrap();
+        let mut file = open_log(&dir, 0, libc::O_RDWR).unwrap();
         file.seek(std::io::SeekFrom::End(0)).unwrap();
         file.write_all(&orphan.bytes[..orphan.bytes.len() / 2])
             .unwrap();
@@ -1091,7 +1391,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut manifest = read_manifest(&dir).unwrap().unwrap();
+        let mut manifest = read_manifest(&dir, 0).unwrap().unwrap();
         manifest.committed_offset -= 1;
         publish_manifest(&dir, &manifest).unwrap();
         assert!(matches!(
@@ -1116,7 +1416,7 @@ mod tests {
             Some("live"),
         );
         append(&dir, &completed).unwrap();
-        let mut file = open_log(&dir, libc::O_RDWR).unwrap();
+        let mut file = open_log(&dir, 0, libc::O_RDWR).unwrap();
         file.seek(std::io::SeekFrom::Start(HEADER_LEN as u64))
             .unwrap();
         let mut byte = [0u8; 1];

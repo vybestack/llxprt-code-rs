@@ -27,6 +27,9 @@ pub(super) fn apply_committed_batch(
         if *bound_sequence != sequence || *bound_previous != previous_digest {
             return Err(corrupt("indexed provider log binding is inconsistent").into());
         }
+        let before = frontier.ledger.clone();
+        records::advance_ledger_frontier(&mut frontier.ledger, ledger_reference)
+            .map_err(log::ReplayError::Sidecar)?;
         let entry = provider_turn::ledger::read_reference(dir, ledger_reference)
             .map_err(log::ReplayError::Sidecar)?;
         if entry.branch != *branch_id || entry.owner != *owner || entry.epoch > state.provider_epoch
@@ -34,8 +37,6 @@ pub(super) fn apply_committed_batch(
             return Err(corrupt("provider ledger reference disagrees with its log event").into());
         }
         provider_event(state, branch_id, owner, &entry.command)?;
-        let before = frontier.ledger.clone();
-        records::advance_ledger_frontier(&mut frontier.ledger, ledger_reference)?;
         return Ok(vec![log::SidecarAdvance::Ledger {
             reference: ledger_reference.clone(),
             before,

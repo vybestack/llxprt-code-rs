@@ -36,6 +36,7 @@ pub(in crate::session) fn read_transcript(
                 &candidate.loaded.sidecar_frontier,
                 &candidate.scan,
                 None,
+                Some(&manifest),
                 false,
             )?;
             candidate.loaded

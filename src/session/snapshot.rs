@@ -4,9 +4,10 @@ use super::*;
 mod read_only;
 pub(in crate::session) mod recovery;
 use log::{ReplayCursor, ReplayError, ReplayScan};
+use provider_turn::ledger;
 pub(crate) use read_only::persisted_version;
 pub(super) use read_only::read_transcript;
-use records::SidecarFrontier;
+use records::{LedgerFrontier, SidecarFrontier};
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
@@ -32,6 +33,8 @@ struct SnapshotFile {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RecoverySet {
+    // The current set records its snapshot base; sealing records its final end.
+    ledger: LedgerFrontier,
     snapshot: String,
     snapshot_digest: String,
     base_seq: u64,
@@ -100,6 +103,7 @@ pub(super) fn load_state(dir: &openat::Dir, session_id: &str) -> Result<LoadedSt
                 &frontier,
                 &ReplayScan::at_cursor(cursor, 0),
                 None,
+                None,
                 false,
             )?;
             let manifest = initial_manifest(dir, &state, &frontier, 0, [0; 16], None)?;
@@ -118,16 +122,8 @@ pub(super) fn replace_materialized(
     let loaded = load_state(dir, &state.session_id)?;
     state.validate()?;
     check_logical_write(state)?;
-    let frontier = remap_frontier(&loaded.state, state, &loaded.sidecar_frontier)?;
-    let previous = seal_current(dir, &loaded)?;
-    let manifest = initial_manifest(
-        dir,
-        state,
-        &frontier,
-        loaded.cursor.seq,
-        loaded.cursor.digest,
-        Some(previous),
-    )?;
+    let mut frontier = remap_frontier(&loaded.state, state, &loaded.sidecar_frontier)?;
+    let manifest = rotate(dir, &loaded, state, &mut frontier)?;
     finish_current(
         dir,
         load_candidate(
@@ -144,9 +140,7 @@ pub(super) fn replace_materialized(
 pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<(), StoreError> {
     let manifest = read_manifest(dir)?
         .ok_or_else(|| StoreError::Corrupt("session manifest disappeared".into()))?;
-    if manifest.generation != loaded.manifest.generation
-        || manifest.current.segment != loaded.manifest.current.segment
-    {
+    if manifest != loaded.manifest {
         *loaded = load_state(dir, &loaded.state.session_id)?;
         return Ok(());
     }
@@ -168,7 +162,7 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
     }
     if len == loaded.cursor.offset {
         let scan = ReplayScan::at_cursor(loaded.cursor, len);
-        let plan = recovery::preflight(dir, base, base, &scan, active, false)?;
+        let plan = recovery::preflight(dir, base, base, &scan, active, Some(&manifest), false)?;
         loaded.repaired_tail |= plan.apply(dir)?;
         return Ok(());
     }
@@ -183,7 +177,7 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
         Err(error) => return Err(error.into_store()),
     };
     validate_frontier(&state, &proved)?;
-    let plan = recovery::preflight(dir, base, &proved, &scan, active, false)?;
+    let plan = recovery::preflight(dir, base, &proved, &scan, active, Some(&manifest), false)?;
     if plan.needs_durability_confirmation() {
         let mut active = ActiveReplay {
             dir,
@@ -503,10 +497,27 @@ fn load_retained(
         &candidate.loaded.sidecar_frontier,
         &candidate.scan,
         None,
+        Some(manifest),
         true,
     ) {
         return Err(retained_sidecar_error(current_error, error));
     }
+    let check_ledgers = || {
+        let retained = &candidate.loaded.sidecar_frontier.ledger;
+        if *retained != previous.ledger {
+            return Err(StoreError::Corrupt(
+                "sealed provider ledger frontier mismatch".into(),
+            ));
+        }
+        let current = &manifest.current.ledger;
+        ledger::inspect_frontier(dir, current, current, &[], true)?;
+        ledger::audit(dir, retained.generation)?;
+        if current.generation != retained.generation {
+            ledger::audit(dir, current.generation)?;
+        }
+        Ok(())
+    };
+    check_ledgers().map_err(|error| retained_sidecar_error(current_error, error))?;
     Ok(candidate.loaded)
 }
 
@@ -544,6 +555,7 @@ fn seal_current(dir: &openat::Dir, loaded: &LoadedStore) -> Result<RecoverySet, 
         ));
     }
     sealed.last_seq = loaded.cursor.seq;
+    sealed.ledger = loaded.sidecar_frontier.ledger.clone();
     sealed.sealed_len = Some(bytes.len() as u64);
     sealed.sealed_digest = Some(log::full_digest(&bytes));
     Ok(sealed)
@@ -583,12 +595,45 @@ fn initial_manifest(
             .ok_or_else(|| StoreError::Corrupt("manifest generation overflow".into()))?,
         None => 0,
     };
+    publish_set(
+        dir,
+        state,
+        sidecar_frontier,
+        seq,
+        frame_digest,
+        previous,
+        generation,
+    )
+}
+
+fn publish_set(
+    dir: &openat::Dir,
+    state: &SessionState,
+    sidecar_frontier: &SidecarFrontier,
+    seq: u64,
+    frame_digest: [u8; 16],
+    previous: Option<RecoverySet>,
+    generation: u64,
+) -> Result<Manifest, StoreError> {
     let snapshot = format!("snapshot-{generation}-{seq}.json");
     let segment = format!("segment-{generation}-{}.log", seq.saturating_add(1));
+    if let Some(installed) = read_manifest(dir)? {
+        for set in std::iter::once(&installed.current).chain(installed.previous.iter()) {
+            if [&set.segment, &set.snapshot]
+                .iter()
+                .any(|name| **name == segment || **name == snapshot)
+            {
+                return Err(StoreError::Corrupt(
+                    "new session set aliases an installed artifact".into(),
+                ));
+            }
+        }
+    }
     let snapshot_digest =
         write_snapshot(dir, &snapshot, state, sidecar_frontier, seq, frame_digest)?;
     create_empty(dir, &segment)?;
     let current = RecoverySet {
+        ledger: sidecar_frontier.ledger.clone(),
         snapshot,
         snapshot_digest,
         base_seq: seq,
@@ -608,49 +653,39 @@ fn initial_manifest(
     Ok(manifest)
 }
 
-fn compact(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<(), StoreError> {
-    loaded.state.validate()?;
-    check_logical_write(&loaded.state)?;
-    let old_previous = loaded.manifest.previous.clone();
+fn rotate(
+    dir: &openat::Dir,
+    loaded: &LoadedStore,
+    state: &SessionState,
+    frontier: &mut SidecarFrontier,
+) -> Result<Manifest, StoreError> {
     let previous = seal_current(dir, loaded)?;
     let generation = loaded
         .manifest
         .generation
         .checked_add(1)
         .ok_or_else(|| StoreError::Corrupt("manifest generation overflow".into()))?;
-    let snapshot = format!("snapshot-{generation}-{}.json", loaded.cursor.seq);
-    let segment = format!(
-        "segment-{generation}-{}.log",
-        loaded.cursor.seq.saturating_add(1)
-    );
-    let snapshot_digest = write_snapshot(
+    frontier.ledger = ledger::stage_generation(dir, &previous.ledger, generation)?;
+    let manifest = publish_set(
         dir,
-        &snapshot,
-        &loaded.state,
-        &loaded.sidecar_frontier,
+        state,
+        frontier,
         loaded.cursor.seq,
         loaded.cursor.digest,
-    )?;
-    create_empty(dir, &segment)?;
-    let manifest = Manifest {
-        format_version: log::FORMAT_VERSION,
+        Some(previous),
         generation,
-        current: RecoverySet {
-            snapshot,
-            snapshot_digest,
-            base_seq: loaded.cursor.seq,
-            last_seq: loaded.cursor.seq,
-            segment,
-            first_seq: loaded.cursor.seq.saturating_add(1),
-            sealed_len: None,
-            sealed_digest: None,
-        },
-        previous: Some(previous),
-    };
-    publish_manifest(dir, &manifest)?;
-    if let Some(old) = old_previous {
-        remove_set(dir, &old, &manifest)?;
+    )?;
+    if let Some(old) = &loaded.manifest.previous {
+        remove_set(dir, old, &manifest)?;
     }
+    Ok(manifest)
+}
+
+fn compact(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<(), StoreError> {
+    loaded.state.validate()?;
+    check_logical_write(&loaded.state)?;
+    let mut frontier = loaded.sidecar_frontier.clone();
+    let manifest = rotate(dir, loaded, &loaded.state, &mut frontier)?;
     *loaded = finish_current(
         dir,
         load_candidate(
@@ -699,6 +734,7 @@ fn finish_current(
         &loaded.sidecar_frontier,
         &candidate.scan,
         Some((&loaded.manifest.current.segment, loaded.segment_identity)),
+        Some(&loaded.manifest),
         false,
     )?;
     if plan.needs_durability_confirmation() {
@@ -740,6 +776,11 @@ fn load_candidate(
         );
     }
     let (mut state, base, base_cursor) = read_snapshot_base(dir, set, session_id)?;
+    if base.ledger.generation != set.ledger.generation || (active && base.ledger != set.ledger) {
+        return Err(ReplayError::Sidecar(StoreError::Corrupt(
+            "snapshot ledger checkpoint disagrees with session manifest".into(),
+        )));
+    }
     let mut sidecar_frontier = base.clone();
     let mut segment = open_segment(dir, set)?;
     if let (Some(length), Some(digest)) = (set.sealed_len, set.sealed_digest.as_ref()) {
@@ -834,6 +875,7 @@ impl ActiveReplay<'_> {
             &confirmed,
             &rescanned,
             Some((&self.manifest.current.segment, self.identity)),
+            Some(self.manifest),
             false,
         )?;
         if &checked != plan {
@@ -977,13 +1019,26 @@ fn write_temp_rename(
 }
 
 fn create_empty(dir: &openat::Dir, name: &str) -> Result<(), StoreError> {
-    let file = super::open_regular_at(
+    let file = match open_regular_at(
         dir,
         name,
         libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
         0o600,
-    )
-    .map_err(|_| StoreError::Io("create session segment failed".into()))?;
+    ) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            // A failed manifest switch can leave the new set's empty segment staged.
+            let file = recovery::inspect_file(dir, name)?
+                .ok_or_else(|| StoreError::Io("staged session segment disappeared".into()))?;
+            if recovery::FileEvidence::read(&file)?.len != 0 {
+                return Err(StoreError::Corrupt(
+                    "staged session segment is not empty".into(),
+                ));
+            }
+            file
+        }
+        Err(_) => return Err(StoreError::Io("create session segment failed".into())),
+    };
     super::fchmod(file.as_raw_fd(), 0o600)?;
     file.sync_all()
         .map_err(|_| StoreError::Io("sync new session segment failed".into()))?;
@@ -1145,8 +1200,11 @@ fn validate_frontier(
     frontier: &crate::session::records::SidecarFrontier,
 ) -> Result<(), StoreError> {
     let ledger = &frontier.ledger;
-    if (ledger.sequence == 0
-        && (ledger.end_offset != 0 || ledger.head_digest != [0; 16] || ledger.head_frame_len != 0))
+    if (ledger.generation != 0 && ledger.sequence == 0)
+        || (ledger.sequence == 0
+            && (ledger.end_offset != 0
+                || ledger.head_digest != [0; 16]
+                || ledger.head_frame_len != 0))
         || (ledger.sequence != 0
             && (ledger.end_offset == 0
                 || ledger.head_frame_len == 0

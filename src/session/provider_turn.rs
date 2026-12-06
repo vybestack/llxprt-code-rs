@@ -31,15 +31,30 @@ impl SessionStore {
         &self,
         f: impl FnOnce(&[gateway::TurnRecord]) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        let generation = self
+            .cache
+            .lock()
+            .map_err(|_| StoreError::Lock("session cache lock poisoned".into()))?
+            .as_ref()
+            .expect("session state loaded before provider replay")
+            .sidecar_frontier
+            .ledger
+            .generation;
         let mut guard = self
             .provider_turns
             .lock()
             .map_err(|_| StoreError::Lock("provider turn cache poisoned".into()))?;
+        if guard.0.generation != generation {
+            *guard = Default::default();
+        }
         let (cursor, turns) = &mut *guard;
-        let caught_up = ledger::replay_from(&self.dir, *cursor, |entry| {
-            owner_fence(turns, &entry.branch, &entry.owner, &entry.command)?;
-            gateway::apply(turns, &entry.command).map_err(protocol_error)
-        });
+        let caught_up = ledger::replay_from(
+            &self.dir,
+            generation,
+            *cursor,
+            turns,
+            &mut apply_ledger_entry,
+        );
         match caught_up {
             Ok(next) => *cursor = next,
             Err(error) => {
@@ -243,6 +258,16 @@ impl SessionStore {
         })
     }
 }
+fn apply_ledger_entry(
+    turns: &mut Vec<gateway::TurnRecord>,
+    entry: &ledger::LedgerEntry,
+) -> Result<(), StoreError> {
+    owner_fence(turns, &entry.branch, &entry.owner, &entry.command)?;
+    gateway::apply(turns, &entry.command).map_err(|error| {
+        StoreError::Corrupt(format!("invalid provider ledger transition: {error}"))
+    })
+}
+
 fn protocol_error(error: gateway::GatewayError) -> StoreError {
     StoreError::Invalid(error.to_string())
 }

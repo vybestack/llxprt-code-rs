@@ -90,6 +90,7 @@ pub(super) struct RepairPlan<'a> {
     publications: Vec<(log::ReplayCursor, Publication<'a>)>,
     branches: Vec<round_archive::BranchRepair>,
     ledger_tail: Option<Truncation>,
+    obsolete_ledger: Vec<(String, FileEvidence)>,
 }
 
 impl RepairPlan<'_> {
@@ -115,6 +116,7 @@ impl RepairPlan<'_> {
             round_archive::reconcile_branch(dir, branch)?;
         }
         ledger::reconcile_tail(dir, self.ledger_tail)?;
+        ledger::remove_obsolete(dir, self.obsolete_ledger)?;
         Ok(repaired_tail)
     }
 }
@@ -125,6 +127,7 @@ pub(super) fn preflight<'a>(
     proved: &SidecarFrontier,
     scan: &'a ReplayScan,
     active: Option<(&str, (u64, u64))>,
+    manifest: Option<&Manifest>,
     retained: bool,
 ) -> Result<RepairPlan<'a>, StoreError> {
     let mut ledger_boundaries = Vec::new();
@@ -161,6 +164,25 @@ pub(super) fn preflight<'a>(
         &ledger_boundaries,
         retained,
     )?;
+    let previous = manifest
+        .and_then(|manifest| manifest.previous.as_ref())
+        .map(|set| &set.ledger);
+    if !retained {
+        if let Some(previous) =
+            previous.filter(|previous| previous.generation != proved.ledger.generation)
+        {
+            ledger::inspect_frontier(dir, previous, previous, &[], true)?;
+        }
+    }
+    let obsolete_ledger = if active.is_some() {
+        ledger::inspect_obsolete(
+            dir,
+            proved.ledger.generation,
+            previous.map(|end| end.generation),
+        )?
+    } else {
+        Vec::new()
+    };
     let mut inventory = round_archive::inventory(dir)?;
     let mut branches = Vec::new();
     let mut inspection = round_archive::BranchInspection::new(dir, retained);
@@ -239,5 +261,6 @@ pub(super) fn preflight<'a>(
         publications,
         branches,
         ledger_tail,
+        obsolete_ledger,
     })
 }

@@ -358,7 +358,8 @@ fn rotation_carries_exact_sidecar_ends() {
     let mut metadata = loaded.state.clone();
     metadata.branches[0].prompt = "metadata-only change".into();
     metadata.branches[0].digest = crate::limits::prompt_digest("metadata-only change");
-    loaded = replace_materialized(&dir, &metadata).unwrap();
+    let before_replace = loaded;
+    let loaded = replace_materialized(&dir, &metadata).unwrap();
 
     let branch = loaded.sidecar_frontier.branches[0].branch;
     let mut digest = [0; 16];
@@ -415,6 +416,8 @@ fn rotation_carries_exact_sidecar_ends() {
         false,
     )
     .unwrap();
+    // The retained set still proves the exact frontier it had before replacement.
+    let loaded = before_replace;
     assert_eq!(
         retained.sidecar_frontier.ledger,
         loaded.sidecar_frontier.ledger
@@ -1249,7 +1252,17 @@ fn rotated_ledger_manifest_loss_or_rollback_preserves_committed_bytes() {
         compact(&dir, &mut loaded).unwrap();
         let mut loaded = append(&dir, loaded, vec![unrelated_renewal()]).unwrap();
         compact(&dir, &mut loaded).unwrap();
-        assert_eq!(provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(), 1);
+        let generation = loaded.sidecar_frontier.ledger.generation;
+        let cursor = ledger::replay_from(
+            &dir,
+            generation,
+            Default::default(),
+            &mut Vec::new(),
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(cursor.sequence, 1);
+        let manifest = path.join(ledger::manifest_name(generation));
         if rollback {
             std::fs::write(&manifest, older_manifest).unwrap();
         } else {
@@ -1702,4 +1715,97 @@ fn rotated_round_archive_missing_sealed_page_fails_recovery() {
     std::fs::remove_file(page).unwrap();
     let fresh = SessionStore::load_at(&session, root.path()).unwrap();
     assert_refusal_preserves_artifacts(&fresh, "missing sealed round page");
+}
+
+#[test]
+fn interrupted_ledger_rotation_keeps_old_generation_and_cleans_stage() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, store, dir) = recovery_fixture(root.path());
+    let loaded = load_state(&dir, &session.id).unwrap();
+    let mut loaded = append(&dir, loaded, vec![indexed_provider_intent_event()]).unwrap();
+    let manifest = store.session_dir().join(MANIFEST);
+    let installed = std::fs::read(&manifest).unwrap();
+    let count_ledger_files = || {
+        artifact_inventory(store.session_dir())
+            .iter()
+            .filter(|(name, _)| name.to_str().unwrap().starts_with("provider-turn-ledger"))
+            .count()
+    };
+    assert_eq!(count_ledger_files(), 2);
+    let blocker = store.session_dir().join(MANIFEST_TEMP);
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(compact(&dir, &mut loaded).is_err());
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(std::fs::read(&manifest).unwrap(), installed);
+    assert_eq!(
+        count_ledger_files(),
+        4,
+        "new ledger was staged before the switch"
+    );
+    let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+    assert_eq!(fresh.committed_provider_turns().unwrap().len(), 1);
+    assert_eq!(count_ledger_files(), 2);
+    assert_eq!(std::fs::read(&manifest).unwrap(), installed);
+    store.replace_snapshot(&fresh.snapshot().unwrap()).unwrap();
+    assert_eq!(fresh.committed_provider_turns().unwrap().len(), 1);
+    assert_ne!(std::fs::read(&manifest).unwrap(), installed);
+}
+
+#[test]
+fn missing_referenced_ledger_generation_refuses_without_writes() {
+    for retained in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (session, store, dir) = recovery_fixture(root.path());
+        let loaded = load_state(&dir, &session.id).unwrap();
+        let mut loaded = append(&dir, loaded, vec![indexed_provider_intent_event()]).unwrap();
+        let before = artifact_inventory(store.session_dir());
+        compact(&dir, &mut loaded).unwrap();
+        let after = artifact_inventory(store.session_dir());
+        let (name, _) = after
+            .iter()
+            .find(|(name, bytes)| {
+                let existed = before.iter().any(|(old, _)| old == name);
+                name.to_str().unwrap().starts_with("provider-turn-ledger")
+                    && name.to_str().unwrap().ends_with(".log")
+                    && !bytes.is_empty()
+                    && existed == retained
+            })
+            .expect("referenced generation log");
+        std::fs::remove_file(store.session_dir().join(name)).unwrap();
+        let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+        assert_refusal_preserves_artifacts(&fresh, "missing referenced ledger generation");
+    }
+}
+
+#[test]
+fn retained_fallback_reads_agreeing_ledger_generations() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, store, dir) = recovery_fixture(root.path());
+    let loaded = load_state(&dir, &session.id).unwrap();
+    let mut loaded = append(&dir, loaded, vec![indexed_provider_intent_event()]).unwrap();
+    let expected = serde_json::to_vec(&store.committed_provider_turns().unwrap()).unwrap();
+    compact(&dir, &mut loaded).unwrap();
+    assert_eq!(
+        artifact_inventory(store.session_dir())
+            .iter()
+            .filter(|(name, _)| {
+                name.to_str().unwrap().starts_with("provider-turn-ledger")
+                    && name.to_str().unwrap().ends_with(".log")
+            })
+            .count(),
+        2
+    );
+    std::fs::write(
+        store.session_dir().join(&loaded.manifest.current.snapshot),
+        b"broken snapshot",
+    )
+    .unwrap();
+    let before = artifact_inventory(store.session_dir());
+    read_transcript(&session, root.path()).unwrap();
+    assert_eq!(artifact_inventory(store.session_dir()), before);
+    let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&fresh.committed_provider_turns().unwrap()).unwrap(),
+        expected
+    );
 }
