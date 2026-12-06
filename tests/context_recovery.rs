@@ -340,14 +340,24 @@ fn vault_key_is_private_entropy_not_a_function_of_public_state() {
     // the vault snapshot, and the sanitized spine are all published, so the key
     // appearing in any of them would be a durable leak.
     let session_id = a.session_id.as_bytes();
-    let published = [
+    let mut published = vec![
         session_id.to_vec(),
         artifact(&a, "manifest.json"),
-        artifact(&a, "vault"),
+        artifact(&a, "vault-manifest.json"),
         artifact(&a, "sanitized"),
         artifact(&a, "events.log"),
         artifact(&a, "checkpoints"),
     ];
+    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
+        serde_json::from_slice(&artifact(&a, "vault-manifest.json")).unwrap();
+    for slot in vault_manifest.slots.iter().filter(|slot| !slot.erased) {
+        published.push(
+            std::fs::read(a.session_dir.join("context/committed/vault").join(
+                llxprt_code_rs::context_store::vault::slot_file_name(&slot.handle),
+            ))
+            .unwrap(),
+        );
+    }
     for (index, bytes) in published.iter().enumerate() {
         assert!(
             !windows_contain(bytes, &key_a),
@@ -382,7 +392,8 @@ fn restart_reopens_spine_vault_and_filter_versions() {
         .find(|b| b.branch_id == "b1")
         .expect("the branch completed");
     assert_eq!(branch.lifecycle, Lifecycle::Completed);
-    let record = &branch.rounds[0].calls[0].result;
+    let archived = first.read_archived_round(&branch.branch_id, 0).unwrap();
+    let record = &archived.calls[0].result;
     assert!(
         record.starts_with("CTXDIGEST v1 tool=read_file "),
         "the bulk result is retained as a digest record: {record}"
@@ -431,8 +442,28 @@ fn restart_reopens_spine_vault_and_filter_versions() {
     );
     // The vault artifact is non-empty and restorable, and the manifest reloads
     // the historical rule and vocabulary versions.
-    let vault = artifact(&second, "vault");
-    assert!(!vault.is_empty(), "the vault snapshot is durable");
+    let vault_manifest_bytes = artifact(&second, "vault-manifest.json");
+    assert!(
+        !vault_manifest_bytes.is_empty(),
+        "the vault manifest is durable"
+    );
+    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
+        serde_json::from_slice(&vault_manifest_bytes).unwrap();
+    let vault_slots = vault_manifest
+        .slots
+        .iter()
+        .filter(|slot| !slot.erased)
+        .collect::<Vec<_>>();
+    assert!(!vault_slots.is_empty(), "the restored vault has live slots");
+    for slot in vault_slots {
+        let path = second.session_dir.join("context/committed/vault").join(
+            llxprt_code_rs::context_store::vault::slot_file_name(&slot.handle),
+        );
+        assert!(
+            !std::fs::read(path).unwrap().is_empty(),
+            "restored vault slot is durable"
+        );
+    }
     let manifest: serde_json::Value =
         serde_json::from_slice(&artifact(&second, "manifest.json")).unwrap();
     assert!(
@@ -583,7 +614,8 @@ fn digest_records_stay_inside_the_preserved_span_byte_budget() {
         .iter()
         .find(|b| b.branch_id == reserved.branch_id)
         .unwrap();
-    let record = &branch.rounds[0].calls[0].result;
+    let archived = store.read_archived_round(&branch.branch_id, 0).unwrap();
+    let record = &archived.calls[0].result;
     assert!(
         record.len() < 2048,
         "the record stays inside the span byte budget: {} bytes",
@@ -984,19 +1016,24 @@ fn symlinked_vault_artifact_fails_recovery() {
     let cwd = workspace();
     let first = store("symlink-vault");
     run_bulk_turn(&first, &cwd, "bulk.txt", "c0");
-    let vault_before =
-        std::fs::read(first.session_dir.join("context/committed").join("vault")).unwrap();
-    assert!(!vault_before.is_empty(), "the vault snapshot is durable");
+    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
+        serde_json::from_slice(&artifact(&first, "vault-manifest.json")).unwrap();
+    let slot = vault_manifest
+        .slots
+        .iter()
+        .find(|slot| !slot.erased)
+        .expect("the durable vault has a live slot");
+    let vault = first.session_dir.join("context/committed/vault").join(
+        llxprt_code_rs::context_store::vault::slot_file_name(&slot.handle),
+    );
+    let vault_before = std::fs::read(&vault).unwrap();
+    assert!(!vault_before.is_empty(), "the vault slot is durable");
 
-    // Replace the vault artifact with a symlink: O_NOFOLLOW makes open fail
+    // Replace a ciphertext slot with a symlink: O_NOFOLLOW makes open fail
     // with a kind that is not NotFound, so recovery must refuse.
-    let vault = first.session_dir.join("context/committed").join("vault");
-    let target = first
-        .session_dir
-        .join("context/committed")
-        .join("vault-real");
+    let target = vault.with_extension("real");
     std::fs::rename(&vault, &target).unwrap();
-    std::os::unix::fs::symlink("vault-real", &vault).unwrap();
+    std::os::unix::fs::symlink(target.file_name().unwrap(), &vault).unwrap();
 
     let second = reopen(&first);
     let second_turn = reserved(&second, Some(1), None, "P2", &cwd).unwrap();
@@ -1100,11 +1137,33 @@ fn production_secret_corpus_never_reaches_the_durable_artifacts() {
         !String::from_utf8_lossy(&sanitized).contains(SECRET),
         "the sanitized spine never holds an unscanned secret"
     );
-    let vault = artifact(&store, "vault");
+    let vault_manifest_bytes = artifact(&store, "vault-manifest.json");
     assert!(
-        !String::from_utf8_lossy(&vault).contains(SECRET),
-        "the vault artifact is ciphertext, never the plaintext secret"
+        !String::from_utf8_lossy(&vault_manifest_bytes).contains(SECRET),
+        "the vault manifest never contains the plaintext secret"
     );
+    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
+        serde_json::from_slice(&vault_manifest_bytes).unwrap();
+    let vault_slots = vault_manifest
+        .slots
+        .iter()
+        .filter(|slot| !slot.erased)
+        .collect::<Vec<_>>();
+    assert!(
+        !vault_slots.is_empty(),
+        "the vault contains committed slots"
+    );
+    for slot in vault_slots {
+        let vault = std::fs::read(store.session_dir.join("context/committed/vault").join(
+            llxprt_code_rs::context_store::vault::slot_file_name(&slot.handle),
+        ))
+        .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&vault).contains(SECRET),
+            "vault slot {} is ciphertext, never the plaintext secret",
+            slot.handle
+        );
+    }
     let events = artifact(&store, "events.log");
     assert!(
         !String::from_utf8_lossy(&events).contains(SECRET),
@@ -1882,10 +1941,30 @@ fn torn_publication_never_yields_a_mixed_generation() {
         !old_spine.is_empty(),
         "the first generation holds spine evidence"
     );
+    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
+        serde_json::from_slice(&std::fs::read(committed.join("vault-manifest.json")).unwrap())
+            .unwrap();
+    let live_slots = vault_manifest
+        .slots
+        .iter()
+        .filter(|slot| !slot.erased)
+        .collect::<Vec<_>>();
     assert!(
-        !std::fs::read(committed.join("vault")).unwrap().is_empty(),
-        "the first generation holds the vault snapshot"
+        !live_slots.is_empty(),
+        "the first generation has vault slots"
     );
+    for slot in live_slots {
+        let slot_path =
+            committed
+                .join("vault")
+                .join(llxprt_code_rs::context_store::vault::slot_file_name(
+                    &slot.handle,
+                ));
+        assert!(
+            !std::fs::read(slot_path).unwrap().is_empty(),
+            "the first generation holds ciphertext for every live slot"
+        );
+    }
 
     // A crash between artifact writes: a stage carrying a NEW spine and no
     // manifest, with the committed generation left intact.

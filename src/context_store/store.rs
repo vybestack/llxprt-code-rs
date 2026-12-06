@@ -257,8 +257,36 @@ impl ContextStore {
     }
 
     /// Deterministic serialized vault state for durable artifacts.
+    /// In-memory vault change counter (see [`crate::context_store::vault::Vault::revision`]).
+    pub fn vault_revision(&self) -> u64 {
+        self.vault.revision()
+    }
+
     pub fn vault_snapshot(&self) -> crate::context_store::vault::VaultSnapshot {
         self.vault.snapshot()
+    }
+
+    pub fn vault_manifest(&self) -> crate::context_store::vault::VaultManifest {
+        self.vault.manifest()
+    }
+
+    /// Number of live (non-erased) vault slots.
+    pub fn vault_live_slots(&self) -> usize {
+        self.vault.live_slots()
+    }
+
+    pub fn vault_slot_file(&self, handle: &str) -> Option<Vec<u8>> {
+        self.vault.slot_file(handle)
+    }
+
+    pub fn restore_vault_files(
+        &mut self,
+        manifest: crate::context_store::vault::VaultManifest,
+        files: std::collections::HashMap<String, Vec<u8>>,
+    ) -> Result<(), StoreError> {
+        self.vault
+            .restore_files(manifest, files)
+            .map_err(StoreError::Vault)
     }
 
     /// Restores a vault from its durable snapshot: live slots re-open under

@@ -114,9 +114,22 @@ pub struct BranchRecord {
     pub digest: String,
     /// Lifecycle state of this branch.
     pub lifecycle: Lifecycle,
-    /// The complete round history, including the final no-tool response.
+    /// Writer-maintained round count and transcript totals.
     #[serde(default)]
-    pub rounds: Vec<RoundRecord>,
+    pub round_count: usize,
+    #[serde(default)]
+    pub tool_entry_count: usize,
+    #[serde(default)]
+    pub assistant_bytes: usize,
+    #[serde(default)]
+    pub argument_bytes: usize,
+    #[serde(default)]
+    pub result_bytes: usize,
+    /// Facts about the latest round used to validate completed lifecycle metadata.
+    #[serde(default)]
+    pub final_round_has_calls: bool,
+    #[serde(default)]
+    pub final_round_assistant_digest: [u8; 32],
     /// Transport reissues, independent of assistant/tool history.
     pub stream_retries: Vec<StreamRetryRecord>,
     /// Final plain-text summary (completed branches).
@@ -144,7 +157,13 @@ pub struct BranchRecord {
 pub struct SessionState {
     /// Durable universal gateway protocol, replayed with the session transaction log.
     pub provider_epoch: u64,
-    pub provider_turns: Vec<crate::context_gateway::TurnRecord>,
+    /// Running number of tool entries across every branch.
+    #[serde(default)]
+    pub tool_entry_count: usize,
+    /// In-memory cross-check for branch round counts; reconstructed from branch metadata
+    /// when a snapshot is loaded and never serialized.
+    #[serde(skip)]
+    pub round_count_total: usize,
     pub render_contracts: Vec<crate::context_gateway::RenderPublication>,
     pub version: u32,
     pub session_id: String,
@@ -163,11 +182,21 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    pub(crate) fn restore_round_count_total(&mut self) -> Result<(), crate::session::StoreError> {
+        self.round_count_total = self.branches.iter().try_fold(0usize, |total, branch| {
+            total.checked_add(branch.round_count).ok_or_else(|| {
+                crate::session::StoreError::Corrupt("session round total overflow".into())
+            })
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn empty(session_id: &str) -> SessionState {
         SessionState {
             version: STORE_VERSION,
             provider_epoch: 0,
-            provider_turns: Vec::new(),
+            tool_entry_count: 0,
+            round_count_total: 0,
             render_contracts: Vec::new(),
             session_id: session_id.to_string(),
             cwd: None,
@@ -183,4 +212,382 @@ fn required_continuation<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<crate::reasoning::Continuation>, D::Error> {
     Option::deserialize(d)
+}
+
+/// Opaque 128-bit identifier used by the indexed session record format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct RecordHandle(pub(crate) [u8; 16]);
+
+/// Location of one bounded immutable record frame in a session segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecordLocation {
+    pub handle: RecordHandle,
+    /// Zero-based immutable segment within the owning branch's round stream.
+    pub segment: u32,
+    pub offset: u64,
+    pub frame_len: u32,
+    pub digest: [u8; 16],
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LedgerFrontier {
+    pub generation: u64,
+    pub end_offset: u64,
+    pub sequence: u64,
+    pub head_digest: [u8; 16],
+    pub head_frame_len: u32,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RoundFrontier {
+    pub round_count: u64,
+    pub index_digest: [u8; 16],
+    pub last_location: Option<RecordLocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BranchFrontier {
+    pub branch: RecordHandle,
+    pub rounds: RoundFrontier,
+    pub tool_call_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SidecarFrontier {
+    pub ledger: LedgerFrontier,
+    pub branches: Vec<BranchFrontier>,
+}
+
+impl SidecarFrontier {
+    pub(crate) fn empty(state: &SessionState) -> Self {
+        Self {
+            ledger: LedgerFrontier::default(),
+            branches: state
+                .branches
+                .iter()
+                .map(|branch| BranchFrontier {
+                    branch: crate::session::log::round_archive::branch_handle(&branch.branch_id),
+                    rounds: RoundFrontier {
+                        round_count: 0,
+                        index_digest: [0; 16],
+                        last_location: None,
+                    },
+                    tool_call_ids: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn sync_branches(
+        &mut self,
+        state: &SessionState,
+    ) -> Result<(), crate::session::StoreError> {
+        if self.branches.len() > state.branches.len()
+            || self
+                .branches
+                .iter()
+                .zip(&state.branches)
+                .any(|(frontier, record)| {
+                    frontier.branch
+                        != crate::session::log::round_archive::branch_handle(&record.branch_id)
+                })
+        {
+            return Err(crate::session::StoreError::Corrupt(
+                "branch frontier order disagrees with session state".into(),
+            ));
+        }
+        self.branches
+            .extend(
+                state.branches[self.branches.len()..]
+                    .iter()
+                    .map(|record| BranchFrontier {
+                        branch: crate::session::log::round_archive::branch_handle(
+                            &record.branch_id,
+                        ),
+                        rounds: RoundFrontier {
+                            round_count: 0,
+                            index_digest: [0; 16],
+                            last_location: None,
+                        },
+                        tool_call_ids: Vec::new(),
+                    }),
+            );
+        Ok(())
+    }
+}
+pub(in crate::session) fn advance_ledger_frontier(
+    frontier: &mut LedgerFrontier,
+    reference: &crate::session::provider_turn::ledger::LedgerReference,
+) -> Result<(), crate::session::StoreError> {
+    if frontier.generation != reference.generation
+        || frontier.sequence.checked_add(1) != Some(reference.sequence)
+        || frontier.end_offset != reference.offset
+        || frontier.head_digest != reference.previous_digest
+    {
+        return Err(crate::session::StoreError::Corrupt(
+            "provider ledger reference is not at the frontier boundary".into(),
+        ));
+    }
+    let end_offset = reference
+        .offset
+        .checked_add(u64::from(reference.frame_len))
+        .ok_or_else(|| {
+            crate::session::StoreError::Corrupt("provider ledger frontier offset overflow".into())
+        })?;
+    frontier.end_offset = end_offset;
+    frontier.sequence = reference.sequence;
+    frontier.head_digest = reference.digest;
+    frontier.head_frame_len = reference.frame_len;
+    Ok(())
+}
+
+pub(crate) fn advance_round_frontier(
+    branch: RecordHandle,
+    frontier: &mut RoundFrontier,
+    location: RecordLocation,
+) -> Result<(), crate::session::StoreError> {
+    let ordinal = frontier.round_count;
+    let mut bytes = b"llxprt-round-frontier-v1".to_vec();
+    bytes.extend_from_slice(&frontier.index_digest);
+    bytes.extend_from_slice(&branch.0);
+    bytes.extend_from_slice(&ordinal.to_le_bytes());
+    bytes.extend_from_slice(&location.handle.0);
+    bytes.extend_from_slice(&location.segment.to_le_bytes());
+    bytes.extend_from_slice(&location.offset.to_le_bytes());
+    bytes.extend_from_slice(&location.frame_len.to_le_bytes());
+    bytes.extend_from_slice(&location.digest);
+    frontier.index_digest = crate::session::log::digest_prefix(&bytes);
+    frontier.round_count = ordinal.checked_add(1).ok_or_else(|| {
+        crate::session::StoreError::Corrupt("round frontier count overflow".into())
+    })?;
+    frontier.last_location = Some(location);
+    Ok(())
+}
+
+impl RecordLocation {
+    pub(crate) fn validate(&self) -> Result<(), crate::session::StoreError> {
+        const MAX_RECORD_FRAME_BYTES: u32 = 64 * 1024 + 128;
+        if self.frame_len == 0 || self.frame_len > MAX_RECORD_FRAME_BYTES {
+            return Err(crate::session::StoreError::Corrupt(
+                "indexed session record has an invalid frame length".into(),
+            ));
+        }
+        self.offset
+            .checked_add(u64::from(self.frame_len))
+            .ok_or_else(|| {
+                crate::session::StoreError::Corrupt(
+                    "indexed session record offset overflows".into(),
+                )
+            })?;
+        Ok(())
+    }
+}
+
+/// Bounded ordered page mapping one branch's round ordinals to immutable frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RoundIndexPage<Entries = Vec<RoundIndexEntry>> {
+    pub format_version: u32,
+    pub branch: RecordHandle,
+    pub page_number: u64,
+    pub entries: Entries,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RoundIndexEntry {
+    pub ordinal: u64,
+    pub record: RecordLocation,
+}
+
+impl RoundIndexPage {
+    pub(crate) const FORMAT_VERSION: u32 = 1;
+    pub(crate) const MAX_ENTRIES: usize = 128;
+}
+
+impl<Entries: AsRef<[RoundIndexEntry]>> RoundIndexPage<Entries> {
+    pub(crate) fn validate(&self) -> Result<(), crate::session::StoreError> {
+        let entries = self.entries.as_ref();
+        if self.format_version != RoundIndexPage::FORMAT_VERSION
+            || entries.len() > RoundIndexPage::MAX_ENTRIES
+        {
+            return Err(crate::session::StoreError::Corrupt(
+                "round index page has an unsupported version or size".into(),
+            ));
+        }
+        let mut previous = None;
+        for entry in entries {
+            entry.record.validate()?;
+            if previous.is_some_and(|ordinal: u64| ordinal.checked_add(1) != Some(entry.ordinal)) {
+                return Err(crate::session::StoreError::Corrupt(
+                    "round index ordinals are not contiguous".into(),
+                ));
+            }
+            previous = Some(entry.ordinal);
+        }
+        Ok(())
+    }
+}
+
+/// Ordered durable reference to one provider-turn ledger record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(test)]
+pub(crate) struct ProviderTurnIndexEntry {
+    pub sequence: u64,
+    pub transaction: RecordHandle,
+    pub lease: RecordHandle,
+    pub record: RecordLocation,
+}
+
+/// Bounded ordered page of provider-turn ledger references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(test)]
+pub(crate) struct ProviderTurnIndexPage {
+    pub format_version: u32,
+    pub entries: Vec<ProviderTurnIndexEntry>,
+}
+
+#[test]
+fn round_frontier_digest_binds_earlier_page_locations() {
+    let branch = RecordHandle([0x44; 16]);
+    let location = |offset, id| RecordLocation {
+        handle: RecordHandle([id; 16]),
+        segment: 0,
+        offset,
+        frame_len: 64,
+        digest: [id; 16],
+    };
+    let locations = (0..130)
+        .map(|ordinal| location(ordinal * 64, ordinal as u8))
+        .collect::<Vec<_>>();
+    let mut original = RoundFrontier {
+        round_count: 0,
+        index_digest: [0; 16],
+        last_location: None,
+    };
+    for location in &locations {
+        advance_round_frontier(branch, &mut original, *location).unwrap();
+    }
+    let mut changed = RoundFrontier {
+        round_count: 0,
+        index_digest: [0; 16],
+        last_location: None,
+    };
+    for (ordinal, location) in locations.iter().enumerate() {
+        let mut location = *location;
+        if ordinal == 0 {
+            location.segment = 1;
+        }
+        advance_round_frontier(branch, &mut changed, location).unwrap();
+    }
+    assert_eq!(original.round_count, changed.round_count);
+    assert_eq!(original.last_location, changed.last_location);
+    assert_ne!(original.index_digest, changed.index_digest);
+}
+
+#[cfg(test)]
+impl ProviderTurnIndexPage {
+    pub(crate) const FORMAT_VERSION: u32 = 1;
+    pub(crate) const MAX_ENTRIES: usize = 128;
+
+    pub(crate) fn validate(&self) -> Result<(), crate::session::StoreError> {
+        if self.format_version != Self::FORMAT_VERSION || self.entries.len() > Self::MAX_ENTRIES {
+            return Err(crate::session::StoreError::Corrupt(
+                "provider-turn index page has an unsupported version or size".into(),
+            ));
+        }
+        let mut previous = None;
+        for entry in &self.entries {
+            entry.record.validate()?;
+            if previous.is_some_and(|sequence: u64| sequence >= entry.sequence) {
+                return Err(crate::session::StoreError::Corrupt(
+                    "provider-turn index sequence is not increasing".into(),
+                ));
+            }
+            previous = Some(entry.sequence);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    fn location(offset: u64, handle: u8) -> RecordLocation {
+        RecordLocation {
+            handle: RecordHandle([handle; 16]),
+            segment: 0,
+            offset,
+            frame_len: 64,
+            digest: [handle; 16],
+        }
+    }
+
+    #[test]
+    fn round_index_pages_are_bounded_contiguous_and_roundtrip() {
+        let page = RoundIndexPage {
+            format_version: RoundIndexPage::FORMAT_VERSION,
+            branch: RecordHandle([7; 16]),
+            page_number: 0,
+            entries: vec![
+                RoundIndexEntry {
+                    ordinal: 4,
+                    record: location(0, 1),
+                },
+                RoundIndexEntry {
+                    ordinal: 5,
+                    record: location(64, 2),
+                },
+            ],
+        };
+        page.validate().unwrap();
+        let encoded = serde_json::to_vec(&page).unwrap();
+        let decoded: RoundIndexPage = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, page);
+
+        let mut gap = page.clone();
+        gap.entries[1].ordinal = 6;
+        assert!(matches!(
+            gap.validate(),
+            Err(crate::session::StoreError::Corrupt(_))
+        ));
+        let mut oversized = page;
+        oversized.entries.resize(
+            RoundIndexPage::MAX_ENTRIES + 1,
+            RoundIndexEntry {
+                ordinal: 0,
+                record: location(0, 3),
+            },
+        );
+        assert!(matches!(
+            oversized.validate(),
+            Err(crate::session::StoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn provider_turn_pages_require_order_and_valid_locations() {
+        let entry = |sequence, id| ProviderTurnIndexEntry {
+            sequence,
+            transaction: RecordHandle([id; 16]),
+            lease: RecordHandle([id.wrapping_add(1); 16]),
+            record: location(sequence * 64, id),
+        };
+        let page = ProviderTurnIndexPage {
+            format_version: ProviderTurnIndexPage::FORMAT_VERSION,
+            entries: vec![entry(2, 1), entry(5, 3)],
+        };
+        page.validate().unwrap();
+        let mut duplicate = page;
+        duplicate.entries[1].sequence = 2;
+        assert!(matches!(
+            duplicate.validate(),
+            Err(crate::session::StoreError::Corrupt(_))
+        ));
+        let mut invalid_location = entry(1, 9);
+        invalid_location.record.frame_len = u32::MAX;
+        assert!(matches!(
+            invalid_location.record.validate(),
+            Err(crate::session::StoreError::Corrupt(_))
+        ));
+    }
 }

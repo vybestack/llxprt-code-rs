@@ -12,7 +12,13 @@ fn branch() -> BranchRecord {
         prompt: "hello".into(),
         digest: crate::limits::prompt_digest("hello"),
         lifecycle: Lifecycle::Pending,
-        rounds: Vec::new(),
+        round_count: 0,
+        tool_entry_count: 0,
+        assistant_bytes: 0,
+        argument_bytes: 0,
+        result_bytes: 0,
+        final_round_has_calls: false,
+        final_round_assistant_digest: [0; 32],
         stream_retries: Vec::new(),
         summary: String::new(),
         error: String::new(),
@@ -217,4 +223,30 @@ fn telemetry_float_roundtrip_still_rejects_wrong_transaction_id() {
         error.to_string(),
         "corrupt session state: session transaction id mismatch"
     );
+}
+
+#[test]
+fn paged_replay_starts_at_the_committed_cursor_and_reads_the_next_frame() {
+    let first = encode_frame(1, [0; DIGEST_LEN], &[reservation()]).unwrap();
+    let second = encode_frame(2, first.digest, &[telemetry_event(10.0, 0.5)]).unwrap();
+    let bytes = [first.bytes.clone(), second.bytes].concat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segment.log");
+    std::fs::write(&path, bytes).unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    let mut state = SessionState::empty("test");
+    super::super::replay::apply_batch(&mut state, &first.batch).unwrap();
+    let cursor = ReplayCursor {
+        seq: 1,
+        offset: first.bytes.len() as u64,
+        digest: first.digest,
+        events: 1,
+    };
+
+    let result = replay_read_mode(&mut file, &mut state, cursor, false, false).unwrap();
+    assert_eq!(result.cursor.seq, 2);
+    assert_eq!(result.cursor.events, 2);
+    assert_eq!(result.cursor.offset, std::fs::metadata(path).unwrap().len());
+    assert_eq!(state.branches.len(), 1);
+    assert!(state.branches[0].telemetry.is_some());
 }

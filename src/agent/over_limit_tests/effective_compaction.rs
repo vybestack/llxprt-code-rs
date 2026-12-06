@@ -56,7 +56,8 @@ fn current_tool_history_compacts_at_the_owning_request_source() {
     let state = store.snapshot().unwrap();
     let branch = &state.branches[0];
     assert_eq!(branch.lifecycle, crate::session::Lifecycle::Completed);
-    for (index, round) in branch.rounds[..3].iter().enumerate() {
+    for index in 0..3 {
+        let round = store.read_archived_round(&branch.branch_id, index).unwrap();
         assert_eq!(round.calls[0].id, format!("r{}", index + 1));
         assert!(round.calls[0].result.contains("CTXDIGEST v1"));
         assert!(round.calls[0].result_live.is_empty());

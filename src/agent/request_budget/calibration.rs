@@ -104,57 +104,82 @@ fn count(wire: &[u8], tokenizer: Option<&dyn Tokenizer>) -> Result<u64, Calibrat
     }
 }
 
-fn terms(wire: &[u8], tokenizer: Option<&dyn Tokenizer>) -> Result<BoundTerms, CalibrationError> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(wire).map_err(|_| CalibrationError::Projection)?;
-    if let Some(response) = value.get("response") {
-        value = response.clone();
+fn count_value(
+    value: &impl serde::Serialize,
+    tokenizer: Option<&dyn Tokenizer>,
+) -> Result<u64, CalibrationError> {
+    match tokenizer {
+        Some(tokenizer) => {
+            let bytes = serde_json::to_vec(value).map_err(|_| CalibrationError::Projection)?;
+            tokenizer.count(&bytes)
+        }
+        None => {
+            let mut counter = super::ByteCounter(0);
+            serde_json::to_writer(&mut counter, value).map_err(|_| CalibrationError::Projection)?;
+            Ok((counter.0 as u64).div_ceil(3))
+        }
     }
-    let count = |value: &serde_json::Value| -> Result<Option<u64>, CalibrationError> {
-        let bytes = serde_json::to_vec(value).map_err(|_| CalibrationError::Projection)?;
-        Ok(Some(count(&bytes, tokenizer)?))
-    };
-    let tools = value
-        .get("tools")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let mut system = vec![];
+}
+
+struct Framing<'a>(&'a serde_json::Map<String, serde_json::Value>);
+
+impl serde::Serialize for Framing<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in self.0 {
+            if !["tools", "system", "instructions", "messages", "input"].contains(&key.as_str()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+fn terms(wire: &[u8], tokenizer: Option<&dyn Tokenizer>) -> Result<BoundTerms, CalibrationError> {
+    let root: serde_json::Value =
+        serde_json::from_slice(wire).map_err(|_| CalibrationError::Projection)?;
+    let value = root.get("response").unwrap_or(&root);
+    let null = serde_json::Value::Null;
+    let tools = value.get("tools").unwrap_or(&null);
+    let mut system = Vec::new();
     for key in ["system", "instructions"] {
         if let Some(head) = value.get(key) {
-            system.push(head.clone());
+            system.push(head);
         }
     }
-    let mut body = value
-        .get("messages")
-        .or_else(|| value.get("input"))
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    if let Some(messages) = body.as_array_mut() {
-        messages.retain(|message| {
+    let source_body = value.get("messages").or_else(|| value.get("input"));
+    let mut body_messages = Vec::new();
+    let body_count = if let Some(messages) = source_body.and_then(serde_json::Value::as_array) {
+        for message in messages {
             if matches!(
-                message.get("role").and_then(|v| v.as_str()),
+                message.get("role").and_then(serde_json::Value::as_str),
                 Some("system" | "developer")
             ) {
-                system.push(message.clone());
-                false
+                system.push(message);
             } else {
-                true
+                body_messages.push(message);
             }
-        });
-    }
+        }
+        count_value(&body_messages, tokenizer)?
+    } else {
+        count_value(source_body.unwrap_or(&null), tokenizer)?
+    };
     let output_reserve = ["max_output_tokens", "max_completion_tokens", "max_tokens"]
         .iter()
-        .find_map(|key| value.get(key).and_then(|v| v.as_u64()));
-    for key in ["tools", "system", "instructions", "messages", "input"] {
-        if let Some(object) = value.as_object_mut() {
-            object.remove(key);
-        }
-    }
+        .find_map(|key| value.get(key).and_then(serde_json::Value::as_u64));
+    let framing = match value.as_object() {
+        Some(object) => count_value(&Framing(object), tokenizer)?,
+        None => count_value(value, tokenizer)?,
+    };
     Ok(BoundTerms {
-        system: count(&serde_json::Value::Array(system))?,
-        tools: count(&tools)?,
-        body: count(&body)?,
-        framing: count(&value)?,
+        system: Some(count_value(&system, tokenizer)?),
+        tools: Some(count_value(tools, tokenizer)?),
+        body: Some(body_count),
+        framing: Some(framing),
         output_reserve,
         terminal_reserve: 0,
     })

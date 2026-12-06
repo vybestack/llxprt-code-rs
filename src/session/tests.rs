@@ -10,6 +10,58 @@ fn fresh_session_ids_are_distinct_and_valid() {
 use super::*;
 
 #[test]
+fn duplicate_tool_id_across_checkpoints_is_refused() {
+    fn round(id: &str) -> RoundRecord {
+        RoundRecord {
+            thinking: String::new(),
+            continuation: None,
+            assistant: String::new(),
+            calls: vec![ToolCallRecord {
+                id: id.into(),
+                name: "write_file".into(),
+                args: r#"{"path":"x","content":"y"}"#.into(),
+                ok: true,
+                refused: false,
+                result: "written".into(),
+                result_live: "written".into(),
+            }],
+        }
+    }
+    fn archive_files(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut contents = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                contents.extend(archive_files(&path));
+            } else {
+                contents.push((path.clone(), std::fs::read(path).unwrap()));
+            }
+        }
+        contents.sort_by(|a, b| a.0.cmp(&b.0));
+        contents
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let session = SessionId::fresh();
+    let store = SessionStore::load_at(&session, root.path()).unwrap();
+    let reserved = store.start_request(None, None, "P", root.path()).unwrap();
+    let first = round("duplicate-id");
+    store
+        .checkpoint(&reserved, std::slice::from_ref(&first))
+        .unwrap();
+    drop(store);
+
+    let store = SessionStore::load_at(&session, root.path()).unwrap();
+    let before_archive = archive_files(&store.session_dir);
+    let supplied = [first, round("duplicate-id")];
+    assert!(matches!(
+        store.checkpoint(&reserved, &supplied),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(archive_files(&store.session_dir), before_archive);
+}
+
+#[test]
 fn session_entries_reject_symlinks_and_special_files_without_blocking() {
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -74,6 +126,7 @@ fn session_lock_timeout_does_not_execute_or_mutate_and_later_recovers() {
         operation_metrics: Mutex::new(StoreMetrics::default()),
         observations: Mutex::new(telemetry::Observations::default()),
         context: Mutex::new(None),
+        provider_turns: Mutex::new(Default::default()),
     };
     let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -191,6 +244,7 @@ fn tool_call_record_debug_omits_live_payload_in_embedded_round() {
     }
 }
 
+mod publish_links;
 mod vault_entropy;
 
 mod telemetry_roundtrip;

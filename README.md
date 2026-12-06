@@ -73,10 +73,11 @@ tests/
 
 Design constraints kept on purpose, and why:
 
-- **One process, one turn.** State that must survive a process is persisted in two fixed,
-  generation-numbered slots under `<config>/code-rs-sessions/<id>`; state that is per-request
-  (the model transcript for this turn) lives in memory for the lifetime of that process. An
-  interrupted slot write leaves the preceding valid generation available for recovery.
+- **One process, one turn.** Durable session state lives under
+  `<config>/code-rs-sessions/<id>`. The session log and snapshots track branch metadata;
+  rounds, provider transitions, and context artifacts have separate indexed or append-only
+  storage. Context publications stage a generation before swapping it into `committed`, with
+  `.prev` retained during the swap. See [session storage](docs/session-storage.md).
 - **Exactly one JSON object on stdout.** Scripts and the parity harness parse it directly
   with no line sniffing. All human-facing logs go to stderr.
 - **Fail fast.** A missing keyfile, empty base-url, bad profile, or unsupported
@@ -194,7 +195,7 @@ Example success object:
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[9]}
+# {"session_state_versions":[10]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading
@@ -218,7 +219,7 @@ complete storage source trees (records, framed log/snapshot codecs, context
 artifacts, vault, reasoning and telemetry), not just an empty sample record.
 The guard is deliberately conservative: covered source edits require a version
 bump and a new versioned fingerprint even if their layout impact is compatible.
-This change only exposes the existing format **7**; it does not change disk bytes.
+This build writes and reads session format **10**. The session directory contains the framed session log and snapshots, indexed round-archive files, the provider-turn ledger, and a `context/` directory with committed context generations. Each generation contains a spine, vault manifest and encrypted vault slots, policy/checkpoint data, and request-prefix metadata. Rounds and provider transitions are read from disk on demand. There is no reader or migration for format 9 or older; a v9 session is refused, so start a new session.
 
 ## `--session` and `--turn` semantics (documented current behavior)
 
@@ -229,19 +230,18 @@ This change only exposes the existing format **7**; it does not change disk byte
   Omitting `--session` uses the literal label `default`. Do not use a sensitive value as a
   session ID.
 - No `--turn` runs the **next** turn: the first invocation of a session runs turn 1,
-  the second runs turn 2, and each new turn materializes all prior turn history as context
-  and **continues in the same workspace**.
+  the second runs turn 2. Earlier rounds and provider transitions remain in disk-backed
+  archives and are read as needed; the selected branch continues in the same workspace.
 - `--turn N` where `N == latest+1` runs that next turn. `N <= latest` **replays** that
   turn: a completed branch with the same prompt at that turn is served entirely from the
   persisted session with no model request. If you pass a **different** prompt for an
   earlier turn, that becomes a new branch with explicit parent lineage and a fresh `branch_id`
   and does not corrupt the other turns' transcripts. Turn 0 is a usage error; a gap above
   `latest+1` is rejected.
-- The transcript stores each turn's `prompt`, FNV-1a `digest`, and observed tool entries in
-  generation-numbered `session.json` and `session.alt.json` slots under a per-session `flock`.
-  Writes use retained directory and file descriptors, file and directory syncs, and post-sync
-  identity checks. Readers select the newest valid generation and can recover from one malformed
-  slot. Replays read the persisted record; they never rewrite history.
+- The session log stores branch metadata and references to archived rounds. Round payloads
+  live in indexed `round-data-*` files; provider transitions live in
+  `provider-turn-ledger.log` with a separate manifest. Context state is published in
+  `context/committed` generations. Replays use persisted records and do not rewrite history.
 - `--cwd` is pinned to the session on its first turn; subsequent turns on the same session
   with a different cwd are rejected. `-p`/`--prompt` sets the prompt; when it is
   omitted the entire stdin is the prompt.
@@ -378,7 +378,7 @@ The session store and subprocess runner are Unix-only by design; there is no Win
 
 ## cwd safety
 
-Sessions are pinned to a working directory (`session.json["cwd"]`) on their first turn
+Sessions are pinned to a working directory in their persisted session state on the first turn
 and enforce it on every later turn (`cwd-mismatch`). File tools retain one descriptor-relative
 workspace capability for the complete turn; path arguments cannot escape it through `..`,
 absolute paths, symlinks, or a concurrent rename of the workspace path. `run_shell_command`

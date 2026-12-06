@@ -31,7 +31,7 @@ fn reported_zero_native_call_placeholder_fails_instead_of_wrapping_up() {
         let store = store(root.path());
         let snapshot = store.snapshot().unwrap();
         // No tool round was executed or manufactured from the placeholder.
-        assert!(snapshot.branches[0].rounds.is_empty());
+        assert!(snapshot.branches[0].round_count == 0);
         assert!(
             store
                 .start_request(
@@ -54,10 +54,14 @@ fn forced_summary_placeholder_also_fails() {
     );
     assert_failed(&envelope, root.path());
     assert_eq!(requests.len(), 2);
-    assert!(store(root.path()).snapshot().unwrap().branches[0]
-        .rounds
-        .iter()
-        .all(|round| round.calls.is_empty()));
+    let store = store(root.path());
+    let snapshot = store.snapshot().unwrap();
+    let branch = &snapshot.branches[0];
+    assert!((0..branch.round_count).all(|ordinal| store
+        .read_archived_round(&branch.branch_id, ordinal)
+        .unwrap()
+        .calls
+        .is_empty()));
 }
 
 #[test]
@@ -74,11 +78,15 @@ fn placeholder_after_real_work_preserves_calls_but_cannot_claim_completion() {
     );
     assert_failed(&envelope, root.path());
     assert_eq!(requests.len(), 2);
-    let snapshot = store(root.path()).snapshot().unwrap();
-    let calls = snapshot.branches[0]
-        .rounds
-        .iter()
-        .flat_map(|round| &round.calls)
+    let store = store(root.path());
+    let snapshot = store.snapshot().unwrap();
+    let calls = (0..snapshot.branches[0].round_count)
+        .flat_map(|ordinal| {
+            store
+                .read_archived_round(&snapshot.branches[0].branch_id, ordinal)
+                .unwrap()
+                .calls
+        })
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "list_directory");

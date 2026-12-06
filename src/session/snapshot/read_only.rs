@@ -28,20 +28,27 @@ pub(in crate::session) fn read_transcript(
     let _guard = SessionFileLock(&file);
     let manifest = read_manifest(&dir)?
         .ok_or_else(|| StoreError::Corrupt("session manifest is missing".into()))?;
-    let loaded = match load_set_mode(&dir, &manifest, &manifest.current, true, false) {
-        Ok(current) => current,
-        Err(current_error) => {
-            let previous = manifest
-                .previous
-                .as_ref()
-                .ok_or_else(|| StoreError::Corrupt(current_error.to_string()))?;
-            load_set_mode(&dir, &manifest, previous, false, false)
-                .map_err(|previous_error| combined_recovery_error(current_error, previous_error))?
+    let loaded = match load_candidate(&dir, &manifest, &manifest.current, true, Some(&session.id)) {
+        Ok(candidate) => {
+            recovery::preflight(
+                &dir,
+                &candidate.base,
+                &candidate.loaded.sidecar_frontier,
+                &candidate.scan,
+                None,
+                Some(&manifest),
+                false,
+            )?;
+            candidate.loaded
         }
+        Err(ReplayError::Candidate(current_error)) => {
+            let Some(previous) = &manifest.previous else {
+                return Err(current_error);
+            };
+            load_retained(&dir, &manifest, previous, &session.id, current_error)?
+        }
+        Err(ReplayError::Sidecar(error)) => return Err(error),
     };
-    if loaded.state.session_id != session.id {
-        return Err(StoreError::Corrupt("session id mismatch".into()));
-    }
     Ok(loaded.state)
 }
 
@@ -55,7 +62,7 @@ pub(crate) fn persisted_version(session_id: &str) -> Option<u32> {
     let sessions = config.sub_dir("code-rs-sessions").ok()?;
     let dir = sessions.sub_dir(&session.id).ok()?;
     let manifest = read_manifest(&dir).ok()??;
-    let bytes = read_artifact(&dir, &manifest.current.snapshot, MAX_SESSION_BYTES + 4096).ok()?;
+    let bytes = read_artifact(&dir, &manifest.current.snapshot, MAX_SNAPSHOT_BYTES).ok()?;
     if log::full_digest(&bytes) != manifest.current.snapshot_digest {
         return None;
     }

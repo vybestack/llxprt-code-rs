@@ -105,5 +105,5 @@ fn output_failure_terminally_persists_typed_turn_error_without_request_replay() 
     assert_eq!(calls.get(), 1);
     let state = store.snapshot().unwrap();
     assert_eq!(state.branches[0].lifecycle, Lifecycle::Failed);
-    assert!(state.branches[0].rounds.is_empty());
+    assert!(state.branches[0].round_count == 0);
 }

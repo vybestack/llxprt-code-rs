@@ -6,30 +6,6 @@ mod executions;
 
 use diagnostics::over_limit_message;
 
-use crate::session::HistoryTurn;
-
-/// Reclaims redundant prior-round assistant narration using the completed summary.
-/// Tool calls, admitted result digests and prompts stay addressable and paired. A
-/// turn without a completed semantic summary is not eligible for this reclamation.
-pub(crate) fn compact_history(history: &mut [HistoryTurn]) -> bool {
-    let mut changed = false;
-    for turn in history {
-        if turn.summary.is_empty() {
-            continue;
-        }
-        for round in &mut turn.rounds {
-            if round.continuation.is_none()
-                && round.assistant != turn.summary
-                && !round.assistant.is_empty()
-            {
-                round.assistant.clear();
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
 /// Replace only previously observed results with their successfully admitted durable
 /// projection. The newest tool round is mandatory live evidence; neither it nor the
 /// call/return framing, instructions, correction notices or usage counters are changed.
@@ -87,29 +63,93 @@ use super::AttemptState;
 use crate::agent::{AgentError, LlmResult};
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 
+#[derive(Default)]
+pub(super) struct CompactionFacts {
+    summaries: std::collections::HashSet<String>,
+    assistant_text_digests: std::collections::HashSet<[u8; 32]>,
+    checkpoint_summary: String,
+    /// Some summarized turn still has nonempty narration besides its summary.
+    narration_eligible: bool,
+}
+
+impl CompactionFacts {
+    fn from_history(
+        store: &SessionStore,
+        history: &crate::session::HistoryCursor,
+    ) -> Result<Self, crate::session::StoreError> {
+        let mut facts = Self::default();
+        for (turn_index, turn) in history.iter().enumerate() {
+            facts.checkpoint_summary.clone_from(&turn.summary);
+            if turn.summary.is_empty() {
+                continue;
+            }
+            facts.summaries.insert(turn.summary.clone());
+            for ordinal in 0..turn.round_count {
+                let round = history.read_round(store, turn_index, ordinal)?;
+                if round.continuation.is_none() && round.assistant != turn.summary {
+                    facts.narration_eligible |= !round.assistant.is_empty();
+                    facts
+                        .assistant_text_digests
+                        .insert(Self::digest(&round.assistant));
+                }
+            }
+        }
+        Ok(facts)
+    }
+
+    fn digest(text: &str) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(text.as_bytes()).into()
+    }
+}
+
+/// Test view of main's `compact_history`: reports whether the history has
+/// eligible narration and clears it from `requests` the way a committed
+/// compaction does.
+#[cfg(test)]
+pub(super) fn compact_history_narration(
+    store: &SessionStore,
+    reserved: &ReservedRequest,
+    requests: &mut [serdes_ai::core::ModelRequest],
+) -> bool {
+    let facts = CompactionFacts::from_history(store, &reserved.history).unwrap();
+    if facts.narration_eligible {
+        content::compact_narration(requests, &facts);
+    }
+    facts.narration_eligible
+}
+
 impl super::Turn<'_> {
     /// Materialize the first request after one preservation-oriented recovery attempt.
     pub(super) fn preflight_recovery(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
     ) -> Result<Vec<serdes_ai::core::ModelRequest>, AgentError> {
         self.renew(store, reserved)?;
         let mut requests = store
-            .resume_request_prefix(reserved, self.materialize_requests(reserved), {
-                let mut tail = reserved
-                    .history
-                    .last()
-                    .and_then(|h| h.rounds.last())
-                    .map(crate::adapter::persisted_round_requests)
-                    .unwrap_or_default();
-                tail.push(crate::adapter::user_request(&reserved.prompt));
-                tail
-            })
+            .resume_request_prefix(
+                reserved,
+                || self.materialize_requests(store, reserved),
+                |parent| {
+                    let mut tail = Vec::new();
+                    if parent.round_count > 0 {
+                        let turn_index = reserved.history.len() - 1;
+                        let round = reserved.history.read_round(
+                            store,
+                            turn_index,
+                            parent.round_count - 1,
+                        )?;
+                        tail.extend(crate::adapter::persisted_round_requests(&round));
+                    }
+                    tail.push(crate::adapter::user_request(&reserved.prompt));
+                    Ok(tail)
+                },
+            )
             .map_err(AgentError::from_store)?;
         let tools = crate::tools::tool_specs(self.allow_shell);
         if self.checkpoint_requested
-            && self.compact_provider_context(&mut reserved.clone(), &mut requests, &[])
+            && self.compact_with(store, reserved, &mut requests, &[], false)?
         {
             self.checkpoint_pending.set(Some(
                 crate::context_policy::cache::CutTrigger::ExplicitRequest,
@@ -119,7 +159,7 @@ impl super::Turn<'_> {
             return Ok(requests);
         }
         let original = request_total_bytes(&requests, &tools);
-        self.compact_provider_context(reserved, &mut requests, &[]);
+        self.compact_provider_context(store, reserved, &mut requests, &[])?;
         if crate::agent::round_budget_exceeded(&requests, &tools, self.context_limit) {
             return Err(self.dead(
                 store,
@@ -135,7 +175,7 @@ impl super::Turn<'_> {
     pub(super) fn provider_round_with_recovery(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         attempt: &mut AttemptState,
         phases: (&'static str, &'static str),
@@ -153,8 +193,12 @@ impl super::Turn<'_> {
                 let first = failure
                     .context_limit_message()
                     .expect("context limit guard");
-                if !self.compact_provider_context(reserved, &mut attempt.requests, &attempt.rounds)
-                {
+                if !self.compact_provider_context(
+                    store,
+                    reserved,
+                    &mut attempt.requests,
+                    &attempt.rounds,
+                )? {
                     return Err(self.provider_context_unchanged_dead(
                         store,
                         reserved,
@@ -203,18 +247,33 @@ impl super::Turn<'_> {
     /// serialization timestamps still count in admission, never retry eligibility.
     pub(super) fn compact_provider_context(
         &self,
-        reserved: &mut ReservedRequest,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
         requests: &mut Vec<serdes_ai::core::ModelRequest>,
         rounds: &[RoundRecord],
-    ) -> bool {
-        let mut history = reserved.clone();
-        let history_changed = compact_history(&mut history.history);
+    ) -> Result<bool, AgentError> {
+        self.compact_with(store, reserved, requests, rounds, true)
+    }
+
+    /// `remember` records a committed narration clear for the rest of the turn;
+    /// the explicit checkpoint probe in preflight does not.
+    fn compact_with(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        rounds: &[RoundRecord],
+        remember: bool,
+    ) -> Result<bool, AgentError> {
+        let history = CompactionFacts::from_history(store, &reserved.history)
+            .map_err(AgentError::from_store)?;
         let mut candidate = requests.clone();
         // The resumed prefix can include live projections absent from the
         // transcript. Never splice it by a re-materialized transcript length.
         let current = content::current_prompt_start(requests, &reserved.prompt);
+        let history_changed = history.narration_eligible && !self.narration_cleared.get();
         if history_changed {
-            content::compact_narration(&mut candidate[..current], &reserved.history);
+            content::compact_narration(&mut candidate[..current], &history);
         }
         let results_changed = compact_observed_results(&mut candidate[current..], rounds, false);
         let tools = crate::tools::tool_specs(self.allow_shell);
@@ -223,17 +282,17 @@ impl super::Turn<'_> {
         // If they cannot fit (or a provider rejected an otherwise unchanged request),
         // reclaim older complete executions, never half of a call/result pair.
         if crate::agent::round_budget_exceeded(&candidate, &tools, self.context_limit) || !changed {
-            changed |= executions::elide_oldest(&mut candidate, &reserved.history);
+            changed |= executions::elide_oldest(&mut candidate, &history);
         }
         if !changed {
             changed = self.compact_latest_read(&mut candidate, rounds, &reserved.prompt, &tools);
         }
         if !changed {
-            return false;
+            return Ok(false);
         }
-        content::checkpoint_head(&mut candidate, &reserved.history);
+        content::checkpoint_head(&mut candidate, &history);
         while crate::agent::round_budget_exceeded(&candidate, &tools, self.context_limit) {
-            if !executions::elide_oldest(&mut candidate, &reserved.history) {
+            if !executions::elide_oldest(&mut candidate, &history) {
                 break;
             }
         }
@@ -241,14 +300,16 @@ impl super::Turn<'_> {
         // opted-in latest read to use its admitted durable handle.
         self.compact_latest_read(&mut candidate, rounds, &reserved.prompt, &tools);
         if !content::content_shrank(requests, &candidate) {
-            return false;
+            return Ok(false);
         }
         self.checkpoint_pending.set(Some(
             crate::context_policy::cache::CutTrigger::BudgetPressure,
         ));
-        reserved.history = history.history;
         *requests = candidate;
-        true
+        if remember {
+            self.narration_cleared.set(true);
+        }
+        Ok(true)
     }
 
     fn compact_latest_read(
@@ -302,7 +363,7 @@ impl super::Turn<'_> {
     pub(super) fn recover_request_budget(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         requests: &mut Vec<serdes_ai::core::ModelRequest>,
         tools: &[crate::tools::ToolSpec],
         rounds: &[RoundRecord],
@@ -311,7 +372,7 @@ impl super::Turn<'_> {
             return Ok(());
         }
         let original = request_total_bytes(requests, tools);
-        self.compact_provider_context(reserved, requests, rounds);
+        self.compact_provider_context(store, reserved, requests, rounds)?;
         if crate::agent::round_budget_exceeded(requests, tools, self.context_limit) {
             return Err(self.dead(
                 store,

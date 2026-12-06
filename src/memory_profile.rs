@@ -63,6 +63,10 @@ struct Event<'a> {
     rss_bytes: u64,
     peak_rss_bytes: u64,
     new_peak: bool,
+    heap_allocated_bytes: u64,
+    heap_freed_bytes: u64,
+    heap_live_bytes: u64,
+    heap_peak_live_bytes: u64,
     round_index: Option<u64>,
     call_index: Option<u64>,
     executed_tool_calls: u64,
@@ -94,6 +98,7 @@ struct State {
     assistant_bytes: u64,
     args_bytes: u64,
     output_bytes: u64,
+    last_allocations: crate::allocation_counters::Snapshot,
     branch_count: Option<u64>,
     round_count: Option<u64>,
     finalized: bool,
@@ -129,6 +134,7 @@ impl Profiler {
             assistant_bytes: 0,
             args_bytes: 0,
             output_bytes: 0,
+            last_allocations: crate::allocation_counters::snapshot(),
             branch_count: None,
             round_count: None,
             finalized: false,
@@ -189,6 +195,14 @@ impl Profiler {
         sample: Sample,
     ) -> Result<(), ProfilingError> {
         let mut state = self.lock_state("write")?;
+        let allocations = crate::allocation_counters::snapshot();
+        let heap_allocated_bytes = allocations
+            .allocated
+            .saturating_sub(state.last_allocations.allocated);
+        let heap_freed_bytes = allocations
+            .freed
+            .saturating_sub(state.last_allocations.freed);
+        state.last_allocations = allocations;
         let new_peak = state
             .observed_peak
             .is_none_or(|peak| sample.peak_rss_bytes > peak);
@@ -216,6 +230,10 @@ impl Profiler {
             rss_bytes: sample.rss_bytes,
             peak_rss_bytes: sample.peak_rss_bytes,
             new_peak,
+            heap_allocated_bytes,
+            heap_freed_bytes,
+            heap_live_bytes: allocations.live,
+            heap_peak_live_bytes: allocations.peak_live,
             round_index: data.round_index,
             call_index: data.call_index,
             executed_tool_calls: state.executed_tool_calls,

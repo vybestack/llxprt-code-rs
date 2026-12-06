@@ -55,7 +55,10 @@ fn mixed_naming_and_bulk_read_keep_live_bytes_but_reopen_digest_only() {
     assert!(!live.contains("CTXDIGEST"));
     drop(batches);
     let state = SessionStore::load(&id).unwrap().snapshot().unwrap();
-    let records = &state.branches[0].rounds[0].calls;
+    let records = &store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap()
+        .calls;
     assert!(!records[0].ok);
     assert!(!records[0].refused);
     assert!(records[1].ok);
@@ -97,9 +100,19 @@ fn output_exhaustion_keeps_charged_naming_prefix_and_never_executes_suffix() {
     let state = SessionStore::load(&id).unwrap().snapshot().unwrap();
     let branch = &state.branches[0];
     assert_eq!(branch.lifecycle, Lifecycle::Failed);
-    assert_eq!(branch.rounds.len(), 1);
-    assert_eq!(branch.rounds[0].calls.len(), 1);
-    let record = &branch.rounds[0].calls[0];
+    assert_eq!(branch.round_count, 1);
+    assert_eq!(
+        store
+            .read_archived_round(&branch.branch_id, 0)
+            .unwrap()
+            .calls
+            .len(),
+        1
+    );
+    let record = &store
+        .read_archived_round(&branch.branch_id, 0)
+        .unwrap()
+        .calls[0];
     assert_eq!(record.id, "unknown");
     assert_eq!((record.ok, record.refused), (false, false));
     assert_eq!(record.result.len(), 32);

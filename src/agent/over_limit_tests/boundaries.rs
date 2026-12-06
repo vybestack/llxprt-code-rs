@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::agent::over_limit::request_total_bytes;
-use crate::session::{HistoryTurn, ToolCallRecord};
+use crate::session::ToolCallRecord;
 
 pub(super) fn admitted_round(store: &SessionStore, id: &str, text: &str) -> RoundRecord {
     let projection = store.compact_tool_result("read_file", text).unwrap();
@@ -33,7 +33,7 @@ pub(super) fn append_live(requests: &mut Vec<serdes_ai::core::ModelRequest>, rou
 
 #[test]
 fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
-    let (cwd, store, mut reserved) = recovery_store("measured-current");
+    let (cwd, store, reserved) = recovery_store("measured-current");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().to_path_buf(),
@@ -42,14 +42,16 @@ fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
     let turn = Turn::new(&agent).unwrap();
     let old = admitted_round(&store, "old", &"old evidence\n".repeat(1200));
     let latest = admitted_round(&store, "latest", &"最新 evidence\n".repeat(1200));
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     append_live(&mut requests, &old);
     append_live(&mut requests, &latest);
     requests.push(user_request("mandatory correction notice"));
     let tools = crate::tools::tool_specs(false);
     let original = request_total_bytes(&requests, &tools);
     let rounds = vec![old, latest];
-    assert!(turn.compact_provider_context(&mut reserved, &mut requests, &rounds));
+    assert!(turn
+        .compact_provider_context(&store, &reserved, &mut requests, &rounds)
+        .unwrap());
     let after = request_total_bytes(&requests, &tools);
     println!("controlled source request bytes: before={original} after={after}");
     assert!(after < original - 10_000);
@@ -69,13 +71,15 @@ fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
     assert!(json.contains("mandatory correction notice"));
     assert!(json.contains("current prompt verbatim"));
     assert!(json.contains("CTXDIGEST v1"));
-    assert!(!turn.compact_provider_context(&mut reserved, &mut requests, &rounds));
+    assert!(!turn
+        .compact_provider_context(&store, &reserved, &mut requests, &rounds)
+        .unwrap());
     assert_eq!(request_total_bytes(&requests, &tools), after);
 }
 
 #[test]
 fn latest_mandatory_mass_fails_without_dropping_new_calls() {
-    let (cwd, store, mut reserved) = recovery_store("mandatory-mass");
+    let (cwd, store, reserved) = recovery_store("mandatory-mass");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().to_path_buf(),
@@ -87,13 +91,13 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
     store
         .checkpoint(&reserved, std::slice::from_ref(&round))
         .unwrap();
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     append_live(&mut requests, &round);
     let before = request_total_bytes(&requests, &crate::tools::tool_specs(false));
     let error = turn
         .recover_request_budget(
             &store,
-            &mut reserved,
+            &reserved,
             &mut requests,
             &crate::tools::tool_specs(false),
             std::slice::from_ref(&round),
@@ -116,32 +120,44 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
         state.branches[0].lifecycle,
         crate::session::Lifecycle::Failed
     );
-    assert_eq!(state.branches[0].rounds[0].calls[0].id, "new-call");
-    assert!(state.branches[0].rounds[0].calls[0].result_live.is_empty());
+    let archived_rounds = (0..state.branches[0].round_count)
+        .map(|ordinal| {
+            store
+                .read_archived_round(&state.branches[0].branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(archived_rounds[0].calls[0].id, "new-call");
+    assert!(archived_rounds
+        .iter()
+        .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) }));
 }
 
 #[test]
 fn compacted_history_keeps_semantic_summary_and_tool_pairs() {
-    let (cwd, store, mut reserved) = recovery_store("semantic-history");
+    let (cwd, store) = super::store_at("semantic-history");
     let round = admitted_round(&store, "prior-call", &"prior evidence\n".repeat(100));
-    reserved.history.push(HistoryTurn {
-        turn: 0,
-        attempt: 1,
-        branch_id: "prior".into(),
-        prompt: "prior routing".into(),
-        rounds: vec![round],
-        summary: "Completed task and test status verbatim".into(),
-    });
+    let reserved = super::reserve_after_prior(
+        &cwd,
+        &store,
+        "prior routing",
+        "current prompt verbatim",
+        "Completed task and test status verbatim",
+        &[round],
+    );
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().to_path_buf(),
         false,
     );
-    assert!(crate::agent::over_limit::compact_history(
-        &mut reserved.history
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
+    assert!(crate::agent::over_limit::compact_history_narration(
+        &store,
+        &reserved,
+        &mut requests
     ));
-    let requests = agent.materialize_requests(&reserved);
     let json = serde_json::to_string(&requests).unwrap();
+    assert!(!json.contains("Observed prior-call"));
     assert!(json.contains("Completed task and test status verbatim"));
     assert!(json.contains("prior routing"));
     assert!(json.contains("prior-call"));
@@ -179,4 +195,33 @@ fn multibyte_prompt_and_system_mass_are_noncompactable() {
         assert!(error.message.contains("no eligible history"));
         assert_eq!(agent.model_calls(), 0);
     }
+}
+
+#[test]
+fn marginal_narration_savings_do_not_buy_a_checkpoint() {
+    // Clearing 19 bytes of narration does not pay for a checkpoint head, so the
+    // compactor declines and the request is sent unchanged, as on main.
+    let (cwd, store) = super::store_at("marginal-narration");
+    let round = admitted_round(&store, "prior-call", "short evidence\n");
+    let reserved = super::reserve_after_prior(
+        &cwd,
+        &store,
+        "prior routing",
+        "current prompt verbatim",
+        "Completed task and test status verbatim",
+        &[round],
+    );
+    let agent = CodingAgent::with_backend(
+        Box::new(RecoveryBackend::new(vec![])),
+        cwd.path().to_path_buf(),
+        false,
+    );
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
+    let before = serde_json::to_vec(&requests).unwrap();
+    let turn = Turn::new(&agent).unwrap();
+    assert!(!turn
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
+        .unwrap());
+    assert_eq!(serde_json::to_vec(&requests).unwrap(), before);
+    assert!(turn.checkpoint_pending.get().is_none());
 }

@@ -48,7 +48,7 @@ impl super::Turn<'_> {
     pub(super) fn first_completion(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         requests: &mut Vec<serdes_ai::core::ModelRequest>,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, AgentError> {
@@ -64,7 +64,7 @@ impl super::Turn<'_> {
                 let first = failure
                     .context_limit_message()
                     .expect("context limit guard");
-                if !self.compact_provider_context(reserved, requests, &[]) {
+                if !self.compact_provider_context(store, reserved, requests, &[])? {
                     return Err(self.provider_context_unchanged_dead(store, reserved, &first, &[]));
                 }
                 self.check_request_budget(store, reserved, requests, tools, &[])?;

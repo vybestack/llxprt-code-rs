@@ -9,8 +9,9 @@ use llxprt_code_rs::session::STORE_VERSION;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const PINNED_VERSION: u32 = 9;
-const PINNED_SHA256: &str = "6f7667a9e06956b7e2e452214173924b0a37acab70ee38a06230474b0435110c";
+const PINNED_VERSION: u32 = 10;
+// Same-version format correction on this feature branch: snapshots without a frontier are invalid.
+const PINNED_SHA256: &str = "c5276f26ea354ecc256567586f3113968c0cf4312e9ff38eaeacd27700f84465";
 
 fn storage_sources(path: &Path, files: &mut Vec<PathBuf>) {
     if path.is_dir() {

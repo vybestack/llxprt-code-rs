@@ -76,11 +76,8 @@ fn unresolved_send_and_pending_stage_never_authorize_reissue() {
             .unwrap()
             .to_string()
             .contains("indeterminate"));
-        let record = reopen(&root, &fresh)
-            .snapshot()
-            .unwrap()
-            .provider_turns
-            .remove(0);
+        let mut records = reopen(&root, &fresh).committed_provider_turns().unwrap();
+        let record = records.remove(0);
         assert_eq!(record.intent.identity, id);
         assert_eq!(record.status, Status::Indeterminate);
         assert!(record.response.is_none());
@@ -124,7 +121,7 @@ fn admission_and_tool_prefix_survive_without_repeating_effects() {
     assert!(recovered.rounds[0].calls[1]
         .result
         .contains("indeterminate"));
-    let turns = reopen(&root, &fresh).snapshot().unwrap().provider_turns;
+    let turns = reopen(&root, &fresh).committed_provider_turns().unwrap();
     assert_eq!(
         turns[0].executions[0].completion,
         Some((true, "kept".into()))
@@ -156,7 +153,7 @@ fn late_reply_suppressed_under_strictly_newer_epoch() {
     assert!(store
         .admit_provider_response(&reserved, &id, b"late".to_vec(), vec![call("bad")])
         .is_err());
-    let record = fresh.snapshot().unwrap().provider_turns.remove(0);
+    let record = fresh.committed_provider_turns().unwrap().remove(0);
     assert!(record.response.is_none());
     assert!(record.executions.is_empty());
     assert!(
@@ -189,7 +186,7 @@ fn identity_bounds_and_cross_branch_commands_fail_closed() {
         )
         .is_err());
     assert_eq!(
-        store.snapshot().unwrap().provider_turns[0].status,
+        store.committed_provider_turns().unwrap()[0].status,
         Status::Intent
     );
     assert!(store
@@ -219,7 +216,251 @@ fn identity_bounds_and_cross_branch_commands_fail_closed() {
         )
         .is_err());
     assert_eq!(
-        store.snapshot().unwrap().provider_turns[0].status,
+        store.committed_provider_turns().unwrap()[0].status,
         Status::Pending
+    );
+}
+
+#[test]
+fn cached_turns_follow_appends_from_another_handle() {
+    let (root, store, reserved) = fixture();
+    let permit = store
+        .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+        .unwrap();
+    let id = permit.intent().identity.clone();
+    // The first handle has now cached one record; a second handle on the same
+    // session appends to the ledger behind its back.
+    let (other, new) = reclaim(&root, &store);
+    let second = other
+        .provider_intent(&new, intent(&new, TurnKind::Conversation))
+        .unwrap();
+    let seen = store.committed_provider_turns().unwrap();
+    assert_eq!(seen.len(), 2, "the cache reads frames appended elsewhere");
+    assert_eq!(seen[0].intent.identity, id);
+    assert_eq!(seen[1].intent.identity, second.intent().identity);
+    assert_eq!(
+        seen.iter()
+            .map(|r| r.intent.identity.clone())
+            .collect::<Vec<_>>(),
+        reopen(&root, &store)
+            .committed_provider_turns()
+            .unwrap()
+            .iter()
+            .map(|r| r.intent.identity.clone())
+            .collect::<Vec<_>>(),
+        "incremental and full replay agree"
+    );
+    // Conversation identities keep counting committed turns across handles.
+    assert!(second.intent().identity.ends_with(":2"));
+}
+
+#[test]
+fn a_rejected_command_does_not_change_cached_turns() {
+    let (_root, store, reserved) = fixture();
+    let permit = store
+        .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+        .unwrap();
+    let id = permit.intent().identity.clone();
+    let oversized = Command::Stage {
+        identity: id.clone(),
+        bytes: vec![0; 4097],
+    };
+    assert!(store.provider_command(&reserved, oversized).is_err());
+    let unknown = Command::Reject {
+        identity: "never-sent".into(),
+    };
+    assert!(store.provider_command(&reserved, unknown).is_err());
+    let turns = store.committed_provider_turns().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, Status::Intent);
+    assert!(turns[0].response.is_none());
+}
+
+#[test]
+fn ledger_damage_after_caching_fails_closed() {
+    let (root, store, reserved) = fixture();
+    let permit = store
+        .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+        .unwrap();
+    store
+        .provider_command(
+            &reserved,
+            Command::Stage {
+                identity: permit.intent().identity.clone(),
+                bytes: b"reply".to_vec(),
+            },
+        )
+        .unwrap();
+    let session_dir = store.session_dir.clone();
+    let log = session_dir.join("provider-turn-ledger.log");
+    let mut bytes = std::fs::read(&log).unwrap();
+    // Truncating the committed tail while the manifest still names it.
+    bytes.truncate(bytes.len() - 1);
+    std::fs::write(&log, &bytes).unwrap();
+    assert!(matches!(
+        store.committed_provider_turns(),
+        Err(StoreError::Corrupt(_))
+    ));
+    drop(root);
+}
+
+#[test]
+fn fully_warmed_ledger_refuses_truncation_without_manifest_change() {
+    for damage in ["truncate", "delete", "replace"] {
+        let (root, store, reserved) = fixture();
+        let permit = store
+            .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+            .unwrap();
+        store
+            .provider_command(
+                &reserved,
+                Command::Stage {
+                    identity: permit.intent().identity.clone(),
+                    bytes: b"reply".to_vec(),
+                },
+            )
+            .unwrap();
+        assert_eq!(store.committed_provider_turns().unwrap().len(), 1);
+        let log = store.session_dir.join("provider-turn-ledger.log");
+        match damage {
+            "truncate" => {
+                let mut bytes = std::fs::read(&log).unwrap();
+                bytes.truncate(bytes.len() - 1);
+                std::fs::write(&log, bytes).unwrap();
+            }
+            "delete" => std::fs::remove_file(&log).unwrap(),
+            "replace" => {
+                let replacement = store.session_dir.join("replacement-ledger");
+                let bytes = std::fs::read(&log).unwrap();
+                std::fs::write(&replacement, bytes).unwrap();
+                std::fs::rename(replacement, &log).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                store.committed_provider_turns(),
+                Err(StoreError::Corrupt(_)) | Err(StoreError::Io(_))
+            ),
+            "{damage} must invalidate a fully warmed cursor"
+        );
+        drop(root);
+    }
+}
+
+#[test]
+fn commands_cannot_target_a_previous_owners_intent() {
+    let (root, store, reserved) = fixture();
+    let old = store
+        .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+        .unwrap()
+        .consume()
+        .identity;
+    let (fresh, new) = reclaim(&root, &store);
+    assert_eq!(new.branch_id, reserved.branch_id);
+    assert_ne!(new.owner, reserved.owner);
+    let ledger = fresh.session_dir.join("provider-turn-ledger.log");
+    let before = std::fs::read(&ledger).unwrap();
+    for command in [
+        Command::Stage {
+            identity: old.clone(),
+            bytes: b"reply".to_vec(),
+        },
+        Command::Reject {
+            identity: old.clone(),
+        },
+    ] {
+        let error = fresh.provider_command(&new, command).unwrap_err();
+        let crosses_fence = match &error {
+            StoreError::Corrupt(message) => message.contains("crosses owner or branch fence"),
+            _ => false,
+        };
+        assert!(crosses_fence, "{error}");
+    }
+    assert_eq!(
+        std::fs::read(&ledger).unwrap(),
+        before,
+        "refusal appends nothing"
+    );
+    let turns = reopen(&root, &fresh).committed_provider_turns().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, Status::Intent);
+}
+
+#[test]
+fn cleared_staged_reply_is_absent_after_recovery_sets_rotate() {
+    fn marker_files(store: &SessionStore, marker: &[u8]) -> Vec<std::ffi::OsString> {
+        let encoded = String::from_utf8(serde_json::to_vec(marker).unwrap()).unwrap();
+        std::fs::read_dir(store.session_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                // A frame's JSON can be surrounded by binary headers and digests.
+                bytes.windows(marker.len()).any(|window| window == marker)
+                    || bytes.windows(encoded.len()).any(|window| {
+                        window == encoded.as_bytes()
+                            && serde_json::from_slice::<Vec<u8>>(window).unwrap() == marker
+                    })
+            })
+            .map(|entry| entry.file_name())
+            .collect()
+    }
+
+    let mut leaks = Vec::new();
+    for recover in [false, true] {
+        let (root, store, reserved) = fixture();
+        let marker = format!("cleared-provider-reply-{}", SessionId::fresh().id);
+        let identity = store
+            .provider_intent(&reserved, intent(&reserved, TurnKind::Conversation))
+            .unwrap()
+            .consume()
+            .identity;
+        store
+            .provider_command(
+                &reserved,
+                Command::Stage {
+                    identity: identity.clone(),
+                    bytes: marker.as_bytes().to_vec(),
+                },
+            )
+            .unwrap();
+        let store = if recover {
+            let (fresh, new) = reclaim(&root, &store);
+            assert!(fresh.recover_provider_turns(&new).is_err());
+            fresh
+        } else {
+            store
+                .provider_command(&reserved, Command::Reject { identity })
+                .unwrap();
+            store
+        };
+        let turns = store.committed_provider_turns().unwrap();
+        assert_eq!(turns.len(), 1);
+        let expected_status = if recover {
+            Status::Indeterminate
+        } else {
+            Status::Rejected
+        };
+        assert_eq!(turns[0].status, expected_status);
+        assert!(turns[0].response.is_none());
+        let expected = serde_json::to_vec(&turns).unwrap();
+        let snapshot = store.snapshot().unwrap();
+        store.replace_snapshot(&snapshot).unwrap();
+        assert!(!marker_files(&store, marker.as_bytes()).is_empty());
+        store.replace_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&reopen(&root, &store).committed_provider_turns().unwrap()).unwrap(),
+            expected
+        );
+        leaks.extend(
+            marker_files(&store, marker.as_bytes())
+                .into_iter()
+                .map(|name| (recover, name)),
+        );
+    }
+    assert!(
+        leaks.is_empty(),
+        "cleared staged reply remains on disk (reclaim, file): {leaks:?}"
     );
 }

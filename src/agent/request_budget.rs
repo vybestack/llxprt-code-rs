@@ -49,32 +49,21 @@ pub fn history_needs_check(history: &[crate::session::HistoryTurn]) -> bool {
 }
 
 /// Whether the materialized history is inside the byte budget.
-pub fn history_within(history: &[crate::session::HistoryTurn], budget: usize) -> bool {
+pub fn history_within(history: &crate::session::HistoryCursor, budget: usize) -> bool {
     estimate_history_bytes(history) <= budget
 }
 
-/// Estimate the bytes a history turn will occupy when materialized (prompt + assistant
-/// text + calls + results). Used only for the conservative context gate.
-pub fn estimate_history_bytes(h: &[crate::session::HistoryTurn]) -> usize {
-    let mut n = 0usize;
-    for t in h {
-        n = n
-            .saturating_add(t.prompt.len())
-            .saturating_add(t.summary.len());
-        for r in &t.rounds {
-            n = n
-                .saturating_add(r.assistant.len())
-                .saturating_add(r.thinking.len())
-                .saturating_add(r.continuation.as_ref().map_or(0, |s| s.bytes()));
-            for c in &r.calls {
-                n = n
-                    .saturating_add(c.args.len())
-                    .saturating_add(c.result.len());
-            }
-        }
-        n = n.saturating_add(16 * 1024);
-    }
-    n
+/// Estimate materialized history from the byte totals recorded while rounds were committed.
+pub fn estimate_history_bytes(history: &crate::session::HistoryCursor) -> usize {
+    history.iter().fold(0usize, |bytes, turn| {
+        bytes
+            .saturating_add(turn.prompt.len())
+            .saturating_add(turn.summary.len())
+            .saturating_add(turn.assistant_bytes)
+            .saturating_add(turn.argument_bytes)
+            .saturating_add(turn.result_bytes)
+            .saturating_add(16 * 1024)
+    })
 }
 
 /// A conservative estimate of the *complete* outgoing request: every serialized part of
@@ -84,6 +73,28 @@ pub fn estimate_history_bytes(h: &[crate::session::HistoryTurn]) -> usize {
 /// it is always a conservative over-count of the transport payload plus serialization
 /// overhead, and the accumulator uses saturated arithmetic so an oversized request can
 /// never wrap a smaller value.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn serialized_len(value: &impl serde::Serialize) -> usize {
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        0
+    }
+}
+
 pub fn estimate_request_bytes(requests: &[serdes_ai::core::ModelRequest]) -> usize {
     let mut n = REQUEST_FIXED_OVERHEAD_BYTES;
     for r in requests {
@@ -91,7 +102,7 @@ pub fn estimate_request_bytes(requests: &[serdes_ai::core::ModelRequest]) -> usi
         for p in &r.parts {
             n = n
                 .saturating_add(PER_PART_OVERHEAD_BYTES)
-                .saturating_add(serde_json::to_vec(p).map(|v| v.len()).unwrap_or(0));
+                .saturating_add(serialized_len(p));
         }
     }
     n
@@ -129,19 +140,7 @@ pub fn context_exceeded_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::{user_request, ChatBackend};
-
-    struct NoopBackend;
-
-    impl ChatBackend for NoopBackend {
-        fn request<'a>(
-            &'a self,
-            _requests: &'a [serdes_ai::core::ModelRequest],
-            _tools: &'a [crate::tools::ToolSpec],
-        ) -> crate::adapter::ModelFuture<'a> {
-            Box::pin(async move { unreachable!("request-budget fixtures never call the backend") })
-        }
-    }
+    use crate::adapter::{system_request, user_request};
 
     fn materialized_request_fixture(
         prompt: &str,
@@ -149,25 +148,10 @@ mod tests {
         Vec<serdes_ai::core::ModelRequest>,
         Vec<crate::tools::ToolSpec>,
     ) {
-        let agent = crate::agent::CodingAgent::with_backend(
-            Box::new(NoopBackend),
-            std::env::temp_dir(),
-            false,
-        );
-        let reserved = crate::session::ReservedRequest {
-            branch_id: "b1".into(),
-            turn: 1,
-            attempt: 1,
-            replay: false,
-            retry: false,
-            rounds: Vec::new(),
-            summary: String::new(),
-            prompt: prompt.into(),
-            history: Vec::new(),
-            owner: "owner".into(),
-        };
+        let system =
+            crate::agent::coding_system_prompt(std::env::temp_dir().as_path(), "", false, None);
         (
-            agent.materialize_requests(&reserved),
+            vec![system_request(&system), user_request(prompt)],
             crate::tools::tool_specs(false),
         )
     }
@@ -267,13 +251,37 @@ mod tests {
             attempt: 1,
             branch_id: "b1".into(),
             prompt: "x".repeat(1_000),
-            rounds: vec![],
+            round_count: 0,
+            assistant_bytes: 0,
+            argument_bytes: 0,
+            result_bytes: 0,
             summary: String::new(),
         };
-        assert!(history_needs_check(std::slice::from_ref(&huge)));
-        assert!(!history_within(std::slice::from_ref(&huge), 10));
-        assert!(history_within(&[huge], 10 * 1024 * 1024));
+        let history = crate::session::HistoryCursor::new(vec![huge]);
+        assert!(history_needs_check(&history));
+        assert!(!history_within(&history, 10));
+        assert!(history_within(&history, 10 * 1024 * 1024));
         assert!(!history_needs_check(&[]));
+    }
+
+    #[test]
+    fn saved_prefix_first_call_estimates_history_without_archive_decodes() {
+        let history = crate::session::HistoryCursor::new(vec![crate::session::HistoryTurn {
+            turn: 1,
+            attempt: 1,
+            branch_id: "b1".into(),
+            prompt: "prompt".into(),
+            round_count: 3,
+            assistant_bytes: 12,
+            argument_bytes: 7,
+            result_bytes: 9,
+            summary: "summary".into(),
+        }]);
+
+        assert_eq!(
+            estimate_history_bytes(&history),
+            "prompt".len() + "summary".len() + 12 + 7 + 9 + 16 * 1024
+        );
     }
 
     #[test]

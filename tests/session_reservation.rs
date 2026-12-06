@@ -94,12 +94,6 @@ fn new_cwd() -> PathBuf {
     w
 }
 
-fn workspace_identity(path: &Path) -> (u64, u64) {
-    llxprt_code_rs::tools::WorkspaceCap::open(path)
-        .unwrap()
-        .identity()
-}
-
 fn reserved(
     store: &SessionStore,
     turn: Option<u32>,
@@ -141,12 +135,17 @@ fn branch(turn: u32, attempt: u32, id: &str, prompt: &str) -> BranchRecord {
         prompt: prompt.to_string(),
         digest: llxprt_code_rs::agent::prompt_digest(prompt),
         lifecycle: Lifecycle::Completed,
-        rounds: vec![RoundRecord {
-            thinking: String::new(),
-            continuation: None,
-            assistant: "done".into(),
-            calls: Vec::new(),
-        }],
+        round_count: 1,
+        tool_entry_count: 0,
+        assistant_bytes: 4,
+        argument_bytes: 0,
+        result_bytes: 0,
+        final_round_has_calls: false,
+        final_round_assistant_digest: [
+            0xa4, 0xc3, 0xed, 0x04, 0xa9, 0x5a, 0x3d, 0xa1, 0x4a, 0x9d, 0x23, 0x5c, 0x83, 0xd8,
+            0x68, 0xbe, 0xd7, 0xc0, 0xf4, 0x5c, 0xf7, 0xf3, 0xfa, 0xa7, 0x51, 0xee, 0x8f, 0x50,
+            0x59, 0x8d, 0x22, 0x11,
+        ],
         summary: "done".into(),
         error: String::new(),
         owner: String::new(),
@@ -369,7 +368,7 @@ fn finalize_and_fail_reject_expired_lease_leaving_state_unchanged() {
     let snap = st.snapshot().unwrap();
     assert_eq!(snap.branches.len(), 1, "finalize: no branch added");
     assert!(
-        snap.branches[0].rounds.is_empty(),
+        snap.branches[0].round_count == 0,
         "finalize: rounds unchanged"
     );
     assert_eq!(
@@ -401,7 +400,7 @@ fn finalize_and_fail_reject_expired_lease_leaving_state_unchanged() {
     }
     let snap = st.snapshot().unwrap();
     assert_eq!(snap.branches.len(), 1, "fail: no branch added");
-    assert!(snap.branches[0].rounds.is_empty(), "fail: rounds unchanged");
+    assert!(snap.branches[0].round_count == 0, "fail: rounds unchanged");
     assert_eq!(
         snap.branches[0].lifecycle,
         Lifecycle::Pending,
@@ -435,7 +434,7 @@ fn finalize_and_fail_reject_exact_now_lease_leaving_state_unchanged() {
     let snap = st.snapshot().unwrap();
     assert_eq!(snap.branches.len(), 1, "finalize: no branch added");
     assert!(
-        snap.branches[0].rounds.is_empty(),
+        snap.branches[0].round_count == 0,
         "finalize: rounds unchanged"
     );
     assert_eq!(
@@ -467,7 +466,7 @@ fn finalize_and_fail_reject_exact_now_lease_leaving_state_unchanged() {
     }
     let snap = st.snapshot().unwrap();
     assert_eq!(snap.branches.len(), 1, "fail: no branch added");
-    assert!(snap.branches[0].rounds.is_empty(), "fail: rounds unchanged");
+    assert!(snap.branches[0].round_count == 0, "fail: rounds unchanged");
     assert_eq!(
         snap.branches[0].lifecycle,
         Lifecycle::Pending,
@@ -514,9 +513,9 @@ fn second_store_changed_prompt_forks_a_new_child_branch() {
     assert_eq!(old.prompt, "P2");
 }
 
-/// A near-`MAX_BRANCHES` valid chain validates in place (linear pass) and a
-/// near-`MAX_BRANCHES` cycle-shaped state is rejected as corruption. No wall-clock
-/// assertion: only the outcome and the branch/tool caps.
+/// A near-`MAX_BRANCHES` state with a committed valid chain validates in place and
+/// a cycle-shaped state is rejected as corruption. No wall-clock assertion: only the
+/// outcome and the branch/tool caps.
 #[test]
 fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     use llxprt_code_rs::session::MAX_BRANCHES;
@@ -524,43 +523,64 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     let cwd = new_cwd();
     let _root = shared_root();
 
-    // Build a MAX_BRANCHES-long chain b1..bN with parent links so the turn +1
-    // lineage contract is satisfied.
-    let mut branches: Vec<BranchRecord> = (0..MAX_BRANCHES)
-        .map(|i| branch((i as u32) + 1, 1, &format!("b{}", i + 1), "P"))
-        .collect();
-    for b in branches.iter_mut().skip(1) {
-        let parent_seq = b.turn - 1;
-        b.parent_branch = Some(format!("b{parent_seq}"));
-        b.parent_turn = parent_seq;
-        b.parent_attempt = 1;
-    }
-    let valid = SessionState {
-        provider_epoch: 0,
-        provider_turns: Vec::new(),
-        render_contracts: Vec::new(),
-        version: llxprt_code_rs::session::STORE_VERSION,
-        session_id: "resv-chain".into(),
-        cwd: Some(cwd.canonicalize().unwrap().to_string_lossy().to_string()),
-        cwd_dev: workspace_identity(&cwd).0,
-        cwd_ino: workspace_identity(&cwd).1,
-        branches,
-        next_branch_seq: MAX_BRANCHES as u64,
-    };
+    // Build a substantial completed chain, then fill the branch cap with failed,
+    // roundless records so archive publication remains bounded.
     let store_ok = SessionStore::load(&SessionId::parse("resv-chain").unwrap()).unwrap();
+    const COMMITTED_CHAIN_LEN: usize = 128;
+    let rounds = [RoundRecord {
+        thinking: String::new(),
+        continuation: None,
+        assistant: "done".into(),
+        calls: Vec::new(),
+    }];
+    for index in 0..COMMITTED_CHAIN_LEN {
+        let prompt = format!("P{}", index + 1);
+        let reserved = store_ok
+            .start_request((index != 0).then_some(1), None, &prompt, &cwd)
+            .unwrap();
+        store_ok.finalize(&reserved, "done", &rounds).unwrap();
+    }
+
+    let mut valid = store_ok.snapshot().unwrap();
+    let branch_ids = valid
+        .branches
+        .iter()
+        .map(|branch| branch.branch_id.clone())
+        .collect::<Vec<_>>();
+    for (index, branch) in valid.branches.iter_mut().enumerate() {
+        branch.turn = (index as u32) + 1;
+        branch.attempt = 1;
+        branch.parent_branch = index
+            .checked_sub(1)
+            .map(|parent| branch_ids[parent].clone());
+        branch.parent_turn = index as u32;
+        branch.parent_attempt = u32::from(index != 0);
+    }
+    for index in COMMITTED_CHAIN_LEN..MAX_BRANCHES {
+        let mut filler = branch(1, 1, &format!("b{}", index + 1), "failed fixture branch");
+        filler.lifecycle = Lifecycle::Failed;
+        filler.round_count = 0;
+        filler.tool_entry_count = 0;
+        filler.assistant_bytes = 0;
+        filler.argument_bytes = 0;
+        filler.result_bytes = 0;
+        filler.final_round_has_calls = false;
+        filler.final_round_assistant_digest = [0; 32];
+        filler.summary.clear();
+        filler.error = "fixture failure".into();
+        valid.branches.push(filler);
+    }
+    valid.next_branch_seq = MAX_BRANCHES as u64;
     store_ok.replace_snapshot(&valid).unwrap();
     store_ok.snapshot().unwrap();
 
     // A chain cap violation is the early hard cap, not a panic and not a hang.
-    let chain = store_ok.snapshot().unwrap();
-    let mut cycle_state = chain;
+    let mut cycle_state = store_ok.snapshot().unwrap();
     cycle_state.session_id = "resv-cycle".into();
     // A cycle-shaped graph is rejected as corruption (the +1 turn contract makes the
     // parent cycle itself inconsistent, so the rejection is always deterministic).
-    let n = cycle_state.branches.len();
-    cycle_state.branches[n - 1].parent_branch = Some("b1".to_string());
+    cycle_state.branches[COMMITTED_CHAIN_LEN - 1].parent_branch = Some("b1".to_string());
     let store_cy = SessionStore::load(&SessionId::parse("resv-cycle").unwrap()).unwrap();
-    // Corruption is rejected when the snapshot is installed.
     match store_cy
         .replace_snapshot(&cycle_state)
         .and_then(|()| store_cy.snapshot())
@@ -573,13 +593,14 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     let over = {
         let valid_again = SessionState {
             provider_epoch: 0,
-            provider_turns: Vec::new(),
+            tool_entry_count: 0,
+            round_count_total: valid.round_count_total,
             render_contracts: Vec::new(),
             version: llxprt_code_rs::session::STORE_VERSION,
             session_id: "resv-over".into(),
-            cwd: None,
-            cwd_dev: 0,
-            cwd_ino: 0,
+            cwd: valid.cwd.clone(),
+            cwd_dev: valid.cwd_dev,
+            cwd_ino: valid.cwd_ino,
             branches: cycle_state.branches.clone(),
             next_branch_seq: MAX_BRANCHES as u64,
         };

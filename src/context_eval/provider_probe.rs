@@ -11,11 +11,11 @@ pub(super) fn safe_unresolved(home: &Path, session: &str) -> bool {
     let Ok(store) = SessionStore::load_at(&id, home) else {
         return false;
     };
-    let Ok(state) = store.snapshot() else {
+    let Ok(turns) = store.committed_provider_turns() else {
         return false;
     };
-    !state.provider_turns.is_empty()
-        && state.provider_turns.iter().all(|r| {
+    !turns.is_empty()
+        && turns.iter().all(|r| {
             matches!(
                 r.status,
                 Status::Intent | Status::Pending | Status::Indeterminate

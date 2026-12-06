@@ -29,9 +29,11 @@ fn forced_context_recovery_never_restarts_the_turn_clock() {
     .unwrap();
     fixture.assert_timeout(6, 3);
     let state = fixture.store.snapshot().unwrap();
-    assert!(state.branches[0]
-        .rounds
-        .iter()
-        .flat_map(|r| &r.calls)
-        .all(|c| c.result_live.is_empty()));
+    for ordinal in 0..state.branches[0].round_count {
+        let round = fixture
+            .store
+            .read_archived_round(&state.branches[0].branch_id, ordinal)
+            .unwrap();
+        assert!(round.calls.iter().all(|call| call.result_live.is_empty()));
+    }
 }

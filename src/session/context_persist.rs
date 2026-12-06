@@ -3,6 +3,7 @@
 //! phase-2 context persistence submodule of the session store: it lives under
 //! `src/session/` so the session module owns the context-store coupling gate.
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -31,8 +32,12 @@ pub(crate) const DIGEST_SPAN_LIMIT: usize = 4;
 pub(crate) const DIGEST_SPAN_BYTES: usize = 1024;
 /// Read bound for a reloaded sanitized spine (session slot cap).
 pub(crate) const SPINE_RELOAD_MAX: usize = 32 << 20;
-/// Read bound for a reloaded vault snapshot.
-pub(crate) const VAULT_RELOAD_MAX: usize = 8 << 20;
+/// Maximum number of vault slots accepted from one manifest.
+pub(crate) const VAULT_SLOT_COUNT_MAX: usize = 100_000;
+/// Maximum raw nonce-plus-ciphertext bytes in one vault slot file.
+pub(crate) const VAULT_SLOT_RELOAD_MAX: usize = 32 << 20;
+/// Read bound for the compact vault metadata manifest.
+pub(crate) const VAULT_MANIFEST_RELOAD_MAX: usize = 8 << 20;
 /// Read bound for a reloaded context manifest.
 pub(crate) const MANIFEST_RELOAD_MAX: usize = 1 << 20;
 /// Read bound for a reloaded policy event log.
@@ -41,6 +46,8 @@ pub(crate) const EVENTS_RELOAD_MAX: usize = 8 << 20;
 pub(crate) const EPOCH_RELOAD_MAX: usize = 8 << 20;
 /// Read bound for reloaded durable checkpoint lines.
 pub(crate) const CHECKPOINT_RELOAD_MAX: usize = 8 << 20;
+/// Read bound for the recorded kernel-chain artifact.
+pub(crate) const KERNEL_CHAIN_RELOAD_MAX: usize = 64;
 
 /// The two projections of one bulk tool result, both derived from the SAME
 /// successful ingress record (#66).
@@ -117,6 +124,33 @@ pub(crate) struct ContextState {
     /// (issue 102 restart).
     pub(crate) recovered_checkpoints: Option<Vec<u8>>,
     pub(crate) request_prefixes: super::request_epoch::RequestPrefixes,
+    /// Key for digests of sealed request-prefix segments kept in plaintext
+    /// metadata, derived from the vault key; never persisted.
+    pub(crate) prefix_digest_key: [u8; 32],
+    /// What this process last committed for the two large artifacts, so an
+    /// unchanged one is linked from the committed generation instead of being
+    /// re-encoded. In memory only; a recovered state starts empty.
+    pub(crate) published: std::cell::Cell<Option<PublishedMarks>>,
+    pub(crate) checkpoint_cache: Cell<Option<(u64, u64, u64)>>,
+    pub(crate) request_prefix_encoding: std::cell::RefCell<Option<Vec<u8>>>,
+    /// Live vault slots present in the last committed generation, empty after recovery.
+    pub(crate) published_vault_slots: std::cell::RefCell<std::collections::HashSet<String>>,
+    pub(crate) published_spine_identity: Cell<Option<ArtifactIdentity>>,
+    pub(crate) published_vault_identities:
+        std::cell::RefCell<std::collections::HashMap<String, ArtifactIdentity>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ArtifactIdentity {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+}
+
+/// Change markers of the large artifacts in the committed generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PublishedMarks {
+    pub(crate) spine_len: u64,
+    pub(crate) spine_records: usize,
 }
 
 /// Durable context-store facts the CLI envelope re-reads after the run.
@@ -173,68 +207,8 @@ pub(crate) struct PersistedManifest {
     pub(crate) preserved: Vec<String>,
 }
 
-/// One durable checkpoint line: what a crash-safe publication actually
-/// recorded, so a reopened store can verify its recovered spine against the
-/// checkpoint it claims to resume from.
-///
-/// The digest is computed over **exactly the content the line claims**: the
-/// first `applied` spine records, encoded, which is the same prefix a reloaded
-/// store recovers from those records. The old code stamped every line with the
-/// digest and length of the whole final spine, so a line naming `applied = k`
-/// carried a digest of content that did not exist at that checkpoint: the line
-/// could not be verified against the state it describes (108).
-#[derive(Serialize)]
-pub(crate) struct DurableCheckpoint {
-    /// Applied spine records at checkpoint time.
-    pub(crate) applied: u64,
-    /// Encoded byte length of the first `applied` spine records.
-    pub(crate) spine_len: u64,
-    /// Digest of the encoded first `applied` spine records.
-    pub(crate) spine_digest: u64,
-    /// Policy logical time that produced the checkpoint.
-    pub(crate) logical_time: u64,
-}
-
-impl DurableCheckpoint {
-    /// The checkpoint for `applied` records, digested over exactly the prefix
-    /// the line names.
-    pub(crate) fn at(
-        spine: &crate::context_store::spine::Spine,
-        applied: u64,
-        logical_time: u64,
-    ) -> Self {
-        let covered = encoded_spine_prefix(spine, applied);
-        Self {
-            applied,
-            spine_len: covered.len() as u64,
-            spine_digest: crate::context_kernel::canonical::digest(&covered),
-            logical_time,
-        }
-    }
-}
-
-/// Encodes exactly the first `applied` spine records: the same content a
-/// reloaded store recovers from that many records, so a checkpoint's
-/// `spine_len` and `spine_digest` describe content that actually exists at the
-/// checkpoint's position (108).
-///
-/// `applied` is clamped to the record count; the result is always the encoding
-/// of a whole number of frames, never a partial frame.
-pub(crate) fn encoded_spine_prefix(
-    spine: &crate::context_store::spine::Spine,
-    applied: u64,
-) -> Vec<u8> {
-    let records = spine.records();
-    let applied = (applied as usize).min(records.len());
-    let mut out = Vec::new();
-    for record in records.iter().take(applied) {
-        let bytes = spine.record_bytes(record);
-        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(bytes);
-        out.extend_from_slice(&record.content_digest.to_le_bytes());
-    }
-    out
-}
+mod checkpoint;
+pub(crate) use checkpoint::DurableCheckpoint;
 
 /// Draws one 64-bit word of OS entropy: the shared bounded `/dev/urandom` read
 /// in `crate::context_store::vault::os_entropy_u64`, with no fallback of any
@@ -293,7 +267,10 @@ pub(crate) fn ensure_vault_key(
 }
 
 pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> ContextState {
+    let prefix_digest_key =
+        super::keyed_digest::derive_key(key.as_slice(), b"llxprt request-prefix segment digest v1");
     ContextState {
+        prefix_digest_key,
         store: crate::context_store::store::ContextStore::open(&key),
         generation: 0,
         filters: crate::context_ingress::filter::FilterRegistry::new(),
@@ -309,6 +286,12 @@ pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> C
         ),
         recovered_checkpoints: None,
         request_prefixes: Default::default(),
+        published: std::cell::Cell::new(None),
+        checkpoint_cache: Cell::new(None),
+        request_prefix_encoding: std::cell::RefCell::new(None),
+        published_vault_slots: std::cell::RefCell::new(std::collections::HashSet::new()),
+        published_spine_identity: Cell::new(None),
+        published_vault_identities: std::cell::RefCell::new(std::collections::HashMap::new()),
     }
 }
 
@@ -1119,6 +1102,7 @@ pub(crate) fn record_quiesce_manifest(store: &SessionStore, state: &ContextState
 /// reload and publication halves live in their own modules.
 pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Result<(), String> {
     crate::session::context_publish::persist_context(store, state)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState, String> {

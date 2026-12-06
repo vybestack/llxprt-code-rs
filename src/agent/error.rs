@@ -41,11 +41,13 @@ impl AgentError {
     }
 
     pub fn from_store(error: StoreError) -> Self {
+        let envelope_code = matches!(&error, StoreError::AppendDurabilityUnknown(_))
+            .then_some("session-append-durability-unknown");
         AgentError {
             code: crate::envelope::Code::Session,
             key: "session",
             message: error.to_string(),
-            envelope_code: None,
+            envelope_code,
             terminal_outcome: None,
             retry_attempts: None,
             telemetry: None,

@@ -19,7 +19,7 @@ struct ReservationInput<'a> {
     attempt: u32,
     retry: bool,
     prompt: &'a str,
-    prior: Vec<HistoryTurn>,
+    prior: HistoryCursor,
     owner: String,
 }
 
@@ -183,10 +183,9 @@ impl SessionStore {
         lease: &RequestLease,
     ) -> Result<ReservedRequest, StoreError> {
         match state.branches[existing].lifecycle {
-            Lifecycle::Completed => Ok(Self::replay_reservation(
-                &state.branches[existing],
-                lease.owner.clone(),
-            )),
+            Lifecycle::Completed => {
+                self.replay_reservation(&state.branches[existing], lease.owner.clone())
+            }
             Lifecycle::Failed => {
                 self.reserve_retry(state, current, existing, target, prompt, lease)
             }
@@ -194,19 +193,23 @@ impl SessionStore {
         }
     }
 
-    fn replay_reservation(record: &BranchRecord, owner: String) -> ReservedRequest {
-        ReservedRequest {
+    fn replay_reservation(
+        &self,
+        record: &BranchRecord,
+        owner: String,
+    ) -> Result<ReservedRequest, StoreError> {
+        Ok(ReservedRequest {
             branch_id: record.branch_id.clone(),
             turn: record.turn,
             attempt: record.attempt,
             replay: true,
             retry: false,
-            rounds: record.rounds.clone(),
+            round_count: self.archived_round_count(&record.branch_id)?,
             summary: record.summary.clone(),
             prompt: record.prompt.clone(),
-            history: Vec::new(),
+            history: HistoryCursor::default(),
             owner,
-        }
+        })
     }
 
     fn reserve_retry(
@@ -218,7 +221,7 @@ impl SessionStore {
         prompt: &str,
         lease: &RequestLease,
     ) -> Result<ReservedRequest, StoreError> {
-        let prior = self.prior_history(state, current, target);
+        let prior = self.prior_history(state, current, target)?;
         let lineage = Self::lineage(state, existing);
         let (parent_branch, parent_turn, parent_attempt) =
             Self::predecessor_parent(&state.branches, &lineage, target);
@@ -267,7 +270,8 @@ impl SessionStore {
         let branch_id = record.branch_id.clone();
         let turn = record.turn;
         let attempt = record.attempt;
-        let prior = self.prior_history(state, current, turn);
+        let round_count = self.archived_round_count(&branch_id)?;
+        let prior = self.prior_history(state, current, turn)?;
         self.append_event(log::Event::BranchReclaimed {
             branch_id: branch_id.clone(),
             prompt: prompt.to_string(),
@@ -281,7 +285,7 @@ impl SessionStore {
             attempt,
             replay: false,
             retry: false,
-            rounds: Vec::new(),
+            round_count,
             summary: String::new(),
             prompt: prompt.to_string(),
             history: prior,
@@ -298,7 +302,7 @@ impl SessionStore {
         prompt: &str,
         lease: &RequestLease,
     ) -> Result<ReservedRequest, StoreError> {
-        let prior = self.prior_history(state, current, target);
+        let prior = self.prior_history(state, current, target)?;
         let (parent_branch, parent_turn, parent_attempt) =
             Self::fresh_parent(state, current, requested, target);
         let branch_id = self.push_new_branch(
@@ -401,7 +405,13 @@ impl SessionStore {
             prompt: input.prompt.to_string(),
             digest: crate::limits::prompt_digest(input.prompt),
             lifecycle: Lifecycle::Pending,
-            rounds: Vec::new(),
+            round_count: 0,
+            tool_entry_count: 0,
+            assistant_bytes: 0,
+            argument_bytes: 0,
+            result_bytes: 0,
+            final_round_has_calls: false,
+            final_round_assistant_digest: [0; 32],
             stream_retries: Vec::new(),
             summary: String::new(),
             error: String::new(),
@@ -428,7 +438,7 @@ impl SessionStore {
             attempt: input.attempt,
             replay: false,
             retry: input.retry,
-            rounds: Vec::new(),
+            round_count: 0,
             summary: String::new(),
             prompt: input.prompt.to_string(),
             history: input.prior,
@@ -443,7 +453,7 @@ impl SessionStore {
         state: &SessionState,
         target: u32,
         prompt: &str,
-        prior: Vec<HistoryTurn>,
+        prior: HistoryCursor,
         owner: String,
     ) -> ReservedRequest {
         let attempt = state

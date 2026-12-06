@@ -109,9 +109,12 @@ fn no_eligible_history_reports_actual_excess_and_retained_prompt() {
 
 #[test]
 fn reduced_but_oversized_preflight_names_both_estimates() {
-    let (cwd, store, mut reserved) =
-        recovery_store_with_prompt("diagnostic-reduced", &"x".repeat(60_000));
-    reserved.history.push(compactable_history());
+    let (cwd, store, reserved) = recovery_store_with_prior(
+        "diagnostic-reduced",
+        &"x".repeat(60_000),
+        "Full completed summary retained",
+        &[super::compactable_round()],
+    );
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),
@@ -119,7 +122,7 @@ fn reduced_but_oversized_preflight_names_both_estimates() {
     )
     .with_context_limit(Some(10_000));
     let turn = Turn::new(&agent).unwrap();
-    let error = turn.preflight_recovery(&store, &mut reserved).unwrap_err();
+    let error = turn.preflight_recovery(&store, &reserved).unwrap_err();
     let (before, after) = reported_estimates(&error.message);
     assert!(after < before);
     assert!(after > reserved.prompt.len());
@@ -134,7 +137,7 @@ fn reduced_but_oversized_preflight_names_both_estimates() {
 
 #[test]
 fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
-    let (cwd, store, mut reserved) = recovery_store("diagnostic-live");
+    let (cwd, store, reserved) = recovery_store("diagnostic-live");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),
@@ -145,7 +148,7 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
     let latest = boundaries::admitted_round(&store, "latest", &"界".repeat(15_000));
     let rounds = vec![old, latest];
     store.checkpoint(&reserved, &rounds).unwrap();
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     for round in &rounds {
         boundaries::append_live(&mut requests, round);
     }
@@ -153,7 +156,7 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
     let before = request_total_bytes(&requests, &tools);
     let error = Turn::new(&agent)
         .unwrap()
-        .recover_request_budget(&store, &mut reserved, &mut requests, &tools, &rounds)
+        .recover_request_budget(&store, &reserved, &mut requests, &tools, &rounds)
         .unwrap_err();
     let after = request_total_bytes(&requests, &tools);
     assert!(after < before);
@@ -176,6 +179,13 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
         state.branches[0].lifecycle,
         crate::session::Lifecycle::Failed
     );
-    assert_eq!(state.branches[0].rounds.len(), 2);
-    assert_eq!(state.branches[0].rounds[1].calls[0].id, "latest");
+    assert_eq!(state.branches[0].round_count, 2);
+    assert_eq!(
+        store
+            .read_archived_round(&state.branches[0].branch_id, 1)
+            .unwrap()
+            .calls[0]
+            .id,
+        "latest"
+    );
 }

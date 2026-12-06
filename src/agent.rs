@@ -22,6 +22,7 @@ use crate::adapter::{
 use crate::model::ModelConfig;
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 use serde_json::Value as JsonValue;
+use serdes_ai::core::ModelRequest;
 
 mod deadline;
 mod gateway;
@@ -326,66 +327,80 @@ impl CodingAgent {
 
     fn materialize_requests(
         &self,
+        store: &SessionStore,
         reserved: &ReservedRequest,
-    ) -> Vec<serdes_ai::core::ModelRequest> {
-        let note = self.prompt_notes.as_deref().unwrap_or("");
+    ) -> Result<Vec<ModelRequest>, crate::session::StoreError> {
         let mut requests = vec![system_request(&coding_system_prompt(
             &self.cwd,
-            note,
+            self.prompt_notes.as_deref().unwrap_or(""),
             self.allow_shell,
             self.max_tool_calls,
         ))];
-        for history in &reserved.history {
+        for (turn_index, history) in reserved.history.iter().enumerate() {
             requests.push(user_request(&history.prompt));
-            for round in &history.rounds {
+            let mut summary_in_round = false;
+            for ordinal in 0..history.round_count {
+                let round = reserved.history.read_round(store, turn_index, ordinal)?;
                 if !round.assistant.is_empty()
                     || !round.calls.is_empty()
                     || round.continuation.is_some()
                 {
-                    requests.extend(persisted_round_requests(round));
+                    requests.extend(persisted_round_requests(&round));
                 }
+                summary_in_round |=
+                    !history.summary.is_empty() && round.assistant == history.summary;
             }
-            if !history.summary.is_empty()
-                && !history
-                    .rounds
-                    .iter()
-                    .any(|round| round.assistant == history.summary)
-            {
-                requests.extend(persisted_round_requests(&RoundRecord {
-                    thinking: String::new(),
+            if !history.summary.is_empty() && !summary_in_round {
+                let summary = LlmResult {
                     continuation: None,
-                    assistant: history.summary.clone(),
+                    thinking: String::new(),
+                    text: history.summary.clone(),
                     calls: Vec::new(),
-                }));
+                    finish_reason: None,
+                    usage: Default::default(),
+                };
+                requests.push(assistant_request(&summary));
             }
         }
         requests.push(user_request(&reserved.prompt));
-        requests
+        Ok(requests)
     }
 
-    fn replayed_run(&self, reserved: &ReservedRequest) -> CompletedRun {
-        CompletedRun {
+    fn replayed_run(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+    ) -> Result<CompletedRun, AgentError> {
+        let mut tool_count = 0usize;
+        let mut zero_call_tail = 0u64;
+        for ordinal in 0..reserved.round_count {
+            let round = store
+                .read_archived_round(&reserved.branch_id, ordinal)
+                .map_err(AgentError::from_store)?;
+            tool_count += round.calls.iter().filter(|call| !call.refused).count();
+            if round.calls.is_empty() {
+                zero_call_tail = zero_call_tail.saturating_add(1);
+            } else {
+                zero_call_tail = 0;
+            }
+        }
+        Ok(CompletedRun {
             telemetry: None,
             turn: reserved.turn,
             attempt: reserved.attempt,
             branch_id: reserved.branch_id.clone(),
             summary: reserved.summary.clone(),
-            tool_count: reserved
-                .rounds
-                .iter()
-                .flat_map(|round| round.calls.iter())
-                .filter(|call| !call.refused)
-                .count(),
+            tool_count,
             prompt_digest: prompt_digest(&reserved.prompt),
             status: "ok".into(),
             branch: reserved.attempt > 1,
             declared_tool_calls: self.max_tool_calls,
             budget_exhausted: false,
-            zero_call_tail: malformed_tool_call::zero_call_tail(&reserved.rounds),
+            zero_call_tail,
             replayed: true,
             retry_attempts: 0,
             terminal_outcome: None,
-        }
+        })
     }
 
     /// Drive the reserved branch and persist the final result. A `replay` reservation
@@ -400,7 +415,6 @@ impl CodingAgent {
             .lock()
             .expect("transcript mutex poisoned")
             .reset();
-        let mut reserved = reserved.clone();
         store
             .verify_workspace_identity(self.workspace.identity())
             .map_err(AgentError::from_store)?;
@@ -410,11 +424,11 @@ impl CodingAgent {
                 "replay_resolved",
                 crate::memory_profile::EventData {
                     branch_count: Some(1),
-                    round_count: Some(reserved.rounds.len() as u64),
+                    round_count: Some(reserved.round_count as u64),
                     ..Default::default()
                 },
             )?;
-            let mut run = self.replayed_run(&reserved);
+            let mut run = self.replayed_run(store, reserved)?;
             let mut telemetry = crate::telemetry::Telemetry::default();
             store.observe_store(&mut telemetry);
             run.telemetry = Some(Box::new(telemetry));
@@ -431,9 +445,9 @@ impl CodingAgent {
             Ok(turn) => {
                 turn.observations.borrow_mut().materialized_history_bytes =
                     estimate_history_bytes(&reserved.history) as u64;
-                let mut result = turn.run_reserved(store, &mut reserved);
+                let mut result = turn.run_reserved(store, reserved);
                 let telemetry = turn.snapshot_observations(store);
-                if let Err(error) = store.record_telemetry(&reserved, &telemetry) {
+                if let Err(error) = store.record_telemetry(reserved, &telemetry) {
                     result = Err(AgentError::from_store(error));
                 }
                 match &mut result {
@@ -444,7 +458,7 @@ impl CodingAgent {
             }
             Err(error) => {
                 let mut error =
-                    self.dead_coded(store, &reserved, error.code, error.key, &error.message, &[]);
+                    self.dead_coded(store, reserved, error.code, error.key, &error.message, &[]);
                 let mut telemetry = crate::telemetry::Telemetry::default();
                 store.observe_store(&mut telemetry);
                 error.telemetry = Some(Box::new(telemetry));
@@ -457,7 +471,7 @@ impl Turn<'_> {
     pub(super) fn run_reserved(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
     ) -> Result<CompletedRun, AgentError> {
         self.run_live(store, reserved).map_err(|mut error| {
             error.retry_attempts = Some(self.retry_attempts.get());
@@ -468,7 +482,7 @@ impl Turn<'_> {
     fn run_live(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
     ) -> Result<CompletedRun, AgentError> {
         self.restore_calibration(store)
             .map_err(AgentError::from_store)?;
@@ -502,7 +516,7 @@ impl Turn<'_> {
     fn begin_attempt(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         mut requests: Vec<serdes_ai::core::ModelRequest>,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
@@ -534,7 +548,7 @@ impl Turn<'_> {
     fn run_tool_rounds(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         config: &crate::tools::ToolConfig,
         attempt: &mut AttemptState,
@@ -644,7 +658,7 @@ impl Turn<'_> {
     fn request_next_round(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<(), AgentError> {

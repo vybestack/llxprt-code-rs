@@ -2,6 +2,11 @@
 
 #![deny(rustdoc::broken_intra_doc_links)]
 
+mod allocation_counters;
+#[global_allocator]
+static GLOBAL_ALLOCATOR: allocation_counters::CountingAllocator =
+    allocation_counters::CountingAllocator;
+
 pub mod adapter;
 pub mod agent;
 pub mod cache_output;

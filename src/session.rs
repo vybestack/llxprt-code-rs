@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 9;
+pub const STORE_VERSION: u32 = 10;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -41,6 +41,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) mod context_persist;
 pub(crate) mod context_publish;
 pub(crate) mod context_recover;
+mod history;
 mod management_gateway;
 mod provider_context;
 pub(crate) mod provider_turn;
@@ -57,6 +58,7 @@ pub(crate) mod interruption;
 mod log;
 mod output_ownership;
 pub(crate) use output_ownership::validate_diagnostic_destination;
+pub(crate) mod keyed_digest;
 mod replay;
 pub(crate) mod request_epoch;
 mod reserve;
@@ -64,16 +66,107 @@ mod snapshot;
 pub(crate) use snapshot::persisted_version;
 mod validate;
 
-/// A turn's history materialized for a model request: the completed turn's prompt, full
-/// round history (including the final assistant response), and summary.
+/// Per-turn metadata for committed history. Round payloads are read from the archive on
+/// demand by [`HistoryCursor`].
 #[derive(Debug, Clone)]
 pub struct HistoryTurn {
     pub turn: u32,
     pub attempt: u32,
     pub branch_id: String,
     pub prompt: String,
-    pub rounds: Vec<RoundRecord>,
+    pub round_count: usize,
+    pub assistant_bytes: usize,
+    pub argument_bytes: usize,
+    pub result_bytes: usize,
     pub summary: String,
+}
+
+/// Metadata-only cursor over committed turns. It never retains round payloads; callers
+/// request one archived round at a time using its branch and ordinal.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryCursor {
+    turns: Vec<HistoryTurn>,
+}
+
+impl HistoryCursor {
+    pub(crate) fn new(turns: Vec<HistoryTurn>) -> Self {
+        Self { turns }
+    }
+
+    pub(crate) fn read_round(
+        &self,
+        store: &SessionStore,
+        turn_index: usize,
+        ordinal: usize,
+    ) -> Result<RoundRecord, StoreError> {
+        let turn = self.turns.get(turn_index).ok_or_else(|| {
+            StoreError::Corrupt("history cursor turn index is out of bounds".to_string())
+        })?;
+        if ordinal >= turn.round_count {
+            return Err(StoreError::Corrupt(
+                "history cursor round ordinal is out of bounds".to_string(),
+            ));
+        }
+        store.read_archived_round(&turn.branch_id, ordinal)
+    }
+
+    /// Read a committed round from existing archive files without opening a writable
+    /// SessionStore. Used by read-only transcript consumers.
+    pub(crate) fn read_round_at(
+        &self,
+        session: &SessionId,
+        config_root: &Path,
+        turn_index: usize,
+        ordinal: usize,
+    ) -> Result<RoundRecord, StoreError> {
+        let turn = self.turns.get(turn_index).ok_or_else(|| {
+            StoreError::Corrupt("history cursor turn index is out of bounds".to_string())
+        })?;
+        if ordinal >= turn.round_count {
+            return Err(StoreError::Corrupt(
+                "history cursor round ordinal is out of bounds".to_string(),
+            ));
+        }
+        SessionStore::read_archived_round_at(
+            session,
+            config_root,
+            &turn.branch_id,
+            ordinal,
+            turn.round_count,
+        )
+    }
+}
+
+impl std::ops::Deref for HistoryCursor {
+    type Target = Vec<HistoryTurn>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.turns
+    }
+}
+
+impl std::ops::DerefMut for HistoryCursor {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.turns
+    }
+}
+
+impl<'a> IntoIterator for &'a HistoryCursor {
+    type Item = &'a HistoryTurn;
+    type IntoIter = std::slice::Iter<'a, HistoryTurn>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.turns.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut HistoryCursor {
+    type Item = &'a mut HistoryTurn;
+    type IntoIter = std::slice::IterMut<'a, HistoryTurn>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.turns.iter_mut()
+    }
 }
 
 struct RequestLease {
@@ -94,13 +187,13 @@ pub struct ReservedRequest {
     /// True when this is a fresh retry attempt of a previously **failed** prompt at the
     /// same turn. A retry is never a replay and never reports ok on its own.
     pub retry: bool,
-    /// The completed branch's rounds (populated when `replay`).
-    pub rounds: Vec<RoundRecord>,
+    /// Number of committed rounds on this branch; payloads remain in the archive.
+    pub round_count: usize,
     pub summary: String,
     pub prompt: String,
-    /// Prior-turn history materialized for this branch (empty when `replay`). Sibling
-    /// branches are never mixed in.
-    pub history: Vec<HistoryTurn>,
+    /// Prior-turn metadata for this branch (empty when `replay`). Round payloads are
+    /// read from the archive on demand. Sibling branches are never mixed in.
+    pub history: HistoryCursor,
     /// The unique owner token of this reservation.
     pub owner: String,
 }
@@ -127,6 +220,8 @@ pub enum StoreError {
     LockTimeout,
     /// A state-slot update completed, but retained-directory durability was not confirmed.
     InstalledDurabilityUnknown,
+    /// A session append may have reached the log; recovery must resolve it before retry.
+    AppendDurabilityUnknown(String),
     /// The event is durable, but post-commit snapshot maintenance failed.
     CommittedMaintenance(String),
 }
@@ -147,6 +242,9 @@ impl std::fmt::Display for StoreError {
             StoreError::InstalledDurabilityUnknown => {
                 "session state was installed but directory durability is unconfirmed".to_string()
             }
+            StoreError::AppendDurabilityUnknown(m) => format!(
+                "session append durability is unknown; the transaction may exist and must be resolved before retry: {m}"
+            ),
             StoreError::CommittedMaintenance(m) => {
                 format!("session event committed but maintenance failed: {m}")
             }
@@ -184,6 +282,13 @@ pub struct SessionStore {
     operation_metrics: Mutex<StoreMetrics>,
     observations: Mutex<telemetry::Observations>,
     pub(crate) context: Mutex<Option<context_persist::ContextState>>,
+    /// Provider-turn records replayed from the ledger, with the ledger position
+    /// they reflect. Used only under the session lock and brought up to date
+    /// from that position before every use.
+    provider_turns: Mutex<(
+        provider_turn::ledger::ReplayCursor,
+        Vec<crate::context_gateway::TurnRecord>,
+    )>,
 }
 
 fn now_secs() -> u64 {
@@ -338,6 +443,7 @@ impl SessionStore {
             operation_metrics: Mutex::new(StoreMetrics::default()),
             observations: Mutex::new(telemetry::Observations::default()),
             context: Mutex::new(None),
+            provider_turns: Mutex::new(Default::default()),
         })
     }
 
@@ -456,6 +562,13 @@ impl SessionStore {
     /// Read and validate the current state under the exclusive file lock. The per-handle
     /// cursor consumes only frames committed since the preceding operation.
     fn read(&self) -> Result<SessionState, StoreError> {
+        self.with_read(|state| Ok(state.clone()))
+    }
+
+    fn with_read<T>(
+        &self,
+        f: impl FnOnce(&SessionState) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let mut cache = self
             .cache
             .lock()
@@ -472,7 +585,7 @@ impl SessionStore {
             .expect("store observations mutex")
             .repaired_tail |= loaded.repaired_tail;
         self.add_profile_metrics(input, 0);
-        Ok(loaded.state.clone())
+        f(&loaded.state)
     }
 
     fn append_event(&self, event: log::Event) -> Result<(), StoreError> {
@@ -483,165 +596,13 @@ impl SessionStore {
         if cache.is_none() {
             *cache = Some(snapshot::load_state(&self.dir, &self.session_id)?);
         }
-        let loaded = cache.as_mut().expect("session cache initialized");
+        let loaded = cache.take().expect("session cache initialized");
         let before = loaded.cursor.offset;
-        snapshot::append(&self.dir, loaded, vec![event])?;
-        self.add_profile_metrics(0, loaded.cursor.offset.saturating_sub(before));
+        let loaded = snapshot::append(&self.dir, loaded, vec![event])?;
+        let appended = loaded.cursor.offset.saturating_sub(before);
+        *cache = Some(loaded);
+        self.add_profile_metrics(0, appended);
         Ok(())
-    }
-
-    /// The chain of `start`'s ancestors from the root down to `start` (inclusive),
-    /// by following `parent_branch` links.
-    fn lineage(state: &SessionState, start: usize) -> Vec<usize> {
-        let mut chain = vec![start];
-        let mut cur = start;
-        let mut guard = 0usize;
-        while guard < state.branches.len() {
-            guard += 1;
-            let next = match &state.branches[cur].parent_branch {
-                Some(p) => match state.branches.iter().position(|b| &b.branch_id == p) {
-                    Some(i) => i,
-                    None => break,
-                },
-                None => break,
-            };
-            chain.push(next);
-            cur = next;
-        }
-        chain.reverse();
-        chain
-    }
-
-    /// Collapse a lineage chain (root..leaf) to the **last** branch per turn, so a
-    /// re-run of an earlier turn becomes the sole representative of its turn and older
-    /// sibling attempts are excluded.
-    fn collapse_per_turn(branches: &[BranchRecord], chain: &[usize]) -> Vec<usize> {
-        let mut by_turn: Vec<(u32, usize)> = chain.iter().map(|&i| (branches[i].turn, i)).collect();
-        by_turn.sort_by_key(|(t, i)| (*t, *i));
-        // Newest first, then dedup keeps the newest per turn.
-        by_turn.reverse();
-        by_turn.dedup_by_key(|(t, _)| *t);
-        by_turn.reverse();
-        let mut out: Vec<usize> = by_turn.into_iter().map(|(_, i)| i).collect();
-        out.sort_by_key(|&i| branches[i].turn);
-        out
-    }
-
-    /// Resolve the selected branch (must be completed), else the newest completed branch.
-    fn select_current(
-        state: &SessionState,
-        branch: Option<&str>,
-    ) -> Result<Option<usize>, StoreError> {
-        match branch {
-            Some(b) => {
-                let i = state
-                    .branches
-                    .iter()
-                    .position(|x| x.branch_id == b)
-                    .ok_or_else(|| StoreError::Invalid(format!("unknown branch {b}")))?;
-                if state.branches[i].lifecycle != Lifecycle::Completed {
-                    return Err(StoreError::Invalid(format!(
-                        "selected branch {b} is not completed"
-                    )));
-                }
-                Ok(Some(i))
-            }
-            None => Ok(state
-                .branches
-                .iter()
-                .rposition(|b| b.lifecycle == Lifecycle::Completed)),
-        }
-    }
-
-    /// The latest turn in the collapsed selected lineage (the turn of `current`).
-    fn lineage_latest(branches: &[BranchRecord], current: usize) -> u32 {
-        branches[current].turn
-    }
-
-    /// Resolve the predecessor branch for a fork/retry at `target`: the branch in the
-    /// selected lineage at turn `target - 1` (the immediate lower turn), so an explicit
-    /// re-run of an earlier turn parents to its own predecessor, never a later turn.
-    fn predecessor_at(branches: &[BranchRecord], chain: &[usize], target: u32) -> Option<usize> {
-        let pred_turn = target.checked_sub(1)?;
-        chain
-            .iter()
-            .copied()
-            .find(|&j| branches[j].turn == pred_turn)
-    }
-
-    /// Resolve the existing branch at `target` with the identical prompt that continues
-    /// the **selected lineage**: either an ancestor of `current` at `target` (a replay
-    /// or fork at or before it), or the newest child of the lineage's branch at
-    /// `target - 1` (the predecessor). The child case is what makes a `pending`
-    /// branch at a later turn visible to a second store, so a live lease returns
-    /// `Busy` (never a duplicate reservation) and a stale lease is reclaimed in
-    /// place; a failed child retries. A sibling lineage with the same prompt is never a
-    /// match.
-    fn find_existing(
-        state: &SessionState,
-        current: Option<usize>,
-        target: u32,
-        prompt: &str,
-    ) -> Option<usize> {
-        let same = |b: &BranchRecord| b.turn == target && b.prompt == prompt;
-        match current {
-            None => state.branches.iter().rposition(same),
-            Some(i) => {
-                let chain = Self::lineage(state, i);
-                let collapsed = Self::collapse_per_turn(&state.branches, &chain);
-                // An ancestor at `target` (the current turn or an earlier one).
-                let ancestor = collapsed.iter().rev().find(|&&j| {
-                    state.branches[j].turn == target && state.branches[j].prompt == prompt
-                });
-                if let Some(&j) = ancestor {
-                    return Some(j);
-                }
-                // The continuation at a later turn: the newest child of the
-                // predecessor branch at `target - 1` with the same prompt.
-                let pred_turn = target.checked_sub(1)?;
-                let pred = collapsed
-                    .iter()
-                    .copied()
-                    .find(|&j| state.branches[j].turn == pred_turn)?;
-                let pred_id = state.branches[pred].branch_id.as_str();
-                state.branches.iter().rposition(|b| {
-                    b.turn == target
-                        && b.parent_branch.as_deref() == Some(pred_id)
-                        && b.prompt == prompt
-                })
-            }
-        }
-    }
-
-    /// Resolve completed prior-turn history for a new branch at `target`: the collapsed
-    /// lineage of `current`, restricted to turns strictly below `target`.
-    fn prior_history(
-        &self,
-        state: &SessionState,
-        current: Option<usize>,
-        target: u32,
-    ) -> Vec<HistoryTurn> {
-        match current {
-            None => Vec::new(),
-            Some(i) => {
-                let chain = Self::lineage(state, i);
-                Self::collapse_per_turn(&state.branches, &chain)
-                    .into_iter()
-                    .filter(|&j| state.branches[j].turn < target)
-                    .map(|j| {
-                        let b = &state.branches[j];
-                        HistoryTurn {
-                            turn: b.turn,
-                            attempt: b.attempt,
-                            branch_id: b.branch_id.clone(),
-                            prompt: b.prompt.clone(),
-                            rounds: b.rounds.clone(),
-                            summary: b.summary.clone(),
-                        }
-                    })
-                    .collect()
-            }
-        }
     }
 
     /// Persist retry metadata before sleeping or reissuing; never model input.
@@ -685,12 +646,16 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             let branch = self.live_branch(&state, reserved)?;
+            let suffix = rounds.get(branch.round_count..).ok_or_else(|| {
+                StoreError::Invalid("persisted rounds are not a prefix of supplied rounds".into())
+            })?;
+            replay::validate_tool_id_suffix(&self.dir, branch, suffix)?;
             let rounds = self.context_exchange(rounds)?;
-            let suffix = replay::suffix(&branch.rounds, &rounds)?;
+            let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
             self.append_event(log::Event::Checkpoint {
                 branch_id: branch.branch_id.clone(),
                 owner: reserved.owner.clone(),
-                rounds: suffix.to_vec(),
+                rounds: rounds[persisted..].to_vec(),
                 lease_expiry: now_secs().saturating_add(crate::limits::TIMEOUT_LEASE_SECONDS),
             })
         })
@@ -708,12 +673,13 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             let branch = self.branch_for_terminal(&state, reserved)?;
-            let rounds = self.context_exchange(rounds)?;
             if branch.lifecycle == Lifecycle::Completed {
                 if branch.owner != reserved.owner {
                     return Err(StoreError::Stale);
                 }
-                if branch.summary == summary && replay::rounds_equal(&branch.rounds, &rounds)? {
+                if branch.summary == summary
+                    && self.archived_rounds_equal(&branch.branch_id, rounds)?
+                {
                     return Ok(());
                 }
                 return Err(StoreError::Invalid(
@@ -725,7 +691,12 @@ impl SessionStore {
                     "cannot complete a failed branch".into(),
                 ));
             }
-            let suffix = replay::suffix(&branch.rounds, &rounds)?;
+            let suffix = rounds.get(branch.round_count..).ok_or_else(|| {
+                StoreError::Invalid("persisted rounds are not a prefix of supplied rounds".into())
+            })?;
+            replay::validate_tool_id_suffix(&self.dir, branch, suffix)?;
+            let rounds = self.context_exchange(rounds)?;
+            let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
             // The context artifacts are durable before BranchCompleted is
             // appended: the event is what makes completion observable to a
             // later process, so it must not be able to fire for state the
@@ -734,7 +705,7 @@ impl SessionStore {
             self.append_event(log::Event::BranchCompleted {
                 branch_id: branch.branch_id.clone(),
                 owner: reserved.owner.clone(),
-                rounds: suffix.to_vec(),
+                rounds: rounds[persisted..].to_vec(),
                 summary: summary.to_string(),
             })
         })
@@ -752,12 +723,11 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             let branch = self.branch_for_terminal(&state, reserved)?;
-            let rounds = self.context_exchange(rounds)?;
             if branch.lifecycle == Lifecycle::Failed {
                 if branch.owner != reserved.owner {
                     return Err(StoreError::Stale);
                 }
-                if branch.error == error && replay::rounds_equal(&branch.rounds, &rounds)? {
+                if branch.error == error && self.archived_rounds_equal(&branch.branch_id, rounds)? {
                     return Ok(());
                 }
                 return Err(StoreError::Invalid(
@@ -767,11 +737,16 @@ impl SessionStore {
             if branch.lifecycle == Lifecycle::Completed {
                 return Err(StoreError::Invalid("cannot fail a completed branch".into()));
             }
-            let suffix = replay::suffix(&branch.rounds, &rounds)?;
+            let suffix = rounds.get(branch.round_count..).ok_or_else(|| {
+                StoreError::Invalid("persisted rounds are not a prefix of supplied rounds".into())
+            })?;
+            replay::validate_tool_id_suffix(&self.dir, branch, suffix)?;
+            let rounds = self.context_exchange(rounds)?;
+            let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
             self.append_event(log::Event::BranchFailed {
                 branch_id: branch.branch_id.clone(),
                 owner: reserved.owner.clone(),
-                rounds: suffix.to_vec(),
+                rounds: rounds[persisted..].to_vec(),
                 error: error.to_string(),
             })
         })
@@ -843,7 +818,7 @@ impl SessionStore {
         // in-memory rules back and reports the publication failure as itself.
         if let Err(error) = crate::session::context_publish::persist_context(self, state) {
             let _ = state.filters.update_rules(previous);
-            return Err(DigestFloorError::Publish(error));
+            return Err(DigestFloorError::Publish(error.to_string()));
         }
         Ok(())
     }

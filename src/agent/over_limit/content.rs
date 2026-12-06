@@ -76,10 +76,7 @@ pub(super) fn current_prompt_start(requests: &[ModelRequest], prompt: &str) -> u
 
 /// The existing compactor's narration reduction, applied to the exact prefix
 /// rather than reconstructed messages. Call/return pairing and metadata stay put.
-pub(super) fn compact_narration(
-    requests: &mut [ModelRequest],
-    history: &[crate::session::HistoryTurn],
-) {
+pub(super) fn compact_narration(requests: &mut [ModelRequest], history: &super::CompactionFacts) {
     for part in requests.iter_mut().flat_map(|r| &mut r.parts) {
         let ModelRequestPart::ModelResponse(response) = part else {
             continue;
@@ -88,14 +85,11 @@ pub(super) fn compact_narration(
             let serdes_ai::core::ModelResponsePart::Text(text) = piece else {
                 continue;
             };
-            if history.iter().any(|turn| {
-                !turn.summary.is_empty()
-                    && turn.rounds.iter().any(|round| {
-                        round.continuation.is_none()
-                            && round.assistant != turn.summary
-                            && round.assistant == text.content
-                    })
-            }) {
+            if !text.content.is_empty()
+                && history
+                    .assistant_text_digests
+                    .contains(&super::CompactionFacts::digest(&text.content))
+            {
                 text.content.clear();
             }
         }
@@ -104,10 +98,7 @@ pub(super) fn compact_narration(
 
 /// Put a compact, stable summary at the head only when crossing a checkpoint.
 /// All subsequent calls inherit it verbatim through the persisted projection.
-pub(super) fn checkpoint_head(
-    requests: &mut Vec<ModelRequest>,
-    history: &[crate::session::HistoryTurn],
-) {
+pub(super) fn checkpoint_head(requests: &mut Vec<ModelRequest>, history: &super::CompactionFacts) {
     requests.retain(|request| {
         !request.parts.iter().any(|part| {
             if let ModelRequestPart::SystemPrompt(prompt) = part {
@@ -117,10 +108,7 @@ pub(super) fn checkpoint_head(
             }
         })
     });
-    let summary = history
-        .last()
-        .map(|turn| turn.summary.as_str())
-        .unwrap_or("");
+    let summary = history.checkpoint_summary.as_str();
     let mut text = String::from("Context checkpoint: older results use admitted digests; older completed executions may be elided from this projection. Preserve prompts, completed summaries, latest evidence and tool pairing.");
     if !summary.is_empty() {
         text.push('\n');

@@ -14,6 +14,7 @@ use llxprt_code_rs::session::{
 };
 use llxprt_code_rs::tools::ToolSpec;
 use serdes_ai::core::FinishReason;
+use sha2::Digest as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -235,9 +236,10 @@ fn no_tool_turn_persists_final_response_and_turn2_includes_prior() {
     let snap = st.snapshot().unwrap();
     let turn1 = snap.branches.iter().find(|b| b.branch_id == "b1").unwrap();
     assert_eq!(turn1.lifecycle, Lifecycle::Completed);
-    assert_eq!(turn1.rounds.len(), 1);
-    assert_eq!(turn1.rounds[0].assistant, "T1 summary");
-    assert!(turn1.rounds[0].calls.is_empty());
+    assert_eq!(turn1.round_count, 1);
+    let turn1_round = st.read_archived_round(&turn1.branch_id, 0).unwrap();
+    assert_eq!(turn1_round.assistant, "T1 summary");
+    assert!(turn1_round.calls.is_empty());
     assert_eq!(turn1.summary, "T1 summary");
     assert_eq!(turn1.owner, r1.owner);
 
@@ -246,7 +248,9 @@ fn no_tool_turn_persists_final_response_and_turn2_includes_prior() {
     assert!(!r2.replay);
     assert_eq!(r2.history.len(), 1);
     assert_eq!(r2.history[0].prompt, "P1");
-    assert_eq!(r2.history[0].rounds[0].assistant, "T1 summary");
+    assert_eq!(r2.history[0].round_count, 1);
+    let archived = archived_round(&st, &r2.history[0], 0);
+    assert_eq!(archived.assistant, "T1 summary");
 
     let a = agent(Box::new(MockBackend::new(vec![result("T2 summary")])), &cwd);
     let b2 = a.run(&st, &r2).expect("turn2 runs");
@@ -287,19 +291,22 @@ fn multi_tool_turn_persists_call_ids_results_and_turn2_replays_roles() {
 
     let snap = st.snapshot().unwrap();
     let b1 = snap.branches.iter().find(|b| b.branch_id == "b1").unwrap();
-    assert_eq!(b1.rounds.len(), 2);
-    assert_eq!(b1.rounds[0].calls.len(), 2);
-    assert_eq!(b1.rounds[0].calls[0].id, "call-1");
-    assert_eq!(b1.rounds[1].assistant, "done t1");
-    assert!(b1.rounds[1].calls.is_empty());
+    assert_eq!(b1.round_count, 2);
+    let first_round = st.read_archived_round(&b1.branch_id, 0).unwrap();
+    let second_round = st.read_archived_round(&b1.branch_id, 1).unwrap();
+    assert_eq!(first_round.calls.len(), 2);
+    assert_eq!(first_round.calls[0].id, "call-1");
+    assert_eq!(second_round.assistant, "done t1");
+    assert!(second_round.calls.is_empty());
 
     let r2 = reserved(&st, None, None, "P2", &cwd).unwrap();
     let h = &r2.history[0];
     assert_eq!(h.prompt, "P1");
-    assert_eq!(h.rounds[0].calls[0].id, "call-1");
-    assert!(h.rounds[0].calls[0].result.contains("wrote 1 bytes"));
-    assert_eq!(h.rounds[0].calls[1].id, "call-2");
-    let parts = replay_parts(h);
+    let archived = archived_round(&st, h, 0);
+    assert_eq!(archived.calls[0].id, "call-1");
+    assert!(archived.calls[0].result.contains("wrote 1 bytes"));
+    assert_eq!(archived.calls[1].id, "call-2");
+    let parts = replay_parts(&st, h);
     assert!(parts.contains("call-1"));
     assert!(parts.contains("call-2"));
 }
@@ -315,11 +322,19 @@ fn same_prompt_replay_does_no_network() {
     let backend = MockBackend::new(Vec::new());
     let r = reserved(&st, Some(1), None, "P1", &cwd).unwrap();
     assert!(r.replay, "same completed prompt must replay");
+    let replay_state = st.snapshot().unwrap();
+    let replay_branch = replay_state
+        .branches
+        .iter()
+        .find(|branch| branch.branch_id == r.branch_id)
+        .unwrap();
     assert!(
-        r.rounds
+        (0..replay_branch.round_count).all(|ordinal| st
+            .read_archived_round(&replay_branch.branch_id, ordinal)
+            .unwrap()
+            .calls
             .iter()
-            .flat_map(|round| &round.calls)
-            .all(|call| call.result_live.is_empty()),
+            .all(|call| call.result_live.is_empty())),
         "replay materializes only the compact resident transcript"
     );
     let a = agent(Box::new(backend), &cwd);
@@ -439,7 +454,8 @@ fn u32_max_turn_state_cannot_panic() {
     let _root = shared_root();
     let state = SessionState {
         provider_epoch: 0,
-        provider_turns: Vec::new(),
+        tool_entry_count: 0,
+        round_count_total: 1,
         render_contracts: Vec::new(),
         version: llxprt_code_rs::session::STORE_VERSION,
         session_id: "s9max".into(),
@@ -482,7 +498,8 @@ fn child_of_failed_parent_is_corrupt() {
     };
     let state = SessionState {
         provider_epoch: 0,
-        provider_turns: Vec::new(),
+        tool_entry_count: 0,
+        round_count_total: 3,
         render_contracts: Vec::new(),
         version: llxprt_code_rs::session::STORE_VERSION,
         session_id: "failedparent".into(),
@@ -519,7 +536,8 @@ fn turn1_child_of_turn2_parent_is_corrupt() {
     };
     let st: SessionState = SessionState {
         provider_epoch: 0,
-        provider_turns: Vec::new(),
+        tool_entry_count: 0,
+        round_count_total: 1,
         render_contracts: Vec::new(),
         version: llxprt_code_rs::session::STORE_VERSION,
         session_id: "turn1child2".into(),
@@ -996,16 +1014,18 @@ fn later_round_context_overflow_stops_before_next_call() {
         "the refused attempt is terminal, not pending"
     );
     assert!(
-        branch
-            .rounds
+        (0..branch.round_count).all(|ordinal| st
+            .read_archived_round(&branch.branch_id, ordinal)
+            .unwrap()
+            .calls
             .iter()
-            .flat_map(|round| &round.calls)
-            .all(|call| call.result_live.is_empty()),
+            .all(|call| call.result_live.is_empty())),
         "the failed resident branch retains no live provider payloads"
     );
 
     // The bulk content was contained rather than replayed raw.
-    let retained = &branch.rounds[0].calls[0].result;
+    let archived = st.read_archived_round(&branch.branch_id, 0).unwrap();
+    let retained = &archived.calls[0].result;
     assert!(
         retained.starts_with("CTXDIGEST v1 tool=read_file "),
         "the bulk result is retained as a digest record: {retained}"
@@ -1225,7 +1245,8 @@ fn multiple_tool_calls_share_remaining_output_budget() {
         .iter()
         .find(|branch| branch.branch_id == reserved.branch_id)
         .unwrap();
-    let retained_calls = &branch.rounds[0].calls;
+    let archived = st.read_archived_round(&branch.branch_id, 0).unwrap();
+    let retained_calls = &archived.calls;
     assert_eq!(
         retained_calls.len(),
         16,
@@ -1431,16 +1452,23 @@ fn admitted_live_bytes_are_digest_only_after_authenticated_reopen() {
     // rounds above remained live long enough to send the second provider request,
     // but this resident state has released every provider payload allocation.
     let resident = st.snapshot().expect("published state is readable");
-    let resident_call = &resident
+    let resident_branch = resident
         .branches
         .iter()
         .find(|branch| branch.branch_id == r.branch_id)
-        .expect("published branch")
-        .rounds[0]
-        .calls[0];
+        .expect("published branch");
+    let resident_rounds = (0..resident_branch.round_count)
+        .map(|ordinal| {
+            st.read_archived_round(&resident_branch.branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
     assert!(
-        resident_call.result_live.is_empty(),
-        "the resident transcript retains no admitted live bytes"
+        resident_rounds
+            .iter()
+            .flat_map(|round| &round.calls)
+            .all(|call| call.result_live.is_empty()),
+        "the resident transcript retains no admitted live bytes in any archived round"
     );
 
     // The durable side is the ONE bounded CTXDIGEST record. Reopen ONLY through the
@@ -1456,7 +1484,14 @@ fn admitted_live_bytes_are_digest_only_after_authenticated_reopen() {
         .find(|b| b.branch_id == r.branch_id)
         .unwrap();
     assert_eq!(branch.lifecycle, Lifecycle::Completed);
-    let call = &branch.rounds[0].calls[0];
+    let archived_rounds = (0..branch.round_count)
+        .map(|ordinal| st2.read_archived_round(&branch.branch_id, ordinal).unwrap())
+        .collect::<Vec<_>>();
+    assert!(archived_rounds.iter().all(|round| {
+        round.calls.iter().all(|call| call.result_live.is_empty())
+            && !serde_json::to_string(round).unwrap().contains(&fixture)
+    }));
+    let call = &archived_rounds[0].calls[0];
     assert!(
         call.result.starts_with("CTXDIGEST v1 tool=read_file "),
         "the bulk result is retained as a digest record: {}",
@@ -1693,10 +1728,11 @@ fn output_budget_exhaustion_fails_the_next_call_before_execution() {
         .find(|b| b.branch_id == request.branch_id)
         .unwrap();
     assert_eq!(branch.lifecycle, Lifecycle::Failed);
-    assert_eq!(branch.rounds.len(), 1);
-    assert_eq!(branch.rounds[0].assistant, "reading");
-    assert_eq!(branch.rounds[0].calls.len(), expected.len());
-    for (record, call) in branch.rounds[0].calls.iter().zip(&expected) {
+    assert_eq!(branch.round_count, 1);
+    let archived = st.read_archived_round(&branch.branch_id, 0).unwrap();
+    assert_eq!(archived.assistant, "reading");
+    assert_eq!(archived.calls.len(), expected.len());
+    for (record, call) in archived.calls.iter().zip(&expected) {
         assert_eq!(record.id, call.id);
         assert_eq!(record.name, call.name);
         assert_eq!(record.args, call.args_json);
@@ -1706,9 +1742,12 @@ fn output_budget_exhaustion_fails_the_next_call_before_execution() {
         assert!(record.result.len() < payload_len);
         assert!(record.result_live.is_empty());
     }
-    assert_eq!(branch.rounds[0].calls[15].result, granted);
-    assert_eq!(branch.rounds[0].calls[17].result, "...");
-    let durable = serde_json::to_value(&branch.rounds).unwrap();
+    assert_eq!(archived.calls[15].result, granted);
+    assert_eq!(archived.calls[17].result, "...");
+    let durable_rounds = (0..branch.round_count)
+        .map(|ordinal| st.read_archived_round(&branch.branch_id, ordinal).unwrap())
+        .collect::<Vec<_>>();
+    let durable = serde_json::to_value(&durable_rounds).unwrap();
     let serialized = serde_json::to_string(&durable).unwrap();
     assert!(!serialized.contains("result_live"));
     assert!(!serialized.contains(&"a".repeat(payload_len)));
@@ -1720,11 +1759,17 @@ fn output_budget_exhaustion_fails_the_next_call_before_execution() {
         .find(|b| b.branch_id == request.branch_id)
         .unwrap();
     assert_eq!(recovered_branch.lifecycle, Lifecycle::Failed);
-    assert_eq!(
-        serde_json::to_value(&recovered_branch.rounds).unwrap(),
-        durable
-    );
-    assert!(recovered_branch.rounds[0]
+    let recovered_rounds = (0..recovered_branch.round_count)
+        .map(|ordinal| {
+            reopened
+                .read_archived_round(&recovered_branch.branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(serde_json::to_value(&recovered_rounds).unwrap(), durable);
+    assert!(reopened
+        .read_archived_round(&recovered_branch.branch_id, 0)
+        .unwrap()
         .calls
         .iter()
         .all(|c| c.result_live.is_empty()));
@@ -1776,18 +1821,16 @@ fn output_budget_exhaustion_fails_the_next_call_before_execution() {
         .unwrap();
     assert_eq!(ok_branch.lifecycle, Lifecycle::Completed);
     assert_eq!(
-        ok_branch.rounds.len(),
-        2,
+        ok_branch.round_count, 2,
         "the tool round and the final assistant round both persist"
     );
-    assert_eq!(ok_branch.rounds[0].calls.len(), 18);
-    assert_eq!(
-        serde_json::to_value(&ok_branch.rounds[0]).unwrap(),
-        durable[0]
-    );
-    assert_eq!(ok_branch.rounds[1].assistant, "done");
+    let ok_first_round = ok_st.read_archived_round(&ok_branch.branch_id, 0).unwrap();
+    let ok_second_round = ok_st.read_archived_round(&ok_branch.branch_id, 1).unwrap();
+    assert_eq!(ok_first_round.calls.len(), 18);
+    assert_eq!(serde_json::to_value(&ok_first_round).unwrap(), durable[0]);
+    assert_eq!(ok_second_round.assistant, "done");
     assert!(
-        ok_branch.rounds[0].calls.iter().all(|call| !call.refused),
+        ok_first_round.calls.iter().all(|call| !call.refused),
         "an under-budget round never refuses a call"
     );
     // Measure the actual post-tool provider request, rather than reconstructing
@@ -1847,7 +1890,8 @@ fn output_budget_exhaustion_fails_the_next_call_before_execution() {
 
     // The resident store-side transcript has released every live projection;
     // its compact records retain the durable, bounded representation instead.
-    let witnessed = &ok_branch.rounds[0].calls;
+    let witnessed_round = ok_st.read_archived_round(&ok_branch.branch_id, 0).unwrap();
+    let witnessed = &witnessed_round.calls;
     assert!(
         witnessed.iter().all(|call| call.result_live.is_empty()),
         "a resident SessionState never retains provider live payloads"
@@ -1925,7 +1969,13 @@ fn oversized_search_output_is_bounded_before_retention() {
         .iter()
         .find(|branch| branch.branch_id == reserved.branch_id)
         .unwrap();
-    let retained = &branch.rounds[0].calls[0].result;
+    let archived_rounds = (0..branch.round_count)
+        .map(|ordinal| st.read_archived_round(&branch.branch_id, ordinal).unwrap())
+        .collect::<Vec<_>>();
+    assert!(archived_rounds
+        .iter()
+        .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) }));
+    let retained = &archived_rounds[0].calls[0].result;
     assert!(
         retained.starts_with("CTXDIGEST v1 tool=search_file_content "),
         "the oversized result is retained as a digest record: {retained}"
@@ -1949,9 +1999,20 @@ fn oversized_search_output_is_bounded_before_retention() {
         context_artifact(&st, "sanitized").len() >= MAX_TURN_OUTPUT_BYTES,
         "the sanitized spine holds the payload bytes"
     );
+    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
+        serde_json::from_slice(&context_artifact(&st, "vault-manifest.json")).unwrap();
+    let vault_slot = vault_manifest
+        .slots
+        .iter()
+        .find(|slot| !slot.erased)
+        .unwrap();
+    let slot_bytes = std::fs::read(st.session_dir.join("context/committed/vault").join(
+        llxprt_code_rs::context_store::vault::slot_file_name(&vault_slot.handle),
+    ))
+    .unwrap();
     assert!(
-        context_artifact(&st, "vault").len() >= MAX_TURN_OUTPUT_BYTES,
-        "the vault holds the full payload bytes"
+        slot_bytes.len() >= MAX_TURN_OUTPUT_BYTES,
+        "the vault slot file holds the full payload bytes"
     );
 }
 
@@ -2029,10 +2090,15 @@ fn checkpoint_extends_lease() {
         .find(|b| b.branch_id == r.branch_id)
         .unwrap();
     assert_eq!(b.lifecycle, Lifecycle::Pending, "checkpoint leaves pending");
-    assert_eq!(b.rounds.len(), 1);
+    assert_eq!(b.round_count, 1);
     assert!(
-        b.rounds[0].calls[0].result_live.is_empty(),
-        "checkpoint's resident transcript releases live payloads"
+        (0..b.round_count).all(|ordinal| st
+            .read_archived_round(&b.branch_id, ordinal)
+            .unwrap()
+            .calls
+            .iter()
+            .all(|call| call.result_live.is_empty())),
+        "checkpoint's resident transcript releases live payloads from every archived round"
     );
     assert_eq!(b.owner, r.owner);
 }
@@ -2092,9 +2158,20 @@ fn store_publication_releases_resident_live_bytes_without_mutating_agent_rounds(
         .find(|branch| branch.branch_id == checkpoint_reservation.branch_id)
         .expect("completed branch");
     assert_eq!(completed_branch.lifecycle, Lifecycle::Completed);
+    let completed_rounds = (0..completed_branch.round_count)
+        .map(|ordinal| {
+            checkpoint_store
+                .read_archived_round(&completed_branch.branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(completed_rounds[0].calls[0].result, "persisted tool result");
     assert!(
-        completed_branch.rounds[0].calls[0].result_live.is_empty(),
-        "completed resident state releases the live provider allocation"
+        completed_rounds
+            .iter()
+            .flat_map(|round| &round.calls)
+            .all(|call| call.result_live.is_empty()),
+        "completed resident state releases live provider allocations from every archived round"
     );
 
     let failed_store = store("live-publication-failed");
@@ -2127,9 +2204,23 @@ fn store_publication_releases_resident_live_bytes_without_mutating_agent_rounds(
         .find(|branch| branch.branch_id == failed_reservation.branch_id)
         .expect("failed branch");
     assert_eq!(failed_branch.lifecycle, Lifecycle::Failed);
+    let failed_rounds = (0..failed_branch.round_count)
+        .map(|ordinal| {
+            failed_store
+                .read_archived_round(&failed_branch.branch_id, ordinal)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        failed_rounds[0].calls[0].result,
+        "persisted failure-prefix result"
+    );
     assert!(
-        failed_branch.rounds[0].calls[0].result_live.is_empty(),
-        "failed resident state releases the live provider allocation"
+        failed_rounds
+            .iter()
+            .flat_map(|round| &round.calls)
+            .all(|call| call.result_live.is_empty()),
+        "failed resident state releases live provider allocations from every archived round"
     );
 }
 
@@ -2206,7 +2297,27 @@ fn second_model_call_observes_renewed_lease_after_elapsed_interval() {
         .find(|b| b.branch_id == r.branch_id)
         .unwrap();
     assert_eq!(b.lifecycle, Lifecycle::Completed);
-    assert_eq!(b.rounds.len(), 2);
+    assert_eq!(b.round_count, 2);
+}
+
+/// Build completed branches through committed round events so the overflow fixtures have
+/// the round-index pages required by the current session format.
+fn complete_overflow_fixture_branch(
+    store: &SessionStore,
+    cwd: &Path,
+    requested_turn: Option<u32>,
+    prompt: &str,
+) {
+    let reserved = store
+        .start_request(requested_turn, None, prompt, cwd)
+        .unwrap();
+    let rounds = [RoundRecord {
+        thinking: String::new(),
+        continuation: None,
+        assistant: "done".into(),
+        calls: Vec::new(),
+    }];
+    store.finalize(&reserved, "done", &rounds).unwrap();
 }
 
 /// Checked arithmetic: a fork that would overflow the attempt counter returns a typed
@@ -2215,35 +2326,26 @@ fn second_model_call_observes_renewed_lease_after_elapsed_interval() {
 fn attempt_overflow_is_a_typed_error() {
     let cwd = new_cwd();
     let _root = shared_root();
-    let state = SessionState {
-        provider_epoch: 0,
-        provider_turns: Vec::new(),
-        render_contracts: Vec::new(),
-        version: llxprt_code_rs::session::STORE_VERSION,
-        session_id: "attemptmax".into(),
-        cwd: Some(cwd.canonicalize().unwrap().to_string_lossy().to_string()),
-        cwd_dev: workspace_identity(&cwd).0,
-        cwd_ino: workspace_identity(&cwd).1,
-        branches: vec![
-            branch(1, 1, "b1", "P1", Lifecycle::Completed),
-            branch(1, u32::MAX, "b2", "P2", Lifecycle::Completed),
-        ],
-        next_branch_seq: 2,
-    };
     let store = SessionStore::load(&SessionId::parse("attemptmax").unwrap()).unwrap();
-    let install = store.replace_snapshot(&state);
-    let installed = install.is_ok();
-    let outcome = install.and_then(|()| store.start_request(Some(1), None, "fork-attempt", &cwd));
+    complete_overflow_fixture_branch(&store, &cwd, None, "P1");
+    complete_overflow_fixture_branch(&store, &cwd, Some(1), "P2");
+
+    let mut state = store.snapshot().unwrap();
+    let max_attempt = state
+        .branches
+        .iter_mut()
+        .find(|branch| branch.branch_id == "b2")
+        .unwrap();
+    assert_eq!(max_attempt.attempt, 2);
+    max_attempt.attempt = u32::MAX;
+    store.replace_snapshot(&state).unwrap();
+
+    let outcome = store.start_request(Some(1), None, "fork-attempt", &cwd);
     match outcome {
         Err(StoreError::Invalid(m)) if m.contains("attempt overflow") => {}
         other => panic!("attempt overflow must be a typed Invalid error, got {other:?}"),
     }
-    let snap = store.snapshot().unwrap();
-    assert_eq!(
-        snap.branches.len(),
-        usize::from(installed) * 2,
-        "no branch may be added on overflow"
-    );
+    assert_eq!(store.snapshot().unwrap().branches.len(), 2);
 }
 
 /// Checked arithmetic: next_branch_seq at u64::MAX with a live completed branch makes a
@@ -2252,32 +2354,19 @@ fn attempt_overflow_is_a_typed_error() {
 fn branch_seq_overflow_is_a_typed_error() {
     let cwd = new_cwd();
     let _root = shared_root();
-    let state = SessionState {
-        provider_epoch: 0,
-        provider_turns: Vec::new(),
-        render_contracts: Vec::new(),
-        version: llxprt_code_rs::session::STORE_VERSION,
-        session_id: "seqmax".into(),
-        cwd: Some(cwd.canonicalize().unwrap().to_string_lossy().to_string()),
-        cwd_dev: workspace_identity(&cwd).0,
-        cwd_ino: workspace_identity(&cwd).1,
-        branches: vec![branch(1, 1, "b1", "P1", Lifecycle::Completed)],
-        next_branch_seq: u64::MAX,
-    };
     let store = SessionStore::load(&SessionId::parse("seqmax").unwrap()).unwrap();
-    let install = store.replace_snapshot(&state);
-    let installed = install.is_ok();
-    let outcome = install.and_then(|()| store.start_request(Some(1), None, "fork-seq", &cwd));
+    complete_overflow_fixture_branch(&store, &cwd, None, "P1");
+
+    let mut state = store.snapshot().unwrap();
+    state.next_branch_seq = u64::MAX;
+    store.replace_snapshot(&state).unwrap();
+
+    let outcome = store.start_request(Some(1), None, "fork-seq", &cwd);
     match outcome {
         Err(StoreError::Invalid(m)) if m.contains("overflow") => {}
         other => panic!("branch sequence overflow must be typed, got {other:?}"),
     }
-    let snap = store.snapshot().unwrap();
-    assert_eq!(
-        snap.branches.len(),
-        usize::from(installed),
-        "no branch may be added on overflow"
-    );
+    assert_eq!(store.snapshot().unwrap().branches.len(), 1);
 }
 
 fn read_current_state(session_dir: &std::path::Path) -> SessionState {
@@ -2314,10 +2403,23 @@ fn final_round(text: &str) -> LlmResult {
     result(text)
 }
 
-fn replay_parts(h: &HistoryTurn) -> String {
+fn archived_round(store: &SessionStore, history: &HistoryTurn, ordinal: usize) -> RoundRecord {
+    let branch_id = store
+        .snapshot()
+        .unwrap()
+        .branches
+        .into_iter()
+        .find(|branch| branch.branch_id == history.branch_id)
+        .unwrap()
+        .branch_id;
+    store.read_archived_round(&branch_id, ordinal).unwrap()
+}
+
+fn replay_parts(store: &SessionStore, history: &HistoryTurn) -> String {
     let mut out = String::new();
-    for r in &h.rounds {
-        out.push_str(&serde_json::to_string(r).unwrap());
+    for ordinal in 0..history.round_count {
+        let round = archived_round(store, history, ordinal);
+        out.push_str(&serde_json::to_string(&round).unwrap());
     }
     out
 }
@@ -2365,7 +2467,29 @@ fn branch(turn: u32, attempt: u32, id: &str, prompt: &str, lifecycle: Lifecycle)
         prompt: prompt.to_string(),
         digest: llxprt_code_rs::agent::prompt_digest(prompt),
         lifecycle,
-        rounds,
+        round_count: rounds.len(),
+        tool_entry_count: rounds.iter().map(|round| round.calls.len()).sum(),
+        assistant_bytes: rounds
+            .iter()
+            .map(|round| {
+                round.assistant.len()
+                    + round.thinking.len()
+                    + round.continuation.as_ref().map_or(0, |state| state.bytes())
+            })
+            .sum(),
+        argument_bytes: rounds
+            .iter()
+            .flat_map(|round| round.calls.iter().map(|call| call.args.len()))
+            .sum(),
+        result_bytes: rounds
+            .iter()
+            .flat_map(|round| round.calls.iter().map(|call| call.result.len()))
+            .sum(),
+        final_round_has_calls: rounds.last().is_some_and(|round| !round.calls.is_empty()),
+        final_round_assistant_digest: rounds
+            .last()
+            .map(|round| sha2::Sha256::digest(round.assistant.as_bytes()).into())
+            .unwrap_or([0; 32]),
         summary,
         error,
         owner,

@@ -2,11 +2,14 @@
 //! persistence submodule. Pure moves from that submodule; the session store
 //! keeps one-line wrappers at the old call sites.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::session::context_persist::{
-    context_dir, ContextManifest, ContextState, DurableCheckpoint, CONTEXT_COMMITTED_DIR,
-    CONTEXT_PREV_DIR, CONTEXT_STAGE_DIR,
+    context_dir, ArtifactIdentity, ContextManifest, ContextState, DurableCheckpoint,
+    PublishedMarks, CHECKPOINT_RELOAD_MAX, CONTEXT_COMMITTED_DIR, CONTEXT_PREV_DIR,
+    CONTEXT_STAGE_DIR, EPOCH_RELOAD_MAX, EVENTS_RELOAD_MAX, MANIFEST_RELOAD_MAX, SPINE_RELOAD_MAX,
+    VAULT_MANIFEST_RELOAD_MAX, VAULT_SLOT_COUNT_MAX, VAULT_SLOT_RELOAD_MAX,
 };
 use crate::session::context_recover::write_artifact;
 use crate::session::{ensure_private_subdir, SessionStore};
@@ -16,29 +19,321 @@ use crate::session::{ensure_private_subdir, SessionStore};
 /// publication is a single rename of that directory onto the committed slot,
 /// so a crash can never leave a new spine beside an old vault or manifest
 /// (issue 137).
-pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Result<(), String> {
+pub(crate) fn persist_context(
+    store: &SessionStore,
+    state: &ContextState,
+) -> Result<(), ContextPublishError> {
+    persist_context_with_limits(store, state, PublicationLimits::reader())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContextPublishError {
+    ArtifactLimit { artifact: String, limit: usize },
+    SlotCountLimit { artifact: String, limit: usize },
+    Other(String),
+}
+
+impl std::fmt::Display for ContextPublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ArtifactLimit { artifact, limit } => {
+                write!(f, "context artifact {artifact} exceeds {limit} bytes")
+            }
+            Self::SlotCountLimit { artifact, limit } => {
+                write!(f, "context artifact {artifact} exceeds {limit} live slots")
+            }
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for ContextPublishError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&'static str> for ContextPublishError {
+    fn from(message: &'static str) -> Self {
+        Self::Other(message.to_string())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PublicationLimits {
+    spine: usize,
+    live_slots: usize,
+    slot: usize,
+    vault_manifest: usize,
+    manifest: usize,
+    events: usize,
+    epochs: usize,
+    checkpoints: usize,
+    kernel_chain: usize,
+}
+
+impl PublicationLimits {
+    const fn reader() -> Self {
+        Self {
+            spine: SPINE_RELOAD_MAX,
+            live_slots: VAULT_SLOT_COUNT_MAX,
+            slot: VAULT_SLOT_RELOAD_MAX,
+            vault_manifest: VAULT_MANIFEST_RELOAD_MAX,
+            manifest: MANIFEST_RELOAD_MAX,
+            events: EVENTS_RELOAD_MAX,
+            epochs: EPOCH_RELOAD_MAX,
+            checkpoints: CHECKPOINT_RELOAD_MAX,
+            kernel_chain: crate::session::context_persist::KERNEL_CHAIN_RELOAD_MAX,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestPublicationLimits {
+    pub(super) spine: usize,
+    pub(super) live_slots: usize,
+    pub(super) slot: usize,
+    pub(super) vault_manifest: usize,
+    pub(super) manifest: usize,
+    pub(super) events: usize,
+    pub(super) epochs: usize,
+    pub(super) checkpoints: usize,
+    pub(super) kernel_chain: usize,
+}
+
+#[cfg(test)]
+impl TestPublicationLimits {
+    pub(super) fn reader() -> Self {
+        let limits = PublicationLimits::reader();
+        Self {
+            spine: limits.spine,
+            live_slots: limits.live_slots,
+            slot: limits.slot,
+            vault_manifest: limits.vault_manifest,
+            manifest: limits.manifest,
+            events: limits.events,
+            epochs: limits.epochs,
+            checkpoints: limits.checkpoints,
+            kernel_chain: limits.kernel_chain,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn persist_context_with_limits_for_test(
+    store: &SessionStore,
+    state: &ContextState,
+    limits: TestPublicationLimits,
+) -> Result<(), ContextPublishError> {
+    persist_context_with_limits(
+        store,
+        state,
+        PublicationLimits {
+            spine: limits.spine,
+            live_slots: limits.live_slots,
+            slot: limits.slot,
+            vault_manifest: limits.vault_manifest,
+            manifest: limits.manifest,
+            events: limits.events,
+            epochs: limits.epochs,
+            checkpoints: limits.checkpoints,
+            kernel_chain: limits.kernel_chain,
+        },
+    )
+}
+fn persist_context_with_limits(
+    store: &SessionStore,
+    state: &ContextState,
+    limits: PublicationLimits,
+) -> Result<(), ContextPublishError> {
+    let result = publish_generation(store, state, limits);
+    if let Err(error) = result {
+        // A refused or failed publication never leaves its partial stage behind;
+        // the committed generation is untouched either way.
+        let stage = store.session_dir.join("context").join(CONTEXT_STAGE_DIR);
+        return match std::fs::remove_dir_all(&stage) {
+            Ok(()) => Err(error),
+            Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => Err(error),
+            Err(cleanup) => Err(ContextPublishError::Other(format!(
+                "{error}; remove refused context stage failed: {cleanup}"
+            ))),
+        };
+    }
+    Ok(())
+}
+
+fn publish_generation(
+    store: &SessionStore,
+    state: &ContextState,
+    limits: PublicationLimits,
+) -> Result<(), ContextPublishError> {
     let root =
         context_dir(store).map_err(|error| format!("open context directory failed: {error}"))?;
     let context = store.session_dir.join("context");
     let stage = context.join(CONTEXT_STAGE_DIR);
-    // A stage a crashed publisher left behind is garbage -- the committed slot
-    // still holds the published generation -- so it is removed before reuse.
-    let _ = std::fs::remove_dir_all(&stage);
+    match std::fs::symlink_metadata(&stage) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            std::fs::remove_dir_all(&stage)
+                .map_err(|error| format!("remove stale context stage failed: {error}"))?;
+        }
+        Ok(_) => std::fs::remove_file(&stage)
+            .map_err(|error| format!("remove stale context stage failed: {error}"))?,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => return Err(format!("inspect stale context stage failed: {error}").into()),
+    }
+    let live_slots = state.store.vault_live_slots();
+    if live_slots > limits.live_slots {
+        return Err(ContextPublishError::SlotCountLimit {
+            artifact: "vault-manifest.json".to_string(),
+            limit: limits.live_slots,
+        });
+    }
     let dir = ensure_private_subdir(&root, CONTEXT_STAGE_DIR)
         .map_err(|error| format!("open context staging directory failed: {error}"))?;
-    write_artifact(&dir, &stage, "sanitized", &state.store.spine_bytes())?;
-    let vault = serde_json::to_vec(&state.store.vault_snapshot())
-        .map_err(|error| format!("encode vault snapshot failed: {error}"))?;
-    write_artifact(&dir, &stage, "vault", &vault)?;
-    write_artifact(&dir, &stage, "events.log", policy_events(state)?.as_bytes())?;
+    let marks = PublishedMarks {
+        spine_len: state.store.spine_ref().len(),
+        spine_records: state.store.spine_ref().records().len(),
+    };
+    let previous = state.published.get();
+    let committed = context.join(CONTEXT_COMMITTED_DIR);
+    let spine_unchanged = previous
+        .is_some_and(|p| p.spine_len == marks.spine_len && p.spine_records == marks.spine_records);
+    if !(spine_unchanged
+        && link_committed(
+            &committed,
+            &stage,
+            "sanitized",
+            state.published_spine_identity.get(),
+        ))
+    {
+        let spine = state.store.spine_bytes();
+        check_artifact_limit("sanitized", spine.len(), limits.spine)?;
+        write_artifact(&dir, &stage, "sanitized", &spine)?;
+    }
+    let spine_identity = artifact_identity(&stage.join("sanitized"))?;
+    let vault = stage_vault(state, limits, &dir, &stage, &committed)?;
+    stage_metadata(state, limits, &dir, &stage)?;
+    commit_generation(&root, &context)?;
+    if !spine_unchanged {
+        let index = serde_json::to_vec(state.store.spine_ref().records())
+            .map_err(|_| "encode unit index")?;
+        crate::safe_file::publish_artifact(
+            &root,
+            "unit-index",
+            &index,
+            crate::session::open_regular_at,
+        )
+        .map_err(|_| "publish unit index".to_string())?;
+    }
+    // The marks advance only after every artifact they describe is published,
+    // so a failed publication never lets a later one skip what it left behind.
+    state.published.set(Some(marks));
+    state.published_spine_identity.set(Some(spine_identity));
+    *state.published_vault_slots.borrow_mut() = vault.slots;
+    *state.published_vault_identities.borrow_mut() = vault.identities;
+    Ok(())
+}
+
+struct PublishedVault {
+    slots: std::collections::HashSet<String>,
+    identities: std::collections::HashMap<String, ArtifactIdentity>,
+}
+
+fn stage_vault(
+    state: &ContextState,
+    limits: PublicationLimits,
+    dir: &openat::Dir,
+    stage: &Path,
+    committed: &Path,
+) -> Result<PublishedVault, ContextPublishError> {
+    let vault_manifest = state.store.vault_manifest();
+    let vault_bytes = serde_json::to_vec(&vault_manifest)
+        .map_err(|error| format!("encode vault manifest failed: {error}"))?;
+    check_artifact_limit(
+        "vault-manifest.json",
+        vault_bytes.len(),
+        limits.vault_manifest,
+    )?;
+    write_artifact(dir, stage, "vault-manifest.json", &vault_bytes)?;
+    dir.create_dir("vault", 0o700)
+        .map_err(|error| format!("create vault staging directory failed: {error}"))?;
+    let stage_vault = openat::Dir::open(&stage.join("vault"))
+        .map_err(|error| format!("open vault staging directory failed: {error}"))?;
+    let committed_vault = committed.join("vault");
+    let prior_slots = state.published_vault_slots.borrow();
+    let prior_identities = state.published_vault_identities.borrow();
+    let mut published_slots = std::collections::HashSet::new();
+    let mut published_identities = std::collections::HashMap::new();
+    for item in vault_manifest.slots.iter().filter(|item| !item.erased) {
+        let name = crate::context_store::vault::slot_file_name(&item.handle);
+        let linked = prior_slots.contains(&item.handle)
+            && link_committed(
+                &committed_vault,
+                &stage.join("vault"),
+                &name,
+                prior_identities.get(&item.handle).copied(),
+            );
+        if !linked {
+            let bytes = state
+                .store
+                .vault_slot_file(&item.handle)
+                .expect("live vault manifest entry has slot bytes");
+            check_artifact_limit(&format!("vault/{name}"), bytes.len(), limits.slot)?;
+            write_artifact(&stage_vault, &stage.join("vault"), &name, &bytes)?;
+        }
+        published_slots.insert(item.handle.clone());
+        published_identities.insert(
+            item.handle.clone(),
+            artifact_identity(&stage.join("vault").join(&name))?,
+        );
+    }
+    stage_vault
+        .open_file(".")
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync vault staging directory failed: {error}"))?;
+    dir.open_file(".")
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync context staging directory failed: {error}"))?;
+    drop(prior_identities);
+    drop(prior_slots);
+    Ok(PublishedVault {
+        slots: published_slots,
+        identities: published_identities,
+    })
+}
+
+fn stage_metadata(
+    state: &ContextState,
+    limits: PublicationLimits,
+    dir: &openat::Dir,
+    stage: &Path,
+) -> Result<(), ContextPublishError> {
+    let events = policy_events(state)?;
+    check_artifact_limit("events.log", events.len(), limits.events)?;
+    write_artifact(dir, stage, "events.log", events.as_bytes())?;
     let checkpoints = checkpoint_lines(state)?;
-    write_artifact(&dir, &stage, "checkpoints", checkpoints.as_bytes())?;
+    check_artifact_limit("checkpoints", checkpoints.len(), limits.checkpoints)?;
+    write_artifact(dir, stage, "checkpoints", checkpoints.as_bytes())?;
     let epochs = serde_json::to_vec(state.policy.epoch_cache())
         .map_err(|error| format!("encode context epochs failed: {error}"))?;
-    write_artifact(&dir, &stage, "epochs.json", &epochs)?;
-    let prefixes = serde_json::to_vec(&state.request_prefixes)
-        .map_err(|error| format!("encode request prefixes failed: {error}"))?;
-    write_artifact(&dir, &stage, "request-prefixes.json", &prefixes)?;
+    check_artifact_limit("epochs.json", epochs.len(), limits.epochs)?;
+    write_artifact(dir, stage, "epochs.json", &epochs)?;
+    if state.request_prefix_encoding.borrow().is_none() {
+        *state.request_prefix_encoding.borrow_mut() = Some(
+            serde_json::to_vec(&state.request_prefixes)
+                .map_err(|error| format!("encode request prefixes failed: {error}"))?,
+        );
+    }
+    let prefixes = state.request_prefix_encoding.borrow();
+    let prefixes = prefixes
+        .as_deref()
+        .expect("request prefix encoding initialized");
+    check_artifact_limit("request-prefixes.json", prefixes.len(), limits.epochs)?;
+    write_artifact(dir, stage, "request-prefixes.json", prefixes)?;
     // The recorded kernel chain (132): the next sequence and head checksum the
     // session's executor reached, so a recovered process resumes the chain
     // instead of re-minting used sequence numbers.
@@ -47,15 +342,61 @@ pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Res
         "chain": state.kernel_chain.1,
     }))
     .map_err(|error| format!("encode kernel chain failed: {error}"))?;
-    write_artifact(&dir, &stage, "kernel-chain", &kernel_chain)?;
+    check_artifact_limit("kernel-chain", kernel_chain.len(), limits.kernel_chain)?;
+    write_artifact(dir, stage, "kernel-chain", &kernel_chain)?;
     // The manifest is written INSIDE the staging generation and names it, so a
     // slot whose manifest is missing or unparsable is a torn publication (137).
-    write_context_manifest(&dir, &stage, state, state.generation.saturating_add(1))?;
-    commit_generation(&root, &context)?;
-    let index =
-        serde_json::to_vec(state.store.spine_ref().records()).map_err(|_| "encode unit index")?;
-    crate::safe_file::publish_artifact(&root, "unit-index", &index, crate::session::open_regular_at)
-        .map_err(|_| "publish unit index".to_string())
+    let manifest = context_manifest_bytes(state, state.generation.saturating_add(1))?;
+    check_artifact_limit("manifest.json", manifest.len(), limits.manifest)?;
+    write_artifact(dir, stage, "manifest.json", &manifest)?;
+    Ok(())
+}
+
+fn check_artifact_limit(
+    artifact: &str,
+    bytes: usize,
+    limit: usize,
+) -> Result<(), ContextPublishError> {
+    if bytes > limit {
+        return Err(ContextPublishError::ArtifactLimit {
+            artifact: artifact.to_string(),
+            limit,
+        });
+    }
+    Ok(())
+}
+
+/// Hard-links an unchanged artifact from the committed generation into the
+/// stage. The committed file was fully written and synced when it was first
+/// published; the stage's directory rename and sync commit the new link.
+/// Returns false (so the caller re-encodes) when the committed copy is absent.
+fn artifact_identity(
+    path: &Path,
+) -> Result<crate::session::context_persist::ArtifactIdentity, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("inspect context artifact identity failed: {error}"))?;
+    if !metadata.is_file() {
+        return Err("context artifact is not a regular file".into());
+    }
+    Ok(crate::session::context_persist::ArtifactIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+fn link_committed(
+    committed: &Path,
+    stage: &Path,
+    name: &str,
+    expected: Option<crate::session::context_persist::ArtifactIdentity>,
+) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    if artifact_identity(&committed.join(name)).ok() != Some(expected) {
+        return false;
+    }
+    std::fs::hard_link(committed.join(name), stage.join(name)).is_ok()
 }
 
 /// Swaps the staged generation in: the committed slot moves aside to `.prev`,
@@ -121,7 +462,7 @@ fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
     let records = spine.records().len() as u64;
     let logical_time = state.policy.logical_time();
     let mut checkpoints = String::new();
-    if let Some(recovered) = state.recovered_checkpoints.as_ref() {
+    if let Some(recovered) = state.recovered_checkpoints.as_deref() {
         let recovered = String::from_utf8_lossy(recovered);
         let recovered = recovered.trim_end_matches('\n');
         if !recovered.is_empty() {
@@ -136,7 +477,7 @@ fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
     // generation's own, read after the events that produced the spine, so it
     // is the true time of the position the line names and never a hoisted time
     // stamped onto historical positions (108).
-    let checkpoint = DurableCheckpoint::at(spine, records, logical_time);
+    let checkpoint = DurableCheckpoint::at(spine, records, logical_time, &state.checkpoint_cache);
     // A serialization failure is propagated rather than silently dropping the
     // current line: the caller would otherwise report a successful publication
     // whose `checkpoints` artifact still names the previous generation's
@@ -149,12 +490,7 @@ fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
 }
 
 /// Encodes and writes the durable `manifest.json`.
-fn write_context_manifest(
-    dir: &openat::Dir,
-    root: &Path,
-    state: &ContextState,
-    generation: u64,
-) -> Result<(), String> {
+fn context_manifest_bytes(state: &ContextState, generation: u64) -> Result<Vec<u8>, String> {
     let manifest = ContextManifest {
         generation,
         mode: state.store.mode().name(),
@@ -170,9 +506,8 @@ fn write_context_manifest(
             .or_else(|| Some(crate::session::context_persist::wrap_up_available(state))),
         preserved: &state.preserved,
     };
-    let bytes = serde_json::to_vec(&manifest)
-        .map_err(|error| format!("encode context manifest failed: {error}"))?;
-    write_artifact(dir, root, "manifest.json", &bytes)
+    serde_json::to_vec(&manifest)
+        .map_err(|error| format!("encode context manifest failed: {error}"))
 }
 
 #[cfg(test)]
@@ -203,6 +538,44 @@ mod tests {
     /// and encoding it is fallible: `checkpoint_lines` returns the failure
     /// instead of silently dropping the current line while the caller reports a
     /// successful publication (final-review finding).
+    #[test]
+    fn recovered_checkpoint_republication_cannot_read_past_the_verified_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let id = crate::session::SessionId::parse("checkpoint-bound").unwrap();
+        let store = SessionStore::load_at(&id, root.path()).unwrap();
+        let key = crate::session::context_persist::ensure_vault_key(&store).unwrap();
+        let mut state = crate::session::context_persist::new_context_state(key);
+        state.store.sanitized_append(b"checkpointed bytes").unwrap();
+        persist_context(&store, &state).unwrap();
+
+        let recovered = crate::session::context_recover::recover_context_state(&store).unwrap();
+        let checkpoint_path = store
+            .session_dir
+            .join("context")
+            .join(CONTEXT_COMMITTED_DIR)
+            .join("checkpoints");
+        let verified = std::fs::read(&checkpoint_path).unwrap();
+        let mut grown = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&checkpoint_path)
+            .unwrap();
+        use std::io::Write as _;
+        grown.write_all(&vec![b'x'; 8 << 20]).unwrap();
+        drop(grown);
+
+        persist_context(&store, &recovered).unwrap();
+        let republished = std::fs::read(
+            store
+                .session_dir
+                .join("context")
+                .join(CONTEXT_COMMITTED_DIR)
+                .join("checkpoints"),
+        )
+        .unwrap();
+        assert!(republished.starts_with(&verified));
+        assert!(!republished.windows(32).any(|window| window == [b'x'; 32]));
+    }
+
     #[test]
     fn checkpoint_lines_stamps_and_propagates_the_current_line() {
         let mut state = crate::session::context_persist::new_context_state(test_key());

@@ -102,8 +102,11 @@ fn codex_shell_policy_survives_cli_construction_execution_and_reload() {
         let state = reloaded.snapshot().unwrap();
         let branch = &state.branches[0];
         assert_eq!(branch.lifecycle, Lifecycle::Completed);
-        assert_eq!(branch.rounds.len(), 2);
-        let result = &branch.rounds[0].calls[0];
+        assert_eq!(branch.round_count, 2);
+        let result = &reloaded
+            .read_archived_round(&branch.branch_id, 0)
+            .unwrap()
+            .calls[0];
         assert_eq!(result.name, "run_shell_command");
         assert_eq!(result.id, "shell-policy-call");
         assert!(!result.refused);

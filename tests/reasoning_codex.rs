@@ -154,8 +154,12 @@ fn codex_completed_items_keep_encryption_ids_order_and_phase_across_restart() {
         assert_eq!(run.summary, "done");
         assert_eq!(run.tool_count, if turn == 0 { 1 } else { 2 });
         let state = store.snapshot().unwrap();
+        let branch = &state.branches[turn];
+        let last_round = store
+            .read_archived_round(&branch.branch_id, branch.round_count - 1)
+            .unwrap();
         assert_eq!(
-            state.branches[turn].rounds.last().unwrap().thinking,
+            last_round.thinking,
             format!("codex-readable-{}", if turn == 0 { 1 } else { 4 })
         );
         if turn == 0 {

@@ -26,7 +26,7 @@ fn management_uses_same_durable_boundary_with_quoted_envelope_and_one_attempt() 
         |actual: &CallIntent| {
             assert_eq!(actual, &call);
             assert_eq!(
-                store.snapshot().unwrap().provider_turns[0].status,
+                store.committed_provider_turns().unwrap()[0].status,
                 Status::Intent
             );
             sent.set(sent.get() + 1);
@@ -40,10 +40,18 @@ fn management_uses_same_durable_boundary_with_quoted_envelope_and_one_attempt() 
     gateway.admit_response(&call, &reply).unwrap();
     assert_eq!(sent.get(), 1);
     let state = store.snapshot().unwrap();
-    assert_eq!(state.provider_turns[0].intent.kind, TurnKind::Management);
-    assert_eq!(state.provider_turns[0].status, Status::Admitted);
-    assert!(state.provider_turns[0].executions.is_empty());
-    assert!(state.branches[0].rounds.is_empty());
+    assert_eq!(
+        store.committed_provider_turns().unwrap()[0].intent.kind,
+        TurnKind::Management
+    );
+    assert_eq!(
+        store.committed_provider_turns().unwrap()[0].status,
+        Status::Admitted
+    );
+    assert!(store.committed_provider_turns().unwrap()[0]
+        .executions
+        .is_empty());
+    assert!(state.branches[0].round_count == 0);
     // Same gateway-issued identity cannot be recreated by a fresh adapter.
     let mut fresh = SessionManagementGateway::new(
         &store,
@@ -66,7 +74,7 @@ fn late_management_reply_and_response_substitution_are_refused() {
     gateway.send_once(&call).unwrap();
     assert!(gateway.admit_response(&call, "forged").is_err());
     assert_eq!(
-        store.snapshot().unwrap().provider_turns[0].status,
+        store.committed_provider_turns().unwrap()[0].status,
         Status::Intent
     );
     let mut state = store.snapshot().unwrap();
@@ -76,7 +84,10 @@ fn late_management_reply_and_response_substitution_are_refused() {
         .provider_command(
             &reserved,
             Command::Stage {
-                identity: state.provider_turns[0].intent.identity.clone(),
+                identity: store.committed_provider_turns().unwrap()[0]
+                    .intent
+                    .identity
+                    .clone(),
                 bytes: b"late".to_vec()
             }
         )

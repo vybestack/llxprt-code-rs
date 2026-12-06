@@ -236,14 +236,18 @@ fn run(reject_twice: bool) {
             llxprt_code_rs::session::Lifecycle::Completed
         }
     );
-    assert!(state.branches[0].rounds[0].calls[0]
+    assert!(store
+        .read_archived_round(&state.branches[0].branch_id, 0)
+        .unwrap()
+        .calls[0]
         .result
         .contains("CTXDIGEST v1"));
-    assert!(state.branches[0]
-        .rounds
+    assert!((0..state.branches[0].round_count).all(|ordinal| store
+        .read_archived_round(&state.branches[0].branch_id, ordinal)
+        .unwrap()
+        .calls
         .iter()
-        .flat_map(|r| &r.calls)
-        .all(|c| c.result_live.is_empty()));
+        .all(|c| c.result_live.is_empty())));
 }
 
 #[test]

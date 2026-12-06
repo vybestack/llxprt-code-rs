@@ -48,10 +48,11 @@ private representation and readable projection both count toward existing assist
 request and session limits. This deliberately conservative accounting can refuse a turn
 sooner than text-only accounting.
 
-Store format **5** is the only accepted format: `thinking` and `continuation` are required
-round fields (explicit null continuation for ordinary text-only rounds). No legacy reader,
-migration, compatibility default or alternate replay path exists. Private state lives only
-in the existing protected session store; protect it like other workspace/session data.
+Store format **10** is the only accepted format. Completed rounds are stored in the indexed
+round archive and read on demand for look-back; provider transitions are read from their own
+ledger. There is no reader or migration for format 9 or older. Private reasoning state and
+other session data remain subject to the storage protections described in
+[session storage](session-storage.md).
 A completed-request replay produces no new live events; use look-back for stored rounds.
 
 Reasoning is scrubbed before the adapter's first truncation, including configured
@@ -93,11 +94,12 @@ with explicit parent identities so siblings are not mistaken for a single lineag
 `--turn` selects all attempts at that turn. Missing turns fail with exit 4.
 
 The reader selects the current valid manifest recovery set or its validated retained
-set under a short shared read lock. An incomplete active frame is ignored without
-repair. It never creates a missing session, changes permissions, truncates a segment,
-repairs a manifest, publishes context, or holds the lock during rendering. It accepts
-only the current store format. Missing or corrupt sessions return the standard JSON
-error envelope with exit 4. Human transcript output is an explicit exception to the
+set under a short shared read lock. It reads requested rounds from the round archive using
+its branch index and ordinal locations, within the archive's frame and record bounds. An
+incomplete active session-log frame is ignored without repair. Look-back never creates a
+missing session, changes permissions, truncates a segment, repairs a manifest, publishes
+context, or holds the lock during rendering. It accepts only format 10. Missing or corrupt
+sessions return the standard JSON error envelope with exit 4. Human transcript output is an explicit exception to the
 normal JSON stdout contract, like help/version.
 
 Exit codes: 2 usage, 3 config, 4 session, 5 model, 6 turn. Existing profiling and

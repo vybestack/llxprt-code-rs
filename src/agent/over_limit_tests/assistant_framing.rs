@@ -21,6 +21,25 @@ pub(super) fn isolated_store(name: &str) -> (tempfile::TempDir, SessionStore, Re
     (cwd, store, reserved)
 }
 
+pub(super) fn isolated_store_with_prior(
+    name: &str,
+    summary: &str,
+    round: RoundRecord,
+) -> (tempfile::TempDir, SessionStore, ReservedRequest) {
+    let cwd = tempfile::tempdir().unwrap();
+    let store = SessionStore::load_at(&SessionId::parse(name).unwrap(), &cwd.path().join("config"))
+        .unwrap();
+    let prior = store
+        .start_request(None, None, "prior prompt", cwd.path())
+        .unwrap();
+    let completed = super::completed_history_rounds(summary, &[round]);
+    store.finalize(&prior, summary, &completed).unwrap();
+    let reserved = store
+        .start_request(None, None, "current prompt verbatim", cwd.path())
+        .unwrap();
+    (cwd, store, reserved)
+}
+
 #[test]
 fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
     let (cwd, store, reserved) = isolated_store("assistant-long-turn");
@@ -50,7 +69,7 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
     assert!(json.contains("current prompt verbatim"));
     assert!(json.contains("long-23"));
     assert!(json.contains("latest evidence bytes"));
-    assert_eq!(store.snapshot().unwrap().branches[0].rounds.len(), 25);
+    assert_eq!(store.snapshot().unwrap().branches[0].round_count, 25);
     let last = last.clone();
     drop(captured);
     drop(store);
@@ -73,7 +92,7 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
 
 #[test]
 fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
-    let (cwd, _store, mut reserved) = isolated_store("assistant-reasoning");
+    let (cwd, store, reserved) = isolated_store("assistant-reasoning");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().into(),
@@ -81,7 +100,7 @@ fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
     )
     .with_context_limit(Some(20_000));
     let turn = Turn::new(&agent).unwrap();
-    let mut requests = agent.materialize_requests(&reserved);
+    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     for id in ["old-reasoning", "latest-reasoning"] {
         let mut response = match assistant_request(&large_read(id)).parts.remove(0) {
             ModelRequestPart::ModelResponse(response) => response,
@@ -100,10 +119,14 @@ fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
     }
     requests.push(user_request("mandatory correction"));
     let latest = requests[requests.len() - 3..].to_vec();
-    assert!(turn.compact_provider_context(&mut reserved, &mut requests, &[]));
+    assert!(turn
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
+        .unwrap());
     assert!(requests.ends_with(&latest));
     let json = serde_json::to_string(&requests).unwrap();
     assert!(!json.contains("old-reasoning"));
     assert!(json.contains("signature-latest-reasoning"));
-    assert!(!turn.compact_provider_context(&mut reserved, &mut requests, &[]));
+    assert!(!turn
+        .compact_provider_context(&store, &reserved, &mut requests, &[])
+        .unwrap());
 }

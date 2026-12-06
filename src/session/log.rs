@@ -12,8 +12,85 @@ pub(super) const SEGMENT_BYTE_THRESHOLD: u64 = 4 * 1024 * 1024;
 pub(super) const EVENT_THRESHOLD: u64 = 1024;
 const MAGIC: &[u8; 8] = b"LLXLOG01";
 const HEADER_LEN: usize = 56;
-const DIGEST_LEN: usize = 16;
+pub(super) const DIGEST_LEN: usize = 16;
 const MAX_FRAME_PAYLOAD: usize = MAX_SESSION_BYTES + 1024 * 1024;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncPoint {
+    Append,
+    RecoverySync,
+    AfterRecoverySync,
+}
+
+#[cfg(test)]
+type SyncHook = (SyncPoint, Box<dyn FnOnce() -> std::io::Result<()>>);
+
+#[cfg(test)]
+thread_local! {
+    static SYNC_HOOK: std::cell::RefCell<Option<SyncHook>> = const { std::cell::RefCell::new(None) };
+    static RECOVERY_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) struct SyncHookGuard(Option<SyncHook>);
+
+#[cfg(test)]
+impl SyncHookGuard {
+    pub(super) fn install(
+        point: SyncPoint,
+        callback: impl FnOnce() -> std::io::Result<()> + 'static,
+    ) -> Self {
+        Self(SYNC_HOOK.with(|hook| hook.replace(Some((point, Box::new(callback))))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SyncHookGuard {
+    fn drop(&mut self) {
+        SYNC_HOOK.with(|hook| hook.replace(self.0.take()));
+    }
+}
+
+#[cfg(test)]
+pub(super) struct AppendSyncFailureGuard {
+    _hook: SyncHookGuard,
+}
+
+#[cfg(test)]
+impl AppendSyncFailureGuard {
+    pub(super) fn install() -> Self {
+        Self {
+            _hook: SyncHookGuard::install(SyncPoint::Append, || {
+                Err(std::io::Error::other("injected append sync error"))
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn recovery_sync_calls() -> usize {
+    RECOVERY_SYNCS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn run_sync_hook(point: SyncPoint) -> std::io::Result<()> {
+    if point == SyncPoint::RecoverySync {
+        RECOVERY_SYNCS.with(|calls| calls.set(calls.get() + 1));
+    }
+    let callback = SYNC_HOOK.with(|hook| {
+        let mut hook = hook.borrow_mut();
+        if hook
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == point)
+        {
+            hook.take().map(|(_, callback)| callback)
+        } else {
+            None
+        }
+    });
+    callback.map_or(Ok(()), |callback| callback())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct EventBatch {
@@ -81,6 +158,27 @@ pub(super) enum Event {
         rounds: Vec<RoundRecord>,
         error: String,
     },
+    IndexedHistory {
+        sequence: u64,
+        previous_digest: [u8; DIGEST_LEN],
+        round_references: Vec<RoundReference>,
+        event: Box<Event>,
+    },
+    IndexedProvider {
+        sequence: u64,
+        previous_digest: [u8; DIGEST_LEN],
+        ledger_reference: crate::session::provider_turn::ledger::LedgerReference,
+        branch_id: String,
+        owner: String,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct RoundReference {
+    pub branch_id: String,
+    pub branch: crate::session::records::RecordHandle,
+    pub ordinal: u64,
+    pub location: crate::session::records::RecordLocation,
 }
 
 pub(super) struct EncodedFrame {
@@ -89,6 +187,7 @@ pub(super) struct EncodedFrame {
     pub batch: EventBatch,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReplayCursor {
     pub seq: u64,
     pub offset: u64,
@@ -96,9 +195,69 @@ pub(super) struct ReplayCursor {
     pub events: u64,
 }
 
+#[cfg(test)]
 pub(super) struct ReplayResult {
     pub cursor: ReplayCursor,
     pub repaired_tail: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum ReplayError {
+    Candidate(StoreError),
+    Sidecar(StoreError),
+}
+
+impl From<StoreError> for ReplayError {
+    fn from(error: StoreError) -> Self {
+        Self::Candidate(error)
+    }
+}
+
+impl ReplayError {
+    pub fn into_store(self) -> StoreError {
+        match self {
+            Self::Candidate(error) | Self::Sidecar(error) => error,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum SidecarAdvance {
+    Round {
+        reference: RoundReference,
+        before: records::RoundFrontier,
+        after: records::RoundFrontier,
+    },
+    Ledger {
+        reference: provider_turn::ledger::LedgerReference,
+        before: records::LedgerFrontier,
+        after: records::LedgerFrontier,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct ReplayFrame {
+    pub end: ReplayCursor,
+    pub advances: Vec<SidecarAdvance>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct ReplayScan {
+    pub cursor: ReplayCursor,
+    pub observed_len: u64,
+    pub short_tail_at: Option<u64>,
+    pub frames: Vec<ReplayFrame>,
+}
+
+impl ReplayScan {
+    pub fn at_cursor(cursor: ReplayCursor, observed_len: u64) -> Self {
+        Self {
+            cursor,
+            observed_len,
+            short_tail_at: None,
+            frames: Vec::new(),
+        }
+    }
 }
 
 pub(super) fn full_digest(bytes: &[u8]) -> String {
@@ -148,6 +307,7 @@ pub(super) fn encode_frame(
     let payload_len = u32::try_from(payload.len()).map_err(|_| {
         StoreError::Invalid("session transaction exceeds the frame byte cap".into())
     })?;
+
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(MAGIC);
     header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -168,6 +328,23 @@ pub(super) fn encode_frame(
     })
 }
 
+#[cfg(test)]
+pub(super) fn validate_complete_frame(
+    bytes: &[u8],
+    cursor: &ReplayCursor,
+) -> Result<(), StoreError> {
+    if bytes.len() < HEADER_LEN + DIGEST_LEN {
+        return Err(corrupt("test frame is incomplete"));
+    }
+    let payload_len = validate_header(&bytes[..HEADER_LEN], cursor)?;
+    if bytes.len() != HEADER_LEN + payload_len + DIGEST_LEN {
+        return Err(corrupt("test frame length is incomplete"));
+    }
+    validate_frame(bytes, payload_len)?;
+    decode_batch(bytes, payload_len, &bytes[..HEADER_LEN])?;
+    Ok(())
+}
+
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("fixed frame header"))
 }
@@ -180,6 +357,7 @@ fn corrupt(message: &str) -> StoreError {
     StoreError::Corrupt(message.to_string())
 }
 
+#[cfg(test)]
 pub(super) fn replay_from(
     file: &mut std::fs::File,
     state: &mut SessionState,
@@ -189,70 +367,198 @@ pub(super) fn replay_from(
     replay_read_mode(file, state, cursor, permit_tail_repair, true)
 }
 
+#[cfg(test)]
 pub(super) fn replay_read_mode(
     file: &mut std::fs::File,
     state: &mut SessionState,
-    mut cursor: ReplayCursor,
+    cursor: ReplayCursor,
     permit_tail_repair: bool,
     writable: bool,
 ) -> Result<ReplayResult, StoreError> {
-    let bytes = read_replay_bytes(file, &cursor)?;
-    crate::telemetry::store_io::artifact("segment.log", bytes.len(), false);
-    let base_offset = cursor.offset;
-    let mut at = 0usize;
-    let mut repaired = false;
-    while at < bytes.len() {
-        let available = bytes.len() - at;
-        if available < HEADER_LEN {
-            if available <= MAGIC.len() && bytes[at..] != MAGIC[..available] {
-                return Err(corrupt("garbage follows the final session frame"));
-            }
-            repaired = if writable {
-                repair_tail(file, base_offset + at as u64, permit_tail_repair)?
-            } else if permit_tail_repair {
-                false
-            } else {
-                return Err(corrupt("retained session segment has an incomplete frame"));
-            };
+    let scan = scan_inner(None, file, state, cursor, permit_tail_repair)
+        .map_err(ReplayError::into_store)?;
+    let repaired_tail = if let (true, Some(at)) = (writable, scan.short_tail_at) {
+        repair_tail(file, at)?;
+        true
+    } else {
+        false
+    };
+    Ok(ReplayResult {
+        cursor: scan.cursor,
+        repaired_tail,
+    })
+}
+
+pub(super) fn scan(
+    dir: &openat::Dir,
+    file: &mut std::fs::File,
+    state: &mut SessionState,
+    frontier: &mut records::SidecarFrontier,
+    cursor: ReplayCursor,
+    active: bool,
+) -> Result<ReplayScan, ReplayError> {
+    scan_inner(Some((dir, frontier)), file, state, cursor, active)
+}
+
+fn scan_inner(
+    mut sidecars: Option<(&openat::Dir, &mut records::SidecarFrontier)>,
+    file: &mut std::fs::File,
+    state: &mut SessionState,
+    mut cursor: ReplayCursor,
+    active: bool,
+) -> Result<ReplayScan, ReplayError> {
+    let file_len = file
+        .metadata()
+        .map_err(|_| StoreError::Io("inspect session segment failed".into()))?
+        .len();
+    if cursor.offset > file_len {
+        return Err(corrupt("session segment shrank").into());
+    }
+    let remaining = file_len - cursor.offset;
+    if remaining > max_replay_bytes() {
+        return Err(corrupt("active session segment exceeds replay bound").into());
+    }
+    file.seek(std::io::SeekFrom::Start(cursor.offset))
+        .map_err(|_| StoreError::Io("seek session segment failed".into()))?;
+
+    let mut scan = ReplayScan::at_cursor(cursor, file_len);
+    let mut segment_bytes_read = 0usize;
+    while cursor.offset < file_len {
+        let frame_offset = cursor.offset;
+        let available = file_len - frame_offset;
+        let Some(frame) = read_scanned_frame(file, &cursor, available, &mut segment_bytes_read)?
+        else {
+            scan.short_tail_at = Some(short_tail(frame_offset, active)?);
             break;
-        }
-        let header = &bytes[at..at + HEADER_LEN];
-        let payload_len = validate_header(header, &cursor)?;
-        let frame_len = HEADER_LEN
-            .checked_add(payload_len)
-            .and_then(|value| value.checked_add(DIGEST_LEN))
-            .ok_or_else(|| corrupt("session frame length overflow"))?;
-        if available < frame_len {
-            repaired = if writable {
-                repair_tail(file, base_offset + at as u64, permit_tail_repair)?
-            } else if permit_tail_repair {
-                false
-            } else {
-                return Err(corrupt("retained session segment has an incomplete frame"));
-            };
-            break;
-        }
-        let frame = &bytes[at..at + frame_len];
-        let digest = validate_frame(frame, payload_len)?;
-        let batch = decode_batch(frame, payload_len, header)?;
-        super::replay::apply_batch(state, &batch)?;
-        cursor.seq = u64_at(header, 16);
+        };
+        let ScannedFrame {
+            header,
+            batch,
+            digest,
+            len: frame_len_u64,
+        } = frame;
+        let sequence = u64_at(&header, 16);
+        let previous_digest: [u8; DIGEST_LEN] = header[40..56]
+            .try_into()
+            .expect("fixed session frame header");
+        let advances =
+            apply_scanned_frame(&mut sidecars, state, &batch, sequence, previous_digest)?;
+        cursor.seq = sequence;
         cursor.digest = digest;
         cursor.events = cursor
             .events
             .checked_add(1)
             .ok_or_else(|| corrupt("session event count overflow"))?;
-        at += frame_len;
-        cursor.offset = cursor
-            .offset
-            .checked_add(frame_len as u64)
+        cursor.offset = frame_offset
+            .checked_add(frame_len_u64)
             .ok_or_else(|| corrupt("session segment offset overflow"))?;
+        if active || !advances.is_empty() {
+            scan.frames.push(ReplayFrame {
+                end: cursor,
+                advances,
+            });
+        }
     }
+    crate::telemetry::store_io::artifact("segment.log", segment_bytes_read, false);
     state.validate()?;
-    Ok(ReplayResult {
-        cursor,
-        repaired_tail: repaired,
-    })
+    scan.cursor = cursor;
+    Ok(scan)
+}
+
+struct ScannedFrame {
+    header: [u8; HEADER_LEN],
+    batch: EventBatch,
+    digest: [u8; DIGEST_LEN],
+    len: u64,
+}
+
+fn read_scanned_frame(
+    file: &mut std::fs::File,
+    cursor: &ReplayCursor,
+    available: u64,
+    segment_bytes_read: &mut usize,
+) -> Result<Option<ScannedFrame>, ReplayError> {
+    let mut header = [0; HEADER_LEN];
+    let header_read = read_at_most(file, &mut header)?;
+    *segment_bytes_read = segment_bytes_read.saturating_add(header_read);
+    if header_read < HEADER_LEN {
+        validate_partial_header(&header[..header_read], cursor)?;
+        return Ok(None);
+    }
+
+    let payload_len = validate_header(&header, cursor)?;
+    let frame_len = HEADER_LEN
+        .checked_add(payload_len)
+        .and_then(|value| value.checked_add(DIGEST_LEN))
+        .ok_or_else(|| corrupt("session frame length overflow"))?;
+    let frame_len_u64 =
+        u64::try_from(frame_len).map_err(|_| corrupt("session frame length overflow"))?;
+    if available < frame_len_u64 {
+        let mut remaining = available as usize - HEADER_LEN;
+        let mut buffer = [0; 8192];
+        while remaining != 0 {
+            let chunk = remaining.min(buffer.len());
+            let read = read_at_most(file, &mut buffer[..chunk])?;
+            *segment_bytes_read += read;
+            remaining -= read;
+            if read < chunk {
+                break;
+            }
+        }
+        return Ok(None);
+    }
+
+    let body_len = frame_len - HEADER_LEN;
+    let mut frame = vec![0; frame_len];
+    frame[..HEADER_LEN].copy_from_slice(&header);
+    let body_read = read_at_most(file, &mut frame[HEADER_LEN..])?;
+    *segment_bytes_read = segment_bytes_read.saturating_add(body_read);
+    if body_read < body_len {
+        return Ok(None);
+    }
+    let digest = validate_frame(&frame, payload_len)?;
+    let batch = decode_batch(&frame, payload_len, &header)?;
+    Ok(Some(ScannedFrame {
+        header,
+        batch,
+        digest,
+        len: frame_len_u64,
+    }))
+}
+
+fn apply_scanned_frame(
+    sidecars: &mut Option<(&openat::Dir, &mut records::SidecarFrontier)>,
+    state: &mut SessionState,
+    batch: &EventBatch,
+    sequence: u64,
+    previous_digest: [u8; DIGEST_LEN],
+) -> Result<Vec<SidecarAdvance>, ReplayError> {
+    let advances = if let Some((dir, frontier)) = sidecars {
+        let advances = super::replay::apply_committed_batch(
+            dir,
+            state,
+            frontier,
+            batch,
+            sequence,
+            previous_digest,
+        )?;
+        frontier.sync_branches(state)?;
+        advances
+    } else {
+        if matches!(
+            batch.events.first(),
+            Some(
+                Event::IndexedHistory { .. }
+                    | Event::IndexedProvider { .. }
+                    | Event::Provider { .. }
+            )
+        ) {
+            return Err(corrupt("indexed event replay requires its sidecar directory").into());
+        }
+        super::replay::apply_batch(state, batch)?;
+        Vec::new()
+    };
+    Ok(advances)
 }
 
 pub(super) const fn max_replay_bytes() -> u64 {
@@ -261,28 +567,47 @@ pub(super) const fn max_replay_bytes() -> u64 {
         .saturating_add((HEADER_LEN + DIGEST_LEN) as u64)
 }
 
-fn read_replay_bytes(
-    file: &mut std::fs::File,
-    cursor: &ReplayCursor,
-) -> Result<Vec<u8>, StoreError> {
-    let file_len = file
-        .metadata()
-        .map_err(|_| StoreError::Io("inspect session segment failed".into()))?
-        .len();
-    if cursor.offset > file_len {
-        return Err(corrupt("session segment shrank"));
+fn read_at_most(file: &mut std::fs::File, buffer: &mut [u8]) -> Result<usize, StoreError> {
+    let mut read = 0;
+    while read < buffer.len() {
+        match file.read(&mut buffer[read..]) {
+            Ok(0) => break,
+            Ok(count) => read += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(StoreError::Io("read session segment failed".into())),
+        }
     }
-    file.seek(std::io::SeekFrom::Start(cursor.offset))
-        .map_err(|_| StoreError::Io("seek session segment failed".into()))?;
-    let remaining = file_len - cursor.offset;
-    if remaining > max_replay_bytes() {
-        return Err(corrupt("active session segment exceeds replay bound"));
+    Ok(read)
+}
+
+fn short_tail(frame_offset: u64, active: bool) -> Result<u64, StoreError> {
+    if active {
+        Ok(frame_offset)
+    } else {
+        Err(corrupt("retained session segment has an incomplete frame"))
     }
-    let mut bytes = Vec::new();
-    file.take(remaining)
-        .read_to_end(&mut bytes)
-        .map_err(|_| StoreError::Io("read session segment failed".into()))?;
-    Ok(bytes)
+}
+
+fn validate_partial_header(header: &[u8], cursor: &ReplayCursor) -> Result<(), StoreError> {
+    let sequence = cursor
+        .seq
+        .checked_add(1)
+        .ok_or_else(|| corrupt("session sequence overflow"))?;
+    for (offset, expected) in [
+        (0, MAGIC.as_slice()),
+        (8, &FORMAT_VERSION.to_le_bytes()),
+        (16, &sequence.to_le_bytes()),
+        (40, &cursor.digest),
+    ] {
+        let len = header.len().saturating_sub(offset).min(expected.len());
+        if len != 0 && header[offset..offset + len] != expected[..len] {
+            return Err(corrupt("garbage follows the final session frame"));
+        }
+    }
+    if header.len() >= 16 && u32_at(header, 12) as usize > MAX_FRAME_PAYLOAD {
+        return Err(corrupt("session frame exceeds its byte cap"));
+    }
+    Ok(())
 }
 
 fn validate_header(header: &[u8], cursor: &ReplayCursor) -> Result<usize, StoreError> {
@@ -331,15 +656,25 @@ fn decode_batch(frame: &[u8], payload_len: usize, header: &[u8]) -> Result<Event
     Ok(batch)
 }
 
-fn repair_tail(file: &mut std::fs::File, length: u64, permitted: bool) -> Result<bool, StoreError> {
-    if !permitted {
-        return Err(corrupt("retained session segment has an incomplete frame"));
-    }
+pub(super) fn sync_for_recovery(file: &std::fs::File) -> Result<(), StoreError> {
+    let sync = || {
+        #[cfg(test)]
+        run_sync_hook(SyncPoint::RecoverySync)?;
+        file.sync_all()?;
+        #[cfg(test)]
+        run_sync_hook(SyncPoint::AfterRecoverySync)?;
+        Ok::<(), std::io::Error>(())
+    };
+    sync().map_err(|error| {
+        StoreError::Io(format!("sync active session segment for recovery: {error}"))
+    })
+}
+
+pub(super) fn repair_tail(file: &std::fs::File, length: u64) -> Result<(), StoreError> {
     file.set_len(length)
         .map_err(|_| StoreError::Io("truncate incomplete session frame failed".into()))?;
     file.sync_all()
-        .map_err(|_| StoreError::Io("sync repaired session segment failed".into()))?;
-    Ok(true)
+        .map_err(|_| StoreError::Io("sync repaired session segment failed".into()))
 }
 
 pub(super) fn append_frame(
@@ -361,19 +696,14 @@ pub(super) fn append_frame(
     }
     file.seek(std::io::SeekFrom::Start(expected_offset))
         .map_err(|_| StoreError::Io("seek active session segment failed".into()))?;
-    file.write_all(&frame.bytes).map_err(|_| {
-        StoreError::Io(format!(
-            "append session transaction {} failed",
-            frame.batch.txn_id
-        ))
-    })?;
+    file.write_all(&frame.bytes)
+        .map_err(|_| StoreError::AppendDurabilityUnknown("write outcome is unknown".into()))?;
     crate::telemetry::store_io::artifact("segment.log", frame.bytes.len(), true);
-    file.sync_all().map_err(|_| {
-        StoreError::Io(format!(
-            "sync session transaction {} failed",
-            frame.batch.txn_id
-        ))
-    })?;
+    #[cfg(test)]
+    run_sync_hook(SyncPoint::Append)
+        .map_err(|_| StoreError::AppendDurabilityUnknown("append sync failed".into()))?;
+    file.sync_all()
+        .map_err(|_| StoreError::AppendDurabilityUnknown("append sync failed".into()))?;
     let installed = super::open_regular_at(dir, name, libc::O_RDONLY, 0)
         .map_err(|_| StoreError::Io("verify appended session segment failed".into()))?;
     let expected_len = expected_offset
@@ -396,6 +726,8 @@ pub(super) fn identity(file: &std::fs::File) -> Result<(u64, u64), StoreError> {
         .map_err(|_| StoreError::Io("inspect session segment failed".into()))?;
     Ok((metadata.dev(), metadata.ino()))
 }
+
+pub(super) mod round_archive;
 
 #[cfg(test)]
 mod tests;

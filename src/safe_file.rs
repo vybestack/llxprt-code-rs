@@ -139,7 +139,7 @@ pub(crate) fn read_artifact(
     use std::io::Read as _;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let cstring = std::ffi::CString::new(name).map_err(|_| ArtifactError::BadName {
         name: name.to_string(),
     })?;
@@ -237,6 +237,42 @@ mod tests {
             1,
             "no temp file survives"
         );
+    }
+
+    #[test]
+    fn vault_slot_fifo_is_refused_without_a_writer() {
+        if std::env::var_os("LLXPRT_FIFO_CHILD").is_some() {
+            use std::os::unix::ffi::OsStrExt;
+            let temp = tempfile::tempdir().unwrap();
+            let fifo = temp.path().join("vault-slot");
+            let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let dir = openat::Dir::open(temp.path()).unwrap();
+            assert!(read_artifact(&dir, "vault-slot", 1024).is_err());
+            return;
+        }
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "safe_file::tests::vault_slot_fifo_is_refused_without_a_writer",
+            ])
+            .env("LLXPRT_FIFO_CHILD", "1")
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "FIFO probe exited with {status}");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                let status = child.wait().unwrap();
+                panic!("FIFO artifact open blocked; killed probe with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

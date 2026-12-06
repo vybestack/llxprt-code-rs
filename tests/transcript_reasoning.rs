@@ -94,7 +94,7 @@ fn run_reasoning(thinking: String, forbidden: Option<&str>) {
     let id = llxprt_code_rs::session::SessionId::parse("reason").unwrap();
     let state =
         llxprt_code_rs::session::SessionStore::read_transcript_at(&id, root.path()).unwrap();
-    assert!(state.branches[0].rounds.is_empty());
+    assert!(state.branches[0].round_count == 0);
     assert_eq!(
         state.branches[0].lifecycle,
         llxprt_code_rs::session::Lifecycle::Failed

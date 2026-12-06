@@ -2,6 +2,7 @@
 mod tests;
 
 use super::*;
+use sha2::{Digest as _, Sha256};
 
 /// The bound (bytes) for a persisted scalar (branch id, parent id, cwd) interpolated
 /// into a corruption diagnostic, so one over-sized persisted field can never carry an
@@ -31,20 +32,6 @@ impl SessionState {
     /// (unreadable/wrong-version) problems are caught before this is called.
     pub(super) fn validate(&self) -> Result<(), StoreError> {
         self.validate_header()?;
-        crate::context_gateway::validate_records(&self.provider_turns)
-            .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        if self.provider_turns.iter().any(|r| {
-            r.intent.epoch > self.provider_epoch
-                || !self.branches.iter().any(|b| b.branch_id == r.intent.branch)
-        }) {
-            return Err(StoreError::Corrupt(
-                "provider record has unknown branch or future epoch".into(),
-            ));
-        }
-        for p in &self.render_contracts {
-            p.validate()
-                .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        }
         let index = self.branch_index()?;
         for branch in &self.branches {
             self.validate_branch(branch, &index)?;
@@ -68,20 +55,41 @@ impl SessionState {
                 "too many branches (limit {MAX_BRANCHES})"
             )));
         }
-        self.validate_tool_entry_cap()
+        self.validate_tool_entry_total()?;
+        self.validate_round_count_total()
     }
 
-    fn validate_tool_entry_cap(&self) -> Result<(), StoreError> {
+    fn validate_tool_entry_total(&self) -> Result<(), StoreError> {
         let mut total = 0usize;
         for branch in &self.branches {
-            for round in &branch.rounds {
-                total = total.saturating_add(round.calls.len());
-                if total > MAX_TOOL_ENTRIES {
-                    return Err(StoreError::Corrupt(format!(
-                        "too many tool entries (limit {MAX_TOOL_ENTRIES})"
-                    )));
-                }
+            total = total
+                .checked_add(branch.tool_entry_count)
+                .ok_or_else(|| StoreError::Corrupt("session tool entry count overflow".into()))?;
+            if total > MAX_TOOL_ENTRIES {
+                return Err(StoreError::Corrupt(format!(
+                    "too many tool entries (limit {MAX_TOOL_ENTRIES})"
+                )));
             }
+        }
+        if total != self.tool_entry_count {
+            return Err(StoreError::Corrupt(
+                "session tool entry total disagrees with branch totals".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_round_count_total(&self) -> Result<(), StoreError> {
+        let mut total = 0usize;
+        for branch in &self.branches {
+            total = total
+                .checked_add(branch.round_count)
+                .ok_or_else(|| StoreError::Corrupt("session round total overflow".into()))?;
+        }
+        if total != self.round_count_total {
+            return Err(StoreError::Corrupt(
+                "session round total disagrees with branch totals".into(),
+            ));
         }
         Ok(())
     }
@@ -116,7 +124,7 @@ impl SessionState {
         self.validate_parent_relation(branch, index)?;
         self.validate_branch_lifecycle(branch)?;
         self.validate_branch_sequence(branch)?;
-        self.validate_tool_calls(branch)
+        self.validate_branch_totals(branch)
     }
 
     fn validate_branch_shape(
@@ -227,13 +235,16 @@ impl SessionState {
                         "completed lifecycle fields are inconsistent",
                     ));
                 }
-                let Some(final_round) = branch.rounds.last() else {
+                if branch.round_count == 0 {
                     return Err(branch_corrupt(
                         branch,
                         "completed branch has no final round",
                     ));
-                };
-                if !final_round.calls.is_empty() || branch.summary != final_round.assistant {
+                }
+                let summary_digest: [u8; 32] = Sha256::digest(branch.summary.as_bytes()).into();
+                if branch.final_round_has_calls
+                    || branch.final_round_assistant_digest != summary_digest
+                {
                     return Err(branch_corrupt(
                         branch,
                         "completed summary disagrees with the final no-tool round",
@@ -282,121 +293,21 @@ impl SessionState {
         Ok(())
     }
 
-    fn validate_tool_calls(&self, branch: &BranchRecord) -> Result<(), StoreError> {
-        // No round-count ceiling: round budgets are declared per run (`maxTurnsPerPrompt`
-        // is unlimited unless capped), so a long branch is policy, not corruption. The
-        // byte totals below remain the corruption signal, as they are for tool calls.
-        let mut ids = std::collections::HashSet::new();
-        let mut calls = 0usize;
-        let mut assistant_bytes = 0usize;
-        let mut argument_bytes = 0usize;
-        let mut result_bytes = 0usize;
-        for (position, round) in branch.rounds.iter().enumerate() {
-            let is_completed_final =
-                branch.lifecycle == Lifecycle::Completed && position + 1 == branch.rounds.len();
-            if round.calls.is_empty()
-                && !is_completed_final
-                && round.continuation.is_none()
-                && round.thinking.is_empty()
-            {
-                return Err(branch_corrupt(
-                    branch,
-                    "only a completed branch may have a final no-tool round",
-                ));
-            }
-            if let Some(state) = &round.continuation {
-                state.validate(&[]).map_err(|e| branch_corrupt(branch, e))?;
-            }
-            assistant_bytes = checked_total(branch, assistant_bytes, round.assistant.len())?;
-            assistant_bytes = checked_total(branch, assistant_bytes, round.thinking.len())?;
-            assistant_bytes = checked_total(
-                branch,
-                assistant_bytes,
-                round.continuation.as_ref().map_or(0, |s| s.bytes()),
-            )?;
-            let mut mapped_bytes = round
-                .assistant
-                .len()
-                .saturating_add(round.thinking.len())
-                .saturating_add(round.continuation.as_ref().map_or(0, |s| s.bytes()));
-            self.validate_mapped_response_size(branch, mapped_bytes)?;
-            for call in &round.calls {
-                self.validate_persisted_call(branch, call, &mut ids)?;
-                if !call.refused {
-                    calls = checked_total(branch, calls, 1)?;
-                }
-                argument_bytes = checked_total(branch, argument_bytes, call.args.len())?;
-                result_bytes = checked_total(branch, result_bytes, call.result.len())?;
-                mapped_bytes = mapped_bytes
-                    .checked_add(call.id.len())
-                    .and_then(|total| total.checked_add(call.name.len()))
-                    .and_then(|total| total.checked_add(call.args.len()))
-                    .ok_or_else(|| branch_corrupt(branch, "mapped response size overflow"))?;
-                self.validate_mapped_response_size(branch, mapped_bytes)?;
-            }
-        }
-        if assistant_bytes > crate::limits::MAX_TURN_ASSISTANT_BYTES {
+    fn validate_branch_totals(&self, branch: &BranchRecord) -> Result<(), StoreError> {
+        if branch.assistant_bytes > crate::limits::MAX_TURN_ASSISTANT_BYTES {
             return Err(branch_corrupt(
                 branch,
                 "assistant transcript exceeds its byte cap",
             ));
         }
-        if argument_bytes > crate::limits::MAX_TURN_ARGS_BYTES {
+        if branch.argument_bytes > crate::limits::MAX_TURN_ARGS_BYTES {
             return Err(branch_corrupt(
                 branch,
                 "tool arguments exceed their byte cap",
             ));
         }
-        if result_bytes > crate::limits::MAX_TURN_OUTPUT_BYTES {
+        if branch.result_bytes > crate::limits::MAX_TURN_OUTPUT_BYTES {
             return Err(branch_corrupt(branch, "tool results exceed their byte cap"));
-        }
-        Ok(())
-    }
-
-    fn validate_mapped_response_size(
-        &self,
-        branch: &BranchRecord,
-        mapped_bytes: usize,
-    ) -> Result<(), StoreError> {
-        if mapped_bytes > crate::limits::MAX_RESPONSE_BYTES {
-            Err(branch_corrupt(
-                branch,
-                "mapped response exceeds the model response byte cap",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn validate_persisted_call<'a>(
-        &self,
-        branch: &BranchRecord,
-        call: &'a ToolCallRecord,
-        ids: &mut std::collections::HashSet<&'a str>,
-    ) -> Result<(), StoreError> {
-        if call.id.is_empty() || !ids.insert(call.id.as_str()) {
-            return Err(branch_corrupt(branch, "empty or duplicate tool call id"));
-        }
-        if call.id.len() > crate::limits::MAX_TOOL_CALL_ID_BYTES {
-            return Err(branch_corrupt(branch, "tool call id exceeds its byte cap"));
-        }
-        if call.name.len() > crate::limits::MAX_TOOL_NAME_BYTES {
-            return Err(branch_corrupt(branch, "tool name exceeds its byte cap"));
-        }
-        if !crate::tools::is_safe_tool_name(&call.name) {
-            return Err(branch_corrupt(branch, "invalid tool name identifier"));
-        }
-        if !crate::tools::is_known_tool_name(&call.name) && call.ok {
-            return Err(branch_corrupt(branch, "unknown tool name"));
-        }
-        let object = serde_json::from_str::<serde_json::Value>(&call.args)
-            .map(|value| value.is_object())
-            .unwrap_or(false);
-        if !object {
-            return Err(branch_corrupt(
-                branch,
-                "tool call args are not a JSON object",
-            ));
         }
         Ok(())
     }
@@ -492,10 +403,4 @@ fn branch_corrupt(branch: &BranchRecord, message: &str) -> StoreError {
         "branch {}: {message}",
         render_field(&branch.branch_id)
     ))
-}
-
-fn checked_total(branch: &BranchRecord, total: usize, amount: usize) -> Result<usize, StoreError> {
-    total
-        .checked_add(amount)
-        .ok_or_else(|| branch_corrupt(branch, "transcript byte count overflow"))
 }

@@ -176,6 +176,22 @@ fn loopback_success_profiles_paired_model_call_and_counter_agreement() {
     assert_eq!(events.last().unwrap()["outcome"], "ok");
     for event in &events {
         assert!(event.get("request_estimate_bytes").is_some());
+        assert!(event
+            .get("heap_allocated_bytes")
+            .and_then(Value::as_u64)
+            .is_some());
+        assert!(event
+            .get("heap_freed_bytes")
+            .and_then(Value::as_u64)
+            .is_some());
+        assert!(event
+            .get("heap_live_bytes")
+            .and_then(Value::as_u64)
+            .is_some());
+        assert!(event
+            .get("heap_peak_live_bytes")
+            .and_then(Value::as_u64)
+            .is_some());
         assert!(event.get("session_slot_input_bytes").is_some());
         assert!(event["peak_rss_bytes"].as_u64().unwrap() > 0);
     }

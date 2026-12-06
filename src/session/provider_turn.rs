@@ -10,15 +10,75 @@ pub(crate) struct Recovery {
     pub replies: Vec<Vec<u8>>,
 }
 impl SessionStore {
+    /// Replay committed provider-ledger entries in sequence order into the
+    /// protocol state used by recovery consumers.
+    pub(crate) fn committed_provider_turns(&self) -> Result<Vec<gateway::TurnRecord>, StoreError> {
+        self.locked(|| {
+            let _ = self.read()?;
+            self.replay_committed_provider_turns()
+        })
+    }
+
+    fn replay_committed_provider_turns(&self) -> Result<Vec<gateway::TurnRecord>, StoreError> {
+        self.with_provider_turns(|turns| Ok(turns.to_vec()))
+    }
+
+    /// Runs `f` on the committed provider turns. The records are cached with
+    /// their ledger cursor and only frames committed after it are replayed, so
+    /// each call reads what was appended since the last one. A failed catch-up
+    /// discards the cache, so the next use replays from the start.
+    fn with_provider_turns<T>(
+        &self,
+        f: impl FnOnce(&[gateway::TurnRecord]) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let generation = self
+            .cache
+            .lock()
+            .map_err(|_| StoreError::Lock("session cache lock poisoned".into()))?
+            .as_ref()
+            .expect("session state loaded before provider replay")
+            .sidecar_frontier
+            .ledger
+            .generation;
+        let mut guard = self
+            .provider_turns
+            .lock()
+            .map_err(|_| StoreError::Lock("provider turn cache poisoned".into()))?;
+        if guard.0.generation != generation {
+            *guard = Default::default();
+        }
+        let (cursor, turns) = &mut *guard;
+        let caught_up = ledger::replay_from(
+            &self.dir,
+            generation,
+            *cursor,
+            turns,
+            &mut apply_ledger_entry,
+        );
+        match caught_up {
+            Ok(next) => *cursor = next,
+            Err(error) => {
+                *guard = Default::default();
+                return Err(error);
+            }
+        }
+        f(&guard.1)
+    }
+
     pub(crate) fn publish_render_contract(
         &self,
         reserved: &ReservedRequest,
         publication: gateway::RenderPublication,
     ) -> Result<bool, StoreError> {
         self.locked(|| {
-            let state = self.read()?;
-            self.live_branch(&state, reserved)?;
-            if state.render_contracts.last() == Some(&publication) {
+            let (should_publish, had_contract) = self.with_read(|state| {
+                self.live_branch(state, reserved)?;
+                Ok((
+                    state.render_contracts.last() != Some(&publication),
+                    !state.render_contracts.is_empty(),
+                ))
+            })?;
+            if !should_publish {
                 return Ok(false);
             }
             self.append_event(log::Event::RenderContract {
@@ -26,7 +86,7 @@ impl SessionStore {
                 owner: reserved.owner.clone(),
                 publication,
             })?;
-            Ok(!state.render_contracts.is_empty())
+            Ok(had_contract)
         })
     }
     pub(crate) fn provider_intent(
@@ -40,9 +100,10 @@ impl SessionStore {
             intent.owner = reserved.owner.clone();
             intent.branch = reserved.branch_id.clone();
             intent.epoch = state.provider_epoch;
+            let committed = self.with_provider_turns(|turns| Ok(turns.len()))?;
             intent.identity = match intent.kind {
                 gateway::TurnKind::Conversation => {
-                    format!("{}:{}", self.session_id, state.provider_turns.len() + 1)
+                    format!("{}:{}", self.session_id, committed + 1)
                 }
                 gateway::TurnKind::Management => format!(
                     "{}:{}:management:{}",
@@ -51,15 +112,12 @@ impl SessionStore {
                     gateway::digest(intent.identity.as_bytes())
                 ),
             };
-            let mut candidate = state.provider_turns.clone();
-            gateway::apply(&mut candidate, &Command::Intent(intent.clone()))
-                .map_err(protocol_error)?;
+            self.check_provider_command(reserved, &Command::Intent(intent.clone()))?;
             self.append_event(log::Event::Provider {
                 branch_id: reserved.branch_id.clone(),
                 owner: reserved.owner.clone(),
                 command: Command::Intent(intent.clone()),
             })?;
-            self.publish_provider_index()?;
             Ok(SendPermit::new(intent))
         })
     }
@@ -73,11 +131,12 @@ impl SessionStore {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
             let intent = permit.consume();
-            if !state
-                .provider_turns
-                .iter()
-                .any(|r| r.intent == intent && r.status == Status::Intent)
-            {
+            let open = self.with_provider_turns(|turns| {
+                Ok(turns
+                    .iter()
+                    .any(|r| r.intent == intent && r.status == Status::Intent))
+            })?;
+            if !open {
                 return Err(protocol_error(gateway::GatewayError::Transition));
             }
             Ok(intent)
@@ -91,14 +150,12 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
-            let mut candidate = state.provider_turns.clone();
-            gateway::apply(&mut candidate, &command).map_err(protocol_error)?;
+            self.check_provider_command(reserved, &command)?;
             self.append_event(log::Event::Provider {
                 branch_id: reserved.branch_id.clone(),
                 owner: reserved.owner.clone(),
                 command,
-            })?;
-            self.publish_provider_index()
+            })
         })
     }
     /// Validated response and the complete per-call intent set have one visibility point.
@@ -132,17 +189,20 @@ impl SessionStore {
         let identity = self.locked(|| {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
-            state
-                .provider_turns
-                .iter()
-                .rev()
-                .find(|r| {
-                    r.intent.branch == reserved.branch_id
-                        && r.status == Status::Admitted
-                        && r.executions.iter().any(|c| c.id == call.id)
-                })
-                .map(|r| r.intent.identity.clone())
-                .ok_or_else(|| StoreError::Invalid("tool has no provider execution intent".into()))
+            self.with_provider_turns(|turns| {
+                turns
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        r.intent.branch == reserved.branch_id
+                            && r.status == Status::Admitted
+                            && r.executions.iter().any(|c| c.id == call.id)
+                    })
+                    .map(|r| r.intent.identity.clone())
+                    .ok_or_else(|| {
+                        StoreError::Invalid("tool has no provider execution intent".into())
+                    })
+            })
         })?;
         self.provider_command(
             reserved,
@@ -163,13 +223,15 @@ impl SessionStore {
         self.locked(|| {
             let state = self.read()?;
             self.live_branch(&state, reserved)?;
-            let old: Vec<_> = state
-                .provider_turns
-                .iter()
-                .filter(|r| {
-                    r.intent.branch == reserved.branch_id && r.intent.owner != reserved.owner
-                })
-                .collect();
+            let old: Vec<_> = self.with_provider_turns(|turns| {
+                Ok(turns
+                    .iter()
+                    .filter(|r| {
+                        r.intent.branch == reserved.branch_id && r.intent.owner != reserved.owner
+                    })
+                    .cloned()
+                    .collect())
+            })?;
             if old.is_empty() {
                 return Ok(Recovery {
                     rounds: Vec::new(),
@@ -196,11 +258,21 @@ impl SessionStore {
         })
     }
 }
+fn apply_ledger_entry(
+    turns: &mut Vec<gateway::TurnRecord>,
+    entry: &ledger::LedgerEntry,
+) -> Result<(), StoreError> {
+    owner_fence(turns, &entry.branch, &entry.owner, &entry.command)?;
+    gateway::apply(turns, &entry.command).map_err(|error| {
+        StoreError::Corrupt(format!("invalid provider ledger transition: {error}"))
+    })
+}
+
 fn protocol_error(error: gateway::GatewayError) -> StoreError {
     StoreError::Invalid(error.to_string())
 }
 
-fn recovered_calls(old: Vec<&gateway::TurnRecord>) -> Result<Recovery, StoreError> {
+fn recovered_calls(old: Vec<gateway::TurnRecord>) -> Result<Recovery, StoreError> {
     let mut rounds = Vec::new();
     let mut replies = Vec::new();
     for r in old.into_iter().filter(|r| {
@@ -242,18 +314,71 @@ fn recovered_calls(old: Vec<&gateway::TurnRecord>) -> Result<Recovery, StoreErro
     Ok(Recovery { rounds, replies })
 }
 
+pub(super) mod ledger;
+
 #[cfg(test)]
 mod tests;
 
 impl SessionStore {
-    fn publish_provider_index(&self) -> Result<(), StoreError> {
-        // Advisory index is derived from the committed log, never the replay authority.
-        let state = self.read()?;
-        let context = ensure_private_subdir(&self.dir, "context")
-            .map_err(|_| StoreError::Io("open provider index directory".into()))?;
-        let bytes = serde_json::to_vec(&state.provider_turns)
-            .map_err(|_| StoreError::Invalid("provider index encoding".into()))?;
-        crate::safe_file::publish_artifact(&context, "provider-index", &bytes, open_regular_at)
-            .map_err(|_| StoreError::Io("publish provider index".into()))
+    /// Checks that `command` is a legal transition from the committed turns
+    /// without changing them; the ledger append is the only commit.
+    fn check_provider_command(
+        &self,
+        reserved: &ReservedRequest,
+        command: &Command,
+    ) -> Result<(), StoreError> {
+        self.with_provider_turns(|turns| {
+            owner_fence(turns, &reserved.branch_id, &reserved.owner, command)?;
+            let mut probe = probe_records(turns, command);
+            gateway::apply(&mut probe, command).map_err(protocol_error)
+        })
+    }
+}
+
+/// The committed records `command` can observe. Every transition reads only
+/// the record with its identity (identities are unique; `insert` checks that
+/// against same-identity records), and recovery never fails, so applying to
+/// these records gives the same verdict as applying to all of them.
+fn probe_records(turns: &[gateway::TurnRecord], command: &Command) -> Vec<gateway::TurnRecord> {
+    let identity = match command {
+        Command::Intent(intent) => intent.identity.as_str(),
+        Command::Stage { identity, .. }
+        | Command::Admit { identity, .. }
+        | Command::Reject { identity }
+        | Command::Complete { identity, .. } => identity.as_str(),
+        Command::Recover { .. } => return Vec::new(),
+    };
+    turns
+        .iter()
+        .filter(|r| r.intent.identity == identity)
+        .cloned()
+        .collect()
+}
+
+/// A command that names an earlier intent may only act on an intent of the
+/// same branch and owner: a reservation must not stage, admit, reject or
+/// complete another branch's send or its previous owner's send. Checked when
+/// writing and again when replaying each committed ledger entry.
+fn owner_fence(
+    turns: &[gateway::TurnRecord],
+    branch: &str,
+    owner: &str,
+    command: &Command,
+) -> Result<(), StoreError> {
+    let identity = match command {
+        Command::Stage { identity, .. }
+        | Command::Admit { identity, .. }
+        | Command::Reject { identity }
+        | Command::Complete { identity, .. } => identity,
+        Command::Intent(_) | Command::Recover { .. } => return Ok(()),
+    };
+    if turns.iter().any(|r| {
+        r.intent.identity == *identity && r.intent.branch == branch && r.intent.owner == owner
+    }) {
+        Ok(())
+    } else {
+        Err(StoreError::Corrupt(
+            "provider command crosses owner or branch fence".into(),
+        ))
     }
 }

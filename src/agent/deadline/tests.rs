@@ -89,6 +89,26 @@ struct Fixture {
 
 impl Fixture {
     fn new(replies: Vec<Reply>, budget: Option<u64>) -> Self {
+        Self::build(replies, budget, None)
+    }
+
+    fn new_with_prior(replies: Vec<Reply>, budget: Option<u64>) -> Self {
+        Self::build(
+            replies,
+            budget,
+            Some((
+                "Completed prior task",
+                RoundRecord {
+                    thinking: "prior reasoning".into(),
+                    continuation: None,
+                    assistant: "narration".repeat(100),
+                    calls: vec![],
+                },
+            )),
+        )
+    }
+
+    fn build(replies: Vec<Reply>, budget: Option<u64>, prior: Option<(&str, RoundRecord)>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let active = Rc::new(Cell::new(0));
         let agent = CodingAgent::with_backend(
@@ -103,6 +123,25 @@ impl Fixture {
         .with_turn_time(budget.map(Duration::from_secs));
         let store =
             SessionStore::load_at(&SessionId::parse("deadline").unwrap(), root.path()).unwrap();
+        if let Some((summary, round)) = prior {
+            let previous = store
+                .start_request(None, None, "prior prompt", root.path())
+                .unwrap();
+            let rounds = if round.calls.is_empty() && round.assistant == summary {
+                vec![round]
+            } else {
+                vec![
+                    round,
+                    RoundRecord {
+                        thinking: String::new(),
+                        continuation: None,
+                        assistant: summary.to_string(),
+                        calls: vec![],
+                    },
+                ]
+            };
+            store.finalize(&previous, summary, &rounds).unwrap();
+        }
         let reserved = store.start_request(None, None, "P", root.path()).unwrap();
         Self {
             _root: root,
@@ -122,7 +161,7 @@ impl Fixture {
             .expect("the turn runtime outlives every provider round");
         runtime.block_on(async { tokio::time::pause() });
         let _entered = runtime.enter();
-        let result = turn.run_reserved(&self.store, &mut self.reserved);
+        let result = turn.run_reserved(&self.store, &self.reserved);
         if let Some(budget) = self.agent.turn_time_budget {
             assert!(
                 turn.started.elapsed() < budget + Duration::from_secs(1),
@@ -144,9 +183,13 @@ impl Fixture {
         assert_eq!(self.agent.model_calls(), calls);
         assert_eq!(self.active.get(), 0, "cancelled request must be dropped");
         let snapshot = self.store.snapshot().unwrap();
-        let branch = &snapshot.branches[0];
+        let branch = snapshot
+            .branches
+            .iter()
+            .find(|branch| branch.branch_id == self.reserved.branch_id)
+            .expect("the active reservation remains in the snapshot");
         assert_eq!(branch.lifecycle, Lifecycle::Failed);
-        assert_eq!(branch.rounds.len(), rounds);
+        assert_eq!(branch.round_count, rounds);
         assert!(!self
             .store
             .session_dir()
@@ -206,22 +249,7 @@ fn provider_context_retry_does_not_restart_the_clock() {
         delay: Duration::from_secs(6),
         result: Err("context length exceeded".into()),
     };
-    let mut f = Fixture::new(vec![first, reply(6, "OK", vec![])], Some(10));
-    // Recovery retries only a strictly smaller request. Give this clock fixture
-    // genuinely reclaimable completed narration, not an unchanged empty history.
-    f.reserved.history.push(crate::session::HistoryTurn {
-        turn: 0,
-        attempt: 1,
-        branch_id: "prior".into(),
-        prompt: "prior prompt".into(),
-        rounds: vec![RoundRecord {
-            thinking: String::new(),
-            continuation: None,
-            assistant: "narration".repeat(100),
-            calls: vec![],
-        }],
-        summary: "Completed prior task".into(),
-    });
+    let mut f = Fixture::new_with_prior(vec![first, reply(6, "OK", vec![])], Some(10));
     f.assert_timeout(2, 0);
 }
 
@@ -273,7 +301,11 @@ fn naming_failure_prefix_survives_cancellation_on_the_same_turn_deadline() {
     );
     f.assert_timeout(2, 1);
     let snapshot = f.store.snapshot().unwrap();
-    let record = &snapshot.branches[0].rounds[0].calls[0];
+    let round = f
+        .store
+        .read_archived_round(&snapshot.branches[0].branch_id, 0)
+        .unwrap();
+    let record = &round.calls[0];
     assert_eq!(record.name, "run_socket_command");
     assert_eq!((record.ok, record.refused), (false, false));
     assert!(record.result.contains("available:"));
@@ -305,8 +337,14 @@ fn provider_request_timeout_after_naming_failure_is_not_a_turn_timeout() {
     assert_eq!(f.active.get(), 0);
     let snapshot = f.store.snapshot().unwrap();
     assert_eq!(snapshot.branches[0].lifecycle, Lifecycle::Failed);
-    assert_eq!(snapshot.branches[0].rounds.len(), 1);
-    assert!(!snapshot.branches[0].rounds[0].calls[0].refused);
+    assert_eq!(snapshot.branches[0].round_count, 1);
+    assert!(
+        !f.store
+            .read_archived_round(&snapshot.branches[0].branch_id, 0)
+            .unwrap()
+            .calls[0]
+            .refused
+    );
 }
 
 #[test]
@@ -333,7 +371,11 @@ fn truncated_tool_preamble_summary_cancels_on_the_shared_deadline() {
     assert!(!f._root.path().join("must-not-exist").exists());
     assert_eq!(f.active.get(), 0, "final request future was dropped");
     let snapshot = f.store.snapshot().unwrap();
-    let calls = &snapshot.branches[0].rounds[0].calls;
+    let round = f
+        .store
+        .read_archived_round(&snapshot.branches[0].branch_id, 0)
+        .unwrap();
+    let calls = &round.calls;
     assert_eq!(calls.len(), 2);
     assert!(!calls[0].ok);
     assert!(!calls[0].refused);
@@ -384,7 +426,7 @@ fn timed_out_turn_teardown_cancels_spawned_transport_work() {
             .with_turn_time(Some(Duration::from_millis(100)));
     let store =
         SessionStore::load_at(&SessionId::parse("spawned-reader").unwrap(), root.path()).unwrap();
-    let mut reserved = store.start_request(None, None, "P", root.path()).unwrap();
+    let reserved = store.start_request(None, None, "P", root.path()).unwrap();
     let mut turn = Turn::new(&agent).unwrap();
     // Pause before preflight so synchronous setup cannot exhaust the budget
     // before the backend is polled. Tokio advances directly to the deadline
@@ -397,7 +439,7 @@ fn timed_out_turn_teardown_cancels_spawned_transport_work() {
     {
         let _entered = turn.runtime.as_ref().unwrap().enter();
         assert_eq!(
-            turn.run_reserved(&store, &mut reserved).unwrap_err().key,
+            turn.run_reserved(&store, &reserved).unwrap_err().key,
             "turn-time-exhausted"
         );
     }

@@ -163,6 +163,14 @@ impl Fixture {
             .unwrap()
     }
 
+    pub fn archived_rounds(&self, branch_id: &str, round_count: usize) -> Vec<RoundRecord> {
+        let store =
+            SessionStore::load_at(&SessionId::parse(SESSION).unwrap(), self.root.path()).unwrap();
+        (0..round_count)
+            .map(|ordinal| store.read_archived_round(branch_id, ordinal).unwrap())
+            .collect()
+    }
+
     pub fn lookback(&self) -> Value {
         let output = self
             .command()

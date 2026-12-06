@@ -5,20 +5,31 @@ impl Turn<'_> {
     pub(super) fn resume_or_begin(
         &self,
         store: &SessionStore,
-        reserved: &mut ReservedRequest,
+        reserved: &ReservedRequest,
         mut requests: Vec<serdes_ai::core::ModelRequest>,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
-        let mut recovered = store.recover_provider_turns(reserved).map_err(|error| {
-            self.dead_coded(
-                store,
-                reserved,
-                crate::envelope::Code::Session,
-                "provider-indeterminate",
-                &error.to_string(),
-                &reserved.rounds,
-            )
-        })?;
+        let mut recovered = match store.recover_provider_turns(reserved) {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                let mut rounds = Vec::with_capacity(reserved.round_count);
+                for ordinal in 0..reserved.round_count {
+                    rounds.push(
+                        store
+                            .read_archived_round(&reserved.branch_id, ordinal)
+                            .map_err(AgentError::from_store)?,
+                    );
+                }
+                return Err(self.dead_coded(
+                    store,
+                    reserved,
+                    crate::envelope::Code::Session,
+                    "provider-indeterminate",
+                    &error.to_string(),
+                    &rounds,
+                ));
+            }
+        };
         if recovered.rounds.is_empty() && recovered.replies.is_empty() {
             return self.begin_attempt(store, reserved, requests, tools);
         }
@@ -169,6 +180,6 @@ mod tests {
             "provider-class"
         );
         assert_eq!(agent.model_calls(), 0);
-        assert!(store.snapshot().unwrap().provider_turns.is_empty());
+        assert!(store.committed_provider_turns().unwrap().is_empty());
     }
 }
