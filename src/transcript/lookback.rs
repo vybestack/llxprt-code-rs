@@ -118,45 +118,56 @@ impl Options {
         for (branch_index, ((branch, round_count), cancellation)) in
             branches.into_iter().zip(cancellations).enumerate()
         {
-            writeln!(
-                output,
-                "Turn {} / branch {} (parent {:?}, {:?})\n{}",
-                branch.turn,
-                branch.branch_id,
-                branch.parent_branch,
-                branch.lifecycle,
-                branch.prompt
-            )
-            .expect("String write");
-            render_cancellation(&mut output, cancellation.as_ref());
-            for retry in &branch.stream_retries {
-                writeln!(output, "  Model retry {} / round {}: SSE transport interrupted ({} events); backoff {}ms",
-                    retry.retry, retry.round, retry.events, retry.delay_ms).expect("String write");
-            }
+            render_branch_heading(&mut output, branch, cancellation.as_ref());
             for index in 0..round_count {
                 let round = cursor
                     .read_round_at(&session, root, branch_index, index)
                     .map_err(|error| Error::new(Code::Session, "transcript", error.to_string()))?;
-                writeln!(output, "  Round {}\n{}", index + 1, round.assistant)
-                    .expect("String write");
-                render_thinking(&mut output, &round, self.max_bytes);
-                for call in &round.calls {
-                    let result = crate::redact::truncate_utf8(call.result.clone(), self.max_bytes);
-                    writeln!(
-                        output,
-                        "    Call {} {}\n      args: {}\n      ok={} refused={}\n      result: {}",
-                        call.id,
-                        call.name,
-                        call.args,
-                        call.ok,
-                        call.refused,
-                        result.replace('\n', "\n      ")
-                    )
-                    .expect("String write");
-                }
+                render_round(&mut output, &round, index, self.max_bytes);
             }
         }
         Ok(output)
+    }
+}
+
+fn render_branch_heading(
+    output: &mut String,
+    branch: &BranchRecord,
+    cancellation: Option<&crate::session::interruption::Cancellation>,
+) {
+    writeln!(
+        output,
+        "Turn {} / branch {} (parent {:?}, {:?})\n{}",
+        branch.turn, branch.branch_id, branch.parent_branch, branch.lifecycle, branch.prompt
+    )
+    .expect("String write");
+    render_cancellation(output, cancellation);
+    for retry in &branch.stream_retries {
+        writeln!(
+            output,
+            "  Model retry {} / round {}: SSE transport interrupted ({} events); backoff {}ms",
+            retry.retry, retry.round, retry.events, retry.delay_ms
+        )
+        .expect("String write");
+    }
+}
+
+fn render_round(output: &mut String, round: &RoundRecord, index: usize, cap: usize) {
+    writeln!(output, "  Round {}\n{}", index + 1, round.assistant).expect("String write");
+    render_thinking(output, round, cap);
+    for call in &round.calls {
+        let result = crate::redact::truncate_utf8(call.result.clone(), cap);
+        writeln!(
+            output,
+            "    Call {} {}\n      args: {}\n      ok={} refused={}\n      result: {}",
+            call.id,
+            call.name,
+            call.args,
+            call.ok,
+            call.refused,
+            result.replace('\n', "\n      ")
+        )
+        .expect("String write");
     }
 }
 

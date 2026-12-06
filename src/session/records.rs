@@ -216,12 +216,10 @@ fn required_continuation<'de, D: serde::Deserializer<'de>>(
 
 /// Opaque 128-bit identifier used by the indexed session record format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct RecordHandle(pub(crate) [u8; 16]);
 
 /// Location of one bounded immutable record frame in a session segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct RecordLocation {
     pub handle: RecordHandle,
     /// Zero-based immutable segment within the owning branch's round stream.
@@ -366,7 +364,6 @@ pub(crate) fn advance_round_frontier(
     Ok(())
 }
 
-#[allow(dead_code)]
 impl RecordLocation {
     pub(crate) fn validate(&self) -> Result<(), crate::session::StoreError> {
         const MAX_RECORD_FRAME_BYTES: u32 = 64 * 1024 + 128;
@@ -388,7 +385,6 @@ impl RecordLocation {
 
 /// Bounded ordered page mapping one branch's round ordinals to immutable frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct RoundIndexPage<Entries = Vec<RoundIndexEntry>> {
     pub format_version: u32,
     pub branch: RecordHandle,
@@ -397,13 +393,11 @@ pub(crate) struct RoundIndexPage<Entries = Vec<RoundIndexEntry>> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct RoundIndexEntry {
     pub ordinal: u64,
     pub record: RecordLocation,
 }
 
-#[allow(dead_code)]
 impl RoundIndexPage {
     pub(crate) const FORMAT_VERSION: u32 = 1;
     pub(crate) const MAX_ENTRIES: usize = 128;
@@ -435,7 +429,7 @@ impl<Entries: AsRef<[RoundIndexEntry]>> RoundIndexPage<Entries> {
 
 /// Ordered durable reference to one provider-turn ledger record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) struct ProviderTurnIndexEntry {
     pub sequence: u64,
     pub transaction: RecordHandle,
@@ -445,7 +439,7 @@ pub(crate) struct ProviderTurnIndexEntry {
 
 /// Bounded ordered page of provider-turn ledger references.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) struct ProviderTurnIndexPage {
     pub format_version: u32,
     pub entries: Vec<ProviderTurnIndexEntry>,
@@ -489,7 +483,7 @@ fn round_frontier_digest_binds_earlier_page_locations() {
     assert_ne!(original.index_digest, changed.index_digest);
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl ProviderTurnIndexPage {
     pub(crate) const FORMAT_VERSION: u32 = 1;
     pub(crate) const MAX_ENTRIES: usize = 128;

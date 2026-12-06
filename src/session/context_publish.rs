@@ -6,9 +6,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::session::context_persist::{
-    context_dir, ContextManifest, ContextState, DurableCheckpoint, PublishedMarks,
-    CHECKPOINT_RELOAD_MAX, CONTEXT_COMMITTED_DIR, CONTEXT_PREV_DIR, CONTEXT_STAGE_DIR,
-    EPOCH_RELOAD_MAX, EVENTS_RELOAD_MAX, MANIFEST_RELOAD_MAX, SPINE_RELOAD_MAX,
+    context_dir, ArtifactIdentity, ContextManifest, ContextState, DurableCheckpoint,
+    PublishedMarks, CHECKPOINT_RELOAD_MAX, CONTEXT_COMMITTED_DIR, CONTEXT_PREV_DIR,
+    CONTEXT_STAGE_DIR, EPOCH_RELOAD_MAX, EVENTS_RELOAD_MAX, MANIFEST_RELOAD_MAX, SPINE_RELOAD_MAX,
     VAULT_MANIFEST_RELOAD_MAX, VAULT_SLOT_COUNT_MAX, VAULT_SLOT_RELOAD_MAX,
 };
 use crate::session::context_recover::write_artifact;
@@ -215,6 +215,41 @@ fn publish_generation(
         write_artifact(&dir, &stage, "sanitized", &spine)?;
     }
     let spine_identity = artifact_identity(&stage.join("sanitized"))?;
+    let vault = stage_vault(state, limits, &dir, &stage, &committed)?;
+    stage_metadata(state, limits, &dir, &stage)?;
+    commit_generation(&root, &context)?;
+    if !spine_unchanged {
+        let index = serde_json::to_vec(state.store.spine_ref().records())
+            .map_err(|_| "encode unit index")?;
+        crate::safe_file::publish_artifact(
+            &root,
+            "unit-index",
+            &index,
+            crate::session::open_regular_at,
+        )
+        .map_err(|_| "publish unit index".to_string())?;
+    }
+    // The marks advance only after every artifact they describe is published,
+    // so a failed publication never lets a later one skip what it left behind.
+    state.published.set(Some(marks));
+    state.published_spine_identity.set(Some(spine_identity));
+    *state.published_vault_slots.borrow_mut() = vault.slots;
+    *state.published_vault_identities.borrow_mut() = vault.identities;
+    Ok(())
+}
+
+struct PublishedVault {
+    slots: std::collections::HashSet<String>,
+    identities: std::collections::HashMap<String, ArtifactIdentity>,
+}
+
+fn stage_vault(
+    state: &ContextState,
+    limits: PublicationLimits,
+    dir: &openat::Dir,
+    stage: &Path,
+    committed: &Path,
+) -> Result<PublishedVault, ContextPublishError> {
     let vault_manifest = state.store.vault_manifest();
     let vault_bytes = serde_json::to_vec(&vault_manifest)
         .map_err(|error| format!("encode vault manifest failed: {error}"))?;
@@ -223,7 +258,7 @@ fn publish_generation(
         vault_bytes.len(),
         limits.vault_manifest,
     )?;
-    write_artifact(&dir, &stage, "vault-manifest.json", &vault_bytes)?;
+    write_artifact(dir, stage, "vault-manifest.json", &vault_bytes)?;
     dir.create_dir("vault", 0o700)
         .map_err(|error| format!("create vault staging directory failed: {error}"))?;
     let stage_vault = openat::Dir::open(&stage.join("vault"))
@@ -265,16 +300,28 @@ fn publish_generation(
         .map_err(|error| format!("sync context staging directory failed: {error}"))?;
     drop(prior_identities);
     drop(prior_slots);
+    Ok(PublishedVault {
+        slots: published_slots,
+        identities: published_identities,
+    })
+}
+
+fn stage_metadata(
+    state: &ContextState,
+    limits: PublicationLimits,
+    dir: &openat::Dir,
+    stage: &Path,
+) -> Result<(), ContextPublishError> {
     let events = policy_events(state)?;
     check_artifact_limit("events.log", events.len(), limits.events)?;
-    write_artifact(&dir, &stage, "events.log", events.as_bytes())?;
+    write_artifact(dir, stage, "events.log", events.as_bytes())?;
     let checkpoints = checkpoint_lines(state)?;
     check_artifact_limit("checkpoints", checkpoints.len(), limits.checkpoints)?;
-    write_artifact(&dir, &stage, "checkpoints", checkpoints.as_bytes())?;
+    write_artifact(dir, stage, "checkpoints", checkpoints.as_bytes())?;
     let epochs = serde_json::to_vec(state.policy.epoch_cache())
         .map_err(|error| format!("encode context epochs failed: {error}"))?;
     check_artifact_limit("epochs.json", epochs.len(), limits.epochs)?;
-    write_artifact(&dir, &stage, "epochs.json", &epochs)?;
+    write_artifact(dir, stage, "epochs.json", &epochs)?;
     if state.request_prefix_encoding.borrow().is_none() {
         *state.request_prefix_encoding.borrow_mut() = Some(
             serde_json::to_vec(&state.request_prefixes)
@@ -286,7 +333,7 @@ fn publish_generation(
         .as_deref()
         .expect("request prefix encoding initialized");
     check_artifact_limit("request-prefixes.json", prefixes.len(), limits.epochs)?;
-    write_artifact(&dir, &stage, "request-prefixes.json", prefixes)?;
+    write_artifact(dir, stage, "request-prefixes.json", prefixes)?;
     // The recorded kernel chain (132): the next sequence and head checksum the
     // session's executor reached, so a recovered process resumes the chain
     // instead of re-minting used sequence numbers.
@@ -296,30 +343,12 @@ fn publish_generation(
     }))
     .map_err(|error| format!("encode kernel chain failed: {error}"))?;
     check_artifact_limit("kernel-chain", kernel_chain.len(), limits.kernel_chain)?;
-    write_artifact(&dir, &stage, "kernel-chain", &kernel_chain)?;
+    write_artifact(dir, stage, "kernel-chain", &kernel_chain)?;
     // The manifest is written INSIDE the staging generation and names it, so a
     // slot whose manifest is missing or unparsable is a torn publication (137).
     let manifest = context_manifest_bytes(state, state.generation.saturating_add(1))?;
     check_artifact_limit("manifest.json", manifest.len(), limits.manifest)?;
-    write_artifact(&dir, &stage, "manifest.json", &manifest)?;
-    commit_generation(&root, &context)?;
-    if !spine_unchanged {
-        let index = serde_json::to_vec(state.store.spine_ref().records())
-            .map_err(|_| "encode unit index")?;
-        crate::safe_file::publish_artifact(
-            &root,
-            "unit-index",
-            &index,
-            crate::session::open_regular_at,
-        )
-        .map_err(|_| "publish unit index".to_string())?;
-    }
-    // The marks advance only after every artifact they describe is published,
-    // so a failed publication never lets a later one skip what it left behind.
-    state.published.set(Some(marks));
-    state.published_spine_identity.set(Some(spine_identity));
-    *state.published_vault_slots.borrow_mut() = published_slots;
-    *state.published_vault_identities.borrow_mut() = published_identities;
+    write_artifact(dir, stage, "manifest.json", &manifest)?;
     Ok(())
 }
 

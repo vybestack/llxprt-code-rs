@@ -23,8 +23,21 @@ struct FileStamp {
     ctime_nsec: i64,
 }
 
+fn device_number(value: libc::dev_t) -> u64 {
+    #[cfg(target_os = "macos")]
+    let value = i64::from(value) as u64;
+    unsigned_stamp(value)
+}
+
+fn unsigned_stamp(value: impl Into<u64>) -> u64 {
+    value.into()
+}
+
+fn signed_stamp(value: impl Into<i64>) -> i64 {
+    value.into()
+}
+
 impl FileStamp {
-    #[allow(clippy::unnecessary_cast)] // libc uses different field widths across Unix targets.
     fn read(dir: &openat::Dir, name: &str) -> Result<Option<Self>, StoreError> {
         let metadata = match dir.metadata(name) {
             Ok(metadata) if metadata.is_file() => metadata,
@@ -38,13 +51,13 @@ impl FileStamp {
         };
         let stat = metadata.stat();
         Ok(Some(Self {
-            dev: stat.st_dev as u64,
-            ino: stat.st_ino as u64,
+            dev: device_number(stat.st_dev),
+            ino: unsigned_stamp(stat.st_ino),
             len: metadata.len(),
-            mtime_sec: stat.st_mtime as i64,
-            mtime_nsec: stat.st_mtime_nsec as i64,
-            ctime_sec: stat.st_ctime as i64,
-            ctime_nsec: stat.st_ctime_nsec as i64,
+            mtime_sec: signed_stamp(stat.st_mtime),
+            mtime_nsec: signed_stamp(stat.st_mtime_nsec),
+            ctime_sec: signed_stamp(stat.st_ctime),
+            ctime_nsec: signed_stamp(stat.st_ctime_nsec),
         }))
     }
 

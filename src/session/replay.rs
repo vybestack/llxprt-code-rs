@@ -50,13 +50,13 @@ pub(super) fn apply_committed_batch(
         event,
     } = &batch.events[0]
     else {
-        if matches!(
-            &batch.events[0],
+        let has_unindexed_rounds = match &batch.events[0] {
             log::Event::Checkpoint { rounds, .. }
-                | log::Event::BranchCompleted { rounds, .. }
-                | log::Event::BranchFailed { rounds, .. }
-                if !rounds.is_empty()
-        ) {
+            | log::Event::BranchCompleted { rounds, .. }
+            | log::Event::BranchFailed { rounds, .. } => !rounds.is_empty(),
+            _ => false,
+        };
+        if has_unindexed_rounds {
             return Err(corrupt(
                 "round records must be materialized through indexed history references",
             )
@@ -74,7 +74,17 @@ pub(super) fn apply_committed_batch(
     if *bound_sequence != sequence || *bound_previous != previous_digest {
         return Err(corrupt("indexed history log binding is inconsistent").into());
     }
-    let (branch_id, completion_summary) = match &**event {
+    let advances = replay_indexed_rounds(dir, state, frontier, round_references, event)?;
+    let materialized_batch = EventBatch {
+        txn_id: batch.txn_id.clone(),
+        events: vec![(**event).clone()],
+    };
+    apply_batch(state, &materialized_batch)?;
+    Ok(advances)
+}
+
+fn indexed_round_event(event: &Event) -> Result<(String, Option<&str>), log::ReplayError> {
+    match event {
         log::Event::Checkpoint {
             branch_id, rounds, ..
         }
@@ -87,14 +97,24 @@ pub(super) fn apply_committed_batch(
             if !rounds.is_empty() {
                 return Err(corrupt("indexed history event contains materialized rounds").into());
             }
-            let summary = match &**event {
+            let summary = match event {
                 log::Event::BranchCompleted { summary, .. } => Some(summary.as_str()),
                 _ => None,
             };
-            (branch_id.clone(), summary)
+            Ok((branch_id.clone(), summary))
         }
-        _ => return Err(corrupt("indexed history does not wrap a round event").into()),
-    };
+        _ => Err(corrupt("indexed history does not wrap a round event").into()),
+    }
+}
+
+fn replay_indexed_rounds(
+    dir: &openat::Dir,
+    state: &mut SessionState,
+    frontier: &mut records::SidecarFrontier,
+    round_references: &[log::RoundReference],
+    event: &Event,
+) -> Result<Vec<log::SidecarAdvance>, log::ReplayError> {
+    let (branch_id, completion_summary) = indexed_round_event(event)?;
     let branch_id_handle = log::round_archive::branch_handle(&branch_id);
     let position = state
         .branches
@@ -115,6 +135,58 @@ pub(super) fn apply_committed_batch(
         std::mem::take(&mut frontier.branches[frontier_position].tool_call_ids)
             .into_iter()
             .collect();
+    validate_indexed_rounds(
+        dir,
+        IndexedRounds {
+            branch_id: &branch_id,
+            handle: branch_id_handle,
+            start,
+            completion_summary,
+            references: round_references,
+        },
+        &mut ids,
+        &mut totals,
+    )?;
+    let rounds = &mut frontier.branches[frontier_position].rounds;
+    let mut advances = Vec::with_capacity(round_references.len());
+    for reference in round_references {
+        let before = rounds.clone();
+        records::advance_round_frontier(branch_id_handle, rounds, reference.location)?;
+        advances.push(log::SidecarAdvance::Round {
+            reference: reference.clone(),
+            before,
+            after: rounds.clone(),
+        });
+    }
+    let mut sorted_ids: Vec<String> = ids.into_iter().collect();
+    sorted_ids.sort();
+    frontier.branches[frontier_position].tool_call_ids = sorted_ids;
+    // Replay state is discarded on any error, so this applies in place.
+    apply_running_totals(state, position, totals)?;
+    Ok(advances)
+}
+
+struct IndexedRounds<'a> {
+    branch_id: &'a str,
+    handle: records::RecordHandle,
+    start: u64,
+    completion_summary: Option<&'a str>,
+    references: &'a [log::RoundReference],
+}
+
+fn validate_indexed_rounds(
+    dir: &openat::Dir,
+    rounds: IndexedRounds<'_>,
+    ids: &mut std::collections::HashSet<String>,
+    totals: &mut RunningTotals,
+) -> Result<(), log::ReplayError> {
+    let IndexedRounds {
+        branch_id,
+        handle: branch_id_handle,
+        start,
+        completion_summary,
+        references: round_references,
+    } = rounds;
     for (offset, reference) in round_references.iter().enumerate() {
         let ordinal = start
             .checked_add(offset as u64)
@@ -133,7 +205,7 @@ pub(super) fn apply_committed_batch(
         let round: RoundRecord = serde_json::from_slice(&bytes)
             .map_err(|_| corrupt("indexed round payload is invalid"))?;
         let completed_final = completion_summary.is_some() && offset + 1 == round_references.len();
-        validate_round(&branch_id, &round, completed_final, &mut ids, &mut totals)?;
+        validate_round(branch_id, &round, completed_final, ids, totals)?;
         if totals.tool_entry_count > crate::session::MAX_TOOL_ENTRIES {
             return Err(corrupt(&format!(
                 "too many tool entries (limit {})",
@@ -148,34 +220,13 @@ pub(super) fn apply_committed_batch(
             || totals.final_round_assistant_digest != assistant_digest(summary)
         {
             return Err(round_corrupt(
-                &branch_id,
+                branch_id,
                 "completed summary disagrees with the final no-tool round",
             )
             .into());
         }
     }
-    let rounds = &mut frontier.branches[frontier_position].rounds;
-    let mut advances = Vec::with_capacity(round_references.len());
-    for reference in round_references {
-        let before = rounds.clone();
-        records::advance_round_frontier(branch_id_handle, rounds, reference.location)?;
-        advances.push(log::SidecarAdvance::Round {
-            reference: reference.clone(),
-            before,
-            after: rounds.clone(),
-        });
-    }
-    let mut sorted_ids: Vec<String> = ids.into_iter().collect();
-    sorted_ids.sort();
-    frontier.branches[frontier_position].tool_call_ids = sorted_ids;
-    // Replay state is discarded on any error, so this applies in place.
-    apply_running_totals(state, position, totals)?;
-    let materialized_batch = EventBatch {
-        txn_id: batch.txn_id.clone(),
-        events: vec![(**event).clone()],
-    };
-    apply_batch(state, &materialized_batch)?;
-    Ok(advances)
+    Ok(())
 }
 
 /// Applies one committed transaction in place. On error `state` may be
@@ -459,33 +510,7 @@ fn validate_round(
         ));
     }
     for call in &round.calls {
-        if call.id.is_empty() || !ids.insert(call.id.clone()) {
-            return Err(round_corrupt(branch_id, "empty or duplicate tool call id"));
-        }
-        if call.id.len() > crate::limits::MAX_TOOL_CALL_ID_BYTES {
-            return Err(round_corrupt(
-                branch_id,
-                "tool call id exceeds its byte cap",
-            ));
-        }
-        if call.name.len() > crate::limits::MAX_TOOL_NAME_BYTES {
-            return Err(round_corrupt(branch_id, "tool name exceeds its byte cap"));
-        }
-        if !crate::tools::is_safe_tool_name(&call.name) {
-            return Err(round_corrupt(branch_id, "invalid tool name identifier"));
-        }
-        if !crate::tools::is_known_tool_name(&call.name) && call.ok {
-            return Err(round_corrupt(branch_id, "unknown tool name"));
-        }
-        let object = serde_json::from_str::<serde_json::Value>(&call.args)
-            .map(|value| value.is_object())
-            .unwrap_or(false);
-        if !object {
-            return Err(round_corrupt(
-                branch_id,
-                "tool call args are not a JSON object",
-            ));
-        }
+        validate_tool_call(branch_id, call, ids)?;
         totals.tool_entry_count = totals
             .tool_entry_count
             .checked_add(1)
@@ -506,24 +531,7 @@ fn validate_round(
             ));
         }
     }
-    if totals.assistant_bytes > crate::limits::MAX_TURN_ASSISTANT_BYTES {
-        return Err(round_corrupt(
-            branch_id,
-            "assistant text exceeds its byte cap",
-        ));
-    }
-    if totals.argument_bytes > crate::limits::MAX_TURN_ARGS_BYTES {
-        return Err(round_corrupt(
-            branch_id,
-            "tool arguments exceed their byte cap",
-        ));
-    }
-    if totals.result_bytes > crate::limits::MAX_TURN_OUTPUT_BYTES {
-        return Err(round_corrupt(
-            branch_id,
-            "tool results exceed their byte cap",
-        ));
-    }
+    validate_transcript_caps(branch_id, totals)?;
     if round.calls.is_empty()
         && !completed_final
         && round.continuation.is_none()
@@ -543,33 +551,65 @@ fn validate_round(
     Ok(())
 }
 
-pub(super) fn validate_tool_id_suffix(
-    dir: &openat::Dir,
-    branch: &BranchRecord,
-    suffix: &[RoundRecord],
+fn validate_tool_call(
+    branch_id: &str,
+    call: &ToolCallRecord,
+    ids: &mut std::collections::HashSet<String>,
 ) -> Result<(), StoreError> {
-    let mut ids = committed_tool_ids(dir, &branch.branch_id, branch.round_count)?;
-    for call in suffix.iter().flat_map(|round| &round.calls) {
-        if call.id.is_empty() || !ids.insert(call.id.clone()) {
-            return Err(StoreError::Invalid(
-                "empty or duplicate tool call id in branch".into(),
-            ));
-        }
+    if call.id.is_empty() || !ids.insert(call.id.clone()) {
+        return Err(round_corrupt(branch_id, "empty or duplicate tool call id"));
+    }
+    if call.id.len() > crate::limits::MAX_TOOL_CALL_ID_BYTES {
+        return Err(round_corrupt(
+            branch_id,
+            "tool call id exceeds its byte cap",
+        ));
+    }
+    if call.name.len() > crate::limits::MAX_TOOL_NAME_BYTES {
+        return Err(round_corrupt(branch_id, "tool name exceeds its byte cap"));
+    }
+    if !crate::tools::is_safe_tool_name(&call.name) {
+        return Err(round_corrupt(branch_id, "invalid tool name identifier"));
+    }
+    if !crate::tools::is_known_tool_name(&call.name) && call.ok {
+        return Err(round_corrupt(branch_id, "unknown tool name"));
+    }
+    let object = serde_json::from_str::<serde_json::Value>(&call.args)
+        .map(|value| value.is_object())
+        .unwrap_or(false);
+    if !object {
+        return Err(round_corrupt(
+            branch_id,
+            "tool call args are not a JSON object",
+        ));
     }
     Ok(())
 }
 
-pub(super) fn committed_tool_ids(
-    dir: &openat::Dir,
-    branch_id: &str,
-    round_count: usize,
-) -> Result<std::collections::HashSet<String>, StoreError> {
-    let handle = log::round_archive::branch_handle(branch_id);
-    read_committed_tool_ids(round_count as u64, |ordinal| {
-        log::round_archive::read_round(dir, handle, ordinal)?
-            .ok_or_else(|| corrupt("committed round is missing from archive"))
-    })
+fn validate_transcript_caps(branch_id: &str, totals: &RunningTotals) -> Result<(), StoreError> {
+    if totals.assistant_bytes > crate::limits::MAX_TURN_ASSISTANT_BYTES {
+        return Err(round_corrupt(
+            branch_id,
+            "assistant text exceeds its byte cap",
+        ));
+    }
+    if totals.argument_bytes > crate::limits::MAX_TURN_ARGS_BYTES {
+        return Err(round_corrupt(
+            branch_id,
+            "tool arguments exceed their byte cap",
+        ));
+    }
+    if totals.result_bytes > crate::limits::MAX_TURN_OUTPUT_BYTES {
+        return Err(round_corrupt(
+            branch_id,
+            "tool results exceed their byte cap",
+        ));
+    }
+    Ok(())
 }
+
+mod tool_ids;
+pub(super) use tool_ids::validate_tool_id_suffix;
 
 fn read_committed_tool_ids(
     round_count: u64,

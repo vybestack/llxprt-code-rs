@@ -27,7 +27,8 @@ pub(in crate::session) fn read_index_artifact_into(
     Ok(true)
 }
 
-pub(crate) fn publish_immutable_index_artifact(
+#[cfg(test)]
+fn publish_immutable_index_artifact(
     dir: &openat::Dir,
     name: &str,
     bytes: &[u8],

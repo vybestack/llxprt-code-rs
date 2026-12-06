@@ -94,8 +94,13 @@ impl ChatBackend for BoundBackend {
             // cloning the complete history. Bound continuations need a private wire
             // projection with the host-only marker removed.
             let has_binding = requests.iter().flat_map(|r| &r.parts).any(|part| {
-                matches!(part, ModelRequestPart::ModelResponse(response)
-                    if response.vendor_details.as_ref().is_some_and(|details| details.get("host_reasoning_binding").is_some()))
+                let ModelRequestPart::ModelResponse(response) = part else {
+                    return false;
+                };
+                response
+                    .vendor_details
+                    .as_ref()
+                    .is_some_and(|details| details.get("host_reasoning_binding").is_some())
             });
             let mut projected = has_binding.then(|| requests.to_vec());
             if let Some(projected) = &mut projected {

@@ -130,38 +130,12 @@ pub(super) fn preflight<'a>(
     manifest: Option<&Manifest>,
     retained: bool,
 ) -> Result<RepairPlan<'a>, StoreError> {
-    let mut ledger_boundaries = Vec::new();
-    let mut round_boundaries: HashMap<_, Vec<_>> = HashMap::new();
-    for frame in &scan.frames {
-        for advance in &frame.advances {
-            match advance {
-                SidecarAdvance::Ledger {
-                    before,
-                    after,
-                    reference,
-                } => {
-                    debug_assert_eq!(before.sequence + 1, after.sequence);
-                    ledger_boundaries.push((after, reference));
-                }
-                SidecarAdvance::Round {
-                    before,
-                    after,
-                    reference,
-                } => {
-                    debug_assert_eq!(before.round_count + 1, after.round_count);
-                    round_boundaries
-                        .entry(reference.branch)
-                        .or_default()
-                        .push(after);
-                }
-            }
-        }
-    }
+    let boundaries = ReplayBoundaries::collect(scan);
     let (installed_ledger, ledger_tail) = ledger::inspect_frontier(
         dir,
         &base.ledger,
         &proved.ledger,
-        &ledger_boundaries,
+        &boundaries.ledger,
         retained,
     )?;
     let previous = manifest
@@ -183,6 +157,83 @@ pub(super) fn preflight<'a>(
     } else {
         Vec::new()
     };
+    let (branches, publish_round) =
+        inspect_rounds(dir, base, proved, &boundaries.rounds, retained)?;
+    let publications = pending_publications(scan, installed_ledger, publish_round);
+    let short_tail = if let (Some(end), Some((name, identity))) = (scan.short_tail_at, active) {
+        let file = inspect_file(dir, name)?
+            .ok_or_else(|| StoreError::Io("active session segment disappeared".into()))?;
+        let observed = FileEvidence::read(&file)?;
+        if observed.identity != identity || observed.len != scan.observed_len {
+            return Err(StoreError::Io(
+                "active session segment changed after scan".into(),
+            ));
+        }
+        Some(Truncation {
+            name: name.into(),
+            observed,
+            end,
+        })
+    } else {
+        None
+    };
+    Ok(RepairPlan {
+        short_tail,
+        publications,
+        branches,
+        ledger_tail,
+        obsolete_ledger,
+    })
+}
+
+#[derive(Default)]
+struct ReplayBoundaries<'a> {
+    ledger: Vec<(&'a LedgerFrontier, &'a ledger::LedgerReference)>,
+    rounds: HashMap<records::RecordHandle, Vec<&'a RoundFrontier>>,
+}
+
+impl<'a> ReplayBoundaries<'a> {
+    fn collect(scan: &'a ReplayScan) -> Self {
+        let mut boundaries = Self::default();
+        for frame in &scan.frames {
+            for advance in &frame.advances {
+                match advance {
+                    SidecarAdvance::Ledger {
+                        before,
+                        after,
+                        reference,
+                    } => {
+                        debug_assert_eq!(before.sequence + 1, after.sequence);
+                        boundaries.ledger.push((after, reference));
+                    }
+                    SidecarAdvance::Round {
+                        before,
+                        after,
+                        reference,
+                    } => {
+                        debug_assert_eq!(before.round_count + 1, after.round_count);
+                        boundaries
+                            .rounds
+                            .entry(reference.branch)
+                            .or_default()
+                            .push(after);
+                    }
+                }
+            }
+        }
+        boundaries
+    }
+}
+
+type RoundPublications = HashMap<(records::RecordHandle, u64), round_archive::BranchRepair>;
+
+fn inspect_rounds(
+    dir: &openat::Dir,
+    base: &SidecarFrontier,
+    proved: &SidecarFrontier,
+    round_boundaries: &HashMap<records::RecordHandle, Vec<&RoundFrontier>>,
+    retained: bool,
+) -> Result<(Vec<round_archive::BranchRepair>, RoundPublications), StoreError> {
     let mut inventory = round_archive::inventory(dir)?;
     let mut branches = Vec::new();
     let mut inspection = round_archive::BranchInspection::new(dir, retained);
@@ -218,6 +269,14 @@ pub(super) fn preflight<'a>(
         }
     }
     round_archive::check_unproved_heads(dir, inventory)?;
+    Ok((branches, publish_round))
+}
+
+fn pending_publications(
+    scan: &ReplayScan,
+    installed_ledger: u64,
+    mut publish_round: RoundPublications,
+) -> Vec<(log::ReplayCursor, Publication<'_>)> {
     let mut publications = Vec::new();
     for frame in &scan.frames {
         for advance in &frame.advances {
@@ -239,28 +298,5 @@ pub(super) fn preflight<'a>(
             publications.push((frame.end, publication));
         }
     }
-    let short_tail = if let (Some(end), Some((name, identity))) = (scan.short_tail_at, active) {
-        let file = inspect_file(dir, name)?
-            .ok_or_else(|| StoreError::Io("active session segment disappeared".into()))?;
-        let observed = FileEvidence::read(&file)?;
-        if observed.identity != identity || observed.len != scan.observed_len {
-            return Err(StoreError::Io(
-                "active session segment changed after scan".into(),
-            ));
-        }
-        Some(Truncation {
-            name: name.into(),
-            observed,
-            end,
-        })
-    } else {
-        None
-    };
-    Ok(RepairPlan {
-        short_tail,
-        publications,
-        branches,
-        ledger_tail,
-        obsolete_ledger,
-    })
+    publications
 }

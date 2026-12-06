@@ -426,78 +426,23 @@ fn scan_inner(
     while cursor.offset < file_len {
         let frame_offset = cursor.offset;
         let available = file_len - frame_offset;
-        let mut header = [0; HEADER_LEN];
-        let header_read = read_at_most(file, &mut header)?;
-        segment_bytes_read = segment_bytes_read.saturating_add(header_read);
-        if header_read < HEADER_LEN {
-            validate_partial_header(&header[..header_read], &cursor)?;
+        let Some(frame) = read_scanned_frame(file, &cursor, available, &mut segment_bytes_read)?
+        else {
             scan.short_tail_at = Some(short_tail(frame_offset, active)?);
             break;
-        }
-
-        let payload_len = validate_header(&header, &cursor)?;
-        let frame_len = HEADER_LEN
-            .checked_add(payload_len)
-            .and_then(|value| value.checked_add(DIGEST_LEN))
-            .ok_or_else(|| corrupt("session frame length overflow"))?;
-        let frame_len_u64 =
-            u64::try_from(frame_len).map_err(|_| corrupt("session frame length overflow"))?;
-        if available < frame_len_u64 {
-            let mut remaining = available as usize - HEADER_LEN;
-            let mut buffer = [0; 8192];
-            while remaining != 0 {
-                let chunk = remaining.min(buffer.len());
-                let read = read_at_most(file, &mut buffer[..chunk])?;
-                segment_bytes_read += read;
-                remaining -= read;
-                if read < chunk {
-                    break;
-                }
-            }
-            scan.short_tail_at = Some(short_tail(frame_offset, active)?);
-            break;
-        }
-
-        let body_len = frame_len - HEADER_LEN;
-        let mut frame = vec![0; frame_len];
-        frame[..HEADER_LEN].copy_from_slice(&header);
-        let body_read = read_at_most(file, &mut frame[HEADER_LEN..])?;
-        segment_bytes_read = segment_bytes_read.saturating_add(body_read);
-        if body_read < body_len {
-            scan.short_tail_at = Some(short_tail(frame_offset, active)?);
-            break;
-        }
-        let digest = validate_frame(&frame, payload_len)?;
-        let batch = decode_batch(&frame, payload_len, &header)?;
+        };
+        let ScannedFrame {
+            header,
+            batch,
+            digest,
+            len: frame_len_u64,
+        } = frame;
         let sequence = u64_at(&header, 16);
         let previous_digest: [u8; DIGEST_LEN] = header[40..56]
             .try_into()
             .expect("fixed session frame header");
-        let advances = if let Some((dir, frontier)) = &mut sidecars {
-            let advances = super::replay::apply_committed_batch(
-                dir,
-                state,
-                frontier,
-                &batch,
-                sequence,
-                previous_digest,
-            )?;
-            frontier.sync_branches(state)?;
-            advances
-        } else {
-            if matches!(
-                batch.events.first(),
-                Some(
-                    Event::IndexedHistory { .. }
-                        | Event::IndexedProvider { .. }
-                        | Event::Provider { .. }
-                )
-            ) {
-                return Err(corrupt("indexed event replay requires its sidecar directory").into());
-            }
-            super::replay::apply_batch(state, &batch)?;
-            Vec::new()
-        };
+        let advances =
+            apply_scanned_frame(&mut sidecars, state, &batch, sequence, previous_digest)?;
         cursor.seq = sequence;
         cursor.digest = digest;
         cursor.events = cursor
@@ -518,6 +463,102 @@ fn scan_inner(
     state.validate()?;
     scan.cursor = cursor;
     Ok(scan)
+}
+
+struct ScannedFrame {
+    header: [u8; HEADER_LEN],
+    batch: EventBatch,
+    digest: [u8; DIGEST_LEN],
+    len: u64,
+}
+
+fn read_scanned_frame(
+    file: &mut std::fs::File,
+    cursor: &ReplayCursor,
+    available: u64,
+    segment_bytes_read: &mut usize,
+) -> Result<Option<ScannedFrame>, ReplayError> {
+    let mut header = [0; HEADER_LEN];
+    let header_read = read_at_most(file, &mut header)?;
+    *segment_bytes_read = segment_bytes_read.saturating_add(header_read);
+    if header_read < HEADER_LEN {
+        validate_partial_header(&header[..header_read], cursor)?;
+        return Ok(None);
+    }
+
+    let payload_len = validate_header(&header, cursor)?;
+    let frame_len = HEADER_LEN
+        .checked_add(payload_len)
+        .and_then(|value| value.checked_add(DIGEST_LEN))
+        .ok_or_else(|| corrupt("session frame length overflow"))?;
+    let frame_len_u64 =
+        u64::try_from(frame_len).map_err(|_| corrupt("session frame length overflow"))?;
+    if available < frame_len_u64 {
+        let mut remaining = available as usize - HEADER_LEN;
+        let mut buffer = [0; 8192];
+        while remaining != 0 {
+            let chunk = remaining.min(buffer.len());
+            let read = read_at_most(file, &mut buffer[..chunk])?;
+            *segment_bytes_read += read;
+            remaining -= read;
+            if read < chunk {
+                break;
+            }
+        }
+        return Ok(None);
+    }
+
+    let body_len = frame_len - HEADER_LEN;
+    let mut frame = vec![0; frame_len];
+    frame[..HEADER_LEN].copy_from_slice(&header);
+    let body_read = read_at_most(file, &mut frame[HEADER_LEN..])?;
+    *segment_bytes_read = segment_bytes_read.saturating_add(body_read);
+    if body_read < body_len {
+        return Ok(None);
+    }
+    let digest = validate_frame(&frame, payload_len)?;
+    let batch = decode_batch(&frame, payload_len, &header)?;
+    Ok(Some(ScannedFrame {
+        header,
+        batch,
+        digest,
+        len: frame_len_u64,
+    }))
+}
+
+fn apply_scanned_frame(
+    sidecars: &mut Option<(&openat::Dir, &mut records::SidecarFrontier)>,
+    state: &mut SessionState,
+    batch: &EventBatch,
+    sequence: u64,
+    previous_digest: [u8; DIGEST_LEN],
+) -> Result<Vec<SidecarAdvance>, ReplayError> {
+    let advances = if let Some((dir, frontier)) = sidecars {
+        let advances = super::replay::apply_committed_batch(
+            dir,
+            state,
+            frontier,
+            batch,
+            sequence,
+            previous_digest,
+        )?;
+        frontier.sync_branches(state)?;
+        advances
+    } else {
+        if matches!(
+            batch.events.first(),
+            Some(
+                Event::IndexedHistory { .. }
+                    | Event::IndexedProvider { .. }
+                    | Event::Provider { .. }
+            )
+        ) {
+            return Err(corrupt("indexed event replay requires its sidecar directory").into());
+        }
+        super::replay::apply_batch(state, batch)?;
+        Vec::new()
+    };
+    Ok(advances)
 }
 
 pub(super) const fn max_replay_bytes() -> u64 {
@@ -686,7 +727,6 @@ pub(super) fn identity(file: &std::fs::File) -> Result<(u64, u64), StoreError> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-#[allow(dead_code)] // Added in parallel; session writer/reader cutover is a later sub-commit.
 pub(super) mod round_archive;
 
 #[cfg(test)]
