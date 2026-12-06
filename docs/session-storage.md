@@ -16,7 +16,7 @@ sequence values.
 | `.lock` | Serializes session-store operations across processes. | Persistent lock file. | One small lock file. |
 | `session.manifest.json`, `snapshot-*.json`, `segment-*.log` | Session format, snapshots, branch metadata and committed event references. | Append framed events; publish snapshot/segment manifest generations. | Session-log frames and snapshots are bounded by the session-store limits. |
 | `round-data-*-s*.dat`, `round-index-*-head.json`, `round-index-*-p*.json` | Round payload frames and branch/ordinal index pages. | Append immutable round chunks; publish copy-on-write index pages and a head. | Bounded frames/chunks and index pages; readers fetch selected rounds by index. |
-| `provider-turn-ledger.log`, `provider-turn-ledger.manifest` | Provider send, reply, execution and completion transitions. | Append framed transitions, then publish the ledger manifest. | Bounded ledger frames and manifest; transitions replay from the saved cursor. |
+| `provider-turn-ledger.log`, `provider-turn-ledger.manifest`, later `provider-turn-ledger-<generation>.log` and `.manifest` | Provider send, reply, execution and completion transitions. | Append framed transitions, then publish the ledger manifest; each snapshot rotation starts a new generation from the current provider state. | Bounded ledger frames and manifest; transitions replay from the saved cursor. |
 | `context/committed/` | Active context generation: `manifest.json`, `sanitized` spine, policy/checkpoint data, `vault-manifest.json`, vault slot files and `request-prefixes.json`. | Write a complete `.stage` generation, then rename it into `committed`; unchanged vault files can be hard-linked from the prior generation. | Read limits include a 32 MiB spine, 32 MiB per vault slot, 100,000 vault slots, 8 MiB vault manifest, 8 MiB request-prefix metadata, 8 MiB policy events and checkpoints, and a 1 MiB context manifest. |
 | `context/.prev/`, `context/.stage/` | Previous generation retained during publication, and unpublished work in progress. | `.prev` is moved aside as `.stage` is published; `.stage` is discarded on failed publication. | Recovery considers `committed` and `.prev`; it does not load `.stage`. |
 | `context-vault-key` | Private per-session key material for vault encryption, stored beside `context/`. | Created once for the session. | Fixed-length key file. |
@@ -37,13 +37,28 @@ manifest or invalid retained generation fails recovery rather than silently rese
 context. Session-log and sidecar publication also syncs data before publishing references
 or heads.
 
-<!-- update when B3/B4 and B8 land -->
-The round archive and provider ledger rely on session-log references and their published
-sidecar heads/manifests to identify committed records. Recovery checks frame structure,
-references and bounds, but the branch is still adding an independent durable sidecar
-commit frontier for every crash and fallback case. Until that work lands, corruption or
-ambiguous recovery can be refused; do not assume every damaged-sidecar scenario can be
-repaired automatically.
+Each session snapshot records how far the round archive and provider ledger were
+committed: the ledger generation, end offset, sequence and head digest, and for each branch
+the round count, a rolling digest of the round index and the last round's location.
+Session-log references advance that frontier. Recovery scans the snapshot and log without
+writing, compares every installed round head and the ledger manifest with the frontier the
+scan proved, and only then applies repairs:
+
+- Data past the proved frontier with no log reference is an unfinished append and is
+  removed, together with a torn active-log tail.
+- A head that lags a complete log reference is published, but only after the active log is
+  synced once and the same frames are read and checked again.
+- A head ahead of the proved frontier, a head behind the snapshot, a missing ledger manifest
+  over a nonempty ledger, or a digest or location mismatch is reported as corruption, and
+  nothing is written.
+- The retained snapshot set is used only when the current set cannot be read, and only if it
+  proves exactly the installed frontier.
+
+A failed append, including a full write whose sync fails, discards the in-memory state and
+returns a "durability unknown" error without publishing anything; the next open resolves it.
+Round heads also keep file metadata stamps for sealed index pages and segments, so a missing
+or replaced older file triggers a full audit of that branch while a clean open reads only
+the rounds referenced by the active log.
 
 ## What is encrypted and what remains plaintext
 
@@ -93,7 +108,7 @@ read bound. The branch's peak live heap at 80 turns was 15 MiB, with a 1.5 MiB r
   read on demand.
 - Allocator retention has not been separately optimized or tested with an alternative
   allocator.
-<!-- update when B3/B4 and B8 land -->
-Provider-ledger compaction for cleared reply payloads is still being completed. Until it
-lands, cleared replies may remain in older ledger bytes; do not treat a logical clear as
-physical removal from the file.
+- Cleared provider replies stay on disk until the next two snapshot rotations. Each rotation
+  starts a new ledger generation from the current provider state, in which cleared replies
+  are already empty, and generations that no retained snapshot set references are deleted.
+  This matches main's retention boundary.
