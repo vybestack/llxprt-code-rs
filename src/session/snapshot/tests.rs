@@ -660,7 +660,10 @@ fn failed_append_discards_cache_without_reloading() {
     assert_eq!(store.profile_branch_count(), None);
 
     let fresh = SessionStore::load_at(&session, root.path()).unwrap();
-    assert_eq!(fresh.read().unwrap().branches.len(), 1);
+    let state = fresh.read().unwrap();
+    assert_eq!(state.branches.len(), 1);
+    assert_eq!(state.branches[0].prompt, "prompt");
+    assert_ne!(state.branches[0].owner, "new-owner");
 }
 
 #[test]
