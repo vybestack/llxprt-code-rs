@@ -1061,6 +1061,165 @@ fn assert_refusal_preserves_artifacts(store: &SessionStore, case: &str) {
     );
 }
 
+fn append_with_failed_sync(dir: &openat::Dir, loaded: LoadedStore, provider: bool) {
+    let event = if provider {
+        indexed_provider_intent_event()
+    } else {
+        checkpoint_event(indexed_test_round())
+    };
+    let _guard = log::AppendSyncFailureGuard::install();
+    assert!(matches!(
+        append(dir, loaded, vec![event]),
+        Err(StoreError::AppendDurabilityUnknown(_))
+    ));
+}
+
+#[test]
+fn recovery_sync_failure_leaves_artifacts_unchanged() {
+    for provider in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (session, store, dir) = recovery_fixture(root.path());
+        store
+            .locked(|| {
+                let mut loaded = load_state(&dir, &session.id)?;
+                compact(&dir, &mut loaded)?;
+                append_with_failed_sync(&dir, loaded, provider);
+                Ok(())
+            })
+            .unwrap();
+        let before = artifact_inventory(store.session_dir());
+        let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+        let calls = log::recovery_sync_calls();
+        let _guard = log::SyncHookGuard::install(log::SyncPoint::RecoverySync, || {
+            Err(std::io::Error::other("injected recovery sync error"))
+        });
+        let result = fresh.snapshot();
+        assert!(
+            artifact_inventory(store.session_dir()) == before,
+            "failed recovery sync published or repaired artifacts"
+        );
+        assert!(
+            matches!(result, Err(StoreError::Io(message)) if message.contains("injected recovery sync error"))
+        );
+        assert_eq!(log::recovery_sync_calls() - calls, 1);
+    }
+}
+
+#[test]
+fn recovery_sync_publishes_once_then_clean_cold_and_warm_loads_skip_sync() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    for provider in [false, true] {
+        for warm in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (session, store, dir) = recovery_fixture(root.path());
+            if warm {
+                store.snapshot().unwrap();
+            }
+            store
+                .locked(|| {
+                    append_with_failed_sync(&dir, load_state(&dir, &session.id)?, provider);
+                    Ok(())
+                })
+                .unwrap();
+            let calls = log::recovery_sync_calls();
+            assert_eq!(
+                store.snapshot().unwrap().branches[0].round_count,
+                usize::from(!provider)
+            );
+            assert_eq!(
+                log::recovery_sync_calls() - calls,
+                1,
+                "publication must be preceded by one recovery sync"
+            );
+            if provider {
+                assert_eq!(provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(), 1);
+            }
+            let installed = || {
+                std::fs::read_dir(store.session_dir())
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .find(|entry| {
+                        let name = entry.file_name();
+                        name == LEDGER_MANIFEST || name.to_string_lossy().ends_with("-head.json")
+                    })
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .ino()
+            };
+            let publication_inode = installed();
+            let after = artifact_inventory(store.session_dir());
+            let clean = SessionStore::load_at(&session, root.path()).unwrap();
+            let calls = log::recovery_sync_calls();
+            clean.snapshot().unwrap();
+            assert_eq!(log::recovery_sync_calls() - calls, 0, "clean cold load");
+            clean.snapshot().unwrap();
+            assert_eq!(log::recovery_sync_calls() - calls, 0, "clean warm load");
+            assert_eq!(
+                installed(),
+                publication_inode,
+                "clean loads replaced the published end"
+            );
+            assert!(artifact_inventory(store.session_dir()) == after);
+        }
+    }
+}
+
+#[test]
+fn recovery_sync_rejects_same_length_frame_change_before_any_repair() {
+    use std::io::Write as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let (session, store, dir) = recovery_fixture(root.path());
+    let (segment, cursor) = store
+        .locked(|| {
+            let mut loaded = load_state(&dir, &session.id)?;
+            compact(&dir, &mut loaded)?;
+            let segment = store.session_dir().join(&loaded.manifest.current.segment);
+            let offset = loaded.cursor;
+            append_with_failed_sync(&dir, loaded, false);
+            Ok((segment, offset))
+        })
+        .unwrap();
+    let mut bytes = std::fs::read(&segment).unwrap();
+    log::validate_complete_frame(&bytes[cursor.offset as usize..], &cursor).unwrap();
+    let changed_at = bytes.len() - 1;
+    let mut tail = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&segment)
+        .unwrap();
+    tail.write_all(b"LLX").unwrap();
+    bytes.extend_from_slice(b"LLX");
+    bytes[changed_at] ^= 1;
+    let mut expected = artifact_inventory(store.session_dir());
+    expected
+        .iter_mut()
+        .find(|(name, _)| name == segment.file_name().unwrap())
+        .unwrap()
+        .1 = bytes.clone();
+    let fresh = SessionStore::load_at(&session, root.path()).unwrap();
+    let calls = log::recovery_sync_calls();
+    let _guard = log::SyncHookGuard::install(log::SyncPoint::AfterRecoverySync, move || {
+        use std::os::unix::fs::FileExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(segment)?
+            .write_all_at(&bytes[changed_at..=changed_at], changed_at as u64)
+    });
+    let result = fresh.snapshot();
+    assert!(
+        matches!(result, Err(StoreError::Corrupt(_))),
+        "same-length change accepted: {:?}",
+        result.err()
+    );
+    assert!(
+        artifact_inventory(store.session_dir()) == expected,
+        "revalidation changed artifacts or fell back"
+    );
+    assert_eq!(log::recovery_sync_calls() - calls, 1);
+}
+
 #[test]
 fn rotated_ledger_manifest_loss_or_rollback_preserves_committed_bytes() {
     for rollback in [false, true] {

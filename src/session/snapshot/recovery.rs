@@ -30,7 +30,7 @@ pub(in crate::session) fn inspect_file(
 
 #[derive(PartialEq, Eq)]
 pub(in crate::session) struct FileEvidence {
-    identity: (u64, u64),
+    pub(super) identity: (u64, u64),
     pub len: u64,
 }
 
@@ -62,6 +62,7 @@ impl FileEvidence {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(in crate::session) struct Truncation {
     pub name: String,
     pub observed: FileEvidence,
@@ -77,11 +78,13 @@ impl Truncation {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum Publication<'a> {
     Round(RecordHandle, &'a RoundFrontier),
     Ledger(&'a records::LedgerFrontier, &'a ledger::LedgerReference),
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct RepairPlan<'a> {
     short_tail: Option<Truncation>,
     publications: Vec<(log::ReplayCursor, Publication<'a>)>,
@@ -90,10 +93,11 @@ pub(super) struct RepairPlan<'a> {
 }
 
 impl RepairPlan<'_> {
+    pub(super) fn needs_durability_confirmation(&self) -> bool {
+        !self.publications.is_empty()
+    }
+
     pub(super) fn apply(self, dir: &openat::Dir) -> Result<bool, StoreError> {
-        if !self.publications.is_empty() {
-            confirm_replay_durability(&self);
-        }
         let repaired_tail = self.short_tail.is_some();
         if let Some(tail) = self.short_tail {
             let file = tail.observed.open_checked(dir, &tail.name, libc::O_RDWR)?;
@@ -117,10 +121,6 @@ impl RepairPlan<'_> {
     }
 }
 
-fn confirm_replay_durability(_plan: &RepairPlan<'_>) {
-    // 3b: sync the active log and revalidate the suffix and plan before applying it.
-}
-
 pub(super) fn preflight<'a>(
     dir: &openat::Dir,
     base: &SidecarFrontier,
@@ -131,7 +131,7 @@ pub(super) fn preflight<'a>(
 ) -> Result<RepairPlan<'a>, StoreError> {
     let mut ledger_boundaries = Vec::new();
     let mut round_boundaries: HashMap<_, Vec<_>> = HashMap::new();
-    for frame in &scan.sidecar_frames {
+    for frame in &scan.frames {
         for advance in &frame.advances {
             match advance {
                 SidecarAdvance::Ledger {
@@ -195,7 +195,7 @@ pub(super) fn preflight<'a>(
     }
     round_archive::check_unproved_heads(dir, inventory)?;
     let mut publications = Vec::new();
-    for frame in &scan.sidecar_frames {
+    for frame in &scan.frames {
         for advance in &frame.advances {
             let publication = match advance {
                 SidecarAdvance::Ledger {

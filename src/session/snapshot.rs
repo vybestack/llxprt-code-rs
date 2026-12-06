@@ -30,7 +30,7 @@ struct SnapshotFile {
     sidecar_frontier: crate::session::records::SidecarFrontier,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RecoverySet {
     snapshot: String,
     snapshot_digest: String,
@@ -44,7 +44,7 @@ struct RecoverySet {
     sealed_digest: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Manifest {
     format_version: u32,
     generation: u64,
@@ -184,6 +184,17 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
     };
     validate_frontier(&state, &proved)?;
     let plan = recovery::preflight(dir, base, &proved, &scan, active, false)?;
+    if plan.needs_durability_confirmation() {
+        let mut active = ActiveReplay {
+            dir,
+            manifest: &manifest,
+            segment: &mut file,
+            identity: loaded.segment_identity,
+        };
+        active.confirm_replay_durability(base, &scan, &proved, &plan, || {
+            Ok((loaded.state.clone(), loaded.cursor))
+        })?;
+    }
     let repaired = plan.apply(dir)?;
     loaded.state = state;
     loaded.sidecar_frontier = proved;
@@ -658,6 +669,7 @@ struct ScannedCandidate {
     loaded: LoadedStore,
     base: SidecarFrontier,
     scan: ReplayScan,
+    segment: std::fs::File,
 }
 
 #[cfg(test)]
@@ -689,6 +701,28 @@ fn finish_current(
         Some((&loaded.manifest.current.segment, loaded.segment_identity)),
         false,
     )?;
+    if plan.needs_durability_confirmation() {
+        let mut active = ActiveReplay {
+            dir,
+            manifest: &loaded.manifest,
+            segment: &mut candidate.segment,
+            identity: loaded.segment_identity,
+        };
+        active.confirm_replay_durability(
+            &candidate.base,
+            &candidate.scan,
+            &loaded.sidecar_frontier,
+            &plan,
+            || {
+                let (state, _, cursor) = read_snapshot_base(
+                    dir,
+                    &loaded.manifest.current,
+                    Some(&loaded.state.session_id),
+                )?;
+                Ok((state, cursor))
+            },
+        )?;
+    }
     loaded.repaired_tail = plan.apply(dir)?;
     Ok(candidate.loaded)
 }
@@ -705,27 +739,8 @@ fn load_candidate(
             StoreError::Corrupt("unsupported or inconsistent session manifest".into()).into(),
         );
     }
-    let snapshot_bytes = read_artifact(dir, &set.snapshot, MAX_SNAPSHOT_BYTES)?;
-    if log::full_digest(&snapshot_bytes) != set.snapshot_digest {
-        return Err(StoreError::Corrupt("session snapshot digest mismatch".into()).into());
-    }
-    let snapshot: SnapshotFile = serde_json::from_slice(&snapshot_bytes)
-        .map_err(|_| StoreError::Corrupt("session snapshot is invalid".into()))?;
-    if snapshot.format_version != log::FORMAT_VERSION
-        || snapshot.base_seq != set.base_seq
-        || snapshot.last_seq != set.base_seq
-    {
-        return Err(StoreError::Corrupt("session snapshot metadata is inconsistent".into()).into());
-    }
-    let mut state = snapshot.state;
-    if session_id.is_some_and(|expected| state.session_id != expected) {
-        return Err(StoreError::Corrupt("session id mismatch".into()).into());
-    }
-    let base = snapshot.sidecar_frontier;
-    validate_frontier(&state, &base)?;
+    let (mut state, base, base_cursor) = read_snapshot_base(dir, set, session_id)?;
     let mut sidecar_frontier = base.clone();
-    state.restore_round_count_total()?;
-    check_logical_read(&state)?;
     let mut segment = open_segment(dir, set)?;
     if let (Some(length), Some(digest)) = (set.sealed_len, set.sealed_digest.as_ref()) {
         let bytes = read_artifact(
@@ -747,12 +762,7 @@ fn load_candidate(
         &mut segment,
         &mut state,
         &mut sidecar_frontier,
-        ReplayCursor {
-            seq: snapshot.last_seq,
-            offset: 0,
-            digest: snapshot.last_frame_digest,
-            events: 0,
-        },
+        base_cursor,
         active,
     )?;
     validate_frontier(&state, &sidecar_frontier)?;
@@ -773,7 +783,119 @@ fn load_candidate(
         },
         base,
         scan,
+        segment,
     })
+}
+
+struct ActiveReplay<'a> {
+    dir: &'a openat::Dir,
+    manifest: &'a Manifest,
+    segment: &'a mut std::fs::File,
+    identity: (u64, u64),
+}
+
+impl ActiveReplay<'_> {
+    fn confirm_replay_durability(
+        &mut self,
+        base: &SidecarFrontier,
+        scan: &ReplayScan,
+        proved: &SidecarFrontier,
+        plan: &recovery::RepairPlan<'_>,
+        trusted_base: impl FnOnce() -> Result<(SessionState, ReplayCursor), StoreError>,
+    ) -> Result<(), StoreError> {
+        let observed = recovery::FileEvidence {
+            identity: self.identity,
+            len: scan.observed_len,
+        };
+        self.check_active(&observed)?;
+        log::sync_for_recovery(self.segment)?;
+        self.check_active(&observed)?;
+
+        let (mut state, cursor) = trusted_base()?;
+        let mut confirmed = base.clone();
+        let rescanned = log::scan(
+            self.dir,
+            self.segment,
+            &mut state,
+            &mut confirmed,
+            cursor,
+            true,
+        )
+        .map_err(ReplayError::into_store)?;
+        validate_frontier(&state, &confirmed)?;
+        if &rescanned != scan || &confirmed != proved {
+            return Err(StoreError::Corrupt(
+                "session replay changed during recovery sync".into(),
+            ));
+        }
+        let checked = recovery::preflight(
+            self.dir,
+            base,
+            &confirmed,
+            &rescanned,
+            Some((&self.manifest.current.segment, self.identity)),
+            false,
+        )?;
+        if &checked != plan {
+            return Err(StoreError::Corrupt(
+                "session repair plan changed during recovery sync".into(),
+            ));
+        }
+        self.check_active(&observed)
+    }
+
+    fn check_active(&self, observed: &recovery::FileEvidence) -> Result<(), StoreError> {
+        if read_manifest(self.dir)?.as_ref() != Some(self.manifest) {
+            return Err(StoreError::Corrupt(
+                "session manifest changed during recovery sync".into(),
+            ));
+        }
+        observed.open_checked(self.dir, &self.manifest.current.segment, libc::O_RDONLY)?;
+        if recovery::FileEvidence::read(self.segment)? != *observed {
+            return Err(StoreError::Io(
+                "active session segment changed during recovery sync".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_snapshot_base(
+    dir: &openat::Dir,
+    set: &RecoverySet,
+    session_id: Option<&str>,
+) -> Result<(SessionState, SidecarFrontier, ReplayCursor), StoreError> {
+    let snapshot_bytes = read_artifact(dir, &set.snapshot, MAX_SNAPSHOT_BYTES)?;
+    if log::full_digest(&snapshot_bytes) != set.snapshot_digest {
+        return Err(StoreError::Corrupt(
+            "session snapshot digest mismatch".into(),
+        ));
+    }
+    let snapshot: SnapshotFile = serde_json::from_slice(&snapshot_bytes)
+        .map_err(|_| StoreError::Corrupt("session snapshot is invalid".into()))?;
+    if snapshot.format_version != log::FORMAT_VERSION
+        || snapshot.base_seq != set.base_seq
+        || snapshot.last_seq != set.base_seq
+    {
+        return Err(StoreError::Corrupt(
+            "session snapshot metadata is inconsistent".into(),
+        ));
+    }
+    let mut state = snapshot.state;
+    if session_id.is_some_and(|expected| state.session_id != expected) {
+        return Err(StoreError::Corrupt("session id mismatch".into()));
+    }
+    let base = snapshot.sidecar_frontier;
+    validate_frontier(&state, &base)?;
+    state.restore_round_count_total()?;
+    check_logical_read(&state)?;
+    let cursor = ReplayCursor {
+        seq: snapshot.last_seq,
+        offset: 0,
+        digest: snapshot.last_frame_digest,
+        events: 0,
+    };
+    Ok((state, base, cursor))
 }
 
 fn open_segment(dir: &openat::Dir, set: &RecoverySet) -> Result<std::fs::File, StoreError> {

@@ -880,7 +880,7 @@ pub(in crate::session) fn check_unproved_heads(
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(in crate::session) struct BranchRepair {
     page: Option<(String, FileEvidence, Vec<u8>)>,
     pages_to_remove: Vec<(String, FileEvidence)>,
@@ -992,6 +992,12 @@ pub(in crate::session) fn inspect_branch(
             repair.segments_to_remove.push((name, evidence));
         }
     }
+    repair
+        .pages_to_remove
+        .sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    repair
+        .segments_to_remove
+        .sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let has_cleanup = repair.page.is_some()
         || repair.tail.is_some()
         || !repair.pages_to_remove.is_empty()

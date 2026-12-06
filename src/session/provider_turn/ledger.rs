@@ -35,7 +35,7 @@ pub(crate) struct LedgerEntry {
     pub command: Command,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::session) struct LedgerReference {
     pub sequence: u64,
     pub offset: u64,

@@ -16,30 +16,80 @@ pub(super) const DIGEST_LEN: usize = 16;
 const MAX_FRAME_PAYLOAD: usize = MAX_SESSION_BYTES + 1024 * 1024;
 
 #[cfg(test)]
-thread_local! {
-    static APPEND_SYNC_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncPoint {
+    Append,
+    RecoverySync,
+    AfterRecoverySync,
 }
 
 #[cfg(test)]
-pub(super) struct AppendSyncFailureGuard(bool);
+type SyncHook = (SyncPoint, Box<dyn FnOnce() -> std::io::Result<()>>);
+
+#[cfg(test)]
+thread_local! {
+    static SYNC_HOOK: std::cell::RefCell<Option<SyncHook>> = const { std::cell::RefCell::new(None) };
+    static RECOVERY_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) struct SyncHookGuard(Option<SyncHook>);
+
+#[cfg(test)]
+impl SyncHookGuard {
+    pub(super) fn install(
+        point: SyncPoint,
+        callback: impl FnOnce() -> std::io::Result<()> + 'static,
+    ) -> Self {
+        Self(SYNC_HOOK.with(|hook| hook.replace(Some((point, Box::new(callback))))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SyncHookGuard {
+    fn drop(&mut self) {
+        SYNC_HOOK.with(|hook| hook.replace(self.0.take()));
+    }
+}
+
+#[cfg(test)]
+pub(super) struct AppendSyncFailureGuard {
+    _hook: SyncHookGuard,
+}
 
 #[cfg(test)]
 impl AppendSyncFailureGuard {
     pub(super) fn install() -> Self {
-        Self(APPEND_SYNC_FAILURE.with(|failure| failure.replace(true)))
+        Self {
+            _hook: SyncHookGuard::install(SyncPoint::Append, || {
+                Err(std::io::Error::other("injected append sync error"))
+            }),
+        }
     }
 }
 
 #[cfg(test)]
-impl Drop for AppendSyncFailureGuard {
-    fn drop(&mut self) {
-        APPEND_SYNC_FAILURE.with(|failure| failure.set(self.0));
-    }
+pub(super) fn recovery_sync_calls() -> usize {
+    RECOVERY_SYNCS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
-fn fail_append_sync() -> bool {
-    APPEND_SYNC_FAILURE.with(|failure| failure.replace(false))
+fn run_sync_hook(point: SyncPoint) -> std::io::Result<()> {
+    if point == SyncPoint::RecoverySync {
+        RECOVERY_SYNCS.with(|calls| calls.set(calls.get() + 1));
+    }
+    let callback = SYNC_HOOK.with(|hook| {
+        let mut hook = hook.borrow_mut();
+        if hook
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == point)
+        {
+            hook.take().map(|(_, callback)| callback)
+        } else {
+            None
+        }
+    });
+    callback.map_or(Ok(()), |callback| callback())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -123,7 +173,7 @@ pub(super) enum Event {
     },
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RoundReference {
     pub branch_id: String,
     pub branch: crate::session::records::RecordHandle,
@@ -137,7 +187,7 @@ pub(super) struct EncodedFrame {
     pub batch: EventBatch,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReplayCursor {
     pub seq: u64,
     pub offset: u64,
@@ -171,6 +221,7 @@ impl ReplayError {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) enum SidecarAdvance {
     Round {
         reference: RoundReference,
@@ -184,16 +235,18 @@ pub(super) enum SidecarAdvance {
     },
 }
 
-pub(super) struct SidecarFrame {
+#[derive(PartialEq, Eq)]
+pub(super) struct ReplayFrame {
     pub end: ReplayCursor,
     pub advances: Vec<SidecarAdvance>,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct ReplayScan {
     pub cursor: ReplayCursor,
     pub observed_len: u64,
     pub short_tail_at: Option<u64>,
-    pub sidecar_frames: Vec<SidecarFrame>,
+    pub frames: Vec<ReplayFrame>,
 }
 
 impl ReplayScan {
@@ -202,7 +255,7 @@ impl ReplayScan {
             cursor,
             observed_len,
             short_tail_at: None,
-            sidecar_frames: Vec::new(),
+            frames: Vec::new(),
         }
     }
 }
@@ -454,8 +507,8 @@ fn scan_inner(
         cursor.offset = frame_offset
             .checked_add(frame_len_u64)
             .ok_or_else(|| corrupt("session segment offset overflow"))?;
-        if !advances.is_empty() {
-            scan.sidecar_frames.push(SidecarFrame {
+        if active || !advances.is_empty() {
+            scan.frames.push(ReplayFrame {
                 end: cursor,
                 advances,
             });
@@ -562,6 +615,20 @@ fn decode_batch(frame: &[u8], payload_len: usize, header: &[u8]) -> Result<Event
     Ok(batch)
 }
 
+pub(super) fn sync_for_recovery(file: &std::fs::File) -> Result<(), StoreError> {
+    let sync = || {
+        #[cfg(test)]
+        run_sync_hook(SyncPoint::RecoverySync)?;
+        file.sync_all()?;
+        #[cfg(test)]
+        run_sync_hook(SyncPoint::AfterRecoverySync)?;
+        Ok::<(), std::io::Error>(())
+    };
+    sync().map_err(|error| {
+        StoreError::Io(format!("sync active session segment for recovery: {error}"))
+    })
+}
+
 pub(super) fn repair_tail(file: &std::fs::File, length: u64) -> Result<(), StoreError> {
     file.set_len(length)
         .map_err(|_| StoreError::Io("truncate incomplete session frame failed".into()))?;
@@ -592,11 +659,8 @@ pub(super) fn append_frame(
         .map_err(|_| StoreError::AppendDurabilityUnknown("write outcome is unknown".into()))?;
     crate::telemetry::store_io::artifact("segment.log", frame.bytes.len(), true);
     #[cfg(test)]
-    if fail_append_sync() {
-        return Err(StoreError::AppendDurabilityUnknown(
-            "append sync failed".into(),
-        ));
-    }
+    run_sync_hook(SyncPoint::Append)
+        .map_err(|_| StoreError::AppendDurabilityUnknown("append sync failed".into()))?;
     file.sync_all()
         .map_err(|_| StoreError::AppendDurabilityUnknown("append sync failed".into()))?;
     let installed = super::open_regular_at(dir, name, libc::O_RDONLY, 0)
