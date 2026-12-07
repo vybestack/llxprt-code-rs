@@ -898,6 +898,28 @@ mod tests {
         assert!(none.is_none());
     }
 
+    fn with_buffered_messages(
+        request: MessagesRequest<AnthropicMessages<'_>>,
+        messages: Vec<AnthropicMessage>,
+    ) -> MessagesRequest {
+        MessagesRequest {
+            model: request.model,
+            messages,
+            max_tokens: request.max_tokens,
+            system: request.system,
+            temperature: request.temperature,
+            top_p: request.top_p,
+            top_k: request.top_k,
+            stop_sequences: request.stop_sequences,
+            tools: request.tools,
+            tool_choice: request.tool_choice,
+            metadata: request.metadata,
+            stream: request.stream,
+            thinking: request.thinking,
+            extra: request.extra,
+        }
+    }
+
     #[test]
     fn test_build_request() {
         let model = AnthropicModel::new("claude-3-5-sonnet-20241022", "key");
@@ -911,10 +933,7 @@ mod tests {
 
         let request = model.build_request(&messages, &settings, &params, false);
 
-        let request = MessagesRequest {
-            messages: model.convert_messages(&messages).1,
-            ..request
-        };
+        let request = with_buffered_messages(request, model.convert_messages(&messages).1);
 
         assert_eq!(request.model, "claude-3-5-sonnet-20241022");
         assert!(request.system.is_some());
@@ -992,11 +1011,8 @@ mod tests {
         let request = model.build_request(&messages, &settings, &Default::default(), true);
         let incremental = serde_json::to_vec(&request).unwrap();
         let (system, messages) = model.convert_messages(&messages);
-        let buffered = MessagesRequest {
-            messages,
-            system,
-            ..request
-        };
+        let mut buffered = with_buffered_messages(request, messages);
+        buffered.system = system;
         assert_eq!(incremental, serde_json::to_vec(&buffered).unwrap());
     }
 
