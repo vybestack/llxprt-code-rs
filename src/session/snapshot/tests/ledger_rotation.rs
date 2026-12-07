@@ -61,7 +61,7 @@ fn missing_referenced_ledger_generation_refuses_without_writes() {
 }
 
 #[test]
-fn retained_fallback_reads_agreeing_ledger_generations() {
+fn retained_set_reads_agreeing_ledger_generations() {
     let root = tempfile::tempdir().unwrap();
     let (session, store, dir) = recovery_fixture(root.path());
     let loaded = load_state(&dir, &session.id).unwrap();
