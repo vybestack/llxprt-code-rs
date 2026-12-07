@@ -2153,3 +2153,133 @@ fn a_raised_floor_stops_mid_size_results_being_digested() {
         "the baseline floor still digests the corpus: {still}"
     );
 }
+
+mod encrypted_artifacts {
+    use super::*;
+
+    const CANARY: &str = "field notes from the violet observatory";
+
+    fn fixture() -> SessionStore {
+        let cwd = workspace();
+        let store = store("encrypted-artifacts");
+        std::fs::write(
+            cwd.join("notes.txt"),
+            format!("{CANARY}\n{}", "x".repeat(4096)),
+        )
+        .unwrap();
+        let mut round = result(CANARY);
+        round.finish_reason = Some(FinishReason::ToolCall);
+        round.calls.push(ToolCall {
+            id: CANARY.into(),
+            name: "read_file".into(),
+            args_json: r#"{"path":"notes.txt"}"#.into(),
+        });
+        let turn = reserved(&store, None, None, "Read the notes", &cwd).unwrap();
+        agent(
+            Box::new(MockBackend::new(vec![round, result(CANARY)])),
+            &cwd,
+        )
+        .run(&store, &turn)
+        .unwrap();
+        store
+    }
+
+    fn inventory(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                files.extend(inventory(&path));
+            } else {
+                files.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+        files
+    }
+
+    fn scan(artifact: &str, matches: impl Fn(&str) -> bool) {
+        let store = fixture();
+        let files = inventory(&store.session_dir);
+        let mut count = 0;
+        for (path, bytes) in &files {
+            if matches(path.file_name().unwrap().to_str().unwrap()) {
+                count += 1;
+                assert!(
+                    !windows_contain(bytes, CANARY.as_bytes()),
+                    "plaintext canary in {artifact}"
+                );
+            }
+        }
+        assert!(count > 0, "no {artifact} files scanned");
+        let fresh = reopen(&store);
+        let cwd = workspace();
+        let next = reserved(&fresh, Some(1), None, "Check the notes", &cwd).unwrap();
+        agent(Box::new(MockBackend::new(vec![result("checked")])), &cwd)
+            .run(&fresh, &next)
+            .unwrap();
+        assert!(windows_contain(&page_text(&fresh), CANARY.as_bytes()));
+        assert!(
+            serde_json::to_string(&fresh.read_archived_round("b1", 0).unwrap())
+                .unwrap()
+                .contains(CANARY)
+        );
+    }
+
+    #[test]
+    fn round_archive_does_not_store_the_turn_canary_in_plaintext() {
+        scan("round archive", |name| {
+            name.starts_with("round-data-") || name.starts_with("round-index-")
+        });
+    }
+
+    #[test]
+    fn provider_ledger_does_not_store_the_turn_canary_in_plaintext() {
+        scan("provider ledger", |name| {
+            name.starts_with("provider-turn-ledger")
+        });
+    }
+
+    #[test]
+    fn spine_does_not_store_the_turn_canary_in_plaintext() {
+        scan("spine", |name| name == "sanitized");
+    }
+
+    #[test]
+    fn transcript_refuses_wrong_or_missing_root_without_writes() {
+        let store = fixture();
+        let path = store.session_dir.join("context-vault-key");
+        let mut wrong = std::fs::read(&path).unwrap();
+        wrong[0] ^= 1;
+        std::fs::write(&path, wrong).unwrap();
+        let id = SessionId::parse(&store.session_id).unwrap();
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let before = inventory(&store.session_dir);
+            let result = SessionStore::read_transcript_at(&id, &root());
+            assert!(
+                inventory(&store.session_dir) == before,
+                "read-only refusal changed files"
+            );
+            assert!(
+                result.is_err(),
+                "read-only transcript accepted a wrong or missing root"
+            );
+        }
+    }
+
+    #[test]
+    fn transcript_with_encrypted_evidence_leaves_nonce_state_untouched() {
+        let store = fixture();
+        let id = SessionId::parse(&store.session_id).unwrap();
+        let before = inventory(&store.session_dir);
+        let state = SessionStore::read_transcript_at(&id, &root()).unwrap();
+        assert_eq!(state.branches[0].lifecycle, Lifecycle::Completed);
+        assert!(
+            inventory(&store.session_dir) == before,
+            "read-only transcript changed files"
+        );
+    }
+}
