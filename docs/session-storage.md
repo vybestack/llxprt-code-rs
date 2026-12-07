@@ -102,12 +102,12 @@ read bound. The branch's peak live heap at 80 turns was 15 MiB, with a 1.5 MiB r
   inherited from main, including its rollback and abandoned-publication limitation.
 - Vendored SerdesAI still constructs the provider request body in memory. Provider message
   values and the serialized body can coexist during a request.
-- Request quoting still creates a copy of the outgoing request list. A quoting refactor could
-  reduce this overlap.
 - The spine and policy event history are loaded into memory for the process rather than
   read on demand.
-- Allocator retention has not been separately optimized or tested with an alternative
-  allocator.
+- Allocator retention: asking the macOS allocator to release free pages
+  (`malloc_zone_pressure_relief`) after setup, between model rounds, or before exit released
+  nothing measurable at 5, 20 or 80 turns, so no such call is made. An alternative allocator
+  has not been tried.
 - Cleared provider replies stay on disk until the next two snapshot rotations. Each rotation
   starts a new ledger generation from the current provider state, in which cleared replies
   are already empty, and generations that no retained snapshot set references are deleted.
