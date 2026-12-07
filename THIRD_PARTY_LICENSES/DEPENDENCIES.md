@@ -24,7 +24,7 @@ authoritative list. The crate's own license is `Apache-2.0` (see `LICENSE`).
 | serdes-ai                      | 0.2.6    | runtime       | MIT       | vendored `vendor/serdes-ai`         |
 | serdes-ai-responses            | 0.3.0    | runtime       | MIT       | vendored `vendor/serdes-ai-responses` |
 | serde                          | 1.0.229  | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
-| serde_json                     | 1.0.151  | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
+| serde_json                     | 1.0.157  | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | schemars                       | 1.2.1    | runtime       | MIT       | registry (locked in `Cargo.lock`) |
 | regex-lite                     | 0.1.9     | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | reqwest                       | 0.12.28    | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
