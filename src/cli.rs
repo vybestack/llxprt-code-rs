@@ -754,6 +754,34 @@ fn read_stdin_prompt() -> Result<String, AppError> {
     }
 }
 
+/// Load the profile the run executes. Settings resolution loads it too, so the
+/// ignored-key warning lives here to print once per run.
+pub(crate) fn resolve_run_profile(
+    args: &Args,
+    config_root: &std::path::Path,
+) -> Result<Profile, AppError> {
+    let profile = resolve_profile(args, config_root)?;
+    warn_ignored_ephemeral_keys(&profile);
+    Ok(profile)
+}
+
+/// Unrecognized `ephemeralSettings` keys load as inert metadata (profiles are
+/// shared with llxprt-code, which has settings this port does not implement).
+/// The warning names the keys sorted and never prints values.
+fn warn_ignored_ephemeral_keys(profile: &Profile) {
+    let mut ignored = profile.ephemeral.unsupported.clone();
+    if ignored.is_empty() {
+        return;
+    }
+    ignored.sort();
+    ignored.dedup();
+    eprintln!(
+        "profile {:?}: ignored unrecognized ephemeralSettings key(s): {}",
+        profile.name,
+        ignored.join(", ")
+    );
+}
+
 fn resolve_profile(args: &Args, config_root: &std::path::Path) -> Result<Profile, AppError> {
     match &args.profile_load {
         Some(path) => {

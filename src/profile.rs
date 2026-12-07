@@ -8,6 +8,12 @@
 //! must be JSON objects when present, and every known field must have the right scalar
 //! type. A wrong-typed or non-object value is a parsing error, never a silent ignore.
 
+/// Keys that change the response shape this client cannot parse (a multi-choice
+/// body). They are recognized-but-unapplied: refused with the shape as the why
+/// on every Chat-family target and in every acceptance mode. Everything else
+/// the parser does not type travels verbatim.
+pub(crate) const RESPONSE_SHAPE_KEYS: &[&str] = &["n", "best_of"];
+
 mod anthropic;
 mod chat;
 mod codex;
@@ -54,6 +60,8 @@ pub struct Profile {
 pub struct ModelParams {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    /// Anthropic Messages constructor field only. Chat does not type it: a Chat
+    /// `top_k`/`topK` travels through `forwarded` like any other key.
     pub top_k: Option<u64>,
     pub seed: Option<u64>,
     /// The max-output family declared inside `modelParams`: an alias of the
@@ -360,6 +368,10 @@ pub struct EphemeralSettings {
     /// Raw `reasoning.effort` (bounded); the dsflash variant validates it against
     /// the six-value enum, Standard Chat keeps the legacy effort prompt note.
     pub reasoning_effort: Option<String>,
+    /// `reasoning.effortWireFormat: "openai"` on a Standard Chat profile: send
+    /// `reasoning.effort` as the top-level Chat Completions `reasoning_effort`
+    /// field instead of a prompt note.
+    pub chat_reasoning_effort_on_wire: bool,
     /// Raw `tool-format`/`toolFormat` (equal-value aliases); normalized value
     /// `auto`/`openai` is accepted, anything else rejects at target-settings time.
     pub tool_format: Option<String>,
@@ -408,6 +420,10 @@ impl std::fmt::Debug for EphemeralSettings {
                 &self.reasoning_strip_from_context_none,
             )
             .field("reasoning_effort", &self.reasoning_effort)
+            .field(
+                "chat_reasoning_effort_on_wire",
+                &self.chat_reasoning_effort_on_wire,
+            )
             .field("tool_format", &self.tool_format)
             .finish()
     }

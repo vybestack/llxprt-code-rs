@@ -622,7 +622,7 @@ fn responses_endpoint_routes_normalize_to_one_suffix() {
 }
 
 #[test]
-fn loose_mode_keeps_forwarded_keys_but_refuses_unapplied_known_keys() {
+fn loose_mode_keeps_forwarded_keys_and_refuses_response_shape_keys() {
     let profile = crate::profile::parse_profile_value(
         &serde_json::json!({
             "provider": "openai",
@@ -641,19 +641,57 @@ fn loose_mode_keeps_forwarded_keys_but_refuses_unapplied_known_keys() {
     )
     .unwrap();
     // Unknown values remain forwardable, but known unapplied declarations fail.
+    // Chat types neither `top_k` nor `stop`: `top_k` travels verbatim like any
+    // untyped key, so only `stop` fails.
     assert!(profile
         .model_params
         .forwarded
         .contains_key("custom_wire_param"));
-    assert_eq!(profile.model_params.top_k, Some(16));
-    let resolved = crate::model_api::interpret::ResolvedProfile::interpret(&profile).unwrap();
-    let error =
-        apply_model_params_policy(&profile, &resolved, crate::settings::ModelParamsMode::Loose)
-            .unwrap_err();
+    assert_eq!(profile.model_params.top_k, None);
     assert_eq!(
-        error,
-        "provider openai API chat cannot apply modelParams key(s): stop, top_k"
+        profile.model_params.forwarded["top_k"],
+        serde_json::json!(16)
     );
+    // `stop` is an untyped key: under the default loose mode it forwards
+    // verbatim instead of refusing. Only the response-shape keys stay refused.
+    let resolved = crate::model_api::interpret::ResolvedProfile::interpret(&profile).unwrap();
+    assert!(apply_model_params_policy(
+        &profile,
+        &resolved,
+        crate::settings::ModelParamsMode::Loose
+    )
+    .is_ok());
+    assert_eq!(
+        profile.model_params.forwarded["stop"],
+        serde_json::json!(["END"])
+    );
+
+    // The response-shape keys refuse in every mode with the shape as the why.
+    let shape = crate::profile::parse_profile_value(
+        &serde_json::json!({
+            "provider": "openai",
+            "model": "chat-model",
+            "modelParams": {"n": 2, "best_of": 3},
+            "ephemeralSettings": {
+                "base-url": "https://api.example.com/v1",
+                "auth-key": "chat-secret"
+            }
+        }),
+        "chat",
+    )
+    .unwrap();
+    let resolved = crate::model_api::interpret::ResolvedProfile::interpret(&shape).unwrap();
+    for mode in [
+        crate::settings::ModelParamsMode::Loose,
+        crate::settings::ModelParamsMode::KnownModel,
+        crate::settings::ModelParamsMode::Strict,
+    ] {
+        let error =
+            apply_model_params_policy(&shape, &resolved, mode).expect_err("shape keys refuse");
+        assert!(error.contains("n"), "{error}");
+        assert!(error.contains("best_of"), "{error}");
+        assert!(error.to_lowercase().contains("response shape"), "{error}");
+    }
 }
 
 #[test]
@@ -696,22 +734,19 @@ fn known_model_mode_accepts_registry_keys_and_refuses_unknown() {
         "anthropic",
     )
     .unwrap();
-    // Typed top_k is applicable to Messages; the registry additionally accepts
-    // the provider-specific forwarded stop_sequences key.
-    let mut profile2 = profile.clone();
-    profile2
-        .model_params
-        .forwarded
-        .insert("stop_sequences".to_string(), serde_json::json!(["END"]));
-    let resolved2 = crate::model_api::interpret::ResolvedProfile::interpret(&profile2).unwrap();
+    // Typed top_k is applicable to Messages. The registry additionally accepts
+    // the provider-specific forwarded stop_sequences key; an unknown forwarded
+    // key refuses, covered by the `bad` case below.
+    assert_eq!(profile.model_params.top_k, Some(16));
+    let resolved2 = crate::model_api::interpret::ResolvedProfile::interpret(&profile).unwrap();
     assert!(apply_model_params_policy(
-        &profile2,
+        &profile,
         &resolved2,
         crate::settings::ModelParamsMode::KnownModel
     )
     .is_ok());
 
-    let mut bad = profile2.clone();
+    let mut bad = profile.clone();
     bad.model_params
         .forwarded
         .insert("definitely_not_a_param".to_string(), serde_json::json!(1));
@@ -722,4 +757,39 @@ fn known_model_mode_accepts_registry_keys_and_refuses_unknown() {
     )
     .unwrap_err();
     assert!(err.contains("definitely_not_a_param"), "{err}");
+}
+
+#[test]
+fn chat_penalties_forward_verbatim_on_messages_under_loose_mode() {
+    // The penalties are untyped on every Chat-family wire: under the default
+    // loose mode they travel verbatim on Messages like any other key, and the
+    // wire carries them as flattened body fields.
+    let profile = crate::profile::parse_profile_value(
+        &serde_json::json!({
+            "provider": "anthropic",
+            "model": "claude-3-5",
+            "modelParams": {"presence_penalty": 0.5, "frequency_penalty": 0.5},
+            "ephemeralSettings": {
+                "base-url": "https://api.anthropic.com",
+                "auth-key": "anthropic-secret"
+            }
+        }),
+        "anthropic",
+    )
+    .unwrap();
+    let resolved = crate::model_api::interpret::ResolvedProfile::interpret(&profile).unwrap();
+    assert!(apply_model_params_policy(
+        &profile,
+        &resolved,
+        crate::settings::ModelParamsMode::Loose
+    )
+    .is_ok());
+    assert_eq!(
+        profile.model_params.forwarded["presence_penalty"],
+        serde_json::json!(0.5)
+    );
+    assert_eq!(
+        profile.model_params.forwarded["frequency_penalty"],
+        serde_json::json!(0.5)
+    );
 }

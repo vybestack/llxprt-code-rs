@@ -5,6 +5,8 @@ use crate::profile::Profile;
 use crate::settings::ModelParamsMode;
 use crate::target::{ModelApi, ProviderId};
 
+use crate::profile::RESPONSE_SHAPE_KEYS;
+
 /// Preserve #64's forwarding and provider registry modes, but never accept a
 /// known declaration that the selected constructor cannot put on the wire (#33).
 pub(super) fn apply_model_params_policy(
@@ -40,6 +42,19 @@ pub(super) fn apply_model_params_policy(
     // (e.g. Responses logprobs) cannot make an absent transport channel apply it.
     if target.api == ModelApi::Responses {
         unsupported.extend(params.forwarded.keys().cloned());
+    }
+    let shape: Vec<&str> = unsupported
+        .iter()
+        .map(String::as_str)
+        .filter(|key| RESPONSE_SHAPE_KEYS.contains(key))
+        .collect();
+    if !shape.is_empty() {
+        return Err(format!(
+            "provider {} API {} refuses modelParams key(s): {} change the response shape this client cannot parse",
+            target.provider.as_str(),
+            target.api.selector_name(),
+            shape.join(", ")
+        ));
     }
     if !unsupported.is_empty() {
         unsupported.sort();
