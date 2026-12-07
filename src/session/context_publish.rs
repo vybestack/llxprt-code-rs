@@ -413,6 +413,13 @@ fn commit_generation(root: &openat::Dir, context: &Path) -> Result<(), String> {
         std::fs::rename(&committed, &previous)
             .map_err(|error| format!("set aside context generation failed: {error}"))?;
     }
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("LLXPRT_TEST_CONTEXT_CRASH_SOCKET") {
+        use std::io::{Read as _, Write as _};
+        let mut peer = std::os::unix::net::UnixStream::connect(path).unwrap();
+        peer.write_all(b"!").unwrap();
+        peer.read_exact(&mut [0]).unwrap();
+    }
     std::fs::rename(context.join(CONTEXT_STAGE_DIR), &committed)
         .map_err(|error| format!("publish context generation failed: {error}"))?;
     let _ = root.open_file(".").and_then(|handle| handle.sync_all());

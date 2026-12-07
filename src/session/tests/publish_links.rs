@@ -329,3 +329,139 @@ fn oversized_vault_slot_is_refused_at_the_real_reader_limit() {
     assert_eq!(recovered.store.vault_get(&kept).unwrap(), b"kept evidence");
     assert_eq!(recovered.store.vault_live_slots(), 1);
 }
+
+const MARK: &str = "context-nonce-high-water";
+const CRASH_TEST: &str =
+    "session::tests::publish_links::crashed_and_abandoned_seals_never_reissue_nonces";
+
+fn crash_writer(root: &std::path::Path) {
+    let id = SessionId::parse("crash-nonces").unwrap();
+    let store = SessionStore::load_at(&id, root).unwrap();
+    let mut state = context_recover::recover_context_state(&store).unwrap();
+    state.store.vault_put(b"crashed", "probe").unwrap();
+    context_publish::persist_context(&store, &state).unwrap();
+    panic!("crash writer published its stage");
+}
+
+fn kill_staged_writer(root: &std::path::Path) {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    let socket = root.join("crash.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", CRASH_TEST])
+        .env("LLXPRT_TEST_CONTEXT_CRASH_SOCKET", &socket)
+        .env("LLXPRT_TEST_CONTEXT_CRASH_ROOT", root)
+        .spawn()
+        .unwrap();
+    let mut ready = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let stage_ready = unsafe { libc::poll(&mut ready, 1, 10_000) } == 1;
+    if stage_ready {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut signal = [0];
+        peer.read_exact(&mut signal).unwrap();
+        assert_eq!(signal, *b"!");
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+    } else {
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        panic!("writer did not reach its staged ciphertext: {status}");
+    }
+}
+
+#[test]
+fn crashed_and_abandoned_seals_never_reissue_nonces() {
+    if let Some(root) = std::env::var_os("LLXPRT_TEST_CONTEXT_CRASH_ROOT") {
+        crash_writer(std::path::Path::new(&root));
+        return;
+    }
+    let (root, store, mut state) = prepared_store("crash-nonces");
+    let kept = state.store.vault_put(b"retained", "probe").unwrap();
+    context_publish::persist_context(&store, &state).unwrap();
+    let key = store.session_dir.join("context-vault-key");
+    let before = std::fs::read(&key).unwrap();
+    drop(state);
+    kill_staged_writer(root.path());
+    let context = store.session_dir.join("context");
+    let name = crate::context_store::vault::slot_file_name("vault-probe-1");
+    let crashed = std::fs::read(context.join(".stage/vault").join(name)).unwrap();
+    std::fs::rename(context.join(".prev"), context.join("committed")).unwrap();
+    let mut state = context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(state.store.vault_get(&kept).unwrap(), b"retained");
+    let abandoned = state.store.vault_put(b"abandoned", "probe").unwrap();
+    let abandoned_bytes = state.store.vault_slot_file(&abandoned).unwrap();
+    let mut limits = context_publish::TestPublicationLimits::reader();
+    limits.events = 0;
+    // Both slot bytes reach the staging path before the metadata limit refuses publication.
+    limits.checkpoints = 0;
+    assert!(context_publish::persist_context_with_limits_for_test(&store, &state, limits).is_err());
+    drop(state);
+    let mut state = context_recover::recover_context_state(&store).unwrap();
+    let next = state.store.vault_put(b"next", "probe").unwrap();
+    assert_eq!(next, abandoned, "rollback reuses the slot handle");
+    context_publish::persist_context(&store, &state).unwrap();
+    let next_bytes = std::fs::read(slot_path(&store, &next)).unwrap();
+    assert_eq!(std::fs::read(key).unwrap(), before);
+    assert_ne!(
+        crashed[4..12],
+        abandoned_bytes[4..12],
+        "crashed allocation counter was reissued"
+    );
+    assert_ne!(
+        abandoned_bytes[..12],
+        next_bytes[..12],
+        "abandoned nonce was reissued"
+    );
+    assert_ne!(
+        crashed[..12],
+        next_bytes[..12],
+        "crashed nonce was reissued"
+    );
+    let reopened = context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(reopened.store.vault_get(&next).unwrap(), b"next");
+}
+
+#[test]
+fn read_paths_do_not_provision_or_reserve() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SessionId::parse("nonce-read-only").unwrap();
+    let store = SessionStore::load_at(&id, root.path()).unwrap();
+    assert!(SessionStore::read_transcript_at(&id, root.path()).is_err());
+    assert!(!store.session_dir.join("context-vault-key").exists());
+    let _ = context_recover::recover_context_state(&store);
+    assert!(
+        !store.session_dir.join("context-vault-key").exists(),
+        "context read created a root secret"
+    );
+    assert!(!store.session_dir.join(MARK).exists());
+    let _reserved = store
+        .start_request(None, None, "hello", root.path())
+        .unwrap();
+    let mark = std::fs::read(store.session_dir.join(MARK)).unwrap();
+    SessionStore::read_transcript_at(&id, root.path()).unwrap();
+    context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(std::fs::read(store.session_dir.join(MARK)).unwrap(), mark);
+}
+
+#[test]
+fn missing_nonce_mark_refuses_a_seal() {
+    let (_root, store, mut state) = prepared_store("missing-nonce-mark");
+    state.store.vault_put(b"already used", "probe").unwrap();
+    context_publish::persist_context(&store, &state).unwrap();
+    let mark = store.session_dir.join(MARK);
+    if mark.exists() {
+        std::fs::remove_file(&mark).unwrap();
+    }
+    assert!(
+        state.store.vault_put(b"must not seal", "probe").is_err(),
+        "vault sealed with no nonce mark"
+    );
+    assert!(!mark.exists());
+}
