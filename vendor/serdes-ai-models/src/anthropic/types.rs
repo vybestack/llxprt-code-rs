@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 
 /// Messages API request.
 #[derive(Debug, Clone, Serialize)]
-pub struct MessagesRequest {
+pub struct MessagesRequest<Messages = Vec<AnthropicMessage>> {
     /// Model to use.
     pub model: String,
     /// Conversation messages.
-    pub messages: Vec<AnthropicMessage>,
+    pub messages: Messages,
     /// Maximum tokens to generate.
     pub max_tokens: u64,
     /// System prompt (separate from messages).
@@ -135,11 +135,11 @@ impl CacheControl {
 
 /// A message in the conversation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AnthropicMessage {
+pub struct AnthropicMessage<Content = AnthropicContent> {
     /// Role: "user" or "assistant".
     pub role: String,
     /// Message content.
-    pub content: AnthropicContent,
+    pub content: Content,
 }
 
 impl AnthropicMessage {
@@ -201,11 +201,11 @@ impl AnthropicContent {
 /// Content block types.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentBlock {
+pub enum ContentBlock<Text = String> {
     /// Text content.
     Text {
         /// The text.
-        text: String,
+        text: Text,
         /// Cache control.
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,

@@ -10,7 +10,7 @@ mod lifecycle;
 mod sse;
 mod sse_json;
 
-use crate::convert::{history_to_wire, tool_choice_to_wire, tool_to_wire};
+use crate::convert::{history_to_wire, tool_choice_to_wire, tool_to_wire, CodexInputs};
 use crate::error::{codes, WsErrorEnvelope};
 use crate::types::{
     CreateResponseRequest, ReasoningSettings, ResponseObject, ResponseStatus, StreamEvent,
@@ -362,7 +362,7 @@ async fn run_ws_turn(
 
         let socket = session.socket.as_mut().expect("socket ensured above");
         let bytes = serde_json::to_vec(&frame).map_err(ModelError::Serialization)?;
-        serdes_ai_models::telemetry::wire_projection(&bytes)?;
+        serdes_ai_models::telemetry::wire_projection(bytes)?;
         let mut outcome = match socket.send_json(&frame).await {
             Ok(()) => None,
             Err(e) => Some(if streamed_any {
@@ -550,6 +550,29 @@ fn build_request(
     // turn can be skipped as already-sent.
     let skip = if inner.codex_http { 0 } else { skip };
     let (instructions, items) = history_to_wire(messages, skip).map_err(client_error)?;
+    let input = if items.is_empty() && !inner.codex_http {
+        crate::types::ResponseInput::Text(String::new())
+    } else {
+        crate::types::ResponseInput::Items(items)
+    };
+    Ok(request_fields(
+        inner,
+        settings,
+        params,
+        (instructions, input),
+        previous_response_id,
+        store,
+    ))
+}
+
+fn request_fields<I>(
+    inner: &Inner,
+    settings: &ModelSettings,
+    params: &ModelRequestParameters,
+    (instructions, input): (Option<String>, I),
+    previous_response_id: Option<String>,
+    store: bool,
+) -> CreateResponseRequest<I> {
     let tools: Option<Vec<_>> = if params.tools.is_empty() {
         None
     } else {
@@ -568,7 +591,7 @@ fn build_request(
     } else {
         (store, previous_response_id, settings.max_tokens)
     };
-    Ok(CreateResponseRequest {
+    CreateResponseRequest {
         model: inner.model_name.clone(),
         prompt_cache_key: inner.prompt_cache_key.as_ref().map(|key| {
             let epoch = settings
@@ -583,12 +606,7 @@ fn build_request(
                 format!("{key}:epoch:{epoch}")
             }
         }),
-        input: if items.is_empty() && !inner.codex_http {
-            crate::types::ResponseInput::Text(String::new())
-        } else {
-            // The codex backend rejects the string shorthand outright.
-            crate::types::ResponseInput::Items(items)
-        },
+        input,
         instructions,
         tools,
         tool_choice: tool_choice_to_wire(params.tool_choice.as_ref()),
@@ -607,7 +625,7 @@ fn build_request(
         include: Some(vec!["reasoning.encrypted_content".into()]),
         text: None,
         service_tier: None,
-    })
+    }
 }
 
 /// Map a protocol error onto the retained Serdes model-error surface.
@@ -813,14 +831,26 @@ impl OpenResponsesModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
+        let inputs = CodexInputs::new(messages).map_err(client_error)?;
+        let mut request = request_fields(&self.inner, settings, params, inputs, None, false);
+        request.stream = Some(true);
+        let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
+        let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
+        let timeout = settings.timeout;
         let (tx, mut rx) = mpsc::channel::<Result<ModelResponseStreamEvent, ModelError>>(64);
         let inner = Arc::clone(&self.inner);
-        let messages: Vec<ModelRequest> = messages.to_vec();
-        let settings = settings.clone();
-        let params = params.clone();
         let collector = serdes_ai_models::telemetry::current();
         let task = tokio::spawn(async move {
-            let future = run_http_stream(&inner, &messages, &settings, &params, &tx);
+            let future = async {
+                let _session = inner.session.lock().await;
+                let response = send_http_stream(&inner, bytes.into(), timeout).await?;
+                if !response.status().is_success() {
+                    let detail =
+                        serdes_ai_models::error::TransportDetail::from_response(response).await?;
+                    return Err(ModelError::Transport(detail));
+                }
+                read_http_stream(response, &tx).await
+            };
             match collector {
                 Some(collector) => collector.scope(future).await,
                 None => future.await,
@@ -871,7 +901,7 @@ impl OpenResponsesModel {
             request.stream = Some(false);
 
             let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-            serdes_ai_models::telemetry::wire_projection(&bytes)?;
+            let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
             let mut http = inner
                 .http
                 .post(&inner.endpoint)
@@ -993,21 +1023,8 @@ async fn run_http_stream(
         request.stream = Some(true);
 
         let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-        serdes_ai_models::telemetry::wire_projection(&bytes)?;
-        let mut http = inner
-            .http
-            .post(&inner.endpoint)
-            .header("Content-Type", "application/json")
-            .body(bytes);
-        for (name, value) in &inner.headers {
-            http = http.header(name, value);
-        }
-        if let Some(timeout) = settings.timeout {
-            http = http.timeout(timeout);
-        }
-        serdes_ai_models::telemetry::request_sent();
-        let response = http.send().await.map_err(ModelError::from)?;
-        serdes_ai_models::telemetry::headers();
+        let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
+        let response = send_http_stream(inner, bytes.into(), settings.timeout).await?;
         if response.status().is_success() {
             break response;
         }
@@ -1025,6 +1042,42 @@ async fn run_http_stream(
         return Err(ModelError::Transport(detail));
     };
 
+    let terminal_id = read_http_stream(response, tx).await?;
+    if let Some(id) = &terminal_id {
+        if !inner.codex_http {
+            session.previous_response_id = Some(id.clone());
+            session.sent_requests = messages.len();
+        }
+    }
+    Ok(terminal_id)
+}
+
+async fn send_http_stream(
+    inner: &Inner,
+    body: reqwest::Body,
+    timeout: Option<std::time::Duration>,
+) -> Result<reqwest::Response, ModelError> {
+    let mut http = inner
+        .http
+        .post(&inner.endpoint)
+        .header("Content-Type", "application/json")
+        .body(body);
+    for (name, value) in &inner.headers {
+        http = http.header(name, value);
+    }
+    if let Some(timeout) = timeout {
+        http = http.timeout(timeout);
+    }
+    serdes_ai_models::telemetry::request_sent();
+    let response = http.send().await.map_err(ModelError::from)?;
+    serdes_ai_models::telemetry::headers();
+    Ok(response)
+}
+
+async fn read_http_stream(
+    response: reqwest::Response,
+    tx: &mpsc::Sender<Result<ModelResponseStreamEvent, ModelError>>,
+) -> Result<Option<String>, ModelError> {
     let mut byte_stream = response.bytes_stream();
     let mut decoder = sse::Decoder::default();
     let mut lifecycle = lifecycle::Lifecycle::default();
@@ -1116,15 +1169,11 @@ async fn run_http_stream(
 
     // The codex backend closes the stream after the terminal response
     // event without a `[DONE]` marker, so a clean EOF after one counts.
-    if let Some(id) = &terminal_id {
+    if terminal_id.is_some() {
         for translated in assembler::translate(pending_terminal.expect("terminal retained")) {
             tx.send(translated)
                 .await
                 .map_err(|_| ModelError::Cancelled)?;
-        }
-        if !inner.codex_http {
-            session.previous_response_id = Some(id.clone());
-            session.sent_requests = messages.len();
         }
         Ok(terminal_id)
     } else {
