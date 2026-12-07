@@ -15422,10 +15422,10 @@ index 97d1a2d..a67f673 100644
 +    }
  }
 diff --git a/vendor/serdes-ai-models/src/openai/chat.rs b/vendor/serdes-ai-models/src/openai/chat.rs
-index 9471b5b..4ef4518 100644
+index 9471b5b..53680eb 100644
 --- a/vendor/serdes-ai-models/src/openai/chat.rs
 +++ b/vendor/serdes-ai-models/src/openai/chat.rs
-@@ -2,12 +2,11 @@
+@@ -2,13 +2,13 @@
  
  use super::stream::OpenAIStreamParser;
  use super::types::*;
@@ -15437,9 +15437,11 @@ index 9471b5b..4ef4518 100644
  use base64::Engine;
 -use reqwest::header::HeaderMap;
  use reqwest::Client;
++use serde::ser::{Serialize, SerializeSeq, Serializer};
  use serdes_ai_core::messages::{
      ImageContent, RetryPromptPart, SystemPromptPart, TextPart, ThinkingPart, ToolCallArgs,
-@@ -18,10 +17,38 @@ use serdes_ai_core::{
+     ToolCallPart, ToolReturnPart, UserContent, UserContentPart, UserPromptPart,
+@@ -18,10 +18,38 @@ use serdes_ai_core::{
      RequestUsage,
  };
  use serdes_ai_tools::ToolDefinition;
@@ -15479,7 +15481,7 @@ index 9471b5b..4ef4518 100644
  pub struct OpenAIChatModel {
      model_name: String,
      client: Client,
-@@ -31,6 +58,29 @@ pub struct OpenAIChatModel {
+@@ -31,6 +59,29 @@ pub struct OpenAIChatModel {
      project: Option<String>,
      profile: ModelProfile,
      default_timeout: Duration,
@@ -15509,7 +15511,7 @@ index 9471b5b..4ef4518 100644
  }
  
  impl OpenAIChatModel {
-@@ -41,13 +91,18 @@ impl OpenAIChatModel {
+@@ -41,13 +92,18 @@ impl OpenAIChatModel {
  
          Self {
              model_name,
@@ -15529,7 +15531,7 @@ index 9471b5b..4ef4518 100644
          }
      }
  
-@@ -80,17 +135,17 @@ impl OpenAIChatModel {
+@@ -80,17 +136,17 @@ impl OpenAIChatModel {
          self
      }
  
@@ -15553,7 +15555,62 @@ index 9471b5b..4ef4518 100644
          self
      }
  
-@@ -155,6 +210,7 @@ impl OpenAIChatModel {
+@@ -111,50 +167,24 @@ impl OpenAIChatModel {
+         }
+     }
+ 
+-    /// Convert our messages to OpenAI format.
+-    fn convert_messages(&self, requests: &[ModelRequest]) -> Vec<ChatMessage> {
+-        requests
+-            .iter()
+-            .flat_map(|req| self.convert_request(req))
+-            .collect()
+-    }
+-
+-    /// Convert a single request to OpenAI messages.
+-    fn convert_request(&self, req: &ModelRequest) -> Vec<ChatMessage> {
+-        let mut messages = Vec::new();
+-
+-        for part in &req.parts {
+-            match part {
+-                ModelRequestPart::SystemPrompt(sys) => {
+-                    messages.push(self.convert_system_prompt(sys));
+-                }
+-                ModelRequestPart::UserPrompt(user) => {
+-                    messages.push(self.convert_user_prompt(user));
+-                }
+-                ModelRequestPart::ToolReturn(tool_ret) => {
+-                    messages.push(self.convert_tool_return(tool_ret));
+-                }
+-                ModelRequestPart::RetryPrompt(retry) => {
+-                    messages.push(self.convert_retry_prompt(retry));
+-                }
+-                ModelRequestPart::BuiltinToolReturn(builtin) => {
+-                    // Convert builtin tool return to a tool message
+-                    let content_str = serde_json::to_string(&builtin.content)
+-                        .unwrap_or_else(|_| builtin.content_type().to_string());
+-                    messages.push(ChatMessage::tool(content_str, builtin.tool_call_id.clone()));
+-                }
+-                ModelRequestPart::ModelResponse(response) => {
+-                    // Add the assistant response to messages for proper alternation
+-                    self.add_response_to_messages(&mut messages, response);
+-                }
++    fn convert_part(&self, part: &ModelRequestPart) -> ChatMessage {
++        match part {
++            ModelRequestPart::SystemPrompt(sys) => self.convert_system_prompt(sys),
++            ModelRequestPart::UserPrompt(user) => self.convert_user_prompt(user),
++            ModelRequestPart::ToolReturn(tool_ret) => self.convert_tool_return(tool_ret),
++            ModelRequestPart::RetryPrompt(retry) => self.convert_retry_prompt(retry),
++            ModelRequestPart::BuiltinToolReturn(builtin) => {
++                let content = serde_json::to_string(&builtin.content)
++                    .unwrap_or_else(|_| builtin.content_type().to_string());
++                ChatMessage::tool(content, builtin.tool_call_id.clone())
+             }
++            ModelRequestPart::ModelResponse(response) => self.convert_response_to_message(response),
+         }
+-
+-        messages
+     }
  
      fn convert_system_prompt(&self, sys: &SystemPromptPart) -> ChatMessage {
          ChatMessage {
@@ -15561,7 +15618,7 @@ index 9471b5b..4ef4518 100644
              role: "system".to_string(),
              content: Some(MessageContent::Text(sys.content.clone())),
              name: None,
-@@ -165,6 +221,7 @@ impl OpenAIChatModel {
+@@ -165,6 +195,7 @@ impl OpenAIChatModel {
  
      fn convert_user_prompt(&self, user: &UserPromptPart) -> ChatMessage {
          ChatMessage {
@@ -15569,7 +15626,7 @@ index 9471b5b..4ef4518 100644
              role: "user".to_string(),
              content: Some(self.convert_user_content(&user.content)),
              name: None,
-@@ -209,6 +266,7 @@ impl OpenAIChatModel {
+@@ -209,6 +240,7 @@ impl OpenAIChatModel {
      fn convert_tool_return(&self, tool_ret: &ToolReturnPart) -> ChatMessage {
          let content = tool_ret.content.to_string_content();
          ChatMessage {
@@ -15577,7 +15634,7 @@ index 9471b5b..4ef4518 100644
              role: "tool".to_string(),
              content: Some(MessageContent::Text(content)),
              name: None,
-@@ -219,6 +277,7 @@ impl OpenAIChatModel {
+@@ -219,6 +251,7 @@ impl OpenAIChatModel {
  
      fn convert_retry_prompt(&self, retry: &RetryPromptPart) -> ChatMessage {
          ChatMessage {
@@ -15585,7 +15642,7 @@ index 9471b5b..4ef4518 100644
              role: "user".to_string(),
              content: Some(MessageContent::Text(retry.content.message().to_string())),
              name: None,
-@@ -229,6 +288,7 @@ impl OpenAIChatModel {
+@@ -229,6 +262,7 @@ impl OpenAIChatModel {
  
      /// Convert a ModelResponse to an assistant ChatMessage.
      pub fn convert_response_to_message(&self, resp: &ModelResponse) -> ChatMessage {
@@ -15593,7 +15650,7 @@ index 9471b5b..4ef4518 100644
          let mut content_parts = Vec::new();
          let mut tool_calls = Vec::new();
  
-@@ -247,8 +307,10 @@ impl OpenAIChatModel {
+@@ -247,8 +281,10 @@ impl OpenAIChatModel {
                          },
                      });
                  }
@@ -15606,7 +15663,7 @@ index 9471b5b..4ef4518 100644
                  }
                  ModelResponsePart::File(_) => {
                      // File parts not sent back to OpenAI
-@@ -264,6 +326,7 @@ impl OpenAIChatModel {
+@@ -264,6 +300,7 @@ impl OpenAIChatModel {
          let content = Some(MessageContent::Text(content_parts.join("")));
  
          ChatMessage {
@@ -15614,7 +15671,30 @@ index 9471b5b..4ef4518 100644
              role: "assistant".to_string(),
              content,
              name: None,
-@@ -338,6 +401,20 @@ impl OpenAIChatModel {
+@@ -313,14 +350,17 @@ impl OpenAIChatModel {
+     }
+ 
+     /// Build the request body.
+-    fn build_request(
+-        &self,
+-        messages: &[ModelRequest],
++    fn build_request<'a>(
++        &'a self,
++        messages: &'a [ModelRequest],
+         settings: &ModelSettings,
+         params: &ModelRequestParameters,
+         stream: bool,
+-    ) -> ChatCompletionRequest {
+-        let messages = self.convert_messages(messages);
++    ) -> ChatCompletionRequest<ChatMessages<'a>> {
++        let messages = ChatMessages {
++            model: self,
++            requests: messages,
++        };
+ 
+         let tools = if params.tools.is_empty() {
+             None
+@@ -338,6 +378,20 @@ impl OpenAIChatModel {
              ResponseFormat::json_schema("output", schema_value, true)
          });
  
@@ -15635,7 +15715,7 @@ index 9471b5b..4ef4518 100644
          ChatCompletionRequest {
              model: self.model_name.clone(),
              messages,
-@@ -364,10 +441,17 @@ impl OpenAIChatModel {
+@@ -364,10 +418,17 @@ impl OpenAIChatModel {
              },
              logprobs: None,
              top_logprobs: None,
@@ -15653,7 +15733,7 @@ index 9471b5b..4ef4518 100644
      fn parse_response(&self, resp: ChatCompletionResponse) -> Result<ModelResponse, ModelError> {
          let choice = resp
              .choices
-@@ -375,6 +459,12 @@ impl OpenAIChatModel {
+@@ -375,6 +436,12 @@ impl OpenAIChatModel {
              .next()
              .ok_or_else(|| ModelError::invalid_response("No choices in response"))?;
  
@@ -15666,7 +15746,7 @@ index 9471b5b..4ef4518 100644
          let mut parts = Vec::new();
  
          // Check for refusal
-@@ -397,22 +487,29 @@ impl OpenAIChatModel {
+@@ -397,22 +464,29 @@ impl OpenAIChatModel {
  
          if let Some(tool_calls) = choice.message.tool_calls {
              for tc in tool_calls {
@@ -15701,7 +15781,7 @@ index 9471b5b..4ef4518 100644
          });
  
          let usage = resp.usage.map(|u| RequestUsage {
-@@ -421,7 +518,10 @@ impl OpenAIChatModel {
+@@ -421,7 +495,10 @@ impl OpenAIChatModel {
              total_tokens: Some(u.total_tokens),
              cache_creation_tokens: None,
              cache_read_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
@@ -15713,7 +15793,7 @@ index 9471b5b..4ef4518 100644
          });
  
          Ok(ModelResponse {
-@@ -436,42 +536,18 @@ impl OpenAIChatModel {
+@@ -436,42 +513,38 @@ impl OpenAIChatModel {
          })
      }
  
@@ -15746,27 +15826,44 @@ index 9471b5b..4ef4518 100644
 -            if status == 404 {
 -                return ModelError::NotFound(err.error.message);
 -            }
--
--            return ModelError::Api {
--                message: err.error.message,
--                code,
--            };
--        }
--
--        if status == 429 {
--            return ModelError::rate_limited(Self::parse_retry_after(headers));
--        }
--
--        ModelError::http(status, body)
 +    /// The exact request route. The host adapter derives the full chat-completions URL via
 +    /// [`chat_url`] and stores it as the base URL, so [`endpoint_url`] returns it
 +    /// unchanged instead of appending the suffix a second time.
 +    fn route(&self) -> String {
 +        endpoint_url(&self.base_url)
++    }
++}
+ 
+-            return ModelError::Api {
+-                message: err.error.message,
+-                code,
+-            };
+-        }
++struct ChatMessages<'a> {
++    model: &'a OpenAIChatModel,
++    requests: &'a [ModelRequest],
++}
+ 
+-        if status == 429 {
+-            return ModelError::rate_limited(Self::parse_retry_after(headers));
++impl Serialize for ChatMessages<'_> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let len = self
++            .requests
++            .iter()
++            .map(|request| request.parts.len())
++            .sum();
++        let mut seq = serializer.serialize_seq(Some(len))?;
++        for part in self.requests.iter().flat_map(|request| &request.parts) {
++            seq.serialize_element(&self.model.convert_part(part))?;
+         }
+-
+-        ModelError::http(status, body)
++        seq.end()
      }
  }
  
-@@ -499,12 +575,16 @@ impl Model for OpenAIChatModel {
+@@ -499,12 +572,16 @@ impl Model for OpenAIChatModel {
  
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
@@ -15785,7 +15882,7 @@ index 9471b5b..4ef4518 100644
  
          if let Some(ref org) = self.organization {
              request = request.header("OpenAI-Organization", org);
-@@ -513,21 +593,22 @@ impl Model for OpenAIChatModel {
+@@ -513,21 +590,22 @@ impl Model for OpenAIChatModel {
              request = request.header("OpenAI-Project", project);
          }
  
@@ -15818,7 +15915,7 @@ index 9471b5b..4ef4518 100644
      }
  
      async fn request_stream(
-@@ -540,12 +621,15 @@ impl Model for OpenAIChatModel {
+@@ -540,12 +618,15 @@ impl Model for OpenAIChatModel {
  
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
@@ -15836,7 +15933,7 @@ index 9471b5b..4ef4518 100644
  
          if let Some(ref org) = self.organization {
              request = request.header("OpenAI-Organization", org);
-@@ -554,18 +638,22 @@ impl Model for OpenAIChatModel {
+@@ -554,18 +635,22 @@ impl Model for OpenAIChatModel {
              request = request.header("OpenAI-Project", project);
          }
  
@@ -15866,7 +15963,7 @@ index 9471b5b..4ef4518 100644
  
          Ok(Box::pin(parser))
      }
-@@ -582,6 +670,61 @@ mod tests {
+@@ -582,6 +667,61 @@ mod tests {
          assert_eq!(model.system(), "openai");
      }
  
@@ -15928,7 +16025,7 @@ index 9471b5b..4ef4518 100644
      #[test]
      fn test_openai_model_builder() {
          let model = OpenAIChatModel::new("gpt-4o", "sk-test-key")
-@@ -661,4 +804,154 @@ mod tests {
+@@ -661,4 +801,154 @@ mod tests {
          assert_eq!(req.stream, Some(true));
          assert!(req.stream_options.is_some());
      }
@@ -17296,7 +17393,7 @@ index 69518dd..f21e77b 100644
          let stream = stream::iter(bytes);
          let mut parser = OpenAIStreamParser::new(stream);
 diff --git a/vendor/serdes-ai-models/src/openai/types.rs b/vendor/serdes-ai-models/src/openai/types.rs
-index 51c81fd..83b9fda 100644
+index 51c81fd..884e641 100644
 --- a/vendor/serdes-ai-models/src/openai/types.rs
 +++ b/vendor/serdes-ai-models/src/openai/types.rs
 @@ -4,6 +4,7 @@
@@ -17307,6 +17404,20 @@ index 51c81fd..83b9fda 100644
  
  // ============================================================================
  // Request Types
+@@ -11,11 +12,11 @@ use serde_json::Value as JsonValue;
+ 
+ /// Chat completion request.
+ #[derive(Debug, Clone, Serialize)]
+-pub struct ChatCompletionRequest {
++pub struct ChatCompletionRequest<Messages = Vec<ChatMessage>> {
+     /// Model to use.
+     pub model: String,
+     /// Messages in the conversation.
+-    pub messages: Vec<ChatMessage>,
++    pub messages: Messages,
+     /// Sampling temperature.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub temperature: Option<f64>,
 @@ -67,6 +68,43 @@ pub struct ChatCompletionRequest {
      /// Top log probabilities.
      #[serde(skip_serializing_if = "Option::is_none")]

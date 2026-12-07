@@ -8,6 +8,7 @@ use crate::profile::{openai_gpt4o_profile, ModelProfile};
 use async_trait::async_trait;
 use base64::Engine;
 use reqwest::Client;
+use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serdes_ai_core::messages::{
     ImageContent, RetryPromptPart, SystemPromptPart, TextPart, ThinkingPart, ToolCallArgs,
     ToolCallPart, ToolReturnPart, UserContent, UserContentPart, UserPromptPart,
@@ -166,46 +167,19 @@ impl OpenAIChatModel {
         }
     }
 
-    /// Convert our messages to OpenAI format.
-    fn convert_messages(&self, requests: &[ModelRequest]) -> Vec<ChatMessage> {
-        requests
-            .iter()
-            .flat_map(|req| self.convert_request(req))
-            .collect()
-    }
-
-    /// Convert a single request to OpenAI messages.
-    fn convert_request(&self, req: &ModelRequest) -> Vec<ChatMessage> {
-        let mut messages = Vec::new();
-
-        for part in &req.parts {
-            match part {
-                ModelRequestPart::SystemPrompt(sys) => {
-                    messages.push(self.convert_system_prompt(sys));
-                }
-                ModelRequestPart::UserPrompt(user) => {
-                    messages.push(self.convert_user_prompt(user));
-                }
-                ModelRequestPart::ToolReturn(tool_ret) => {
-                    messages.push(self.convert_tool_return(tool_ret));
-                }
-                ModelRequestPart::RetryPrompt(retry) => {
-                    messages.push(self.convert_retry_prompt(retry));
-                }
-                ModelRequestPart::BuiltinToolReturn(builtin) => {
-                    // Convert builtin tool return to a tool message
-                    let content_str = serde_json::to_string(&builtin.content)
-                        .unwrap_or_else(|_| builtin.content_type().to_string());
-                    messages.push(ChatMessage::tool(content_str, builtin.tool_call_id.clone()));
-                }
-                ModelRequestPart::ModelResponse(response) => {
-                    // Add the assistant response to messages for proper alternation
-                    self.add_response_to_messages(&mut messages, response);
-                }
+    fn convert_part(&self, part: &ModelRequestPart) -> ChatMessage {
+        match part {
+            ModelRequestPart::SystemPrompt(sys) => self.convert_system_prompt(sys),
+            ModelRequestPart::UserPrompt(user) => self.convert_user_prompt(user),
+            ModelRequestPart::ToolReturn(tool_ret) => self.convert_tool_return(tool_ret),
+            ModelRequestPart::RetryPrompt(retry) => self.convert_retry_prompt(retry),
+            ModelRequestPart::BuiltinToolReturn(builtin) => {
+                let content = serde_json::to_string(&builtin.content)
+                    .unwrap_or_else(|_| builtin.content_type().to_string());
+                ChatMessage::tool(content, builtin.tool_call_id.clone())
             }
+            ModelRequestPart::ModelResponse(response) => self.convert_response_to_message(response),
         }
-
-        messages
     }
 
     fn convert_system_prompt(&self, sys: &SystemPromptPart) -> ChatMessage {
@@ -376,14 +350,17 @@ impl OpenAIChatModel {
     }
 
     /// Build the request body.
-    fn build_request(
-        &self,
-        messages: &[ModelRequest],
+    fn build_request<'a>(
+        &'a self,
+        messages: &'a [ModelRequest],
         settings: &ModelSettings,
         params: &ModelRequestParameters,
         stream: bool,
-    ) -> ChatCompletionRequest {
-        let messages = self.convert_messages(messages);
+    ) -> ChatCompletionRequest<ChatMessages<'a>> {
+        let messages = ChatMessages {
+            model: self,
+            requests: messages,
+        };
 
         let tools = if params.tools.is_empty() {
             None
@@ -548,6 +525,26 @@ impl OpenAIChatModel {
     /// unchanged instead of appending the suffix a second time.
     fn route(&self) -> String {
         endpoint_url(&self.base_url)
+    }
+}
+
+struct ChatMessages<'a> {
+    model: &'a OpenAIChatModel,
+    requests: &'a [ModelRequest],
+}
+
+impl Serialize for ChatMessages<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = self
+            .requests
+            .iter()
+            .map(|request| request.parts.len())
+            .sum();
+        let mut seq = serializer.serialize_seq(Some(len))?;
+        for part in self.requests.iter().flat_map(|request| &request.parts) {
+            seq.serialize_element(&self.model.convert_part(part))?;
+        }
+        seq.end()
     }
 }
 
