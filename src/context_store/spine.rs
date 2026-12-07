@@ -7,7 +7,19 @@
 use crate::context_kernel::canonical::{digest, digest_parts};
 use std::ops::Range;
 
-use crate::session::spine_disk::DiskSpine;
+use std::sync::Arc;
+
+/// A verified prefix whose bytes can be read without retaining them in memory.
+pub(crate) trait SpinePrefix: Send + Sync {
+    fn logical_end(&self) -> u64;
+    fn record_count(&self) -> usize;
+    fn read(
+        &self,
+        records: &[SpineRecord],
+        range: Range<u64>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String>;
+}
 
 /// One framed record in the spine.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -64,7 +76,7 @@ pub enum SpineError {
 /// Append-only spine, with either a resident prefix or a verified disk prefix.
 pub struct Spine {
     bytes: Vec<u8>,
-    disk: Option<DiskSpine>,
+    prefix: Option<Arc<dyn SpinePrefix>>,
     records: Vec<SpineRecord>,
     /// How many tail FRAMES the last in-process salvage dropped. The salvage
     /// stops at the first frame that fails validation, so this is a count of
@@ -84,7 +96,7 @@ impl Spine {
     pub fn new() -> Self {
         Self {
             bytes: Vec::new(),
-            disk: None,
+            prefix: None,
             records: Vec::new(),
             dropped_tail_frames: 0,
         }
@@ -97,7 +109,10 @@ impl Spine {
 
     /// Total bytes in the spine.
     pub fn len(&self) -> u64 {
-        self.disk.as_ref().map_or(0, DiskSpine::logical_end) + self.bytes.len() as u64
+        self.prefix
+            .as_ref()
+            .map_or(0, |prefix| prefix.logical_end())
+            + self.bytes.len() as u64
     }
 
     /// Whether the spine is empty.
@@ -124,37 +139,39 @@ impl Spine {
     /// encoder and `encode` must agree byte for byte on what one record is.
     pub fn record_bytes(&self, record: &SpineRecord) -> &[u8] {
         assert!(
-            self.disk.is_none(),
+            self.prefix.is_none(),
             "record_bytes requires a standalone spine"
         );
         self.tail_bytes(record)
     }
 
     pub(crate) fn tail_bytes(&self, record: &SpineRecord) -> &[u8] {
-        let base = self.disk.as_ref().map_or(0, DiskSpine::logical_end);
+        let base = self
+            .prefix
+            .as_ref()
+            .map_or(0, |prefix| prefix.logical_end());
         &self.bytes[(record.range.start - base) as usize..(record.range.end - base) as usize]
     }
 
-    pub(crate) fn disk(&self) -> Option<&DiskSpine> {
-        self.disk.as_ref()
-    }
-
     pub(crate) fn pending_records(&self) -> &[SpineRecord] {
-        &self.records[self.disk.as_ref().map_or(0, DiskSpine::record_count)..]
+        &self.records[self
+            .prefix
+            .as_ref()
+            .map_or(0, |prefix| prefix.record_count())..]
     }
 
-    pub(crate) fn from_verified(disk: DiskSpine, records: Vec<SpineRecord>) -> Self {
+    pub(crate) fn from_verified(prefix: Arc<dyn SpinePrefix>, records: Vec<SpineRecord>) -> Self {
         Self {
-            disk: Some(disk),
+            prefix: Some(prefix),
             records,
             ..Self::new()
         }
     }
 
-    pub(crate) fn bind(&mut self, disk: DiskSpine) {
-        assert_eq!(disk.logical_end(), self.len());
-        assert_eq!(disk.record_count(), self.records.len());
-        self.disk = Some(disk);
+    pub(crate) fn bind(&mut self, prefix: Arc<dyn SpinePrefix>) {
+        assert_eq!(prefix.logical_end(), self.len());
+        assert_eq!(prefix.record_count(), self.records.len());
+        self.prefix = Some(prefix);
         self.bytes = Vec::new();
     }
 
@@ -185,10 +202,18 @@ impl Spine {
         let take = wanted.min(limit);
         let end = range.start + take as u64;
         let mut bytes = Vec::with_capacity(take);
-        let disk_end = self.disk.as_ref().map_or(0, DiskSpine::logical_end);
-        if let Some(disk) = &self.disk {
+        let disk_end = self
+            .prefix
+            .as_ref()
+            .map_or(0, |prefix| prefix.logical_end());
+        if let Some(prefix) = &self.prefix {
             if range.start < end.min(disk_end) {
-                disk.read(&self.records, range.start..end.min(disk_end), &mut bytes)
+                prefix
+                    .read(
+                        &self.records[..prefix.record_count()],
+                        range.start..end.min(disk_end),
+                        &mut bytes,
+                    )
                     .map_err(SpineError::StoredFrame)?;
             }
         }
@@ -221,7 +246,7 @@ impl Spine {
 
     /// Encodes every record with framing.
     pub fn encode(&self) -> Vec<u8> {
-        assert!(self.disk.is_none(), "encode requires a standalone spine");
+        assert!(self.prefix.is_none(), "encode requires a standalone spine");
         let mut out = Vec::new();
         for record in &self.records {
             let bytes = &self.bytes[record.range.start as usize..record.range.end as usize];

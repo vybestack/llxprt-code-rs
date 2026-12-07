@@ -4,6 +4,7 @@
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::session::context_persist::{
     context_dir, ArtifactIdentity, ContextManifest, ContextState, DurableCheckpoint,
@@ -210,7 +211,7 @@ fn publish_generation(
     let staged_spine = stage_spine(store, state, limits.spine, &dir, &stage, &committed)?;
     let extent = staged_spine
         .as_ref()
-        .or_else(|| state.store.spine_ref().disk())
+        .or(state.spine_disk.as_deref())
         .expect("staged or linked spine")
         .extent();
     let generation = state
@@ -232,7 +233,9 @@ fn publish_generation(
         return Err(ContextPublishError::DurabilityUnknown(error));
     }
     if let Some(spine) = staged_spine {
-        state.store.bind_spine(spine);
+        let spine = Arc::new(spine);
+        state.store.bind_spine(spine.clone());
+        state.spine_disk = Some(spine);
     }
     if let Some(log) = policy_log {
         state.policy_log = Some(log);
@@ -258,7 +261,8 @@ fn stage_spine(
     let spine = state.store.spine_ref();
     let logical_len = spine.len() as usize + spine.records().len() * 12;
     check_artifact_limit("sanitized", logical_len, limit)?;
-    if let Some(prior) = spine.disk() {
+    let prior = state.spine_disk.as_deref();
+    if let Some(prior) = prior {
         if spine.pending_records().is_empty()
             && link_committed(committed, stage, "sanitized", Some(prior.identity()?))
         {
@@ -266,7 +270,7 @@ fn stage_spine(
             return Ok(None);
         }
     }
-    Ok(Some(spine_disk::publish(&store.dir, dir, spine)?))
+    Ok(Some(spine_disk::publish(&store.dir, dir, spine, prior)?))
 }
 
 struct PublishedVault {

@@ -1,9 +1,10 @@
 //! The store facade: modes, retrieval index, checkpoints, and the quiesce contract.
 
 use crate::context_ingress::ingress::SpinePlacement;
-use crate::context_store::spine::{Spine, SpineError, SpineFrame, SpineLoadError};
+use crate::context_store::spine::{Spine, SpineError, SpineFrame, SpineLoadError, SpinePrefix};
 use crate::context_store::vault::{Vault, VaultError, VaultKey};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Explicit store mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,8 +242,8 @@ impl ContextStore {
         &self.spine
     }
 
-    pub(crate) fn bind_spine(&mut self, disk: crate::session::spine_disk::DiskSpine) {
-        self.spine.bind(disk);
+    pub(crate) fn bind_spine(&mut self, prefix: Arc<dyn SpinePrefix>) {
+        self.spine.bind(prefix);
     }
 
     /// Replaces the spine from encoded bytes, rebuilding the index.

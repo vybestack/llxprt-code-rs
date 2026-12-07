@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use super::context_persist::{ArtifactIdentity, CheckpointPrefix, DurableCheckpoint};
 use super::{keyed_digest, open_regular_at, payload_crypto::*};
 use crate::context_kernel::canonical::{digest, extend_digest};
-use crate::context_store::spine::{Spine, SpineRecord};
+use crate::context_store::spine::{Spine, SpinePrefix, SpineRecord};
 
 const PURPOSE: &[u8] = b"llxprt sanitized spine v11";
 const MANIFEST: &[u8] = b"llxprt spine manifest v11";
@@ -79,7 +79,7 @@ fn header(ordinal: u64, start: u64, len: usize, chunk: u32) -> [u8; HEADER] {
     hdr
 }
 
-pub(crate) struct DiskSpine {
+pub(super) struct DiskSpine {
     file: File,
     key: PayloadKey,
     extent: SpineExtent,
@@ -94,30 +94,21 @@ struct RecordOffset {
     first_fragment: usize,
 }
 
-impl DiskSpine {
-    pub(crate) fn logical_end(&self) -> u64 {
+impl SpinePrefix for DiskSpine {
+    fn logical_end(&self) -> u64 {
         self.logical_end
     }
 
-    pub(crate) fn record_count(&self) -> usize {
+    fn record_count(&self) -> usize {
         self.offsets.len()
     }
 
-    pub(super) fn extent(&self) -> SpineExtent {
-        self.extent
-    }
-
-    pub(super) fn identity(&self) -> Result<ArtifactIdentity, String> {
-        ArtifactIdentity::of(&self.file).map_err(io_error)
-    }
-
-    pub(crate) fn read(
+    fn read(
         &self,
         records: &[SpineRecord],
         range: Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
-        let records = &records[..self.record_count()];
         let first = records.partition_point(|record| record.range.end <= range.start);
         let mut buffer = Vec::new();
         for (ordinal, record) in records.iter().enumerate().skip(first) {
@@ -130,6 +121,16 @@ impl DiskSpine {
             self.read_record(ordinal, &record.range, &range, &mut buffer, out)?;
         }
         Ok(())
+    }
+}
+
+impl DiskSpine {
+    pub(super) fn extent(&self) -> SpineExtent {
+        self.extent
+    }
+
+    pub(super) fn identity(&self) -> Result<ArtifactIdentity, String> {
+        ArtifactIdentity::of(&self.file).map_err(io_error)
     }
 
     fn read_record(
@@ -169,6 +170,7 @@ pub(super) fn publish(
     session: &openat::Dir,
     dir: &openat::Dir,
     spine: &Spine,
+    prior: Option<&DiskSpine>,
 ) -> Result<DiskSpine, String> {
     let file = open_regular_at(
         dir,
@@ -182,7 +184,7 @@ pub(super) fn publish(
     let mut stored_len = 0;
     let mut offsets = Vec::with_capacity(spine.records().len());
     let mut tags = Vec::new();
-    if let Some(prior) = spine.disk() {
+    if let Some(prior) = prior {
         stored_len = copy_verified(&prior.file, prior.extent, &mut hash, &mut file)?;
         offsets.extend_from_slice(&prior.offsets);
         tags.extend_from_slice(&prior.tags);
@@ -266,7 +268,7 @@ pub(super) fn open(
     logical_limit: usize,
     prefix: &mut CheckpointPrefix,
     checkpoints: Vec<DurableCheckpoint>,
-) -> Result<Spine, String> {
+) -> Result<(DiskSpine, Vec<SpineRecord>), String> {
     let file = open_regular_at(dir, "sanitized", libc::O_RDONLY, 0).map_err(io_error)?;
     if file.metadata().map_err(io_error)?.len() != extent.stored_len
         || extent.records > logical_limit as u64 / 12
@@ -304,7 +306,7 @@ pub(super) fn open(
         return Err("context spine stored extent or digest mismatch".into());
     }
     let tags = reader.tags;
-    Ok(Spine::from_verified(
+    Ok((
         DiskSpine {
             file,
             key,

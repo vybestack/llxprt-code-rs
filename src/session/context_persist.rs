@@ -4,6 +4,7 @@
 //! `src/session/` so the session module owns the context-store coupling gate.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -131,6 +132,7 @@ pub(crate) struct ContextState {
     /// unchanged one is linked from the committed generation instead of being
     /// re-encoded. In memory only; a recovered state starts empty.
     pub(crate) published: std::cell::Cell<Option<PublishedMarks>>,
+    pub(super) spine_disk: Option<Arc<super::spine_disk::DiskSpine>>,
     pub(super) spine_manifest_key: [u8; 32],
     pub(super) spine_committed: Cell<Option<(u64, super::spine_disk::SpineExtent)>>,
     pub(super) checkpoint_prefix: CheckpointPrefix,
@@ -272,6 +274,7 @@ fn context_state(root: &[u8], store: crate::context_store::store::ContextStore) 
         recovered_checkpoints: None,
         request_prefixes: Default::default(),
         published: std::cell::Cell::new(None),
+        spine_disk: None,
         spine_manifest_key: super::spine_disk::manifest_key(root),
         spine_committed: Cell::new(None),
         checkpoint_prefix: CheckpointPrefix::new(&super::keyed_digest::derive_key(

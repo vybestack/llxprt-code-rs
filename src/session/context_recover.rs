@@ -5,6 +5,9 @@
 
 use super::spine_disk;
 use std::path::Path;
+use std::sync::Arc;
+
+use crate::context_store::spine::Spine;
 
 use crate::session::context_persist::{
     existing_context_state, ContextState, PersistedManifest, CHECKPOINT_RELOAD_MAX,
@@ -26,10 +29,8 @@ pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState
     let Some((dir, manifest)) = open_committed_generation(store)? else {
         return recover_quiesce_marker(store, state);
     };
-    let (spine, extent) = recover_spine(&store.dir, &dir, &manifest, &mut state)?;
+    recover_spine(&store.dir, &dir, &manifest, &mut state)?;
     state.generation = manifest.generation;
-    state.spine_committed.set(Some((state.generation, extent)));
-    state.store.install_verified_spine(spine);
     // The recorded kernel chain (132): the next sequence and head checksum the
     // previous process's executor reached. Recovery reads it back so the
     // session resumes the chain instead of restarting the total order at
@@ -64,7 +65,7 @@ fn recover_spine(
     dir: &openat::Dir,
     manifest: &PersistedManifest,
     state: &mut ContextState,
-) -> Result<(crate::context_store::spine::Spine, spine_disk::SpineExtent), String> {
+) -> Result<(), String> {
     if manifest.format_version != super::STORE_VERSION || manifest.generation == 0 {
         return Err("invalid context manifest format or generation".into());
     }
@@ -83,7 +84,7 @@ fn recover_spine(
             Err(error) => return Err(format!("context checkpoints unreadable: {error}")),
         };
     let key = spine_disk::read_key(session)?;
-    let spine = spine_disk::open(
+    let (disk, records) = spine_disk::open(
         dir,
         extent,
         key,
@@ -91,7 +92,15 @@ fn recover_spine(
         &mut state.checkpoint_prefix,
         checkpoints,
     )?;
-    Ok((spine, extent))
+    let disk = Arc::new(disk);
+    state
+        .store
+        .install_verified_spine(Spine::from_verified(disk.clone(), records));
+    state.spine_disk = Some(disk);
+    state
+        .spine_committed
+        .set(Some((manifest.generation, extent)));
+    Ok(())
 }
 
 // Only an absent committed name can select .prev. A present generation with
