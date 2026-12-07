@@ -1,5 +1,5 @@
 diff --git a/vendor/serdes-ai-agent/Cargo.lock b/vendor/serdes-ai-agent/Cargo.lock
-index bbe9c12..8b3c7ca 100644
+index bbe9c12..b3bbdfc 100644
 --- a/vendor/serdes-ai-agent/Cargo.lock
 +++ b/vendor/serdes-ai-agent/Cargo.lock
 @@ -4,43 +4,43 @@ version = 3
@@ -1075,10 +1075,10 @@ index bbe9c12..8b3c7ca 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -2139,7 +2139,7 @@ index 5f962a4..7dbf5d5 100644
  
                  let _ = tx
 diff --git a/vendor/serdes-ai-core/Cargo.lock b/vendor/serdes-ai-core/Cargo.lock
-index be85679..881119a 100644
+index be85679..28aee13 100644
 --- a/vendor/serdes-ai-core/Cargo.lock
 +++ b/vendor/serdes-ai-core/Cargo.lock
 @@ -4,44 +4,33 @@ version = 3
@@ -2993,10 +2993,10 @@ index be85679..881119a 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -4166,7 +4166,7 @@ index f281a40..4251aaf 100644
   "proc-macro2",
   "quote",
 diff --git a/vendor/serdes-ai-models/Cargo.lock b/vendor/serdes-ai-models/Cargo.lock
-index 534e4a8..c52e922 100644
+index 534e4a8..357f892 100644
 --- a/vendor/serdes-ai-models/Cargo.lock
 +++ b/vendor/serdes-ai-models/Cargo.lock
 @@ -4,33 +4,33 @@ version = 3
@@ -6165,10 +6165,10 @@ index 534e4a8..c52e922 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -19056,7 +19056,7 @@ index 0000000..8dfd48e
 +    }
 +}
 diff --git a/vendor/serdes-ai-output/Cargo.lock b/vendor/serdes-ai-output/Cargo.lock
-index b306f5b..04358dc 100644
+index b306f5b..880a0ce 100644
 --- a/vendor/serdes-ai-output/Cargo.lock
 +++ b/vendor/serdes-ai-output/Cargo.lock
 @@ -2,116 +2,46 @@
@@ -20295,10 +20295,10 @@ index b306f5b..04358dc 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -21234,7 +21234,7 @@ index 98ac82d..e199140 100644
  [dev-dependencies]
  tokio-test = { workspace = true }
 diff --git a/vendor/serdes-ai-providers/Cargo.lock b/vendor/serdes-ai-providers/Cargo.lock
-index 23e6c72..b379844 100644
+index 23e6c72..a6c1500 100644
 --- a/vendor/serdes-ai-providers/Cargo.lock
 +++ b/vendor/serdes-ai-providers/Cargo.lock
 @@ -4,37 +4,37 @@ version = 3
@@ -22285,10 +22285,10 @@ index 23e6c72..b379844 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -25289,7 +25289,7 @@ index 31c55f7..81061d2 100644
  }
 diff --git a/vendor/serdes-ai-responses/Cargo.lock b/vendor/serdes-ai-responses/Cargo.lock
 new file mode 100644
-index 0000000..1a97381
+index 0000000..1a0f35c
 --- /dev/null
 +++ b/vendor/serdes-ai-responses/Cargo.lock
 @@ -0,0 +1,2124 @@
@@ -26447,9 +26447,9 @@ index 0000000..1a97381
 +
 +[[package]]
 +name = "serde_json"
-+version = "1.0.151"
++version = "1.0.157"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 +dependencies = [
 + "itoa",
 + "memchr",
@@ -34839,7 +34839,7 @@ index e662236..0000000
 -    }
 -}
 diff --git a/vendor/serdes-ai-retries/Cargo.lock b/vendor/serdes-ai-retries/Cargo.lock
-index f00ac17..9d9d3b2 100644
+index f00ac17..c042aa3 100644
 --- a/vendor/serdes-ai-retries/Cargo.lock
 +++ b/vendor/serdes-ai-retries/Cargo.lock
 @@ -4,28 +4,28 @@ version = 3
@@ -35727,10 +35727,10 @@ index f00ac17..9d9d3b2 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -36998,7 +36998,7 @@ index 2f98776..02f9a6e 100644
 +    }
  }
 diff --git a/vendor/serdes-ai-streaming/Cargo.lock b/vendor/serdes-ai-streaming/Cargo.lock
-index ce6da03..2400dd2 100644
+index ce6da03..8583a31 100644
 --- a/vendor/serdes-ai-streaming/Cargo.lock
 +++ b/vendor/serdes-ai-streaming/Cargo.lock
 @@ -4,44 +4,44 @@ version = 3
@@ -37869,10 +37869,10 @@ index ce6da03..2400dd2 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -38957,7 +38957,7 @@ index b0108f4..364938d 100644
          assert!(matches!(converted, WsStreamMessage::Text(s) if s == "hello"));
  
 diff --git a/vendor/serdes-ai-tools/Cargo.lock b/vendor/serdes-ai-tools/Cargo.lock
-index a447076..ca4ec50 100644
+index a447076..a01b2d3 100644
 --- a/vendor/serdes-ai-tools/Cargo.lock
 +++ b/vendor/serdes-ai-tools/Cargo.lock
 @@ -2,116 +2,46 @@
@@ -40472,10 +40472,10 @@ index a447076..ca4ec50 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -42795,7 +42795,7 @@ index 86f6da6..fb810d0 100644
  pub mod deferred;
  pub mod definition;
 diff --git a/vendor/serdes-ai-toolsets/Cargo.lock b/vendor/serdes-ai-toolsets/Cargo.lock
-index 1d03852..48a2a45 100644
+index 1d03852..b7274c5 100644
 --- a/vendor/serdes-ai-toolsets/Cargo.lock
 +++ b/vendor/serdes-ai-toolsets/Cargo.lock
 @@ -4,44 +4,44 @@ version = 3
@@ -43489,10 +43489,10 @@ index 1d03852..48a2a45 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -44168,7 +44168,7 @@ index 7dbe328..b6e5005 100644
  [dependencies.thiserror]
  version = "1.0"
 diff --git a/vendor/serdes-ai/Cargo.lock b/vendor/serdes-ai/Cargo.lock
-index 3e9d926..7b9d8e7 100644
+index 3e9d926..7d9fe6b 100644
 --- a/vendor/serdes-ai/Cargo.lock
 +++ b/vendor/serdes-ai/Cargo.lock
 @@ -4,27 +4,27 @@ version = 3
@@ -46179,10 +46179,10 @@ index 3e9d926..7b9d8e7 100644
  [[package]]
  name = "serde_json"
 -version = "1.0.149"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
