@@ -362,7 +362,7 @@ async fn run_ws_turn(
 
         let socket = session.socket.as_mut().expect("socket ensured above");
         let bytes = serde_json::to_vec(&frame).map_err(ModelError::Serialization)?;
-        serdes_ai_models::telemetry::wire_projection(&bytes)?;
+        serdes_ai_models::telemetry::wire_projection(bytes)?;
         let mut outcome = match socket.send_json(&frame).await {
             Ok(()) => None,
             Err(e) => Some(if streamed_any {
@@ -871,7 +871,7 @@ impl OpenResponsesModel {
             request.stream = Some(false);
 
             let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-            serdes_ai_models::telemetry::wire_projection(&bytes)?;
+            let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
             let mut http = inner
                 .http
                 .post(&inner.endpoint)
@@ -993,7 +993,7 @@ async fn run_http_stream(
         request.stream = Some(true);
 
         let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-        serdes_ai_models::telemetry::wire_projection(&bytes)?;
+        let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
         let mut http = inner
             .http
             .post(&inner.endpoint)

@@ -7333,7 +7333,7 @@ index b35e397..913af57 100644
  ## Installation
  
 diff --git a/vendor/serdes-ai-models/src/anthropic/model.rs b/vendor/serdes-ai-models/src/anthropic/model.rs
-index 0d35170..16b79a8 100644
+index 0d35170..a2d7ea9 100644
 --- a/vendor/serdes-ai-models/src/anthropic/model.rs
 +++ b/vendor/serdes-ai-models/src/anthropic/model.rs
 @@ -7,7 +7,6 @@ use crate::model::{Model, ModelRequestParameters, StreamedResponse, ToolChoice};
@@ -7548,7 +7548,7 @@ index 0d35170..16b79a8 100644
  
 -        let response = request.json(&body).send().await?;
 +        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-+        crate::telemetry::wire_projection(&bytes)?;
++        let bytes = crate::telemetry::wire_projection(bytes)?;
 +        crate::telemetry::request_sent();
 +        let response = request.body(bytes).send().await?;
 +        crate::telemetry::headers();
@@ -7576,7 +7576,7 @@ index 0d35170..16b79a8 100644
  
 -        let response = request.json(&body).send().await?;
 +        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-+        crate::telemetry::wire_projection(&bytes)?;
++        let bytes = crate::telemetry::wire_projection(bytes)?;
 +        crate::telemetry::request_sent();
 +        let response = request.body(bytes).send().await?;
 +        crate::telemetry::headers();
@@ -15422,7 +15422,7 @@ index 97d1a2d..a67f673 100644
 +    }
  }
 diff --git a/vendor/serdes-ai-models/src/openai/chat.rs b/vendor/serdes-ai-models/src/openai/chat.rs
-index 9471b5b..17b7ceb 100644
+index 9471b5b..4ef4518 100644
 --- a/vendor/serdes-ai-models/src/openai/chat.rs
 +++ b/vendor/serdes-ai-models/src/openai/chat.rs
 @@ -2,12 +2,11 @@
@@ -15791,7 +15791,7 @@ index 9471b5b..17b7ceb 100644
  
 -        let response = request.json(&body).send().await?;
 +        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-+        crate::telemetry::wire_projection(&bytes)?;
++        let bytes = crate::telemetry::wire_projection(bytes)?;
 +        crate::telemetry::request_sent();
 +        let response = request.body(bytes).send().await?;
 +        crate::telemetry::headers();
@@ -15842,7 +15842,7 @@ index 9471b5b..17b7ceb 100644
  
 -        let response = request.json(&body).send().await?;
 +        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-+        crate::telemetry::wire_projection(&bytes)?;
++        let bytes = crate::telemetry::wire_projection(bytes)?;
 +        crate::telemetry::request_sent();
 +        let response = request.body(bytes).send().await?;
 +        crate::telemetry::headers();
@@ -16111,7 +16111,7 @@ index c1e00c9..34b9981 100644
  
  /// Create a new OpenAI chat model.
 diff --git a/vendor/serdes-ai-models/src/openai/responses.rs b/vendor/serdes-ai-models/src/openai/responses.rs
-index 9384750..d2d0fb6 100644
+index 9384750..4f5e438 100644
 --- a/vendor/serdes-ai-models/src/openai/responses.rs
 +++ b/vendor/serdes-ai-models/src/openai/responses.rs
 @@ -18,8 +18,7 @@ use reqwest::Client;
@@ -16907,7 +16907,7 @@ index 9384750..d2d0fb6 100644
  
 -        let response = request.json(&body).send().await?;
 +        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-+        crate::telemetry::wire_projection(&bytes)?;
++        let bytes = crate::telemetry::wire_projection(bytes)?;
 +        crate::telemetry::request_sent();
 +        let response = request.body(bytes).send().await?;
 +        crate::telemetry::headers();
@@ -18181,11 +18181,12 @@ index 0000000..a389f6c
 +}
 diff --git a/vendor/serdes-ai-models/src/telemetry.rs b/vendor/serdes-ai-models/src/telemetry.rs
 new file mode 100644
-index 0000000..627563b
+index 0000000..8dfd48e
 --- /dev/null
 +++ b/vendor/serdes-ai-models/src/telemetry.rs
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,164 @@
 +//! Request-local transport facts and transient exact send projection.
++use bytes::Bytes;
 +use std::sync::{Arc, Mutex};
 +use std::time::Instant;
 +
@@ -18203,7 +18204,7 @@ index 0000000..627563b
 +    /// Provider-reported total tokens, when present on SSE completion.
 +    pub total_tokens: Option<u64>,
 +    /// Exact serialized send projection; transient and never a diagnostic.
-+    pub wire: Option<Vec<u8>>,
++    pub wire: Option<Bytes>,
 +}
 +
 +/// A per-request collector explicitly propagated to transport reader tasks.
@@ -18243,12 +18244,22 @@ index 0000000..627563b
 +    pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
 +        CURRENT.scope(self.clone(), future).await
 +    }
-+    /// Read the collector without resetting it.
++    /// Read the collector without resetting it or copying the wire body.
 +    pub fn snapshot(&self) -> Observation {
 +        self.observation
 +            .lock()
 +            .expect("transport observation mutex")
 +            .clone()
++    }
++
++    /// Consume the current attempt's facts, releasing the collector's body handle.
++    pub fn take_observation(&self) -> Observation {
++        std::mem::take(
++            &mut *self
++                .observation
++                .lock()
++                .expect("transport observation mutex"),
++        )
 +    }
 +}
 +
@@ -18308,20 +18319,22 @@ index 0000000..627563b
 +
 +/// Retain the exact selected send projection before transport, not abstract history.
 +/// A continuation can select a suffix; consumers must not count omitted history.
-+pub fn wire_projection(bytes: &[u8]) -> Result<(), crate::ModelError> {
++pub fn wire_projection(bytes: Vec<u8>) -> Result<Bytes, crate::ModelError> {
++    let bytes = Bytes::from(bytes);
 +    CURRENT
 +        .try_with(|collector| {
 +            collector
 +                .observation
 +                .lock()
 +                .expect("transport observation mutex")
-+                .wire = Some(bytes.to_vec());
++                .wire = Some(bytes.clone());
 +            match &collector.wire_gate {
-+                Some(gate) => gate(bytes),
++                Some(gate) => gate(&bytes),
 +                None => Ok(()),
 +            }
 +        })
-+        .unwrap_or(Ok(()))
++        .unwrap_or(Ok(()))?;
++    Ok(bytes)
 +}
 +
 +impl std::fmt::Debug for Observation {
@@ -18332,7 +18345,7 @@ index 0000000..627563b
 +            .field("completed_ms", &self.completed_ms)
 +            .field("reasoning_tokens", &self.reasoning_tokens)
 +            .field("total_tokens", &self.total_tokens)
-+            .field("wire_bytes", &self.wire.as_ref().map(Vec::len))
++            .field("wire_bytes", &self.wire.as_ref().map(Bytes::len))
 +            .finish()
 +    }
 +}
@@ -27410,7 +27423,7 @@ index 0000000..45d03c3
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/client/mod.rs b/vendor/serdes-ai-responses/src/client/mod.rs
-index f90cc22..d8c2c95 100644
+index f90cc22..613c5d1 100644
 --- a/vendor/serdes-ai-responses/src/client/mod.rs
 +++ b/vendor/serdes-ai-responses/src/client/mod.rs
 @@ -6,6 +6,9 @@
@@ -27534,7 +27547,7 @@ index f90cc22..d8c2c95 100644
  
          let socket = session.socket.as_mut().expect("socket ensured above");
 +        let bytes = serde_json::to_vec(&frame).map_err(ModelError::Serialization)?;
-+        serdes_ai_models::telemetry::wire_projection(&bytes)?;
++        serdes_ai_models::telemetry::wire_projection(bytes)?;
          let mut outcome = match socket.send_json(&frame).await {
              Ok(()) => None,
              Err(e) => Some(if streamed_any {
@@ -27876,7 +27889,7 @@ index f90cc22..d8c2c95 100644
  
 -            let mut http = inner.http.post(&inner.endpoint).json(&request);
 +            let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-+            serdes_ai_models::telemetry::wire_projection(&bytes)?;
++            let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
 +            let mut http = inner
 +                .http
 +                .post(&inner.endpoint)
@@ -27995,7 +28008,7 @@ index f90cc22..d8c2c95 100644
  
 -        let mut http = inner.http.post(&inner.endpoint).json(&request);
 +        let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-+        serdes_ai_models::telemetry::wire_projection(&bytes)?;
++        let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
 +        let mut http = inner
 +            .http
 +            .post(&inner.endpoint)

@@ -1312,7 +1312,7 @@ impl Model for OpenAIResponsesModel {
         }
 
         let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-        crate::telemetry::wire_projection(&bytes)?;
+        let bytes = crate::telemetry::wire_projection(bytes)?;
         crate::telemetry::request_sent();
         let response = request.body(bytes).send().await?;
         crate::telemetry::headers();
