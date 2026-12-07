@@ -1,4 +1,5 @@
 //! Request-local transport facts and transient exact send projection.
+use bytes::Bytes;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -16,7 +17,7 @@ pub struct Observation {
     /// Provider-reported total tokens, when present on SSE completion.
     pub total_tokens: Option<u64>,
     /// Exact serialized send projection; transient and never a diagnostic.
-    pub wire: Option<Vec<u8>>,
+    pub wire: Option<Bytes>,
 }
 
 /// A per-request collector explicitly propagated to transport reader tasks.
@@ -56,12 +57,22 @@ impl Collector {
     pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
         CURRENT.scope(self.clone(), future).await
     }
-    /// Read the collector without resetting it.
+    /// Read the collector without resetting it or copying the wire body.
     pub fn snapshot(&self) -> Observation {
         self.observation
             .lock()
             .expect("transport observation mutex")
             .clone()
+    }
+
+    /// Consume the current attempt's facts, releasing the collector's body handle.
+    pub fn take_observation(&self) -> Observation {
+        std::mem::take(
+            &mut *self
+                .observation
+                .lock()
+                .expect("transport observation mutex"),
+        )
     }
 }
 
@@ -121,20 +132,22 @@ pub fn completed_usage(total: Option<u64>, reasoning: Option<u64>) {
 
 /// Retain the exact selected send projection before transport, not abstract history.
 /// A continuation can select a suffix; consumers must not count omitted history.
-pub fn wire_projection(bytes: &[u8]) -> Result<(), crate::ModelError> {
+pub fn wire_projection(bytes: Vec<u8>) -> Result<Bytes, crate::ModelError> {
+    let bytes = Bytes::from(bytes);
     CURRENT
         .try_with(|collector| {
             collector
                 .observation
                 .lock()
                 .expect("transport observation mutex")
-                .wire = Some(bytes.to_vec());
+                .wire = Some(bytes.clone());
             match &collector.wire_gate {
-                Some(gate) => gate(bytes),
+                Some(gate) => gate(&bytes),
                 None => Ok(()),
             }
         })
-        .unwrap_or(Ok(()))
+        .unwrap_or(Ok(()))?;
+    Ok(bytes)
 }
 
 impl std::fmt::Debug for Observation {
@@ -145,7 +158,7 @@ impl std::fmt::Debug for Observation {
             .field("completed_ms", &self.completed_ms)
             .field("reasoning_tokens", &self.reasoning_tokens)
             .field("total_tokens", &self.total_tokens)
-            .field("wire_bytes", &self.wire.as_ref().map(Vec::len))
+            .field("wire_bytes", &self.wire.as_ref().map(Bytes::len))
             .finish()
     }
 }

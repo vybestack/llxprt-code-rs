@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 
 /// Chat completion request.
 #[derive(Debug, Clone, Serialize)]
-pub struct ChatCompletionRequest {
+pub struct ChatCompletionRequest<Messages = Vec<ChatMessage>> {
     /// Model to use.
     pub model: String,
     /// Messages in the conversation.
-    pub messages: Vec<ChatMessage>,
+    pub messages: Messages,
     /// Sampling temperature.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,

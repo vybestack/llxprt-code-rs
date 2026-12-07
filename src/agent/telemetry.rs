@@ -43,7 +43,7 @@ impl Turn<'_> {
             &self.calibration.borrow(),
         );
         let mut result = self.round_once_inner(requests, tools, reattempt, &collector);
-        let observed = collector.snapshot();
+        let mut observed = collector.take_observation();
         let wall = started.elapsed();
         if let Ok(reply) = &mut result {
             reply.usage.reasoning_tokens =
@@ -77,7 +77,7 @@ impl Turn<'_> {
         }
         self.fill_usage(&mut call, &result);
         call.request_bound = self
-            .measure_bound(observed.wire.as_deref(), call.input_tokens)
+            .measure_bound(observed.wire.take().as_deref(), call.input_tokens)
             .map_err(RoundFailure::Calibration)?;
         result = self.validated_reply(result);
         result = enforce_calibration(&call, result);
