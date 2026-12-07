@@ -622,3 +622,32 @@ fn policy_recovery_and_staged_retry_preserve_each_event_once() {
         format!("{first}\n{second}\n{third}")
     );
 }
+
+#[test]
+fn staging_larger_histories_uses_bounded_heap_scratch() {
+    let (_root, store, mut state) = prepared_store("disk-history-stage-scratch");
+    state
+        .store
+        .sanitized_append(&vec![b'x'; 512 << 10])
+        .unwrap();
+    for _ in 0..2400 {
+        wrap_up(&mut state);
+    }
+    context_publish::persist_context(&store, &state).unwrap();
+    assert!(
+        std::fs::metadata(committed(&store, "events.log"))
+            .unwrap()
+            .len()
+            > 256 << 10
+    );
+    let mut state = context_recover::recover_context_state(&store).unwrap();
+    state.store.sanitized_append(b"pending spine").unwrap();
+    wrap_up(&mut state);
+    let peak = crate::allocation_counters::test_peak(|| {
+        context_publish::persist_context(&store, &state).unwrap();
+    });
+    assert!(
+        peak <= 128 << 10,
+        "publishing used {peak} bytes of live heap scratch"
+    );
+}
