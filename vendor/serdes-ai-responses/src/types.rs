@@ -16,7 +16,7 @@ use serde_json::Value;
 /// A `POST /v1/responses` request body (also carried by websocket
 /// `response.create` frames, minus the HTTP-specific fields).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateResponseRequest {
+pub struct CreateResponseRequest<Input = ResponseInput> {
     /// Model name requested by the client.
     ///
     /// The server serves the model it was configured with; the requested name
@@ -30,7 +30,7 @@ pub struct CreateResponseRequest {
 
     /// Conversation input: a plain string or a list of input items.
     #[serde(default)]
-    pub input: ResponseInput,
+    pub input: Input,
 
     /// System/developer instructions, prepended to the history.
     #[serde(default, skip_serializing_if = "Option::is_none")]

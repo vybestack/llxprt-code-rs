@@ -4,6 +4,7 @@ use crate::error::ResponsesError;
 use crate::types::*;
 use base64::Engine as _;
 use chrono::Utc;
+use serde::ser::{Error as _, Serialize, SerializeSeq, Serializer};
 use serdes_ai_core::messages::{
     BuiltinToolReturnPart, ImageContent, ModelRequest, ModelRequestPart, ModelResponse,
     ModelResponsePart, SystemPromptPart, TextPart, ThinkingPart, ToolCallArgs, ToolCallPart,
@@ -74,48 +75,99 @@ pub fn history_to_wire(
     messages: &[ModelRequest],
     skip: usize,
 ) -> Result<(Option<String>, Vec<InputItem>), ResponsesError> {
-    let mut instructions: Vec<String> = Vec::new();
     let mut items = Vec::new();
+    emit_inputs(messages, skip, std::convert::identity, |item| {
+        items.push(item);
+        Ok(())
+    })?;
+    Ok((instructions(messages), items))
+}
 
-    for (index, request) in messages.iter().enumerate() {
-        for part in &request.parts {
-            match part {
-                ModelRequestPart::SystemPrompt(system) => {
-                    instructions.push(system.content.clone());
+fn instructions(messages: &[ModelRequest]) -> Option<String> {
+    let parts: Vec<_> = messages
+        .iter()
+        .flat_map(ModelRequest::system_prompts)
+        .map(|part| part.content.as_str())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+pub(crate) struct CodexInputs<'a>(&'a [ModelRequest]);
+
+impl<'a> CodexInputs<'a> {
+    pub(crate) fn new(
+        messages: &'a [ModelRequest],
+    ) -> Result<(Option<String>, Self), ResponsesError> {
+        for part in messages.iter().flat_map(ModelRequest::user_prompts) {
+            if let UserContent::Parts(parts) = &part.content {
+                for part in parts {
+                    validate_user_part(part)?;
                 }
-                ModelRequestPart::UserPrompt(prompt) if index >= skip => {
-                    items.push(InputItem::Easy(EasyInputMessage {
-                        role: InputRole::User,
-                        content: Some(user_content_to_wire(&prompt.content)?),
-                    }));
+            }
+        }
+        Ok((instructions(messages), Self(messages)))
+    }
+}
+
+impl Serialize for CodexInputs<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        emit_inputs(self.0, 0, S::Error::custom, |item| {
+            seq.serialize_element(&item)
+        })?;
+        seq.end()
+    }
+}
+
+fn emit_inputs<E>(
+    messages: &[ModelRequest],
+    skip: usize,
+    convert_error: impl Fn(ResponsesError) -> E,
+    mut emit: impl FnMut(InputItem) -> Result<(), E>,
+) -> Result<(), E> {
+    for part in messages
+        .iter()
+        .skip(skip)
+        .flat_map(|request| &request.parts)
+    {
+        match part {
+            ModelRequestPart::SystemPrompt(_) => {}
+            ModelRequestPart::UserPrompt(prompt) => emit(InputItem::Easy(EasyInputMessage {
+                role: InputRole::User,
+                content: Some(user_content_to_wire(&prompt.content).map_err(&convert_error)?),
+            }))?,
+            ModelRequestPart::ToolReturn(tool_return) => {
+                emit(function_call_output_item(tool_return))?
+            }
+            ModelRequestPart::BuiltinToolReturn(tool_return) => {
+                emit(builtin_tool_return_item(tool_return))?
+            }
+            ModelRequestPart::ModelResponse(response) => {
+                for item in response_parts_to_items(response) {
+                    emit(item)?;
                 }
-                ModelRequestPart::ToolReturn(tool_return) if index >= skip => {
-                    items.push(function_call_output_item(tool_return));
-                }
-                ModelRequestPart::BuiltinToolReturn(tool_return) if index >= skip => {
-                    items.push(builtin_tool_return_item(tool_return));
-                }
-                ModelRequestPart::ModelResponse(response) if index >= skip => {
-                    items.extend(response_parts_to_items(response));
-                }
-                ModelRequestPart::RetryPrompt(retry) if index >= skip => {
-                    tracing::debug!(tool_call_id = ?retry.tool_call_id, "dropping retry prompt from responses input");
-                }
-                _ => {}
+            }
+            ModelRequestPart::RetryPrompt(retry) => {
+                tracing::debug!(tool_call_id = ?retry.tool_call_id, "dropping retry prompt from responses input");
             }
         }
     }
+    Ok(())
+}
 
-    let instructions = if instructions.is_empty() {
-        None
-    } else {
-        Some(instructions.join(
-            "
-
-",
-        ))
-    };
-    Ok((instructions, items))
+fn validate_user_part(part: &UserContentPart) -> Result<(), ResponsesError> {
+    match part {
+        UserContentPart::Text { .. } | UserContentPart::Image { .. } => Ok(()),
+        UserContentPart::Video { .. }
+        | UserContentPart::Document { .. }
+        | UserContentPart::File { .. } => Err(ResponsesError::InvalidRequest(
+            "video/document/file input parts are not supported by the responses protocol client"
+                .into(),
+        )),
+        UserContentPart::Audio { .. } => Err(ResponsesError::InvalidRequest(
+            "audio input parts are not supported by the responses protocol client".into(),
+        )),
+    }
 }
 
 fn user_content_to_wire(content: &UserContent) -> Result<InputMessageContent, ResponsesError> {
@@ -142,20 +194,7 @@ fn user_content_to_wire(content: &UserContent) -> Result<InputMessageContent, Re
                             detail: None,
                         });
                     }
-                    UserContentPart::Video { .. }
-                    | UserContentPart::Document { .. }
-                    | UserContentPart::File { .. } => {
-                        return Err(ResponsesError::InvalidRequest(
-                            "video/document/file input parts are not supported by the responses protocol client"
-                                .to_string(),
-                        ));
-                    }
-                    UserContentPart::Audio { .. } => {
-                        return Err(ResponsesError::InvalidRequest(
-                            "audio input parts are not supported by the responses protocol client"
-                                .to_string(),
-                        ));
-                    }
+                    part => validate_user_part(part)?,
                 }
             }
             Ok(InputMessageContent::Parts(converted))
@@ -188,71 +227,65 @@ fn builtin_tool_return_item(tool_return: &BuiltinToolReturnPart) -> InputItem {
     })
 }
 
-fn response_parts_to_items(response: &ModelResponse) -> Vec<InputItem> {
-    response
-        .parts
-        .iter()
-        .filter_map(|part| match part {
-            ModelResponsePart::Text(text) => Some(InputItem::Typed(TypedInputItem::Message {
-                phase: text
+fn response_parts_to_items(response: &ModelResponse) -> impl Iterator<Item = InputItem> + '_ {
+    response.parts.iter().filter_map(|part| match part {
+        ModelResponsePart::Text(text) => Some(InputItem::Typed(TypedInputItem::Message {
+            phase: text
+                .provider_details
+                .as_ref()
+                .and_then(|d| d.get("phase"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            role: InputRole::Assistant,
+            content: Some(InputMessageContent::Parts(vec![
+                InputContentPart::OutputText {
+                    text: text.content.clone(),
+                },
+            ])),
+        })),
+        ModelResponsePart::Thinking(thinking) => {
+            let encrypted_content = thinking
+                .provider_details
+                .as_ref()
+                .and_then(|details| details.get("encrypted_content"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            Some(InputItem::Typed(TypedInputItem::Reasoning {
+                id: thinking.id.clone(),
+                summary: thinking
                     .provider_details
                     .as_ref()
-                    .and_then(|d| d.get("phase"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-                role: InputRole::Assistant,
-                content: Some(InputMessageContent::Parts(vec![
-                    InputContentPart::OutputText {
-                        text: text.content.clone(),
-                    },
-                ])),
-            })),
-            ModelResponsePart::Thinking(thinking) => {
-                let encrypted_content = thinking
+                    .and_then(|d| d.get("summary"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
+                encrypted_content,
+                extra: thinking
                     .provider_details
                     .as_ref()
-                    .and_then(|details| details.get("encrypted_content"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string);
-                Some(InputItem::Typed(TypedInputItem::Reasoning {
-                    id: thinking.id.clone(),
-                    summary: thinking
-                        .provider_details
-                        .as_ref()
-                        .and_then(|d| d.get("summary"))
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_default(),
-                    encrypted_content,
-                    extra: thinking
-                        .provider_details
-                        .as_ref()
-                        .map(|d| {
-                            d.iter()
-                                .filter(|(k, _)| {
-                                    k.as_str() != "summary" && k.as_str() != "encrypted_content"
-                                })
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                }))
-            }
-            ModelResponsePart::ToolCall(call) => {
-                Some(InputItem::Typed(TypedInputItem::FunctionCall {
-                    call_id: call
-                        .tool_call_id
-                        .clone()
-                        .unwrap_or_else(|| call.tool_name.clone()),
-                    name: call.tool_name.clone(),
-                    arguments: call
-                        .args
-                        .to_json_string()
-                        .unwrap_or_else(|_| "{}".to_string()),
-                }))
-            }
-            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => None,
-        })
-        .collect()
+                    .map(|d| {
+                        d.iter()
+                            .filter(|(k, _)| {
+                                k.as_str() != "summary" && k.as_str() != "encrypted_content"
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            }))
+        }
+        ModelResponsePart::ToolCall(call) => Some(InputItem::Typed(TypedInputItem::FunctionCall {
+            call_id: call
+                .tool_call_id
+                .clone()
+                .unwrap_or_else(|| call.tool_name.clone()),
+            name: call.tool_name.clone(),
+            arguments: call
+                .args
+                .to_json_string()
+                .unwrap_or_else(|_| "{}".to_string()),
+        })),
+        ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => None,
+    })
 }
 
 /// Map completed output items back onto serdesAI response parts (used by the

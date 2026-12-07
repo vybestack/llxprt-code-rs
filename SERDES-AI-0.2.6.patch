@@ -28058,10 +28058,10 @@ index 0000000..45d03c3
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/client/mod.rs b/vendor/serdes-ai-responses/src/client/mod.rs
-index f90cc22..613c5d1 100644
+index f90cc22..01a2e66 100644
 --- a/vendor/serdes-ai-responses/src/client/mod.rs
 +++ b/vendor/serdes-ai-responses/src/client/mod.rs
-@@ -6,6 +6,9 @@
+@@ -6,17 +6,20 @@
  //! sends the new input items.
  
  mod assembler;
@@ -28069,9 +28069,10 @@ index f90cc22..613c5d1 100644
 +mod sse;
 +mod sse_json;
  
- use crate::convert::{history_to_wire, tool_choice_to_wire, tool_to_wire};
+-use crate::convert::{history_to_wire, tool_choice_to_wire, tool_to_wire};
++use crate::convert::{history_to_wire, tool_choice_to_wire, tool_to_wire, CodexInputs};
  use crate::error::{codes, WsErrorEnvelope};
-@@ -13,10 +16,10 @@ use crate::types::{
+ use crate::types::{
      CreateResponseRequest, ReasoningSettings, ResponseObject, ResponseStatus, StreamEvent,
  };
  use async_trait::async_trait;
@@ -28262,7 +28263,7 @@ index f90cc22..613c5d1 100644
              match translated {
                  Ok(event) => {
                      if sink.send(event).await.is_err() {
-@@ -472,6 +546,9 @@ fn build_request(
+@@ -472,7 +546,33 @@ fn build_request(
      previous_response_id: Option<String>,
      store: bool,
  ) -> Result<CreateResponseRequest, ModelError> {
@@ -28270,12 +28271,37 @@ index f90cc22..613c5d1 100644
 +    // turn can be skipped as already-sent.
 +    let skip = if inner.codex_http { 0 } else { skip };
      let (instructions, items) = history_to_wire(messages, skip).map_err(client_error)?;
++    let input = if items.is_empty() && !inner.codex_http {
++        crate::types::ResponseInput::Text(String::new())
++    } else {
++        crate::types::ResponseInput::Items(items)
++    };
++    Ok(request_fields(
++        inner,
++        settings,
++        params,
++        (instructions, input),
++        previous_response_id,
++        store,
++    ))
++}
++
++fn request_fields<I>(
++    inner: &Inner,
++    settings: &ModelSettings,
++    params: &ModelRequestParameters,
++    (instructions, input): (Option<String>, I),
++    previous_response_id: Option<String>,
++    store: bool,
++) -> CreateResponseRequest<I> {
      let tools: Option<Vec<_>> = if params.tools.is_empty() {
          None
-@@ -484,11 +561,32 @@ fn build_request(
+     } else {
+@@ -484,19 +584,35 @@ fn build_request(
                  .collect(),
          )
      };
+-    Ok(CreateResponseRequest {
 +    let (store, previous_response_id, max_output_tokens) = if inner.codex_http {
 +        // The ChatGPT codex backend stores nothing and rejects the output
 +        // cap parameter outright.
@@ -28283,9 +28309,13 @@ index f90cc22..613c5d1 100644
 +    } else {
 +        (store, previous_response_id, settings.max_tokens)
 +    };
-     Ok(CreateResponseRequest {
++    CreateResponseRequest {
          model: inner.model_name.clone(),
 -        input: if items.is_empty() {
+-            crate::types::ResponseInput::Text(String::new())
+-        } else {
+-            crate::types::ResponseInput::Items(items)
+-        },
 +        prompt_cache_key: inner.prompt_cache_key.as_ref().map(|key| {
 +            let epoch = settings
 +                .extra
@@ -28299,14 +28329,9 @@ index f90cc22..613c5d1 100644
 +                format!("{key}:epoch:{epoch}")
 +            }
 +        }),
-+        input: if items.is_empty() && !inner.codex_http {
-             crate::types::ResponseInput::Text(String::new())
-         } else {
-+            // The codex backend rejects the string shorthand outright.
-             crate::types::ResponseInput::Items(items)
-         },
++        input,
          instructions,
-@@ -496,7 +594,7 @@ fn build_request(
+         tools,
          tool_choice: tool_choice_to_wire(params.tool_choice.as_ref()),
          temperature: settings.temperature,
          top_p: settings.top_p,
@@ -28315,7 +28340,7 @@ index f90cc22..613c5d1 100644
          stream: None,
          background: None,
          store: Some(store),
-@@ -506,41 +604,29 @@ fn build_request(
+@@ -506,41 +622,29 @@ fn build_request(
          metadata: None,
          user: None,
          truncation: None,
@@ -28323,7 +28348,8 @@ index f90cc22..613c5d1 100644
 +        include: Some(vec!["reasoning.encrypted_content".into()]),
          text: None,
          service_tier: None,
-     })
+-    })
++    }
  }
  
 -/// Map a protocol error onto a model error.
@@ -28368,7 +28394,7 @@ index f90cc22..613c5d1 100644
      }
  }
  
-@@ -571,6 +657,9 @@ impl Model for OpenResponsesModel {
+@@ -571,6 +675,9 @@ impl Model for OpenResponsesModel {
                      &response.id,
                  ))
              }
@@ -28378,7 +28404,7 @@ index f90cc22..613c5d1 100644
              Transport::Http => self.run_http_turn(messages, settings, params).await,
          }
      }
-@@ -587,7 +676,7 @@ impl Model for OpenResponsesModel {
+@@ -587,7 +694,7 @@ impl Model for OpenResponsesModel {
          let settings = settings.clone();
          let params = params.clone();
  
@@ -28387,7 +28413,7 @@ index f90cc22..613c5d1 100644
              let result = match inner.transport {
                  Transport::WebSocket => {
                      let mut sink = ChannelSink(&tx);
-@@ -602,11 +691,15 @@ impl Model for OpenResponsesModel {
+@@ -602,11 +709,15 @@ impl Model for OpenResponsesModel {
              if let Err(error) = result {
                  // A failure after events escaped still reaches the caller as
                  // an error item; a failure before that is the only item.
@@ -28405,7 +28431,7 @@ index f90cc22..613c5d1 100644
      }
  
      fn profile(&self) -> &ModelProfile {
-@@ -620,7 +713,7 @@ fn response_from_events(
+@@ -620,7 +731,7 @@ fn response_from_events(
      model_name: &str,
      response_id: &str,
  ) -> ModelResponse {
@@ -28414,7 +28440,7 @@ index f90cc22..613c5d1 100644
  
      let mut parts: Vec<serdes_ai_core::messages::ModelResponsePart> = Vec::new();
      let mut finish_reason = None;
-@@ -654,8 +747,8 @@ fn response_from_events(
+@@ -654,8 +765,8 @@ fn response_from_events(
                      request_tokens: complete.input_tokens,
                      response_tokens: complete.output_tokens,
                      total_tokens: match (complete.input_tokens, complete.output_tokens) {
@@ -28425,7 +28451,7 @@ index f90cc22..613c5d1 100644
                      },
                      cache_creation_tokens: complete.cache_creation_tokens,
                      cache_read_tokens: complete.cache_read_tokens,
-@@ -665,6 +758,40 @@ fn response_from_events(
+@@ -665,6 +776,40 @@ fn response_from_events(
          }
      }
  
@@ -28466,7 +28492,7 @@ index f90cc22..613c5d1 100644
      ModelResponse {
          parts,
          model_name: Some(model_name.to_string()),
-@@ -678,7 +805,50 @@ fn response_from_events(
+@@ -678,7 +823,62 @@ fn response_from_events(
  }
  
  impl OpenResponsesModel {
@@ -28479,14 +28505,26 @@ index f90cc22..613c5d1 100644
 +        settings: &ModelSettings,
 +        params: &ModelRequestParameters,
 +    ) -> Result<ModelResponse, ModelError> {
++        let inputs = CodexInputs::new(messages).map_err(client_error)?;
++        let mut request = request_fields(&self.inner, settings, params, inputs, None, false);
++        request.stream = Some(true);
++        let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
++        let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
++        let timeout = settings.timeout;
 +        let (tx, mut rx) = mpsc::channel::<Result<ModelResponseStreamEvent, ModelError>>(64);
 +        let inner = Arc::clone(&self.inner);
-+        let messages: Vec<ModelRequest> = messages.to_vec();
-+        let settings = settings.clone();
-+        let params = params.clone();
 +        let collector = serdes_ai_models::telemetry::current();
 +        let task = tokio::spawn(async move {
-+            let future = run_http_stream(&inner, &messages, &settings, &params, &tx);
++            let future = async {
++                let _session = inner.session.lock().await;
++                let response = send_http_stream(&inner, bytes.into(), timeout).await?;
++                if !response.status().is_success() {
++                    let detail =
++                        serdes_ai_models::error::TransportDetail::from_response(response).await?;
++                    return Err(ModelError::Transport(detail));
++                }
++                read_http_stream(response, &tx).await
++            };
 +            match collector {
 +                Some(collector) => collector.scope(future).await,
 +                None => future.await,
@@ -28518,7 +28556,7 @@ index f90cc22..613c5d1 100644
      async fn run_http_turn(
          &self,
          messages: &[ModelRequest],
-@@ -700,19 +870,28 @@ impl OpenResponsesModel {
+@@ -700,19 +900,28 @@ impl OpenResponsesModel {
                  build_request(inner, messages, settings, params, skip, previous, true)?;
              request.stream = Some(false);
  
@@ -28555,7 +28593,7 @@ index f90cc22..613c5d1 100644
                      .ok()
                      .map(|envelope| envelope.error.code)
                      .unwrap_or_default();
-@@ -721,13 +900,16 @@ impl OpenResponsesModel {
+@@ -721,13 +930,16 @@ impl OpenResponsesModel {
                      session.sent_requests = 0;
                      continue;
                  }
@@ -28577,7 +28615,7 @@ index f90cc22..613c5d1 100644
              session.previous_response_id = Some(object.id.clone());
              session.sent_requests = messages.len();
              return Ok(ModelResponse {
-@@ -744,7 +926,9 @@ impl OpenResponsesModel {
+@@ -744,7 +956,9 @@ impl OpenResponsesModel {
                      response_tokens: usage.output_tokens,
                      total_tokens: usage.total_tokens,
                      cache_creation_tokens: None,
@@ -28588,7 +28626,7 @@ index f90cc22..613c5d1 100644
                      details: None,
                  }),
                  vendor_id: Some(object.id),
-@@ -759,22 +943,42 @@ impl OpenResponsesModel {
+@@ -759,22 +973,42 @@ impl OpenResponsesModel {
      }
  }
  
@@ -28637,31 +28675,21 @@ index f90cc22..613c5d1 100644
      let mut session = inner.session.lock().await;
  
      let response = loop {
-@@ -788,20 +992,28 @@ async fn run_http_stream(
+@@ -788,20 +1022,15 @@ async fn run_http_stream(
          let mut request = build_request(inner, messages, settings, params, skip, previous, true)?;
          request.stream = Some(true);
  
 -        let mut http = inner.http.post(&inner.endpoint).json(&request);
-+        let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-+        let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
-+        let mut http = inner
-+            .http
-+            .post(&inner.endpoint)
-+            .header("Content-Type", "application/json")
-+            .body(bytes);
-         for (name, value) in &inner.headers {
-             http = http.header(name, value);
-         }
+-        for (name, value) in &inner.headers {
+-            http = http.header(name, value);
+-        }
 -        let response = http
 -            .send()
 -            .await
 -            .map_err(|e| ModelError::Connection(e.to_string()))?;
-+        if let Some(timeout) = settings.timeout {
-+            http = http.timeout(timeout);
-+        }
-+        serdes_ai_models::telemetry::request_sent();
-+        let response = http.send().await.map_err(ModelError::from)?;
-+        serdes_ai_models::telemetry::headers();
++        let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
++        let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
++        let response = send_http_stream(inner, bytes.into(), settings.timeout).await?;
          if response.status().is_success() {
              break response;
          }
@@ -28674,7 +28702,7 @@ index f90cc22..613c5d1 100644
              .ok()
              .map(|envelope| envelope.error.code)
              .unwrap_or_default();
-@@ -810,32 +1022,79 @@ async fn run_http_stream(
+@@ -810,32 +1039,115 @@ async fn run_http_stream(
              session.sent_requests = 0;
              continue;
          }
@@ -28682,6 +28710,42 @@ index f90cc22..613c5d1 100644
 +        return Err(ModelError::Transport(detail));
      };
  
++    let terminal_id = read_http_stream(response, tx).await?;
++    if let Some(id) = &terminal_id {
++        if !inner.codex_http {
++            session.previous_response_id = Some(id.clone());
++            session.sent_requests = messages.len();
++        }
++    }
++    Ok(terminal_id)
++}
++
++async fn send_http_stream(
++    inner: &Inner,
++    body: reqwest::Body,
++    timeout: Option<std::time::Duration>,
++) -> Result<reqwest::Response, ModelError> {
++    let mut http = inner
++        .http
++        .post(&inner.endpoint)
++        .header("Content-Type", "application/json")
++        .body(body);
++    for (name, value) in &inner.headers {
++        http = http.header(name, value);
++    }
++    if let Some(timeout) = timeout {
++        http = http.timeout(timeout);
++    }
++    serdes_ai_models::telemetry::request_sent();
++    let response = http.send().await.map_err(ModelError::from)?;
++    serdes_ai_models::telemetry::headers();
++    Ok(response)
++}
++
++async fn read_http_stream(
++    response: reqwest::Response,
++    tx: &mpsc::Sender<Result<ModelResponseStreamEvent, ModelError>>,
++) -> Result<Option<String>, ModelError> {
      let mut byte_stream = response.bytes_stream();
 -    let mut buffer = String::new();
 +    let mut decoder = sse::Decoder::default();
@@ -28769,7 +28833,7 @@ index f90cc22..613c5d1 100644
                  match translated {
                      Ok(event) => {
                          tx.send(Ok(event))
-@@ -846,14 +1105,95 @@ async fn run_http_stream(
+@@ -846,14 +1158,91 @@ async fn run_http_stream(
                          // Error delivered as a stream item; returning Ok
                          // avoids the task re-sending it.
                          let _ = tx.send(Err(error)).await;
@@ -28788,15 +28852,11 @@ index f90cc22..613c5d1 100644
 +
 +    // The codex backend closes the stream after the terminal response
 +    // event without a `[DONE]` marker, so a clean EOF after one counts.
-+    if let Some(id) = &terminal_id {
++    if terminal_id.is_some() {
 +        for translated in assembler::translate(pending_terminal.expect("terminal retained")) {
 +            tx.send(translated)
 +                .await
 +                .map_err(|_| ModelError::Cancelled)?;
-+        }
-+        if !inner.codex_http {
-+            session.previous_response_id = Some(id.clone());
-+            session.sent_requests = messages.len();
 +        }
 +        Ok(terminal_id)
 +    } else {
@@ -29836,52 +29896,280 @@ index 0000000..dc32043
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/convert.rs b/vendor/serdes-ai-responses/src/convert.rs
-index 6b4a9c5..7fc323e 100644
+index 6b4a9c5..7dcb931 100644
 --- a/vendor/serdes-ai-responses/src/convert.rs
 +++ b/vendor/serdes-ai-responses/src/convert.rs
-@@ -194,6 +194,12 @@ fn response_parts_to_items(response: &ModelResponse) -> Vec<InputItem> {
-         .iter()
-         .filter_map(|part| match part {
-             ModelResponsePart::Text(text) => Some(InputItem::Typed(TypedInputItem::Message {
-+                phase: text
-+                    .provider_details
-+                    .as_ref()
-+                    .and_then(|d| d.get("phase"))
-+                    .and_then(|v| v.as_str())
-+                    .map(str::to_owned),
-                 role: InputRole::Assistant,
-                 content: Some(InputMessageContent::Parts(vec![
-                     InputContentPart::OutputText {
-@@ -209,9 +215,26 @@ fn response_parts_to_items(response: &ModelResponse) -> Vec<InputItem> {
-                     .and_then(|value| value.as_str())
-                     .map(str::to_string);
-                 Some(InputItem::Typed(TypedInputItem::Reasoning {
+@@ -4,6 +4,7 @@ use crate::error::ResponsesError;
+ use crate::types::*;
+ use base64::Engine as _;
+ use chrono::Utc;
++use serde::ser::{Error as _, Serialize, SerializeSeq, Serializer};
+ use serdes_ai_core::messages::{
+     BuiltinToolReturnPart, ImageContent, ModelRequest, ModelRequestPart, ModelResponse,
+     ModelResponsePart, SystemPromptPart, TextPart, ThinkingPart, ToolCallArgs, ToolCallPart,
+@@ -74,48 +75,99 @@ pub fn history_to_wire(
+     messages: &[ModelRequest],
+     skip: usize,
+ ) -> Result<(Option<String>, Vec<InputItem>), ResponsesError> {
+-    let mut instructions: Vec<String> = Vec::new();
+     let mut items = Vec::new();
++    emit_inputs(messages, skip, std::convert::identity, |item| {
++        items.push(item);
++        Ok(())
++    })?;
++    Ok((instructions(messages), items))
++}
+ 
+-    for (index, request) in messages.iter().enumerate() {
+-        for part in &request.parts {
+-            match part {
+-                ModelRequestPart::SystemPrompt(system) => {
+-                    instructions.push(system.content.clone());
+-                }
+-                ModelRequestPart::UserPrompt(prompt) if index >= skip => {
+-                    items.push(InputItem::Easy(EasyInputMessage {
+-                        role: InputRole::User,
+-                        content: Some(user_content_to_wire(&prompt.content)?),
+-                    }));
+-                }
+-                ModelRequestPart::ToolReturn(tool_return) if index >= skip => {
+-                    items.push(function_call_output_item(tool_return));
+-                }
+-                ModelRequestPart::BuiltinToolReturn(tool_return) if index >= skip => {
+-                    items.push(builtin_tool_return_item(tool_return));
+-                }
+-                ModelRequestPart::ModelResponse(response) if index >= skip => {
+-                    items.extend(response_parts_to_items(response));
+-                }
+-                ModelRequestPart::RetryPrompt(retry) if index >= skip => {
+-                    tracing::debug!(tool_call_id = ?retry.tool_call_id, "dropping retry prompt from responses input");
++fn instructions(messages: &[ModelRequest]) -> Option<String> {
++    let parts: Vec<_> = messages
++        .iter()
++        .flat_map(ModelRequest::system_prompts)
++        .map(|part| part.content.as_str())
++        .collect();
++    (!parts.is_empty()).then(|| parts.join("\n\n"))
++}
++
++pub(crate) struct CodexInputs<'a>(&'a [ModelRequest]);
++
++impl<'a> CodexInputs<'a> {
++    pub(crate) fn new(
++        messages: &'a [ModelRequest],
++    ) -> Result<(Option<String>, Self), ResponsesError> {
++        for part in messages.iter().flat_map(ModelRequest::user_prompts) {
++            if let UserContent::Parts(parts) = &part.content {
++                for part in parts {
++                    validate_user_part(part)?;
+                 }
+-                _ => {}
+             }
+         }
++        Ok((instructions(messages), Self(messages)))
+     }
++}
+ 
+-    let instructions = if instructions.is_empty() {
+-        None
+-    } else {
+-        Some(instructions.join(
+-            "
++impl Serialize for CodexInputs<'_> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let mut seq = serializer.serialize_seq(None)?;
++        emit_inputs(self.0, 0, S::Error::custom, |item| {
++            seq.serialize_element(&item)
++        })?;
++        seq.end()
++    }
++}
+ 
+-",
+-        ))
+-    };
+-    Ok((instructions, items))
++fn emit_inputs<E>(
++    messages: &[ModelRequest],
++    skip: usize,
++    convert_error: impl Fn(ResponsesError) -> E,
++    mut emit: impl FnMut(InputItem) -> Result<(), E>,
++) -> Result<(), E> {
++    for part in messages
++        .iter()
++        .skip(skip)
++        .flat_map(|request| &request.parts)
++    {
++        match part {
++            ModelRequestPart::SystemPrompt(_) => {}
++            ModelRequestPart::UserPrompt(prompt) => emit(InputItem::Easy(EasyInputMessage {
++                role: InputRole::User,
++                content: Some(user_content_to_wire(&prompt.content).map_err(&convert_error)?),
++            }))?,
++            ModelRequestPart::ToolReturn(tool_return) => {
++                emit(function_call_output_item(tool_return))?
++            }
++            ModelRequestPart::BuiltinToolReturn(tool_return) => {
++                emit(builtin_tool_return_item(tool_return))?
++            }
++            ModelRequestPart::ModelResponse(response) => {
++                for item in response_parts_to_items(response) {
++                    emit(item)?;
++                }
++            }
++            ModelRequestPart::RetryPrompt(retry) => {
++                tracing::debug!(tool_call_id = ?retry.tool_call_id, "dropping retry prompt from responses input");
++            }
++        }
++    }
++    Ok(())
++}
++
++fn validate_user_part(part: &UserContentPart) -> Result<(), ResponsesError> {
++    match part {
++        UserContentPart::Text { .. } | UserContentPart::Image { .. } => Ok(()),
++        UserContentPart::Video { .. }
++        | UserContentPart::Document { .. }
++        | UserContentPart::File { .. } => Err(ResponsesError::InvalidRequest(
++            "video/document/file input parts are not supported by the responses protocol client"
++                .into(),
++        )),
++        UserContentPart::Audio { .. } => Err(ResponsesError::InvalidRequest(
++            "audio input parts are not supported by the responses protocol client".into(),
++        )),
++    }
+ }
+ 
+ fn user_content_to_wire(content: &UserContent) -> Result<InputMessageContent, ResponsesError> {
+@@ -142,20 +194,7 @@ fn user_content_to_wire(content: &UserContent) -> Result<InputMessageContent, Re
+                             detail: None,
+                         });
+                     }
+-                    UserContentPart::Video { .. }
+-                    | UserContentPart::Document { .. }
+-                    | UserContentPart::File { .. } => {
+-                        return Err(ResponsesError::InvalidRequest(
+-                            "video/document/file input parts are not supported by the responses protocol client"
+-                                .to_string(),
+-                        ));
+-                    }
+-                    UserContentPart::Audio { .. } => {
+-                        return Err(ResponsesError::InvalidRequest(
+-                            "audio input parts are not supported by the responses protocol client"
+-                                .to_string(),
+-                        ));
+-                    }
++                    part => validate_user_part(part)?,
+                 }
+             }
+             Ok(InputMessageContent::Parts(converted))
+@@ -188,48 +227,65 @@ fn builtin_tool_return_item(tool_return: &BuiltinToolReturnPart) -> InputItem {
+     })
+ }
+ 
+-fn response_parts_to_items(response: &ModelResponse) -> Vec<InputItem> {
+-    response
+-        .parts
+-        .iter()
+-        .filter_map(|part| match part {
+-            ModelResponsePart::Text(text) => Some(InputItem::Typed(TypedInputItem::Message {
+-                role: InputRole::Assistant,
+-                content: Some(InputMessageContent::Parts(vec![
+-                    InputContentPart::OutputText {
+-                        text: text.content.clone(),
+-                    },
+-                ])),
+-            })),
+-            ModelResponsePart::Thinking(thinking) => {
+-                let encrypted_content = thinking
++fn response_parts_to_items(response: &ModelResponse) -> impl Iterator<Item = InputItem> + '_ {
++    response.parts.iter().filter_map(|part| match part {
++        ModelResponsePart::Text(text) => Some(InputItem::Typed(TypedInputItem::Message {
++            phase: text
++                .provider_details
++                .as_ref()
++                .and_then(|d| d.get("phase"))
++                .and_then(|v| v.as_str())
++                .map(str::to_owned),
++            role: InputRole::Assistant,
++            content: Some(InputMessageContent::Parts(vec![
++                InputContentPart::OutputText {
++                    text: text.content.clone(),
++                },
++            ])),
++        })),
++        ModelResponsePart::Thinking(thinking) => {
++            let encrypted_content = thinking
++                .provider_details
++                .as_ref()
++                .and_then(|details| details.get("encrypted_content"))
++                .and_then(|value| value.as_str())
++                .map(str::to_string);
++            Some(InputItem::Typed(TypedInputItem::Reasoning {
++                id: thinking.id.clone(),
++                summary: thinking
+                     .provider_details
+                     .as_ref()
+-                    .and_then(|details| details.get("encrypted_content"))
+-                    .and_then(|value| value.as_str())
+-                    .map(str::to_string);
+-                Some(InputItem::Typed(TypedInputItem::Reasoning {
 -                    id: None,
 -                    summary: vec![SummaryTextItem::new(thinking.content.clone())],
-+                    id: thinking.id.clone(),
-+                    summary: thinking
-+                        .provider_details
-+                        .as_ref()
-+                        .and_then(|d| d.get("summary"))
-+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-+                        .unwrap_or_default(),
-                     encrypted_content,
-+                    extra: thinking
-+                        .provider_details
-+                        .as_ref()
-+                        .map(|d| {
-+                            d.iter()
-+                                .filter(|(k, _)| {
-+                                    k.as_str() != "summary" && k.as_str() != "encrypted_content"
-+                                })
-+                                .map(|(k, v)| (k.clone(), v.clone()))
-+                                .collect()
-+                        })
-+                        .unwrap_or_default(),
-                 }))
-             }
-             ModelResponsePart::ToolCall(call) => {
-@@ -239,7 +262,9 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
+-                    encrypted_content,
+-                }))
+-            }
+-            ModelResponsePart::ToolCall(call) => {
+-                Some(InputItem::Typed(TypedInputItem::FunctionCall {
+-                    call_id: call
+-                        .tool_call_id
+-                        .clone()
+-                        .unwrap_or_else(|| call.tool_name.clone()),
+-                    name: call.tool_name.clone(),
+-                    arguments: call
+-                        .args
+-                        .to_json_string()
+-                        .unwrap_or_else(|_| "{}".to_string()),
+-                }))
+-            }
+-            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => None,
+-        })
+-        .collect()
++                    .and_then(|d| d.get("summary"))
++                    .and_then(|v| serde_json::from_value(v.clone()).ok())
++                    .unwrap_or_default(),
++                encrypted_content,
++                extra: thinking
++                    .provider_details
++                    .as_ref()
++                    .map(|d| {
++                        d.iter()
++                            .filter(|(k, _)| {
++                                k.as_str() != "summary" && k.as_str() != "encrypted_content"
++                            })
++                            .map(|(k, v)| (k.clone(), v.clone()))
++                            .collect()
++                    })
++                    .unwrap_or_default(),
++            }))
++        }
++        ModelResponsePart::ToolCall(call) => Some(InputItem::Typed(TypedInputItem::FunctionCall {
++            call_id: call
++                .tool_call_id
++                .clone()
++                .unwrap_or_else(|| call.tool_name.clone()),
++            name: call.tool_name.clone(),
++            arguments: call
++                .args
++                .to_json_string()
++                .unwrap_or_else(|_| "{}".to_string()),
++        })),
++        ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => None,
++    })
+ }
+ 
+ /// Map completed output items back onto serdesAI response parts (used by the
+@@ -239,7 +295,9 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
      output
          .iter()
          .map(|item| match item {
@@ -29892,7 +30180,7 @@ index 6b4a9c5..7fc323e 100644
                  let text = content
                      .iter()
                      .map(|part| match part {
-@@ -248,9 +273,22 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
+@@ -248,9 +306,22 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
                      })
                      .collect::<Vec<_>>()
                      .join("");
@@ -29917,7 +30205,7 @@ index 6b4a9c5..7fc323e 100644
                  let text = summary
                      .iter()
                      .map(|part| part.text.as_str())
-@@ -259,7 +297,19 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
+@@ -259,7 +330,19 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
                          "
  ",
                      );
@@ -29938,7 +30226,7 @@ index 6b4a9c5..7fc323e 100644
              }
              OutputItem::FunctionCall {
                  name,
-@@ -268,7 +318,7 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
+@@ -268,7 +351,7 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
                  ..
              } => ModelResponsePart::ToolCall(ToolCallPart {
                  tool_name: name.clone(),
@@ -29947,7 +30235,7 @@ index 6b4a9c5..7fc323e 100644
                  tool_call_id: Some(call_id.clone()),
                  id: None,
                  provider_details: None,
-@@ -399,7 +449,7 @@ pub fn input_to_history(
+@@ -399,7 +482,7 @@ pub fn input_to_history(
                  flush_tool_returns(&mut history, &mut pending);
                  push_message_role(&mut history, role, content.as_ref())?;
              }
@@ -29956,7 +30244,7 @@ index 6b4a9c5..7fc323e 100644
                  flush_assistant(&mut history, &mut pending);
                  flush_tool_returns(&mut history, &mut pending);
                  push_message_role(&mut history, role, content.as_ref())?;
-@@ -606,6 +656,7 @@ pub fn output_items_from_response(response: &ModelResponse) -> Vec<OutputItem> {
+@@ -606,6 +689,7 @@ pub fn output_items_from_response(response: &ModelResponse) -> Vec<OutputItem> {
          .iter()
          .filter_map(|part| match part {
              ModelResponsePart::Text(text) => Some(OutputItem::Message {
@@ -29964,7 +30252,7 @@ index 6b4a9c5..7fc323e 100644
                  id: new_id("msg_"),
                  role: "assistant".to_string(),
                  status: OutputItemStatus::Completed,
-@@ -618,6 +669,7 @@ pub fn output_items_from_response(response: &ModelResponse) -> Vec<OutputItem> {
+@@ -618,6 +702,7 @@ pub fn output_items_from_response(response: &ModelResponse) -> Vec<OutputItem> {
                  id: new_id("rs_"),
                  summary: vec![SummaryTextItem::new(thinking.content.clone())],
                  encrypted_content: None,
@@ -31499,10 +31787,19 @@ index 35bba05..0000000
 -    }
 -}
 diff --git a/vendor/serdes-ai-responses/src/types.rs b/vendor/serdes-ai-responses/src/types.rs
-index 806f448..9c2d7bb 100644
+index 806f448..257655a 100644
 --- a/vendor/serdes-ai-responses/src/types.rs
 +++ b/vendor/serdes-ai-responses/src/types.rs
-@@ -24,6 +24,10 @@ pub struct CreateResponseRequest {
+@@ -16,7 +16,7 @@ use serde_json::Value;
+ /// A `POST /v1/responses` request body (also carried by websocket
+ /// `response.create` frames, minus the HTTP-specific fields).
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+-pub struct CreateResponseRequest {
++pub struct CreateResponseRequest<Input = ResponseInput> {
+     /// Model name requested by the client.
+     ///
+     /// The server serves the model it was configured with; the requested name
+@@ -24,9 +24,13 @@ pub struct CreateResponseRequest {
      /// routing.
      pub model: String,
  
@@ -31512,7 +31809,11 @@ index 806f448..9c2d7bb 100644
 +
      /// Conversation input: a plain string or a list of input items.
      #[serde(default)]
-     pub input: ResponseInput,
+-    pub input: ResponseInput,
++    pub input: Input,
+ 
+     /// System/developer instructions, prepended to the history.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
 @@ -138,6 +142,9 @@ pub enum TypedInputItem {
      Message {
          /// Message role.
