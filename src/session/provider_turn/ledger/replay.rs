@@ -59,7 +59,8 @@ pub(crate) fn replay_from(
     if let Some(cursor) = resume_cursor(&manifest, from, identity, metadata.len())? {
         return Ok(cursor);
     }
-    replay_tail(&mut file, &manifest, from, identity, turns, visit)
+    let key = PayloadKey::open_existing(dir, LEDGER_PURPOSE)?;
+    replay_tail(&key, &mut file, &manifest, from, identity, turns, visit)
 }
 
 fn resume_cursor(
@@ -110,6 +111,7 @@ fn resume_cursor(
 }
 
 fn replay_tail(
+    key: &PayloadKey,
     file: &mut std::fs::File,
     manifest: &LedgerManifest,
     from: ReplayCursor,
@@ -132,10 +134,12 @@ fn replay_tail(
                 "provider ledger frame exceeds its byte cap".into(),
             ));
         }
-        let frame_len = HEADER_LEN
-            .checked_add(payload_len)
-            .and_then(|size| size.checked_add(DIGEST_LEN))
-            .ok_or_else(|| StoreError::Corrupt("provider ledger frame length overflow".into()))?;
+        let overhead = if is_base {
+            HEADER_LEN + DIGEST_LEN
+        } else {
+            TRANSITION_OVERHEAD
+        };
+        let frame_len = overhead + payload_len;
         let end = offset
             .checked_add(frame_len as u64)
             .ok_or_else(|| StoreError::Corrupt("provider ledger offset overflow".into()))?;
@@ -145,14 +149,14 @@ fn replay_tail(
             ));
         }
         if is_base {
-            let (base, digest) = read_base(file, &header, payload_len as u64)?;
+            let (base, digest) = read_base(&mut *file, key, &header)?;
             *turns = base;
             sequence = next_sequence;
             offset = end;
             previous = digest;
             continue;
         }
-        let (entry, digest) = read_transition(file, &header, payload_len, frame_len)?;
+        let (entry, digest) = read_transition(file, key, &header, frame_len)?;
         visit(turns, &entry)?;
         last_ids = (Some(entry.transaction_id), Some(entry.lease_id));
         sequence = next_sequence;
@@ -191,8 +195,7 @@ fn read_replay_header(
         .map_err(|_| StoreError::Corrupt("committed provider ledger header is torn".into()))?;
     let is_base = is_base_position(generation, offset);
     let next_sequence = u64_at(&header, 16);
-    if &header[..8] != LEDGER_MAGIC
-        || u32_at(&header, 8) != LEDGER_FORMAT
+    if !valid_header(&header, generation, offset)
         || (is_base && next_sequence == 0)
         || (!is_base && sequence.checked_add(1) != Some(next_sequence))
         || header[56..72] != previous
@@ -206,30 +209,13 @@ fn read_replay_header(
 
 fn read_transition(
     file: &mut std::fs::File,
+    key: &PayloadKey,
     header: &[u8; HEADER_LEN],
-    payload_len: usize,
     frame_len: usize,
 ) -> Result<(LedgerEntry, [u8; DIGEST_LEN]), StoreError> {
     let mut frame = vec![0u8; frame_len];
     frame[..HEADER_LEN].copy_from_slice(header);
     file.read_exact(&mut frame[HEADER_LEN..])
         .map_err(|_| StoreError::Corrupt("committed provider ledger frame is torn".into()))?;
-    let digest_at = HEADER_LEN + payload_len;
-    let digest = digest_prefix(&frame[..digest_at]);
-    if frame[digest_at..] != digest {
-        return Err(StoreError::Corrupt(
-            "provider ledger digest mismatch".into(),
-        ));
-    }
-    let entry: LedgerEntry = serde_json::from_slice(&frame[HEADER_LEN..digest_at])
-        .map_err(|_| StoreError::Corrupt("provider ledger payload is invalid".into()))?;
-    entry
-        .validate()
-        .map_err(|_| StoreError::Corrupt("provider ledger identity is invalid".into()))?;
-    if header[24..40] != entry.transaction_id.0 || header[40..56] != entry.lease_id.0 {
-        return Err(StoreError::Corrupt(
-            "provider ledger transaction or lease ID mismatch".into(),
-        ));
-    }
-    Ok((entry, digest))
+    decode_transition(key, &mut frame)
 }

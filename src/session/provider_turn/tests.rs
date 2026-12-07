@@ -395,7 +395,9 @@ fn cleared_staged_reply_is_absent_after_recovery_sets_rotate() {
             .unwrap()
             .map(|entry| entry.unwrap())
             .filter(|entry| {
-                let bytes = std::fs::read(entry.path()).unwrap();
+                let name = entry.file_name();
+                let bytes = ledger::tests::decoded_log_bytes(&store.dir, &name.to_string_lossy())
+                    .unwrap_or_else(|| std::fs::read(entry.path()).unwrap());
                 // A frame's JSON can be surrounded by binary headers and digests.
                 bytes.windows(marker.len()).any(|window| window == marker)
                     || bytes.windows(encoded.len()).any(|window| {

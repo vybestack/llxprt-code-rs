@@ -77,6 +77,7 @@ fn flat_session_without_manifest_is_rejected() {
 fn oversize_current_segment_recovers_retained_previous_set() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     let base = SessionState::empty("fallback");
     let first = initial_manifest(
         &dir,
@@ -180,6 +181,7 @@ fn reclaim_event_replaces_prompt_and_digest() {
 fn replaced_snapshot_retains_a_loadable_previous_set() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     let state = SessionState::empty("replace-fallback");
     let manifest = initial_manifest(
         &dir,
@@ -251,6 +253,7 @@ fn failed_catch_up_does_not_partially_mutate_cached_state() {
 fn dual_recovery_failure_preserves_causes_and_io_semantics() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     let state = SessionState::empty("dual-failure");
     let manifest = initial_manifest(
         &dir,
