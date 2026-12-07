@@ -70,10 +70,18 @@ pub struct ContextStore {
 impl ContextStore {
     /// Opens a store in normal mode with the given vault key.
     pub fn open(key: &VaultKey) -> Self {
+        Self::with_vault(Vault::open(key))
+    }
+
+    pub(crate) fn with_reservation(key: &VaultKey, nonce: super::vault::ReserveNonce) -> Self {
+        Self::with_vault(Vault::with_reservation(key, nonce))
+    }
+
+    fn with_vault(vault: Vault) -> Self {
         Self {
             mode: StoreMode::Normal,
             spine: Spine::new(),
-            vault: Vault::open(key),
+            vault,
             index: Vec::new(),
             checkpoint: None,
         }

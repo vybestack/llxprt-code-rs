@@ -29,8 +29,8 @@ fn prepared_store(
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::parse(id).unwrap();
     let store = SessionStore::load_at(&id, root.path()).unwrap();
-    let key = context_persist::ensure_vault_key(&store).unwrap();
-    let state = context_persist::new_context_state(key);
+    store.locked(|| store.read().map(|_| ())).unwrap();
+    let state = context_recover::recover_context_state(&store).unwrap();
     (root, store, state)
 }
 
@@ -48,7 +48,9 @@ fn changed_vault_slots_are_written_and_unchanged_slots_are_linked() {
 
     let second = state.store.vault_put(b"second prefix", "probe").unwrap();
     state.store.vault_erase(&erased).unwrap();
+    let mark = std::fs::read(store.session_dir.join(MARK)).unwrap();
     context_publish::persist_context(&store, &state).unwrap();
+    assert_eq!(std::fs::read(store.session_dir.join(MARK)).unwrap(), mark);
 
     assert_eq!(
         inode(&slot_path(&store, &first)),
@@ -392,13 +394,13 @@ fn crashed_and_abandoned_seals_never_reissue_nonces() {
     let context = store.session_dir.join("context");
     let name = crate::context_store::vault::slot_file_name("vault-probe-1");
     let crashed = std::fs::read(context.join(".stage/vault").join(name)).unwrap();
-    std::fs::rename(context.join(".prev"), context.join("committed")).unwrap();
+    assert!(context.join(".prev").is_dir());
+    assert!(!context.join("committed").exists());
     let mut state = context_recover::recover_context_state(&store).unwrap();
     assert_eq!(state.store.vault_get(&kept).unwrap(), b"retained");
     let abandoned = state.store.vault_put(b"abandoned", "probe").unwrap();
     let abandoned_bytes = state.store.vault_slot_file(&abandoned).unwrap();
     let mut limits = context_publish::TestPublicationLimits::reader();
-    limits.events = 0;
     // Both slot bytes reach the staging path before the metadata limit refuses publication.
     limits.checkpoints = 0;
     assert!(context_publish::persist_context_with_limits_for_test(&store, &state, limits).is_err());
@@ -435,6 +437,7 @@ fn read_paths_do_not_provision_or_reserve() {
     let store = SessionStore::load_at(&id, root.path()).unwrap();
     assert!(SessionStore::read_transcript_at(&id, root.path()).is_err());
     assert!(!store.session_dir.join("context-vault-key").exists());
+    store.snapshot().unwrap();
     let _ = context_recover::recover_context_state(&store);
     assert!(
         !store.session_dir.join("context-vault-key").exists(),
@@ -456,9 +459,7 @@ fn missing_nonce_mark_refuses_a_seal() {
     state.store.vault_put(b"already used", "probe").unwrap();
     context_publish::persist_context(&store, &state).unwrap();
     let mark = store.session_dir.join(MARK);
-    if mark.exists() {
-        std::fs::remove_file(&mark).unwrap();
-    }
+    std::fs::remove_file(&mark).unwrap();
     assert!(
         state.store.vault_put(b"must not seal", "probe").is_err(),
         "vault sealed with no nonce mark"

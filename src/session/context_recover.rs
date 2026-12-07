@@ -6,10 +6,10 @@
 use std::path::Path;
 
 use crate::session::context_persist::{
-    context_dir, ensure_vault_key, new_context_state, ContextState, PersistedManifest,
-    CHECKPOINT_RELOAD_MAX, CONTEXT_COMMITTED_DIR, CONTEXT_PREV_DIR, CONTEXT_STAGE_DIR,
-    EPOCH_RELOAD_MAX, EVENTS_RELOAD_MAX, KERNEL_CHAIN_RELOAD_MAX, MANIFEST_RELOAD_MAX,
-    SPINE_RELOAD_MAX, VAULT_MANIFEST_RELOAD_MAX, VAULT_SLOT_COUNT_MAX, VAULT_SLOT_RELOAD_MAX,
+    existing_context_state, ContextState, PersistedManifest, CHECKPOINT_RELOAD_MAX,
+    CONTEXT_COMMITTED_DIR, CONTEXT_PREV_DIR, EPOCH_RELOAD_MAX, EVENTS_RELOAD_MAX,
+    KERNEL_CHAIN_RELOAD_MAX, MANIFEST_RELOAD_MAX, SPINE_RELOAD_MAX, VAULT_MANIFEST_RELOAD_MAX,
+    VAULT_SLOT_COUNT_MAX, VAULT_SLOT_RELOAD_MAX,
 };
 use crate::session::{open_regular_at, SessionStore};
 
@@ -21,14 +21,17 @@ use crate::session::{open_regular_at, SessionStore};
 /// Missing artifacts mean a fresh store; a corrupt artifact is a typed error
 /// surfaced to the caller instead of a degraded restart (issue #102).
 pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState, String> {
-    let key = ensure_vault_key(store)?;
+    let mut state = existing_context_state(store).map_err(|error| error.to_string())?;
     let (dir, generation) = match open_committed_generation(store) {
         Ok(Some(found)) => found,
         // No committed slot: the flat pre-generation layout earlier builds
         // wrote, which still loads exactly as it did before (issue 137).
-        Ok(None) => match context_dir(store) {
+        Ok(None) => match store.dir.sub_dir("context") {
             Ok(dir) => (dir, 0),
-            Err(_) => return Ok(new_context_state(key)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return recover_quiesce_marker(store, state)
+            }
+            Err(error) => return Err(format!("open context directory failed: {error}")),
         },
         Err(reason) => return Err(reason),
     };
@@ -42,11 +45,10 @@ pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState
             // refused, and the marker beside it is the durable record of that
             // refusal: recovery reads it back and re-arms the quiesce instead
             // of reopening the session as live (#135).
-            return recover_quiesce_marker(store, key);
+            return recover_quiesce_marker(store, state);
         }
         Err(error) => return Err(format!("context spine unreadable: {error}")),
     };
-    let mut state = new_context_state(key);
     state.generation = generation;
     state
         .store
@@ -92,33 +94,30 @@ pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState
 fn open_committed_generation(store: &SessionStore) -> Result<Option<(openat::Dir, u64)>, String> {
     let context = store.session_dir.join("context");
     let committed = context.join(CONTEXT_COMMITTED_DIR);
+    let previous = context.join(CONTEXT_PREV_DIR);
+    if !committed.is_dir() && previous.is_dir() {
+        return open_generation(&previous, validate_generation(&previous)?).map(Some);
+    }
     if !committed.is_dir() {
         return Ok(None);
     }
     match validate_generation(&committed) {
-        Ok(generation) => {
-            // A stage that survived a crash is garbage now that the committed
-            // generation exists; the next publication removes it anyway.
-            let _ = std::fs::remove_dir_all(context.join(CONTEXT_STAGE_DIR));
-            let dir = openat::Dir::open(&committed)
-                .map_err(|error| format!("open committed context generation failed: {error}"))?;
-            Ok(Some((dir, generation)))
-        }
+        Ok(generation) => open_generation(&committed, generation).map(Some),
         // A torn committed slot never loads as a mix: recovery falls back to
         // the last known-good generation, and fails closed when there is none.
         Err(reason) => {
-            let previous = context.join(CONTEXT_PREV_DIR);
-            if previous.is_dir() {
-                if let Ok(generation) = validate_generation(&previous) {
-                    let dir = openat::Dir::open(&previous).map_err(|error| {
-                        format!("open previous context generation failed: {error}")
-                    })?;
-                    return Ok(Some((dir, generation)));
-                }
+            if let Ok(generation) = validate_generation(&previous) {
+                return open_generation(&previous, generation).map(Some);
             }
             Err(format!("context committed generation is torn: {reason}"))
         }
     }
+}
+
+fn open_generation(path: &Path, generation: u64) -> Result<(openat::Dir, u64), String> {
+    let dir = openat::Dir::open(path)
+        .map_err(|error| format!("open context generation failed: {error}"))?;
+    Ok((dir, generation))
 }
 
 /// Reads one generation slot's manifest and returns the generation it names:
@@ -144,15 +143,14 @@ fn validate_generation(dir: &Path) -> Result<u64, String> {
 /// instead of a silent fresh state (issue #102 precedent).
 fn recover_quiesce_marker(
     store: &SessionStore,
-    key: crate::context_store::vault::VaultKey,
+    mut state: ContextState,
 ) -> Result<ContextState, String> {
     let path = store.session_dir.join("context-quiesce.json");
     let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(new_context_state(key));
+        return Ok(state);
     };
     let manifest: PersistedManifest = serde_json::from_slice(&bytes)
         .map_err(|error| format!("context quiesce marker unreadable: {error}"))?;
-    let mut state = new_context_state(key);
     state.quiesce = manifest.quiesce.clone();
     state.detail = manifest.detail.clone();
     if let Some(outcome) = recover_terminal_outcome(manifest.terminal_outcome) {

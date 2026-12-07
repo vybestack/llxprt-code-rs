@@ -25,6 +25,7 @@ pub enum VaultError {
     NonceLength,
     InvalidHandle,
     CorruptSlot,
+    NonceReservation(String),
 }
 
 /// One vault slot: ciphertext plus its nonce, or a tombstone.
@@ -55,57 +56,86 @@ pub(crate) fn os_entropy_u64() -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+pub(crate) type ReserveNonce = Box<dyn FnMut() -> Result<[u8; 12], VaultError> + Send>;
+
+enum NonceSource {
+    Memory(u32),
+    Reserved(ReserveNonce),
+}
+
+impl NonceSource {
+    fn prefix(&self) -> u32 {
+        match self {
+            Self::Memory(prefix) => *prefix,
+            Self::Reserved(_) => 0,
+        }
+    }
+
+    fn refresh_memory_prefix(&mut self) {
+        if let Self::Memory(prefix) = self {
+            *prefix = os_entropy_u64() as u32;
+        }
+    }
+
+    fn next(&mut self, slot: u64) -> Result<[u8; 12], VaultError> {
+        match self {
+            Self::Reserved(next) => next(),
+            Self::Memory(prefix) => {
+                let mut nonce = [0; 12];
+                nonce[..4].copy_from_slice(&prefix.to_le_bytes());
+                nonce[4..].copy_from_slice(&slot.to_le_bytes());
+                Ok(nonce)
+            }
+        }
+    }
+}
+
 /// Encrypted vault holding quarantined plaintext outside the sanitized spine.
 pub struct Vault {
     cipher: Aes256Gcm,
     slots: HashMap<String, Slot>,
     next: u64,
-    /// Per-process random 32-bit prefix mixed into every nonce.
-    nonce_prefix: u32,
+    nonces: NonceSource,
     /// In-memory change counter, never persisted: bumped by every mutation so a
     /// publisher can tell that the vault matches the snapshot it last wrote.
     revision: u64,
 }
 
 impl Vault {
-    /// Opens the vault with key material supplied by the caller.
-    ///
-    /// The nonce prefix is drawn straight from the OS entropy pool
-    /// (`/dev/urandom`, via os_entropy_u64), so two processes that share
-    /// key material get independent 32-bit prefixes after a restart. Prefix
-    /// collisions remain possible (probability 2^-32 for two independent draws);
-    /// this is not a guarantee of nonce uniqueness across processes. Tests open with
-    /// [`Vault::open_with_prefix`], so the test plane keeps its injected
-    /// prefixes while the production path draws from the OS.
+    /// Opens a standalone in-memory vault. Session-backed vaults use reserved nonces.
     pub fn open(key: &VaultKey) -> Self {
-        let prefix = os_entropy_u64() as u32;
-        Self::open_with_prefix(key, prefix)
+        Self::open_with_prefix(key, os_entropy_u64() as u32)
     }
 
-    /// Opens the vault with an explicit nonce prefix (tests, snapshots).
+    /// Opens a standalone vault with an explicit nonce prefix.
     pub fn open_with_prefix(key: &VaultKey, nonce_prefix: u32) -> Self {
+        Self::with_source(key, NonceSource::Memory(nonce_prefix))
+    }
+
+    pub(crate) fn with_reservation(key: &VaultKey, nonce: ReserveNonce) -> Self {
+        Self::with_source(key, NonceSource::Reserved(nonce))
+    }
+
+    fn with_source(key: &VaultKey, nonces: NonceSource) -> Self {
         Self {
             cipher: Aes256Gcm::new(key),
             slots: HashMap::new(),
             next: 0,
-            nonce_prefix,
+            nonces,
             revision: 0,
         }
     }
 
-    /// Seals `raw` and returns its handle. Nonces mix the per-process random
-    /// prefix with the slot number, so seals in this vault have distinct nonces
-    /// and handles until the slot counter is exhausted.
+    /// Seals `raw` and returns its handle.
     pub fn put(&mut self, raw: &[u8], reason: &str) -> Result<String, VaultError> {
         let slot = self.next;
         let handle = format!("vault-{reason}-{slot}");
         if valid_handle_slot(&handle).is_none() {
             return Err(VaultError::InvalidHandle);
         }
-        self.next += 1;
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..4].copy_from_slice(&self.nonce_prefix.to_le_bytes());
-        nonce_bytes[4..].copy_from_slice(&slot.to_le_bytes());
+        let next = slot.checked_add(1).ok_or(VaultError::CorruptSlot)?;
+        let nonce_bytes = self.nonces.next(slot)?;
+        self.next = next;
         let nonce = Nonce::from_slice(&nonce_bytes);
         let ciphertext = self
             .cipher
@@ -197,7 +227,7 @@ impl Vault {
         }
         slots.sort_by(|left, right| left.handle.cmp(&right.handle));
         VaultSnapshot {
-            nonce_prefix: self.nonce_prefix,
+            nonce_prefix: self.nonces.prefix(),
             next: self.next,
             slots,
         }
@@ -215,7 +245,7 @@ impl Vault {
             .collect();
         slots.sort_by(|left, right| left.handle.cmp(&right.handle));
         VaultManifest {
-            nonce_prefix: self.nonce_prefix,
+            nonce_prefix: self.nonces.prefix(),
             next: self.next,
             slots,
         }
@@ -267,7 +297,7 @@ impl Vault {
         }
         self.slots = slots;
         self.next = manifest.next.max(floor);
-        self.nonce_prefix = os_entropy_u64() as u32;
+        self.nonces.refresh_memory_prefix();
         self.revision = 0;
         Ok(())
     }
@@ -275,10 +305,8 @@ impl Vault {
     /// Restores a vault from its durable snapshot: live slots re-open under
     /// their recorded ciphertext and nonces (refused unless every nonce has
     /// the length the AEAD in use requires), the slot counter advances past
-    /// every recorded handle, and the nonce prefix is replaced by a fresh
-    /// per-process draw. Restored handles read back unchanged, but every new
-    /// seal after a restart mixes a newly drawn prefix, which can collide with
-    /// a previous prefix; cross-process uniqueness is probabilistic (issue #101).
+    /// every recorded handle. Standalone vaults refresh their in-memory prefix;
+    /// session vaults retain their independent reservation source.
     pub fn restore(&mut self, snapshot: VaultSnapshot) -> Result<(), VaultError> {
         let mut slots = HashMap::new();
         // Floor the slot counter at one past the highest embedded slot
@@ -326,7 +354,7 @@ impl Vault {
         // Fresh per-process prefix: the recorded prefix described the previous
         // process, and resuming it under the same key would reuse a nonce.
         // Drawn from the OS entropy pool, never from a hashed counter seed.
-        self.nonce_prefix = os_entropy_u64() as u32;
+        self.nonces.refresh_memory_prefix();
         self.revision += 1;
         Ok(())
     }

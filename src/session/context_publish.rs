@@ -550,8 +550,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let id = crate::session::SessionId::parse("checkpoint-bound").unwrap();
         let store = SessionStore::load_at(&id, root.path()).unwrap();
-        let key = crate::session::context_persist::ensure_vault_key(&store).unwrap();
-        let mut state = crate::session::context_persist::new_context_state(key);
+        store.locked(|| store.read().map(|_| ())).unwrap();
+        let mut state = crate::session::context_recover::recover_context_state(&store).unwrap();
         state.store.sanitized_append(b"checkpointed bytes").unwrap();
         persist_context(&store, &state).unwrap();
 

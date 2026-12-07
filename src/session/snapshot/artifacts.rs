@@ -153,10 +153,11 @@ pub(super) fn read_manifest(dir: &openat::Dir) -> Result<Option<Manifest>, Store
     };
     let manifest: Manifest = serde_json::from_slice(&bytes)
         .map_err(|_| StoreError::Corrupt("session manifest is invalid".into()))?;
-    if manifest.format_version != log::FORMAT_VERSION {
-        return Err(StoreError::Corrupt(
-            "unsupported session manifest version".into(),
-        ));
+    if manifest.format_version != STORE_VERSION {
+        return Err(StoreError::Corrupt(format!(
+            "unsupported session manifest version {}",
+            manifest.format_version
+        )));
     }
     // Validate every untrusted artifact name before selection: an invalid current
     // or retained name is not recoverable corruption in an otherwise safe set.

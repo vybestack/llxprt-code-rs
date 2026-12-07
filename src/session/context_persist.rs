@@ -210,68 +210,36 @@ pub(crate) struct PersistedManifest {
 mod checkpoint;
 pub(crate) use checkpoint::DurableCheckpoint;
 
-/// Draws one 64-bit word of OS entropy: the shared bounded `/dev/urandom` read
-/// in `crate::context_store::vault::os_entropy_u64`, with no fallback of any
-/// kind.
-///
-/// The read is exactly 8 bytes and any failure - a missing device, a short
-/// read, an I/O error - is a hard failure (a panic, matching this module's
-/// fail-fast style) rather than a degraded source such as a hashed counter or a
-/// per-thread `RandomState`. The vault key is derived from this, so the
-/// entropy behind a 256-bit AES key must be the OS's own, not one 128-bit seed
-/// stretched by a hasher with no CSPRNG contract.
-fn entropy_u64() -> u64 {
-    crate::context_store::vault::os_entropy_u64()
-}
-
-/// The per-session vault key, stored as a private artifact beside the session
-/// state. The key is drawn from the OS entropy pool once per session, is never
-/// derived from a public seed or the session id, and never leaves the process
-/// except through this 0600 artifact; restarts reopen the same key so sealed
-/// vault slots stay readable while no other session can derive them (issue
-/// #101; platform-keychain derivation stays a later phase).
-pub(crate) fn ensure_vault_key(
-    store: &SessionStore,
-) -> Result<crate::context_store::vault::VaultKey, String> {
-    const KEY_FILE: &str = "context-vault-key";
-    const KEY_LEN: usize = 32;
-    match crate::safe_file::read_artifact(&store.dir, KEY_FILE, KEY_LEN) {
-        Ok(bytes) => {
-            if bytes.len() != KEY_LEN {
-                return Err(format!(
-                    "context vault key artifact is {0} bytes, want {1}",
-                    bytes.len(),
-                    KEY_LEN
-                ));
-            }
-            let key = crate::context_store::vault::VaultKey::from_slice(&bytes);
-            Ok(*key)
-        }
-        // Only a genuine absence mints a key: classified by `ErrorKind` at
-        // the open call site, never by matching the rendered message. Any
-        // other failure (a symlinked name, EACCES, ENOTDIR, EMFILE) is a
-        // typed error surfaced to the caller, so it can never mint a fresh
-        // key over an unreadable artifact and destroy every sealed slot
-        // (issue 102).
-        Err(crate::safe_file::ArtifactError::NotFound { .. }) => {
-            let mut key = [0u8; KEY_LEN];
-            for chunk in key.chunks_mut(8) {
-                chunk.copy_from_slice(&entropy_u64().to_le_bytes()[..chunk.len()]);
-            }
-            crate::safe_file::publish_artifact(&store.dir, KEY_FILE, &key, open_regular_at)
-                .map_err(|error| format!("publish context vault key failed: {error}"))?;
-            Ok(crate::context_store::vault::VaultKey::from(key))
-        }
-        Err(error) => Err(format!("context vault key artifact unreadable: {error}")),
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> ContextState {
+    context_state(
+        key.as_slice(),
+        crate::context_store::store::ContextStore::open(&key),
+    )
+}
+
+pub(super) fn existing_context_state(store: &SessionStore) -> Result<ContextState, StoreError> {
+    use super::nonce_reservation::{existing_root, vault_key, NonceReservation};
+    super::snapshot::require_manifest(&store.dir)?;
+    let root = existing_root(&store.dir)?;
+    let mut reservation = NonceReservation::open(&store.dir, root)?;
+    let vault = crate::context_store::store::ContextStore::with_reservation(
+        &vault_key(&root),
+        Box::new(move || {
+            reservation.next_nonce().map_err(|error| {
+                crate::context_store::vault::VaultError::NonceReservation(error.to_string())
+            })
+        }),
+    );
+    Ok(context_state(&root, vault))
+}
+
+fn context_state(root: &[u8], store: crate::context_store::store::ContextStore) -> ContextState {
     let prefix_digest_key =
-        super::keyed_digest::derive_key(key.as_slice(), b"llxprt request-prefix segment digest v1");
+        super::keyed_digest::derive_key(root, b"llxprt request-prefix segment digest v1");
     ContextState {
         prefix_digest_key,
-        store: crate::context_store::store::ContextStore::open(&key),
+        store,
         generation: 0,
         filters: crate::context_ingress::filter::FilterRegistry::new(),
         quiesce: None,

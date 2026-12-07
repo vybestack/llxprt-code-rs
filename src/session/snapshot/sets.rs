@@ -194,7 +194,7 @@ fn publish_set(
         sealed_digest: None,
     };
     let manifest = Manifest {
-        format_version: log::FORMAT_VERSION,
+        format_version: STORE_VERSION,
         generation,
         current,
         previous,
@@ -320,7 +320,7 @@ pub(super) fn load_candidate(
     active: bool,
     session_id: Option<&str>,
 ) -> Result<ScannedCandidate, ReplayError> {
-    if manifest.format_version != log::FORMAT_VERSION || set.base_seq != set.last_seq && active {
+    if manifest.format_version != STORE_VERSION || set.base_seq != set.last_seq && active {
         return Err(
             StoreError::Corrupt("unsupported or inconsistent session manifest".into()).into(),
         );

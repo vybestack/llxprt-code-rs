@@ -19,15 +19,16 @@ fn sample_in_child(root: &std::path::Path) {
     // Identical session id in isolated roots; no real user store or keychain.
     let id = SessionId::parse("vault-entropy-process").unwrap();
     let store = SessionStore::load_at(&id, root).unwrap();
-    let key = context_persist::ensure_vault_key(&store).unwrap();
+    store.locked(|| store.read().map(|_| ())).unwrap();
+    let key = nonce_reservation::existing_root(&store.dir).unwrap();
     let key_path = store.session_dir.join("context-vault-key");
     let metadata = std::fs::metadata(key_path).unwrap();
     assert_eq!(metadata.len(), 32);
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-    let reopened = context_persist::ensure_vault_key(&store).unwrap();
+    let reopened = nonce_reservation::existing_root(&store.dir).unwrap();
     assert!(key == reopened, "reopening must retain the session key");
 
-    let mut vault = Vault::open(&key);
+    let mut vault = Vault::open(&key.into());
     let handle = vault.put(b"cross-process entropy probe", "probe").unwrap();
     let snapshot = vault.snapshot();
     let open_prefix = snapshot.nonce_prefix;
