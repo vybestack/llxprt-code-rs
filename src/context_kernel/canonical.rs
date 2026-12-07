@@ -15,8 +15,12 @@ pub type Digest = u64;
 
 /// Computes the FNV-1a digest of `bytes`.
 pub fn digest(bytes: &[u8]) -> Digest {
+    digest_parts([bytes])
+}
+
+pub(crate) fn digest_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Digest {
     let mut hash = FNV_OFFSET;
-    for byte in bytes {
+    for byte in parts.into_iter().flatten() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(FNV_PRIME);
     }

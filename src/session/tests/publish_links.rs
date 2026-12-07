@@ -341,6 +341,10 @@ fn crash_writer(root: &std::path::Path) {
     let store = SessionStore::load_at(&id, root).unwrap();
     let mut state = context_recover::recover_context_state(&store).unwrap();
     state.store.vault_put(b"crashed", "probe").unwrap();
+    state
+        .store
+        .sanitized_append(b"uncommitted crash spine")
+        .unwrap();
     context_publish::persist_context(&store, &state).unwrap();
     panic!("crash writer published its stage");
 }
@@ -386,6 +390,10 @@ fn crashed_and_abandoned_seals_never_reissue_nonces() {
     }
     let (root, store, mut state) = prepared_store("crash-nonces");
     let kept = state.store.vault_put(b"retained", "probe").unwrap();
+    let (_, kept_spine) = state
+        .store
+        .sanitized_append(b"retained crash spine")
+        .unwrap();
     context_publish::persist_context(&store, &state).unwrap();
     let key = store.session_dir.join("context-vault-key");
     let before = std::fs::read(&key).unwrap();
@@ -394,10 +402,19 @@ fn crashed_and_abandoned_seals_never_reissue_nonces() {
     let context = store.session_dir.join("context");
     let name = crate::context_store::vault::slot_file_name("vault-probe-1");
     let crashed = std::fs::read(context.join(".stage/vault").join(name)).unwrap();
+    let staged_spine = std::fs::read(context.join(".stage/sanitized")).unwrap();
+    assert!(!staged_spine
+        .windows(b"uncommitted crash spine".len())
+        .any(|bytes| bytes == b"uncommitted crash spine"));
     assert!(context.join(".prev").is_dir());
     assert!(!context.join("committed").exists());
     let mut state = context_recover::recover_context_state(&store).unwrap();
     assert_eq!(state.store.vault_get(&kept).unwrap(), b"retained");
+    assert_eq!(state.store.spine_ref().len(), kept_spine.end);
+    assert_eq!(
+        state.store.read_page(kept_spine, 128).unwrap().bytes,
+        b"retained crash spine"
+    );
     let abandoned = state.store.vault_put(b"abandoned", "probe").unwrap();
     let abandoned_bytes = state.store.vault_slot_file(&abandoned).unwrap();
     let mut limits = context_publish::TestPublicationLimits::reader();

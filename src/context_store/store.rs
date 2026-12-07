@@ -254,9 +254,13 @@ impl ContextStore {
     /// an integrity failure, never a silent truncation (issue #102).
     pub fn load_spine_typed(&mut self, encoded: &[u8]) -> Result<(), SpineLoadError> {
         let spine = Spine::load_typed(encoded)?;
+        self.install_verified_spine(spine);
+        Ok(())
+    }
+
+    pub(crate) fn install_verified_spine(&mut self, spine: Spine) {
         self.spine = spine;
         self.rebuild_index();
-        Ok(())
     }
 
     /// Corrupt-tail count of the loaded spine.

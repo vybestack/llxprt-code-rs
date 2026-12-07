@@ -4,7 +4,7 @@
 //! and drops a corrupt tail, reporting how many records were recovered away. Reads are
 //! range reads with bounded pages, so a caller can paginate without unbounded allocation.
 
-use crate::context_kernel::canonical::digest;
+use crate::context_kernel::canonical::{digest, digest_parts};
 use std::ops::Range;
 
 /// One framed record in the spine.
@@ -32,10 +32,11 @@ impl SpineFrame {
     /// The canonical content-stable handle for the frame that would start at
     /// byte offset `preceding_len`.
     pub fn canonical_handle(preceding_len: u64, bytes: &[u8]) -> String {
-        let mut material = Vec::with_capacity(bytes.len() + 8);
-        material.extend_from_slice(&preceding_len.to_le_bytes());
-        material.extend_from_slice(bytes);
-        format!("sanitized-{:016x}", digest(&material))
+        let position = preceding_len.to_le_bytes();
+        format!(
+            "sanitized-{:016x}",
+            digest_parts([position.as_slice(), bytes])
+        )
     }
 }
 
@@ -128,6 +129,28 @@ impl Spine {
             content_digest: digest(bytes),
         });
         range
+    }
+
+    pub(crate) fn extend_verified_bytes(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    pub(crate) fn finish_verified_record(
+        &mut self,
+        start: u64,
+        expected: u64,
+    ) -> Result<(), String> {
+        let bytes = &self.bytes[start as usize..];
+        let content_digest = digest(bytes);
+        if content_digest != expected {
+            return Err("context spine record digest mismatch".into());
+        }
+        self.records.push(SpineRecord {
+            handle: SpineFrame::canonical_handle(start, bytes),
+            range: start..self.len(),
+            content_digest,
+        });
+        Ok(())
     }
 
     /// Reads one bounded page of `range`.

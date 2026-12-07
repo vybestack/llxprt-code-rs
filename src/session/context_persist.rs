@@ -131,6 +131,9 @@ pub(crate) struct ContextState {
     /// unchanged one is linked from the committed generation instead of being
     /// re-encoded. In memory only; a recovered state starts empty.
     pub(crate) published: std::cell::Cell<Option<PublishedMarks>>,
+    pub(super) spine_manifest_key: [u8; 32],
+    pub(super) checkpoint_key: [u8; 32],
+    pub(super) spine_committed: Cell<Option<(u64, super::spine_disk::SpineExtent)>>,
     pub(crate) checkpoint_cache: Cell<Option<(u64, u64, u64)>>,
     pub(crate) request_prefix_encoding: std::cell::RefCell<Option<Vec<u8>>>,
     /// Live vault slots present in the last committed generation, empty after recovery.
@@ -156,6 +159,9 @@ pub(crate) struct PublishedMarks {
 /// Durable context-store facts the CLI envelope re-reads after the run.
 #[derive(Serialize)]
 pub(crate) struct ContextManifest<'a> {
+    pub(super) format_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) spine: Option<super::spine_disk::SpineProof>,
     /// The generation this publication commits (issue 137): one more than the
     /// generation the process recovered, so a reopened store can tell its own
     /// generations apart and a torn slot fails validation.
@@ -179,10 +185,9 @@ pub(crate) struct ContextManifest<'a> {
 /// Owned form of [`ContextManifest`] used when reloading it from disk.
 #[derive(serde::Deserialize)]
 pub(crate) struct PersistedManifest {
-    /// Generation the previous process committed (issue 137). Absent on the
-    /// layouts earlier builds wrote, so it defaults to generation 0 and those
-    /// directories still reload exactly as they did before.
-    #[serde(default)]
+    pub(super) format_version: u32,
+    pub(super) spine: Option<super::spine_disk::SpineProof>,
+    /// Generation the previous process committed.
     pub(crate) generation: u64,
     pub(crate) mode: String,
     pub(crate) quiesce: Option<String>,
@@ -208,6 +213,7 @@ pub(crate) struct PersistedManifest {
 }
 
 mod checkpoint;
+pub(super) use checkpoint::verify as verify_checkpoints;
 pub(crate) use checkpoint::DurableCheckpoint;
 
 #[cfg(test)]
@@ -255,6 +261,9 @@ fn context_state(root: &[u8], store: crate::context_store::store::ContextStore) 
         recovered_checkpoints: None,
         request_prefixes: Default::default(),
         published: std::cell::Cell::new(None),
+        spine_manifest_key: super::spine_disk::manifest_key(root),
+        checkpoint_key: super::keyed_digest::derive_key(root, b"llxprt spine checkpoint v11"),
+        spine_committed: Cell::new(None),
         checkpoint_cache: Cell::new(None),
         request_prefix_encoding: std::cell::RefCell::new(None),
         published_vault_slots: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -971,13 +980,17 @@ pub fn read_context_page(
         .context
         .lock()
         .map_err(|_| "context store lock poisoned".to_string())?;
-    let state = guard
-        .as_ref()
-        .ok_or_else(|| "context store is not initialized".to_string())?;
-    state
-        .store
+    if let Some(state) = guard.as_ref() {
+        return state
+            .store
+            .read_page(range, limit)
+            .map_err(|error| context_store_error(&error));
+    }
+    super::context_recover::read_committed_spine(store)?
         .read_page(range, limit)
-        .map_err(|error| context_store_error(&error))
+        .map_err(|error| {
+            context_store_error(&crate::context_store::store::StoreError::Spine(error))
+        })
 }
 
 /// Best-effort quiesce marker beside the session, readable when only `context/` was
@@ -985,6 +998,8 @@ pub fn read_context_page(
 /// parses either location.
 pub(crate) fn record_quiesce_fallback(store: &SessionStore, state: &ContextState) {
     let manifest = ContextManifest {
+        format_version: super::STORE_VERSION,
+        spine: None,
         generation: state.generation,
         mode: state.store.mode().name(),
         quiesce: state.quiesce.as_deref(),
@@ -1029,30 +1044,19 @@ pub(crate) fn context_dir(store: &SessionStore) -> Result<openat::Dir, StoreErro
 
 /// Best-effort in-place manifest update when an atomic replace is impossible.
 pub(crate) fn record_quiesce_manifest(store: &SessionStore, state: &ContextState) {
-    let manifest = ContextManifest {
-        generation: state.generation,
-        mode: state.store.mode().name(),
-        quiesce: state.quiesce.as_deref(),
-        detail: state.detail.as_deref(),
-        rules: state.filters.rules_history(),
-        vocabularies: state.filters.vocabulary_snapshots(),
-        terminal_outcome: state.policy.terminal_outcome(),
-        terminal_fit_saturated: state.policy.terminal_fit_saturated(),
-        terminal_fit_available: state
-            .policy
-            .terminal_fit_room()
-            .or_else(|| Some(wrap_up_available(state))),
-        preserved: &state.preserved,
+    let Some((generation, extent)) = state.spine_committed.get() else {
+        return;
     };
-    let Ok(bytes) = serde_json::to_vec(&manifest) else {
+    let Ok(bytes) = super::context_publish::context_manifest_bytes(state, generation, Some(extent))
+    else {
         return;
     };
     let Ok(dir) = context_dir(store) else {
         return;
     };
-    // The update targets the generation a reader opens (137): the committed
-    // slot when the store publishes generations, else the flat directory.
-    let dir = dir.sub_dir(CONTEXT_COMMITTED_DIR).unwrap_or(dir);
+    let Ok(dir) = dir.sub_dir(CONTEXT_COMMITTED_DIR) else {
+        return;
+    };
     let Ok(mut file) = open_regular_at(
         &dir,
         "manifest.json",

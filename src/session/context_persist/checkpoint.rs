@@ -1,51 +1,37 @@
-use serde::Serialize;
+use crate::context_store::spine::{Spine, SpineRecord};
+use crate::session::keyed_digest::Hmac;
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 
-/// One durable checkpoint line: what a crash-safe publication actually
-/// recorded, so a reopened store can verify its recovered spine against the
-/// checkpoint it claims to resume from.
-///
-/// The digest is computed over **exactly the content the line claims**: the
-/// first `applied` spine records, encoded, which is the same prefix a reloaded
-/// store recovers from those records. The old code stamped every line with the
-/// digest and length of the whole final spine, so a line naming `applied = k`
-/// carried a digest of content that did not exist at that checkpoint: the line
-/// could not be verified against the state it describes (108).
-#[derive(Serialize)]
+/// Exact logical prefix: for each named record, little-endian u32 length,
+/// plaintext body, then little-endian u64 content digest. The stamp is the
+/// first eight bytes of the format-11 checkpoint HMAC-SHA256, little endian.
+#[derive(Deserialize, Serialize)]
 pub(crate) struct DurableCheckpoint {
-    /// Applied spine records at checkpoint time.
     pub(crate) applied: u64,
-    /// Encoded byte length of the first `applied` spine records.
     pub(crate) spine_len: u64,
-    /// Digest of the encoded first `applied` spine records.
     pub(crate) spine_digest: u64,
-    /// Policy logical time that produced the checkpoint.
     pub(crate) logical_time: u64,
 }
 
 impl DurableCheckpoint {
-    /// The checkpoint for `applied` records, digested over exactly the prefix
-    /// the line names.
     pub(crate) fn at(
-        spine: &crate::context_store::spine::Spine,
+        spine: &Spine,
         applied: u64,
         logical_time: u64,
+        key: &[u8; 32],
         cache: &Cell<Option<(u64, u64, u64)>>,
     ) -> Self {
-        let (cached_applied, spine_len, spine_digest) = match cache.get() {
-            Some((cached_applied, spine_len, spine_digest)) if cached_applied == applied => {
-                (cached_applied, spine_len, spine_digest)
-            }
+        let (spine_len, spine_digest) = match cache.get() {
+            Some((count, len, digest)) if count == applied => (len, digest),
             _ => {
-                let covered = encoded_spine_prefix(spine, applied);
-                let spine_len = covered.len() as u64;
-                let spine_digest = crate::context_kernel::canonical::digest(&covered);
-                cache.set(Some((applied, spine_len, spine_digest)));
-                (applied, spine_len, spine_digest)
+                let (len, digest) = prefix(spine, key, applied);
+                cache.set(Some((applied, len, digest)));
+                (len, digest)
             }
         };
         Self {
-            applied: cached_applied,
+            applied,
             spine_len,
             spine_digest,
             logical_time,
@@ -53,22 +39,55 @@ impl DurableCheckpoint {
     }
 }
 
-/// Encodes exactly the first `applied` spine records: the same content a
-/// reloaded store recovers from that many records, so a checkpoint's
-/// `spine_len` and `spine_digest` describe content that actually exists at the
-/// checkpoint's position (108).
-///
-/// `applied` is clamped to the record count; the result is always the encoding
-/// of a whole number of frames, never a partial frame.
-fn encoded_spine_prefix(spine: &crate::context_store::spine::Spine, applied: u64) -> Vec<u8> {
-    let records = spine.records();
-    let applied = (applied as usize).min(records.len());
-    let mut out = Vec::new();
-    for record in records.iter().take(applied) {
-        let bytes = spine.record_bytes(record);
-        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(bytes);
-        out.extend_from_slice(&record.content_digest.to_le_bytes());
+fn add(hash: &mut Hmac, spine: &Spine, record: &SpineRecord) -> u64 {
+    let bytes = spine.record_bytes(record);
+    hash.update(&(bytes.len() as u32).to_le_bytes());
+    hash.update(bytes);
+    hash.update(&record.content_digest.to_le_bytes());
+    bytes.len() as u64 + 12
+}
+
+fn stamp(hash: Hmac) -> u64 {
+    u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap())
+}
+
+fn prefix(spine: &Spine, key: &[u8; 32], applied: u64) -> (u64, u64) {
+    let mut hash = Hmac::new(key);
+    let len = spine.records()[..applied as usize]
+        .iter()
+        .map(|record| add(&mut hash, spine, record))
+        .sum();
+    (len, stamp(hash))
+}
+
+pub(in crate::session) fn verify(
+    spine: &Spine,
+    key: &[u8; 32],
+    bytes: &[u8],
+) -> Result<(), String> {
+    let mut hash = Hmac::new(key);
+    let mut at = 0;
+    let mut len = 0;
+    for line in bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let checkpoint: DurableCheckpoint = serde_json::from_slice(line)
+            .map_err(|error| format!("context checkpoint is invalid: {error}"))?;
+        let end =
+            usize::try_from(checkpoint.applied).map_err(|_| "invalid checkpoint record count")?;
+        let records = spine
+            .records()
+            .get(at..end)
+            .ok_or("context checkpoint prefix is outside the spine")?;
+        len += records
+            .iter()
+            .map(|record| add(&mut hash, spine, record))
+            .sum::<u64>();
+        if checkpoint.spine_len != len || checkpoint.spine_digest != stamp(hash.clone()) {
+            return Err("context checkpoint prefix digest or length mismatch".into());
+        }
+        at = end;
     }
-    out
+    Ok(())
 }

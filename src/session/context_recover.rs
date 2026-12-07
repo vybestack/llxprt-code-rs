@@ -3,6 +3,7 @@
 //! recovery seams (`SessionStore` -> live ContextState) keep their call
 //! sites in `session.rs`.
 
+use super::spine_disk;
 use std::path::Path;
 
 use crate::session::context_persist::{
@@ -22,38 +23,13 @@ use crate::session::{open_regular_at, SessionStore};
 /// surfaced to the caller instead of a degraded restart (issue #102).
 pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState, String> {
     let mut state = existing_context_state(store).map_err(|error| error.to_string())?;
-    let (dir, generation) = match open_committed_generation(store) {
-        Ok(Some(found)) => found,
-        // No committed slot: the flat pre-generation layout earlier builds
-        // wrote, which still loads exactly as it did before (issue 137).
-        Ok(None) => match store.dir.sub_dir("context") {
-            Ok(dir) => (dir, 0),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return recover_quiesce_marker(store, state)
-            }
-            Err(error) => return Err(format!("open context directory failed: {error}")),
-        },
-        Err(reason) => return Err(reason),
+    let Some((dir, manifest)) = open_committed_generation(store)? else {
+        return recover_quiesce_marker(store, state);
     };
-    let spine_bytes = match crate::safe_file::read_artifact(&dir, "sanitized", SPINE_RELOAD_MAX) {
-        Ok(bytes) => bytes,
-        // Absent by kind, not by substring: only `NotFound` means no previous
-        // store. An unreadable sanitized spine fails recovery instead of
-        // silently returning a fresh empty store (issue 102).
-        Err(crate::safe_file::ArtifactError::NotFound { .. }) => {
-            // A wiped context directory is a session whose artifacts were
-            // refused, and the marker beside it is the durable record of that
-            // refusal: recovery reads it back and re-arms the quiesce instead
-            // of reopening the session as live (#135).
-            return recover_quiesce_marker(store, state);
-        }
-        Err(error) => return Err(format!("context spine unreadable: {error}")),
-    };
-    state.generation = generation;
-    state
-        .store
-        .load_spine_typed(&spine_bytes)
-        .map_err(|error| format!("context spine corrupt: {error:?}"))?;
+    let (spine, extent) = recover_spine(&store.dir, &dir, &manifest, &state.spine_manifest_key)?;
+    state.generation = manifest.generation;
+    state.spine_committed.set(Some((state.generation, extent)));
+    state.store.install_verified_spine(spine);
     // The recorded kernel chain (132): the next sequence and head checksum the
     // previous process's executor reached. Recovery reads it back so the
     // session resumes the chain instead of restarting the total order at
@@ -76,61 +52,71 @@ pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState
         Err(error) => return Err(format!("context kernel chain unreadable: {error}")),
     }
     recover_durable_policy_artifacts(&dir, &mut state)?;
-    if let Some((outcome, saturated)) = recover_manifest_artifacts(&dir, &mut state)? {
+    if let Some((outcome, saturated)) = recover_manifest_artifacts(&dir, &manifest, &mut state)? {
         state.policy.restore_terminal_outcome(outcome, saturated);
     }
     super::request_epoch::validate(&state)?;
     Ok(state)
 }
 
-/// Opens the generation a recovering process must read (issue 137): the
-/// committed slot when it exists and its manifest validates, the previous slot
-/// when the committed one is torn, and nothing when the session still uses the
-/// flat pre-generation layout.
-///
-/// `.stage/` is never read: it is the half-written NEXT generation, and a crash
-/// between its artifact writes is exactly the mixed generation the slot
-/// rotation exists to make impossible.
-fn open_committed_generation(store: &SessionStore) -> Result<Option<(openat::Dir, u64)>, String> {
-    let context = store.session_dir.join("context");
-    let committed = context.join(CONTEXT_COMMITTED_DIR);
-    let previous = context.join(CONTEXT_PREV_DIR);
-    if !committed.is_dir() && previous.is_dir() {
-        return open_generation(&previous, validate_generation(&previous)?).map(Some);
+fn recover_spine(
+    session: &openat::Dir,
+    dir: &openat::Dir,
+    manifest: &PersistedManifest,
+    manifest_key: &[u8; 32],
+) -> Result<(crate::context_store::spine::Spine, spine_disk::SpineExtent), String> {
+    if manifest.format_version != super::STORE_VERSION || manifest.generation == 0 {
+        return Err("invalid context manifest format or generation".into());
     }
-    if !committed.is_dir() {
-        return Ok(None);
-    }
-    match validate_generation(&committed) {
-        Ok(generation) => open_generation(&committed, generation).map(Some),
-        // A torn committed slot never loads as a mix: recovery falls back to
-        // the last known-good generation, and fails closed when there is none.
-        Err(reason) => {
-            if let Ok(generation) = validate_generation(&previous) {
-                return open_generation(&previous, generation).map(Some);
-            }
-            Err(format!("context committed generation is torn: {reason}"))
-        }
-    }
+    let extent = manifest
+        .spine
+        .ok_or("context spine proof is missing")?
+        .verify(manifest_key, manifest.generation)?;
+    let key = spine_disk::read_key(session)?;
+    let spine = spine_disk::open(dir, extent, &key, SPINE_RELOAD_MAX)?;
+    Ok((spine, extent))
 }
 
-fn open_generation(path: &Path, generation: u64) -> Result<(openat::Dir, u64), String> {
-    let dir = openat::Dir::open(path)
-        .map_err(|error| format!("open context generation failed: {error}"))?;
-    Ok((dir, generation))
+pub(super) fn read_committed_spine(
+    store: &SessionStore,
+) -> Result<crate::context_store::spine::Spine, String> {
+    let (dir, manifest) =
+        open_committed_generation(store)?.ok_or("context store is not initialized")?;
+    let root = super::nonce_reservation::existing_root(&store.dir).map_err(|e| e.to_string())?;
+    recover_spine(
+        &store.dir,
+        &dir,
+        &manifest,
+        &spine_disk::manifest_key(&root),
+    )
+    .map(|(spine, _)| spine)
 }
 
-/// Reads one generation slot's manifest and returns the generation it names:
-/// a missing or unparsable manifest is a torn publication, never a fresh
-/// store (issue 137).
-fn validate_generation(dir: &Path) -> Result<u64, String> {
-    let handle = openat::Dir::open(dir)
-        .map_err(|error| format!("open context generation failed: {error}"))?;
-    let bytes = crate::safe_file::read_artifact(&handle, "manifest.json", MANIFEST_RELOAD_MAX)
+// Only an absent committed name can select .prev. A present generation with
+// missing or unauthenticated evidence is corruption, not a rollback signal.
+fn open_committed_generation(
+    store: &SessionStore,
+) -> Result<Option<(openat::Dir, PersistedManifest)>, String> {
+    use std::io::ErrorKind::NotFound;
+    let context = match store.dir.sub_dir("context") {
+        Ok(context) => context,
+        Err(error) if error.kind() == NotFound => return Ok(None),
+        Err(error) => return Err(format!("open context directory failed: {error}")),
+    };
+    let dir = match context.sub_dir(CONTEXT_COMMITTED_DIR) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == NotFound => match context.sub_dir(CONTEXT_PREV_DIR) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == NotFound => return Ok(None),
+            Err(error) => return Err(format!("open previous context generation failed: {error}")),
+        },
+        Err(error) => return Err(format!("open committed context generation failed: {error}")),
+    };
+    let bytes = crate::safe_file::read_artifact(&dir, "manifest.json", MANIFEST_RELOAD_MAX)
         .map_err(|error| format!("context manifest unreadable: {error}"))?;
-    let manifest: PersistedManifest = serde_json::from_slice(&bytes)
+    let manifest = serde_json::from_slice(&bytes)
         .map_err(|error| format!("context manifest corrupt: {error}"))?;
-    Ok(manifest.generation)
+    Ok(Some((dir, manifest)))
 }
 
 /// Recovers the durable quiesce marker written beside the session when the
@@ -153,7 +139,7 @@ fn recover_quiesce_marker(
         .map_err(|error| format!("context quiesce marker unreadable: {error}"))?;
     state.quiesce = manifest.quiesce.clone();
     state.detail = manifest.detail.clone();
-    if let Some(outcome) = recover_terminal_outcome(manifest.terminal_outcome) {
+    if let Some(outcome) = recover_terminal_outcome(manifest.terminal_outcome.clone()) {
         state
             .policy
             .restore_terminal_outcome(outcome, manifest.terminal_fit_saturated);
@@ -176,7 +162,14 @@ fn recover_durable_policy_artifacts(
     // so a restart preserves the previous process's checkpoints instead of
     // truncating the artifact to this generation's own line (issue 102).
     match crate::safe_file::read_artifact(dir, "checkpoints", CHECKPOINT_RELOAD_MAX) {
-        Ok(bytes) => state.recovered_checkpoints = Some(bytes),
+        Ok(bytes) => {
+            super::context_persist::verify_checkpoints(
+                state.store.spine_ref(),
+                &state.checkpoint_key,
+                &bytes,
+            )?;
+            state.recovered_checkpoints = Some(bytes);
+        }
         // A missing checkpoint artifact is a fresh session; an unreadable one
         // fails recovery instead of being read as absence (issue 102).
         Err(crate::safe_file::ArtifactError::NotFound { .. }) => {}
@@ -217,6 +210,7 @@ fn recover_durable_policy_artifacts(
 /// into a fresh store (issue 102).
 fn recover_manifest_artifacts(
     dir: &openat::Dir,
+    manifest: &PersistedManifest,
     state: &mut ContextState,
 ) -> Result<Option<(&'static str, Option<bool>)>, String> {
     match crate::safe_file::read_artifact(dir, "vault-manifest.json", VAULT_MANIFEST_RELOAD_MAX) {
@@ -263,34 +257,20 @@ fn recover_manifest_artifacts(
         Err(crate::safe_file::ArtifactError::NotFound { .. }) => {}
         Err(error) => return Err(format!("context vault unreadable: {error}")),
     }
-    // A present manifest restores mode, quiesce state, the preserved window,
-    // and the filter version histories. Its absence is a fresh session;
-    // an unreadable manifest fails recovery (issue 102).
-    match crate::safe_file::read_artifact(dir, "manifest.json", MANIFEST_RELOAD_MAX) {
-        Ok(bytes) => {
-            let manifest: PersistedManifest = serde_json::from_slice(&bytes)
-                .map_err(|error| format!("context manifest corrupt: {error}"))?;
-            restore_manifest_into_state(&manifest, state)?;
-            let outcome = recover_terminal_outcome(manifest.terminal_outcome);
-            let saturated = manifest.terminal_fit_saturated;
-            // Only a feasible wrap-up constrains the recorded room: it must
-            // have had space for the wrap-up cost when the decision was made.
-            // A saturated record does not, because the write-failure branch
-            // saturates against an unwritable store, whatever the room said.
-            if let (Some(false), Some(room)) = (saturated, manifest.terminal_fit_available) {
-                debug_assert!(
-                    room >= crate::session::context_persist::WRAP_UP_COST_UNITS,
-                    "a feasible wrap-up must have been decided with room for its cost"
-                );
-            }
-            Ok(outcome.map(|outcome| (outcome, saturated)))
-        }
-        // A missing manifest is a fresh session (no filter history yet); an
-        // unreadable manifest fails recovery instead of being read as absence
-        // (issue 102).
-        Err(crate::safe_file::ArtifactError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(format!("context manifest unreadable: {error}")),
+    restore_manifest_into_state(manifest, state)?;
+    let outcome = recover_terminal_outcome(manifest.terminal_outcome.clone());
+    let saturated = manifest.terminal_fit_saturated;
+    // Only a feasible wrap-up constrains the recorded room: it must
+    // have had space for the wrap-up cost when the decision was made.
+    // A saturated record does not, because the write-failure branch
+    // saturates against an unwritable store, whatever the room said.
+    if let (Some(false), Some(room)) = (saturated, manifest.terminal_fit_available) {
+        debug_assert!(
+            room >= crate::session::context_persist::WRAP_UP_COST_UNITS,
+            "a feasible wrap-up must have been decided with room for its cost"
+        );
     }
+    Ok(outcome.map(|outcome| (outcome, saturated)))
 }
 
 /// Discriminates a vault-snapshot deserialization failure: a missing field is a

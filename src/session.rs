@@ -65,6 +65,7 @@ mod replay;
 pub(crate) mod request_epoch;
 mod reserve;
 mod snapshot;
+mod spine_disk;
 pub(crate) use snapshot::persisted_version;
 mod validate;
 

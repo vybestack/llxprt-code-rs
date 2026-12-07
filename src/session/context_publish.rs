@@ -12,7 +12,11 @@ use crate::session::context_persist::{
     VAULT_MANIFEST_RELOAD_MAX, VAULT_SLOT_COUNT_MAX, VAULT_SLOT_RELOAD_MAX,
 };
 use crate::session::context_recover::write_artifact;
-use crate::session::{ensure_private_subdir, SessionStore};
+use crate::session::{
+    ensure_private_subdir,
+    spine_disk::{self, SpineExtent},
+    SessionStore,
+};
 
 /// Writes the sanitized spine, the vault snapshot, and the manifest as ONE
 /// generation: every artifact lands in a private staging directory first, and
@@ -198,44 +202,52 @@ fn publish_generation(
         spine_len: state.store.spine_ref().len(),
         spine_records: state.store.spine_ref().records().len(),
     };
-    let previous = state.published.get();
     let committed = context.join(CONTEXT_COMMITTED_DIR);
-    let spine_unchanged = previous
-        .is_some_and(|p| p.spine_len == marks.spine_len && p.spine_records == marks.spine_records);
-    if !(spine_unchanged
-        && link_committed(
-            &committed,
-            &stage,
-            "sanitized",
-            state.published_spine_identity.get(),
-        ))
-    {
-        let spine = state.store.spine_bytes();
-        check_artifact_limit("sanitized", spine.len(), limits.spine)?;
-        write_artifact(&dir, &stage, "sanitized", &spine)?;
-    }
+    let extent = stage_spine(store, state, limits.spine, &dir, &stage, &committed)?;
+    let generation = state
+        .generation
+        .checked_add(1)
+        .ok_or("context generation exhausted")?;
     let spine_identity = artifact_identity(&stage.join("sanitized"))?;
     let vault = stage_vault(state, limits, &dir, &stage, &committed)?;
-    stage_metadata(state, limits, &dir, &stage)?;
+    stage_metadata(state, limits, &dir, &stage, generation, extent)?;
     commit_generation(&root, &context)?;
-    if !spine_unchanged {
-        let index = serde_json::to_vec(state.store.spine_ref().records())
-            .map_err(|_| "encode unit index")?;
-        crate::safe_file::publish_artifact(
-            &root,
-            "unit-index",
-            &index,
-            crate::session::open_regular_at,
-        )
-        .map_err(|_| "publish unit index".to_string())?;
-    }
     // The marks advance only after every artifact they describe is published,
     // so a failed publication never lets a later one skip what it left behind.
+    state.spine_committed.set(Some((generation, extent)));
     state.published.set(Some(marks));
     state.published_spine_identity.set(Some(spine_identity));
     *state.published_vault_slots.borrow_mut() = vault.slots;
     *state.published_vault_identities.borrow_mut() = vault.identities;
     Ok(())
+}
+
+fn stage_spine(
+    store: &SessionStore,
+    state: &ContextState,
+    limit: usize,
+    dir: &openat::Dir,
+    stage: &Path,
+    committed: &Path,
+) -> Result<SpineExtent, ContextPublishError> {
+    let spine = state.store.spine_ref();
+    let logical_len = spine.len() as usize + spine.records().len() * 12;
+    check_artifact_limit("sanitized", logical_len, limit)?;
+    if state.published.get().is_some_and(|marks| {
+        marks.spine_len == spine.len() && marks.spine_records == spine.records().len()
+    }) {
+        let (_, extent) = state.spine_committed.get().expect("published spine proof");
+        if link_committed(
+            committed,
+            stage,
+            "sanitized",
+            state.published_spine_identity.get(),
+        ) {
+            spine_disk::verify_stored(dir, extent)?;
+            return Ok(extent);
+        }
+    }
+    Ok(spine_disk::publish(&store.dir, dir, spine)?)
 }
 
 struct PublishedVault {
@@ -311,6 +323,8 @@ fn stage_metadata(
     limits: PublicationLimits,
     dir: &openat::Dir,
     stage: &Path,
+    generation: u64,
+    extent: SpineExtent,
 ) -> Result<(), ContextPublishError> {
     let events = policy_events(state)?;
     check_artifact_limit("events.log", events.len(), limits.events)?;
@@ -346,7 +360,7 @@ fn stage_metadata(
     write_artifact(dir, stage, "kernel-chain", &kernel_chain)?;
     // The manifest is written INSIDE the staging generation and names it, so a
     // slot whose manifest is missing or unparsable is a torn publication (137).
-    let manifest = context_manifest_bytes(state, state.generation.saturating_add(1))?;
+    let manifest = context_manifest_bytes(state, generation, Some(extent))?;
     check_artifact_limit("manifest.json", manifest.len(), limits.manifest)?;
     write_artifact(dir, stage, "manifest.json", &manifest)?;
     Ok(())
@@ -422,7 +436,9 @@ fn commit_generation(root: &openat::Dir, context: &Path) -> Result<(), String> {
     }
     std::fs::rename(context.join(CONTEXT_STAGE_DIR), &committed)
         .map_err(|error| format!("publish context generation failed: {error}"))?;
-    let _ = root.open_file(".").and_then(|handle| handle.sync_all());
+    root.open_file(".")
+        .and_then(|handle| handle.sync_all())
+        .map_err(|error| format!("sync committed context directory failed: {error}"))?;
     // Best effort: a completed publication keeps at most the committed slot and
     // the previous one, so generations never accumulate without bound (137).
     let _ = std::fs::remove_dir_all(&previous);
@@ -484,7 +500,13 @@ fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
     // generation's own, read after the events that produced the spine, so it
     // is the true time of the position the line names and never a hoisted time
     // stamped onto historical positions (108).
-    let checkpoint = DurableCheckpoint::at(spine, records, logical_time, &state.checkpoint_cache);
+    let checkpoint = DurableCheckpoint::at(
+        spine,
+        records,
+        logical_time,
+        &state.checkpoint_key,
+        &state.checkpoint_cache,
+    );
     // A serialization failure is propagated rather than silently dropping the
     // current line: the caller would otherwise report a successful publication
     // whose `checkpoints` artifact still names the previous generation's
@@ -497,8 +519,14 @@ fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
 }
 
 /// Encodes and writes the durable `manifest.json`.
-fn context_manifest_bytes(state: &ContextState, generation: u64) -> Result<Vec<u8>, String> {
+pub(super) fn context_manifest_bytes(
+    state: &ContextState,
+    generation: u64,
+    spine: Option<SpineExtent>,
+) -> Result<Vec<u8>, String> {
     let manifest = ContextManifest {
+        format_version: super::STORE_VERSION,
+        spine: spine.map(|extent| extent.sign(&state.spine_manifest_key, generation)),
         generation,
         mode: state.store.mode().name(),
         quiesce: state.quiesce.as_deref(),
@@ -623,6 +651,8 @@ mod tests {
     fn the_persisted_record_carries_terminal_fit_saturation() {
         use crate::session::context_persist::PersistedManifest;
         let borrowed = ContextManifest {
+            format_version: crate::session::STORE_VERSION,
+            spine: None,
             generation: 3,
             mode: "read-write",
             quiesce: None,
@@ -644,6 +674,8 @@ mod tests {
         // The saturated refusal carries the opposite spelling with the room it
         // was refused against, so the two terminals never read the same.
         let saturated = ContextManifest {
+            format_version: crate::session::STORE_VERSION,
+            spine: None,
             generation: 4,
             mode: "read-write",
             quiesce: Some("quiesce_unwritable"),

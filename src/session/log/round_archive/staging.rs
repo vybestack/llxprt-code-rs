@@ -41,8 +41,40 @@ pub(super) fn append_round_with_segment_limit(
         return Ok(candidate);
     }
 
+    let location = append_payload(
+        dir,
+        (branch, ordinal, handle),
+        payload,
+        segment_limit,
+        publish,
+    )?;
+
+    publish_index_entry(
+        dir,
+        &name,
+        branch,
+        page_number,
+        page,
+        RoundIndexEntry {
+            ordinal,
+            record: location,
+        },
+    )?;
+    if publish {
+        head.publish_next(dir, location)?;
+    }
+    Ok(location)
+}
+
+fn append_payload(
+    dir: &openat::Dir,
+    (branch, ordinal, handle): (RecordHandle, u64, RecordHandle),
+    payload: &[u8],
+    segment_limit: u64,
+    publish: bool,
+) -> Result<RecordLocation, StoreError> {
     let mut writer = PayloadWriter::open(dir, ROUND_PURPOSE)?;
-    let location = if payload.len() <= MAX_ROUND_CHUNK_BYTES {
+    if payload.len() <= MAX_ROUND_CHUNK_BYTES {
         let (segment, offset) = next_location(
             dir,
             branch,
@@ -63,7 +95,7 @@ pub(super) fn append_round_with_segment_limit(
             (0, 1),
             payload,
             publish,
-        )?
+        )
     } else {
         append_chunked_round(
             dir,
@@ -72,24 +104,8 @@ pub(super) fn append_round_with_segment_limit(
             payload,
             segment_limit,
             publish,
-        )?
-    };
-
-    publish_index_entry(
-        dir,
-        &name,
-        branch,
-        page_number,
-        page,
-        RoundIndexEntry {
-            ordinal,
-            record: location,
-        },
-    )?;
-    if publish {
-        head.publish_next(dir, location)?;
+        )
     }
-    Ok(location)
 }
 
 fn validate_staging_bounds(payload_len: usize, segment_limit: u64) -> Result<(), StoreError> {
