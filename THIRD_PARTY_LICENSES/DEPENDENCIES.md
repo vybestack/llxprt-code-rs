@@ -33,7 +33,7 @@ authoritative list. The crate's own license is `Apache-2.0` (see `LICENSE`).
 | clap                          | 4.6.6      | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | fs2                           | 0.4.3      | runtime       | MIT/Apache-2.0 | registry (locked in `Cargo.lock`) |
 | thiserror                     | 2.0.20     | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
-| url                           | 2.5.8      | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
+| url                           | 2.5.9      | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | openat                        | 0.1.21     | runtime       | MIT/Apache-2.0 | registry (locked in `Cargo.lock`) |
 | toml                          | 0.8.23     | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | syn                           | 2.0.119    | runtime + xtask runtime | MIT OR Apache-2.0 | registry (locked in both lockfiles) |

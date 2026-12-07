@@ -205,7 +205,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `3324ad29b8187842095aa6262b427736086051718cf8821009781b0e6b983aca`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `ec2934b25e4cb862d0c900f496d6538fb9cced803f0f1ee854dc38797cd63655`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:
@@ -457,6 +457,14 @@ reorders one dependency entry in `vendor/serdes-ai-models/Cargo.lock`. The check
 closure ships `registry-vendor/rustls-0.23.46` in place of 0.23.45, and the aggregate patch and its
 verification pins are regenerated to retain exact vendor reconstruction. No other package versions
 change. No audit ignores, compatibility shims, or gate changes are introduced.
+
+## Audited lockfile updates for the RUSTSEC-2026 advisories
+
+Advance `quinn-proto` to 0.11.19, `quinn-udp` to 0.5.16, `rustls-webpki` to
+0.103.16, `url` to 2.5.9, and `webpki-roots` to 1.0.10 in every retained lockfile
+that uses them. `url` 2.5.9 also requires `form_urlencoded` 1.2.3. The aggregate
+patch records only lockfile changes to `vendor/`; the corresponding registry
+releases replace the obsolete versions in `registry-vendor/`.
 
 ## Tests
 
