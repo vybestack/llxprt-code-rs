@@ -259,6 +259,7 @@ fn format_v10_is_refused_without_changing_bytes() {
     let dir = root.path().join("code-rs-sessions/format-v10");
     std::fs::create_dir_all(&dir).unwrap();
     // Captured from a8fbeac6 using SessionStore::snapshot on a fresh store.
+    // The segment is stored as .bin: source bundles forbid *.log files.
     for (name, bytes) in [
         (".lock", &[][..]),
         (
@@ -271,7 +272,7 @@ fn format_v10_is_refused_without_changing_bytes() {
         ),
         (
             "segment-0-1.log",
-            &include_bytes!("fixtures/session-v10/segment-0-1.log")[..],
+            &include_bytes!("fixtures/session-v10/segment-0-1.bin")[..],
         ),
     ] {
         std::fs::write(dir.join(name), bytes).unwrap();
