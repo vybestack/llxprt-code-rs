@@ -29,6 +29,7 @@ mod gateway;
 mod provider_recovery;
 mod provider_validation;
 mod rate_limit;
+mod send_projection;
 mod stream_retry;
 mod telemetry;
 use deadline::Turn;

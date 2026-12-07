@@ -1,0 +1,8 @@
+{
+  "intents": [
+    "ef7123804f8cb7b8cadefa4789583c519063aa2913d917e8abe1864d280c0e49",
+    "ef7123804f8cb7b8cadefa4789583c519063aa2913d917e8abe1864d280c0e49"
+  ],
+  "prefix": "[{\"parts\":[{\"part_kind\":\"system-prompt\",\"content\":\"fixture instructions\",\"timestamp\":\"2025-01-01T00:00:00Z\"}],\"kind\":\"request\"},{\"parts\":[{\"part_kind\":\"user-prompt\",\"content\":\"P\",\"timestamp\":\"2025-01-01T00:00:00Z\"}],\"kind\":\"request\"},{\"parts\":[{\"part_kind\":\"model-response\",\"parts\":[{\"part_kind\":\"text\",\"content\":\"healthy\"},{\"part_kind\":\"tool-call\",\"tool_name\":\"read_file\",\"args\":{\"path\":\"example\"},\"tool_call_id\":\"read\"}],\"timestamp\":\"2025-01-01T00:00:00Z\",\"kind\":\"response\"}],\"kind\":\"request\"},{\"parts\":[{\"part_kind\":\"tool-return\",\"tool_name\":\"read_file\",\"content\":{\"type\":\"text\",\"content\":\"raw \\\"evidence\\\"\\n\\t\\u0000\"},\"tool_call_id\":\"read\",\"timestamp\":\"2025-01-01T00:00:00Z\"}],\"kind\":\"request\"}]",
+  "second_body": "{\"model\":\"fixture\",\"messages\":[{\"role\":\"system\",\"content\":\"fixture instructions\"},{\"role\":\"user\",\"content\":\"P\"},{\"role\":\"assistant\",\"content\":\"healthy\",\"tool_calls\":[{\"id\":\"read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"example\\\"}\"}}]},{\"role\":\"tool\",\"content\":\"{\\\"provenance\\\":\\\"environment\\\",\\\"quoted_data\\\":\\\"raw \\\\\\\"evidence\\\\\\\"\\\\n\\\\t\\\\u0000\\\"}\",\"tool_call_id\":\"read\"}]}"
+}

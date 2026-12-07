@@ -20,8 +20,8 @@ impl RetainedBytes {
             schemas: crate::adapter::estimate_tool_schema_bytes(tools),
             ..Self::default()
         };
-        let quoted = crate::context_kernel::security::quote_requests(requests);
-        for request in &quoted {
+        for request in requests {
+            let request = crate::agent::send_projection::request_for_sizing(request);
             bytes.framing = bytes
                 .framing
                 .saturating_add(crate::agent::PER_REQUEST_OVERHEAD_BYTES);

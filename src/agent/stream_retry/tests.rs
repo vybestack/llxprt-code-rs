@@ -177,7 +177,7 @@ fn refusal_to_persist_retry_stops_before_any_reissue() {
     store.fail(&reserved, "already terminal", &[]).unwrap();
     let turn = Turn::new(&agent).unwrap();
     assert!(matches!(
-        turn.retry_stream(&[], &[], (&store, &reserved, 1)),
+        turn.retry_stream(&mut [], &[], (&store, &reserved, 1)),
         Err(RoundFailure::RetryStore(_))
     ));
     // Gateway checks durability and the live lease BEFORE the initial send.
@@ -186,3 +186,5 @@ fn refusal_to_persist_retry_stops_before_any_reissue() {
         .stream_retries
         .is_empty());
 }
+
+mod projection;
