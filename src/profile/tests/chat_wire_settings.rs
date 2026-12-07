@@ -52,27 +52,44 @@ fn chat_effort_wire_format_and_socket_timeout_parse_strictly() {
 }
 
 #[test]
-fn chat_penalties_are_typed_and_refused_off_the_chat_wire() {
+fn chat_penalties_travel_verbatim_without_typed_fields() {
+    // The penalties are no longer typed Chat fields: they travel verbatim like
+    // any untyped key, so the parser accepts any JSON value for them and the
+    // wire decides. Off-Chat refusal is the acceptance policy's job (see the
+    // model_api registry tests), not the parser's.
     let profile = parse_profile_value(
         &json!({"provider": "openai", "model": "m",
-                "modelParams": {"presence_penalty": 0.5, "frequency_penalty": -0.25},
+                "modelParams": {"presence_penalty": 0.5, "frequency_penalty": "high"},
                 "ephemeralSettings": {"base-url": "http://127.0.0.1:1/v1", "auth-key": "k"}}),
         "local",
     )
     .unwrap();
-    assert_eq!(profile.model_params.presence_penalty, Some(0.5));
-    assert_eq!(profile.model_params.frequency_penalty, Some(-0.25));
-    assert!(profile.model_params.unsupported.is_empty());
-    assert!(profile.model_params.forwarded.is_empty());
-
-    let error = parse_profile_value(
-        &json!({"provider": "openai", "model": "m", "modelParams": {"presence_penalty": "high"},
-                "ephemeralSettings": {"base-url": "http://127.0.0.1:1/v1", "auth-key": "k"}}),
-        "local",
-    )
-    .unwrap_err();
-    assert!(
-        error.contains("'presence_penalty' must be a number"),
-        "{error}"
+    assert_eq!(
+        profile.model_params.forwarded["presence_penalty"],
+        json!(0.5)
     );
+    assert_eq!(
+        profile.model_params.forwarded["frequency_penalty"],
+        json!("high")
+    );
+    assert!(profile.model_params.unsupported.is_empty());
+
+    // The same keys on an Anthropic profile parse the same way; the Messages
+    // acceptance policy refuses them where its wire cannot apply them.
+    let anthropic = parse_profile_value(
+        &json!({"provider": "anthropic", "model": "claude-test",
+                "modelParams": {"presence_penalty": 0.5, "frequency_penalty": -0.25},
+                "ephemeralSettings": {"base-url": "https://api.anthropic.com", "auth-key": "k"}}),
+        "anthropic",
+    )
+    .unwrap();
+    assert!(anthropic
+        .model_params
+        .forwarded
+        .contains_key("presence_penalty"));
+    assert!(anthropic
+        .model_params
+        .forwarded
+        .contains_key("frequency_penalty"));
+    assert!(anthropic.model_params.unsupported.is_empty());
 }

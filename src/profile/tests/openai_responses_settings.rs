@@ -58,8 +58,6 @@ fn openai_responses_rejects_inapplicable_and_conflicting_settings() {
         json!({"text.verbosity": "max"}),
         json!({"prompt-caching": "5m"}),
         json!({"seed": 1}),
-        json!({"timeout": 1000}),
-        json!({"previous_response_id": "stateful"}),
         json!({"maxOutput": 1, "maxTokens": 2}),
     ];
     for ephemeral in invalid_settings {
@@ -72,6 +70,24 @@ fn openai_responses_rejects_inapplicable_and_conflicting_settings() {
             parse_profile_value(&value, "responses-invalid").is_err(),
             "{value}"
         );
+    }
+
+    // `timeout` and `previous_response_id` are not keys this build recognizes:
+    // under the generic pass-through contract they load as inert metadata on
+    // Responses (named by the single stderr warning) instead of refusing.
+    for unknown in [
+        json!({"timeout": 1000}),
+        json!({"previous_response_id": "stateful"}),
+    ] {
+        parse_profile_value(
+            &json!({
+                "provider": "openai-responses",
+                "model": "gpt-5.6",
+                "ephemeralSettings": unknown
+            }),
+            "responses-unknown",
+        )
+        .expect("an unrecognized ephemeral key must not refuse a Responses profile");
     }
 }
 
@@ -127,4 +143,26 @@ fn openai_responses_rejects_disagreeing_max_output_model_params() {
         "responses",
     )
     .expect_err("disagreeing max-output aliases must reject");
+}
+
+#[test]
+fn openai_responses_accepts_unknown_ephemeral_keys_without_refusal() {
+    // An ephemeral key this build does not recognize no longer refuses a
+    // Responses profile: it loads as inert metadata (the single stderr warning
+    // at parse covers operator visibility).
+    let parsed = parse_profile_value(
+        &json!({
+            "provider": "openai-responses",
+            "model": "gpt-5.6",
+            "ephemeralSettings": {"zzz-unknown": true, "aaa-unknown": "x"}
+        }),
+        "responses-unknown",
+    )
+    .expect("an unknown ephemeral key must not refuse a Responses profile");
+    let mut ignored = parsed.ephemeral.unsupported.clone();
+    ignored.sort();
+    assert_eq!(
+        ignored,
+        vec!["aaa-unknown".to_string(), "zzz-unknown".to_string()]
+    );
 }

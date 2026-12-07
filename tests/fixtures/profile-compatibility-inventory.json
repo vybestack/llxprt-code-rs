@@ -4235,7 +4235,7 @@
       "key": "socket-timeout",
       "classification": "rejected",
       "owner": "common",
-      "note": "rejected"
+      "note": "alias of the request stream timeout; must agree with stream-first-response-timeout-ms"
     },
     {
       "key": "socket-keepalive",
@@ -4643,7 +4643,7 @@
       "key": "reasoning.effortWireFormat",
       "classification": "rejected",
       "owner": "common",
-      "note": "rejected"
+      "note": "chat-only: openai sends reasoning.effort as reasoning_effort; inert elsewhere"
     },
     {
       "key": "reasoning.enabledWireFormat",
@@ -4703,7 +4703,7 @@
       "key": "frequency_penalty",
       "classification": "rejected",
       "owner": "common",
-      "note": "rejected sampling registry key"
+      "note": "forwarded verbatim as an untyped sampling key"
     },
     {
       "key": "include-folder-structure",
@@ -4721,13 +4721,13 @@
       "key": "presence_penalty",
       "classification": "rejected",
       "owner": "common",
-      "note": "rejected sampling registry key"
+      "note": "forwarded verbatim as an untyped sampling key"
     },
     {
       "key": "stop",
       "classification": "rejected",
       "owner": "common",
-      "note": "rejected"
+      "note": "forwarded verbatim as an untyped key"
     },
     {
       "key": "timeout_ms",
@@ -4739,7 +4739,7 @@
       "key": "top_k",
       "classification": "rejected",
       "owner": "common",
-      "note": "chat transport cannot serialize top_k; rejected"
+      "note": "forwarded verbatim on Chat; Anthropic constructor field; refused on Responses"
     },
     {
       "key": "tpm_threshold",
@@ -4836,6 +4836,42 @@
       "classification": "rejected",
       "owner": "common",
       "note": "top-level auth container member rejects"
+    },
+    {
+      "key": "min_p",
+      "classification": "wire-applied",
+      "owner": "standard-chat",
+      "note": "forwarded verbatim as an untyped sampling key"
+    },
+    {
+      "key": "repetition_penalty",
+      "classification": "wire-applied",
+      "owner": "standard-chat",
+      "note": "forwarded verbatim as an untyped sampling key"
+    },
+    {
+      "key": "thinking_token_budget",
+      "classification": "wire-applied",
+      "owner": "standard-chat",
+      "note": "forwarded verbatim as an untyped sampling key"
+    },
+    {
+      "key": "n",
+      "classification": "rejected",
+      "owner": "common",
+      "note": "changes the response shape the client cannot parse; refused"
+    },
+    {
+      "key": "best_of",
+      "classification": "rejected",
+      "owner": "common",
+      "note": "changes the response shape the client cannot parse; refused"
+    },
+    {
+      "key": "topK",
+      "classification": "wire-applied",
+      "owner": "standard-chat",
+      "note": "forwarded verbatim alias of top_k"
     }
   ],
   "security": {

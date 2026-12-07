@@ -8,17 +8,7 @@ use super::{
     parse_url, ChatTemplateKwargsSpec, DsflashEffort, EphemeralSettings, MaxToolCalls, ModelParams,
 };
 
-const MODELPARAM_OUTPUT_AFFECTING: &[&str] = &[
-    "temperature",
-    "top_p",
-    "topP",
-    "top_k",
-    "topK",
-    "seed",
-    "stop",
-    "n",
-    "best_of",
-];
+use super::RESPONSE_SHAPE_KEYS as MODELPARAM_RESPONSE_SHAPE;
 
 /// Chat-target parse: the shared syntax layer plus the structural dsflash variant
 /// selection. Markers are typed fields; `modelParams.chat_template_kwargs` is the
@@ -622,31 +612,18 @@ pub(super) fn parse_model_params(
                     format!("profile {name:?}: '{k}' must be a non-negative integer")
                 })?);
             }
-            "top_k" => {
-                m.top_k = Some(nonneg_u64(v).ok_or_else(|| {
-                    format!("profile {name:?}: 'top_k' must be a non-negative integer")
-                })?);
-            }
-            "presence_penalty" | "frequency_penalty" => {
-                let f = numeric_setting(v)
-                    .ok_or_else(|| format!("profile {name:?}: '{k}' must be a number"))?;
-                if k == "presence_penalty" {
-                    m.presence_penalty = Some(f);
-                } else {
-                    m.frequency_penalty = Some(f);
-                }
-            }
             "seed" => {
                 let n = nonneg_u64(v).ok_or_else(|| {
                     format!("profile {name:?}: 'seed' must be a non-negative integer")
                 })?;
                 m.seed = Some(n);
             }
+            // Chat does not type `top_k`/`topK`; both travel verbatim below.
             "clear_thinking" => inert_boolean_model_param(v, name, k)?,
             "chat_template_kwargs" => {
                 m.chat_template_kwargs = Some(parse_chat_template_kwargs(v, name)?)
             }
-            other if MODELPARAM_OUTPUT_AFFECTING.contains(&other) => {
+            other if MODELPARAM_RESPONSE_SHAPE.contains(&other) => {
                 unsupported.push(k.clone());
             }
             // Unknown keys are not a profile error: the parser stays lossless and

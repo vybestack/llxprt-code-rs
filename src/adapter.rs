@@ -3,7 +3,8 @@
 //! Only `OpenAIChatModel::request` (Chat Completions) is used. The
 //! `stream-first-response-timeout-ms` profile value is mapped into the non-streaming
 //! model timeout. `maxOutputTokens`, `temperature`, `top_p`, and `seed` are bound onto
-//! the SerdesAI settings; unsupported `top_k` is rejected during profile resolution. Tool schemas are built with
+//! the SerdesAI settings; untyped `modelParams` keys travel as a flattened extra map on
+//! each request body. Tool schemas are built with
 //! `serdes_ai_tools::ObjectJsonSchema` and passed as the `tools` array on every request.
 //!
 //! The agent talks to the model through the [`ChatBackend`] trait so tests can drive the

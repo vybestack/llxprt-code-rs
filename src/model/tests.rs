@@ -1,4 +1,5 @@
 mod api_selection;
+mod ephemeral_policy;
 
 use crate::model::{check_http_policy, classify_loopback, parse_base_url, validate_base_url};
 use crate::profile::parse_profile_value;
@@ -262,7 +263,7 @@ fn insecure_http_error_does_not_retain_the_endpoint() {
 }
 
 #[test]
-fn unknown_output_setting_fails() {
+fn response_shape_setting_fails() {
     use crate::model::ModelError;
     use crate::profile::ModelParams;
     let inner = crate::profile::Profile {
@@ -277,18 +278,16 @@ fn unknown_output_setting_fails() {
             temperature: None,
             top_p: None,
             top_k: None,
-            presence_penalty: None,
-            frequency_penalty: None,
             seed: None,
             max_output_tokens: None,
             chat_template_kwargs: None,
             forwarded: Default::default(),
-            unsupported: vec!["stop".into()],
+            unsupported: vec!["n".into()],
         },
         ..base_profile()
     };
     let err = crate::model::ModelConfig::from_profile(&inner, true, true).unwrap_err();
-    assert!(matches!(err, ModelError::UnsupportedSetting(_)));
+    assert!(matches!(err, ModelError::RefusedSetting(_)));
 }
 
 /// PLAN.md line 38: every configuration error class outranks credential
@@ -343,22 +342,8 @@ fn configuration_errors_precede_credential_resolution_in_fixed_order() {
         format!("unsupported profile setting(s): {NAMED_KEY_RESOLUTION_FAILURE}")
     );
 
-    // Unsupported-key rejection (class 6) precedes the keyfile read; the
-    // ordinary Chat settings above no longer gate anything by themselves.
-    let marker_and_unsupported = serde_json::json!({
-        "provider": "openai",
-        "model": "m",
-        "ephemeralSettings": {
-            "base-url": "https://api.example.com/v1",
-            "shell-replacement": true,
-            "maxRetrywait": 1000,
-            "auth-keyfile": "~/definitely-missing.key"
-        }
-    });
-    assert_eq!(
-        load_err(&marker_and_unsupported, "ordering", false),
-        "unsupported profile setting(s): maxRetrywait"
-    );
+    // The class-6 ordering and the inert ephemeral-key evidence live in
+    // `ephemeral_policy` (the file LOC gate).
 }
 
 /// The API-kind gate and the profile-name check are pure: neither depends on

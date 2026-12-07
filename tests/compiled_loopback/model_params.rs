@@ -43,14 +43,17 @@ fn issue33_known_unapplied_keys_fail_without_request_or_value_leak() {
                 "anthropic",
                 &["seed", "chat_template_kwargs"][..],
             ),
-            // OpenAI Chat applies seed, top_k (a top-level body field for
-            // OpenAI-compatible servers) and chat_template_kwargs, so it has no
-            // typed key left to refuse here; tests/chat_sampling_wire.rs covers it.
+            // OpenAI Chat applies seed and chat_template_kwargs; Chat `top_k`
+            // travels verbatim like any untyped key (tests/chat_sampling_wire.rs
+            // and tests/profile_generic_pass_through.rs cover it), so only the
+            // two typed refusals remain here.
             (
                 "codex",
                 "codex",
                 &["seed", "top_k", "chat_template_kwargs"][..],
             ),
+            // Responses has no pass-through channel: `top_k` is a typed key
+            // there too, refused with the same cannot-apply message as `seed`.
             (
                 "openai-responses",
                 "openai responses",
@@ -161,7 +164,9 @@ fn issue33_provider_registry_overrides_do_not_bypass_applicability() {
             assert!(!message.contains("private-marker"));
         }
     }
-    // The Responses registry lists logprobs, but the current transport has no wire channel.
+    // The Responses registry lists logprobs, but the transport has no wire
+    // channel: the Responses parser refuses every forwarded key at load, in
+    // every acceptance mode, before any registry override could apply it.
     for mode in ["loose", "known-model", "strict"] {
         let output = invoke(
             "openai-responses",
@@ -173,6 +178,9 @@ fn issue33_provider_registry_overrides_do_not_bypass_applicability() {
         let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
         let message = envelope["error"]["message"].as_str().unwrap();
         assert!(message.contains("logprobs"), "{message}");
-        assert!(message.contains("openai-responses"), "{message}");
+        assert!(
+            message.contains("OpenAI Responses"),
+            "the refusal must name the Responses grammar: {message}"
+        );
     }
 }

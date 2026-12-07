@@ -39,7 +39,16 @@ pub(super) fn parse(
             serde_json::Value::Object(ephemeral),
         );
     }
-    let (ephemeral, model_params, chat_missing_discriminator) = parse_chat(&cleaned, name)?;
+    let (ephemeral, mut model_params, chat_missing_discriminator) = parse_chat(&cleaned, name)?;
+    // Anthropic keeps the typed `top_k` constructor field: the shared Chat
+    // parser no longer types it, so the verbatim copy is re-typed here and
+    // removed from the forwarded map (the Anthropic wire carries it once).
+    if let Some(value) = model_params.forwarded.remove("top_k") {
+        model_params.top_k =
+            Some(value.as_u64().ok_or_else(|| {
+                format!("profile {name:?}: 'top_k' must be a non-negative integer")
+            })?);
+    }
     Ok(Parsed {
         ephemeral,
         model_params,

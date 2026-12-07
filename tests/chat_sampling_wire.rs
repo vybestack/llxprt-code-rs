@@ -130,3 +130,47 @@ fn assert_local_server_body(body: &Value) {
         "{body}"
     );
 }
+
+/// The installed degima profile fixture, pointed only at this loopback server,
+/// puts its whole parameter set on the wire: `top_k`, `presence_penalty`,
+/// `temperature`, `top_p`, the `reasoning_effort` wire mapping, and the single
+/// resolved max-output cap.
+#[test]
+fn degima_fixture_reaches_the_chat_wire_body() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/profiles/qwen4-r9700-degima.json"))
+            .expect("degima fixture must be valid JSON");
+    let mut profile = fixture;
+    profile["ephemeralSettings"]["base-url"] = json!(format!("http://{address}/v1"));
+    std::fs::create_dir(root.path().join("profiles")).unwrap();
+    std::fs::write(root.path().join("profiles/local.json"), profile.to_string()).unwrap();
+    let server = loopback::spawn(listener, serve_one);
+    let output = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"))
+        .env("LLXPRT_CONFIG_HOME", root.path())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args(["--session", "local", "--profile", "local", "--cwd"])
+        .arg(root.path())
+        .args(["-p", "say done"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body = server.join().unwrap();
+    assert_eq!(body["model"], "qwen-r9700");
+    assert_eq!(body["top_k"], 20);
+    assert_eq!(body["presence_penalty"], 0.0);
+    assert_eq!(body["temperature"], 1.0);
+    assert_eq!(body["top_p"], 0.95);
+    assert_eq!(body["reasoning_effort"], "high");
+    assert_eq!(body["min_p"], 0.0);
+    assert_eq!(body["repetition_penalty"], 1.0);
+    assert_eq!(body["thinking_token_budget"], 24576);
+    assert_eq!(body["max_tokens"], 32768);
+}

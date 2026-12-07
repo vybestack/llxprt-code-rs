@@ -53,9 +53,10 @@ Codex accepts only `tools.disabled`: a string array of nonempty names, at most
 disabled; unregistered host tool names remain accepted no-ops. Omission or an
 empty array means no disabled tools. `disabled-tools` is not parsed or translated,
 even beside an equal `tools.disabled` array: it is an unknown ephemeral key.
-Codex and OpenAI Responses reject it during profile parsing; Chat (including the
-dsflash variant) and Anthropic retain unsupported-key metadata and refuse it at
-backend construction. No provider's unknown-key acceptance is broadened.
+Every provider loader accepts an unknown `ephemeralSettings` key as inert
+metadata and names the ignored keys in one value-free stderr warning per profile
+load; the key is never applied and never reaches the wire. Codex keeps its own
+grammar but records the removed spelling the same inert way.
 Sibling alias-normalization records in the inventory describe the captured
 TypeScript inputs, not aliases accepted by this Rust runtime.
 

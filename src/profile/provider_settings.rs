@@ -15,6 +15,24 @@
 use super::{anthropic, chat, codex, openai_responses, EphemeralSettings, ModelParams};
 use crate::target::{ApiSelector, ProviderId};
 
+/// The stderr warning for one profile load: the unrecognized `ephemeralSettings`
+/// keys that loaded as inert metadata, sorted and value-free (never the values).
+/// The CLI loads the profile file twice per run (settings resolution, then the
+/// run), and each load warns once; recognized keys keep their fail-fast value
+/// validation in their own parsers.
+fn warn_ignored_ephemeral_keys(ephemeral: &EphemeralSettings, name: &str) {
+    if ephemeral.unsupported.is_empty() {
+        return;
+    }
+    let mut ignored = ephemeral.unsupported.clone();
+    ignored.sort();
+    ignored.dedup();
+    eprintln!(
+        "profile {name:?}: ignored unrecognized ephemeralSettings key(s): {}",
+        ignored.join(", ")
+    );
+}
+
 /// The prompt-caching spelling shared by the Anthropic Messages and OpenAI Responses
 /// on-disk keys. `off` disables caching; the retention spellings enable it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,47 +114,51 @@ pub(super) fn parse(
     name: &str,
     selection: &super::selection::ProfileSelection,
 ) -> Result<ParsedProviderSettings, String> {
-    if selection.provider == ProviderId::Codex {
+    let parsed = if selection.provider == ProviderId::Codex {
         let parsed = codex::parse(obj, name)?;
-        Ok(ParsedProviderSettings {
+        ParsedProviderSettings {
             ephemeral: parsed.ephemeral,
             model_params: parsed.model_params,
             anthropic_settings: None,
             codex_settings: Some(parsed.settings),
             openai_responses_settings: None,
             chat_missing_discriminator: None,
-        })
+        }
     } else if selection.provider == ProviderId::Anthropic {
         let parsed = anthropic::parse(obj, name)?;
-        Ok(ParsedProviderSettings {
+        ParsedProviderSettings {
             ephemeral: parsed.ephemeral,
             model_params: parsed.model_params,
             anthropic_settings: Some(parsed.settings),
             codex_settings: None,
             openai_responses_settings: None,
             chat_missing_discriminator: parsed.chat_missing_discriminator,
-        })
+        }
     } else if is_responses_selection(selection) {
         let parsed = openai_responses::parse(obj, name)?;
-        Ok(ParsedProviderSettings {
+        ParsedProviderSettings {
             ephemeral: parsed.ephemeral,
             model_params: parsed.model_params,
             anthropic_settings: None,
             codex_settings: None,
             openai_responses_settings: Some(parsed.settings),
             chat_missing_discriminator: None,
-        })
+        }
     } else {
         let (ephemeral, model_params, chat_missing_discriminator) = chat::parse_chat(obj, name)?;
-        Ok(ParsedProviderSettings {
+        ParsedProviderSettings {
             ephemeral,
             model_params,
             anthropic_settings: None,
             codex_settings: None,
             openai_responses_settings: None,
             chat_missing_discriminator,
-        })
-    }
+        }
+    };
+    // The single ignored-key warning for this load: every provider grammar records
+    // its unrecognized ephemeral keys on `ephemeral.unsupported` and loads them.
+    warn_ignored_ephemeral_keys(&parsed.ephemeral, name);
+    Ok(parsed)
 }
 
 /// The set of neutral selections that parse with the OpenAI Responses settings

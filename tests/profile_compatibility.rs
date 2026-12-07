@@ -514,7 +514,10 @@ fn fixture_directory_matches_inventory_rows() {
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
         .filter(|name| name != "openai-responses-live.json")
         .collect();
-    assert_eq!(on_disk.len(), 73);
+    // The degima local-server profile is checked in but stays out of the
+    // installed/synthetic inventories; it is covered by
+    // tests/profile_generic_pass_through.rs instead.
+    assert_eq!(on_disk.len() - 1, 73);
     assert!(installed.iter().all(|f| on_disk.contains(*f)));
     assert!(synthetic.iter().all(|f| on_disk.contains(*f)));
     assert_eq!(installed.iter().collect::<BTreeSet<_>>().len(), 46);

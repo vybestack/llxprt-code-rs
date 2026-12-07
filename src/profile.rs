@@ -8,6 +8,12 @@
 //! must be JSON objects when present, and every known field must have the right scalar
 //! type. A wrong-typed or non-object value is a parsing error, never a silent ignore.
 
+/// Keys that change the response shape this client cannot parse (a multi-choice
+/// body). They are recognized-but-unapplied: refused with the shape as the why
+/// on every Chat-family target and in every acceptance mode. Everything else
+/// the parser does not type travels verbatim.
+pub(crate) const RESPONSE_SHAPE_KEYS: &[&str] = &["n", "best_of"];
+
 mod anthropic;
 mod chat;
 mod codex;
@@ -54,10 +60,9 @@ pub struct Profile {
 pub struct ModelParams {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    /// Anthropic Messages constructor field only. Chat does not type it: a Chat
+    /// `top_k`/`topK` travels through `forwarded` like any other key.
     pub top_k: Option<u64>,
-    /// OpenAI Chat Completions penalties; only the Chat wire carries them.
-    pub presence_penalty: Option<f64>,
-    pub frequency_penalty: Option<f64>,
     pub seed: Option<u64>,
     /// The max-output family declared inside `modelParams`: an alias of the
     /// `ephemeralSettings` max-output spellings, folded into the single resolved
