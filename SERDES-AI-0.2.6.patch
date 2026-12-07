@@ -16630,11 +16630,18 @@ index c1e00c9..34b9981 100644
  
  /// Create a new OpenAI chat model.
 diff --git a/vendor/serdes-ai-models/src/openai/responses.rs b/vendor/serdes-ai-models/src/openai/responses.rs
-index 9384750..4f5e438 100644
+index 9384750..c54ec37 100644
 --- a/vendor/serdes-ai-models/src/openai/responses.rs
 +++ b/vendor/serdes-ai-models/src/openai/responses.rs
-@@ -18,8 +18,7 @@ use reqwest::Client;
- use serde::{Deserialize, Serialize};
+@@ -15,18 +15,20 @@ use crate::profile::{openai_o1_profile, ModelProfile};
+ use async_trait::async_trait;
+ use base64::Engine;
+ use reqwest::Client;
+-use serde::{Deserialize, Serialize};
++use serde::{
++    ser::{Error as _, SerializeSeq},
++    Deserialize, Serialize, Serializer,
++};
  use serde_json::Value as JsonValue;
  use serdes_ai_core::messages::{
 -    ImageContent, RetryPromptPart, TextPart, ThinkingPart, ToolCallArgs, ToolCallPart,
@@ -16643,7 +16650,15 @@ index 9384750..4f5e438 100644
  };
  use serdes_ai_core::{
      FinishReason, ModelRequest, ModelRequestPart, ModelResponse, ModelResponsePart, ModelSettings,
-@@ -58,6 +57,35 @@ pub struct OpenAIResponsesModelSettings {
+     RequestUsage,
+ };
+ use serdes_ai_tools::ToolDefinition;
+-use std::time::Duration;
++use std::{borrow::Cow, collections::BTreeSet, time::Duration};
+ 
+ // ============================================================================
+ // Responses API Settings
+@@ -58,6 +60,35 @@ pub struct OpenAIResponsesModelSettings {
  
      /// Previous response ID for continuation
      pub previous_response_id: Option<String>,
@@ -16679,16 +16694,23 @@ index 9384750..4f5e438 100644
  }
  
  /// Reasoning effort level for reasoning models.
-@@ -181,6 +209,8 @@ impl Serialize for TruncationMode {
+@@ -180,11 +211,13 @@ impl Serialize for TruncationMode {
+ 
  /// Request body for the Responses API.
  #[derive(Debug, Clone, Serialize)]
- pub struct ResponsesApiRequest {
+-pub struct ResponsesApiRequest {
++pub struct ResponsesApiRequest<Input = Vec<ResponseInput>> {
 +    /// Explicit stateless encrypted reasoning request.
 +    pub include: Vec<String>,
      /// Model to use.
      pub model: String,
      /// Input messages/content.
-@@ -217,14 +247,29 @@ pub struct ResponsesApiRequest {
+-    pub input: Vec<ResponseInput>,
++    pub input: Input,
+     /// System instructions (replaces system message).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub instructions: Option<String>,
+@@ -217,14 +250,29 @@ pub struct ResponsesApiRequest {
      /// User identifier for tracking.
      #[serde(skip_serializing_if = "Option::is_none")]
      pub user: Option<String>,
@@ -16699,11 +16721,11 @@ index 9384750..4f5e438 100644
 +    #[serde(skip_serializing_if = "Option::is_none")]
 +    pub text: Option<ResponseTextConfig>,
 +    /// Stable prompt-cache identity.
-     #[serde(skip_serializing_if = "Option::is_none")]
--    pub store: Option<bool>,
++    #[serde(skip_serializing_if = "Option::is_none")]
 +    pub prompt_cache_key: Option<String>,
 +    /// Prompt-cache retention policy.
-+    #[serde(skip_serializing_if = "Option::is_none")]
+     #[serde(skip_serializing_if = "Option::is_none")]
+-    pub store: Option<bool>,
 +    pub prompt_cache_retention: Option<PromptCacheRetention>,
      /// Metadata for the request.
      #[serde(skip_serializing_if = "Option::is_none")]
@@ -16720,52 +16742,54 @@ index 9384750..4f5e438 100644
  /// Reasoning configuration.
  #[derive(Debug, Clone, Serialize)]
  pub struct ReasoningConfig {
-@@ -246,25 +291,59 @@ pub struct TruncationConfig {
+@@ -246,33 +294,67 @@ pub struct TruncationConfig {
  
  /// Input item for the Responses API.
  #[derive(Debug, Clone, Serialize)]
 -#[serde(tag = "role")]
 +#[serde(untagged)]
  #[allow(missing_docs)]
- pub enum ResponseInput {
+-pub enum ResponseInput {
 -    /// User message.
 -    #[serde(rename = "user")]
 -    User { content: ResponseInputContent },
 -    /// Assistant message (for multi-turn).
 -    #[serde(rename = "assistant")]
 -    Assistant {
+-        content: ResponseInputContent,
++pub enum ResponseInput<Reasoning = JsonValue, Text = String, Content = ResponseInputContent> {
 +    /// Original reasoning item, including encrypted content and metadata.
-+    Reasoning(JsonValue),
++    Reasoning(Reasoning),
 +    /// User or assistant message.
 +    Message {
 +        role: ResponseInputRole,
-         content: ResponseInputContent,
++        content: Content,
          #[serde(skip_serializing_if = "Option::is_none")]
 -        reasoning_id: Option<String>,
-+        phase: Option<String>,
++        phase: Option<Text>,
++    },
++    /// A prior assistant function call.
++    FunctionCall {
++        #[serde(rename = "type")]
++        item_type: FunctionCallInputType,
++        call_id: Text,
++        name: Text,
++        arguments: Text,
      },
 -    /// Tool output.
 -    #[serde(rename = "tool")]
 -    Tool {
 -        tool_call_id: String,
 -        content: String,
-+    /// A prior assistant function call.
-+    FunctionCall {
-+        #[serde(rename = "type")]
-+        item_type: FunctionCallInputType,
-+        call_id: String,
-+        name: String,
-+        arguments: String,
-     },
 +    /// Output that matches a prior assistant function call.
 +    FunctionCallOutput {
 +        #[serde(rename = "type")]
 +        item_type: FunctionCallOutputInputType,
-+        call_id: String,
-+        output: String,
-+    },
-+}
-+
++        call_id: Text,
++        output: Text,
+     },
+ }
+ 
 +/// Role for an input message.
 +#[derive(Debug, Clone, Copy, Serialize)]
 +#[serde(rename_all = "lowercase")]
@@ -16790,10 +16814,20 @@ index 9384750..4f5e438 100644
 +    /// Output from a function call.
 +    #[serde(rename = "function_call_output")]
 +    FunctionCallOutput,
- }
- 
++}
++
  /// Content for response input.
-@@ -476,7 +555,7 @@ pub struct ResponseError {
+ #[derive(Debug, Clone, Serialize)]
+ #[serde(untagged)]
+-pub enum ResponseInputContent {
++pub enum ResponseInputContent<Text = String> {
+     /// Simple text.
+-    Text(String),
++    Text(Text),
+     /// Multi-part content.
+     Parts(Vec<ResponseInputPart>),
+ }
+@@ -476,7 +558,7 @@ pub struct ResponseError {
  }
  
  /// Output item from the Responses API.
@@ -16802,7 +16836,7 @@ index 9384750..4f5e438 100644
  #[serde(tag = "type")]
  #[allow(missing_docs)]
  pub enum ResponseOutputItem {
-@@ -486,6 +565,9 @@ pub enum ResponseOutputItem {
+@@ -486,6 +568,9 @@ pub enum ResponseOutputItem {
          id: String,
          #[serde(default)]
          summary: Vec<ReasoningSummaryItem>,
@@ -16812,7 +16846,7 @@ index 9384750..4f5e438 100644
          status: Option<String>,
      },
      /// Text message output.
-@@ -494,6 +576,7 @@ pub enum ResponseOutputItem {
+@@ -494,6 +579,7 @@ pub enum ResponseOutputItem {
          id: String,
          role: String,
          content: Vec<MessageContentItem>,
@@ -16820,7 +16854,7 @@ index 9384750..4f5e438 100644
          status: Option<String>,
      },
      /// Function tool call.
-@@ -549,16 +632,20 @@ pub enum ResponseOutputItem {
+@@ -549,16 +635,20 @@ pub enum ResponseOutputItem {
  }
  
  /// Reasoning summary item.
@@ -16844,7 +16878,7 @@ index 9384750..4f5e438 100644
  #[serde(tag = "type")]
  #[allow(missing_docs)]
  pub enum MessageContentItem {
-@@ -573,7 +660,7 @@ pub enum MessageContentItem {
+@@ -573,7 +663,7 @@ pub enum MessageContentItem {
  }
  
  /// Code interpreter result.
@@ -16853,7 +16887,7 @@ index 9384750..4f5e438 100644
  #[serde(tag = "type")]
  #[allow(missing_docs)]
  pub enum CodeInterpreterResult {
-@@ -586,7 +673,7 @@ pub enum CodeInterpreterResult {
+@@ -586,7 +676,7 @@ pub enum CodeInterpreterResult {
  }
  
  /// File search result.
@@ -16862,7 +16896,7 @@ index 9384750..4f5e438 100644
  #[allow(missing_docs)]
  pub struct FileSearchResult {
      pub file_id: String,
-@@ -596,7 +683,7 @@ pub struct FileSearchResult {
+@@ -596,7 +686,7 @@ pub struct FileSearchResult {
  }
  
  /// Image generation result.
@@ -16871,7 +16905,7 @@ index 9384750..4f5e438 100644
  #[allow(missing_docs)]
  pub struct ImageGenerationResult {
      pub image: Option<String>, // base64 or URL
-@@ -647,7 +734,7 @@ pub struct OutputTokensDetails {
+@@ -647,7 +737,7 @@ pub struct OutputTokensDetails {
  ///
  /// let response = model.request(&messages, &settings, &params).await?;
  /// ```
@@ -16880,7 +16914,7 @@ index 9384750..4f5e438 100644
  pub struct OpenAIResponsesModel {
      model_name: String,
      client: Client,
-@@ -660,6 +747,16 @@ pub struct OpenAIResponsesModel {
+@@ -660,6 +750,16 @@ pub struct OpenAIResponsesModel {
      default_settings: OpenAIResponsesModelSettings,
  }
  
@@ -16897,7 +16931,7 @@ index 9384750..4f5e438 100644
  impl OpenAIResponsesModel {
      /// Create a new OpenAI Responses model.
      pub fn new(model_name: impl Into<String>, api_key: impl Into<String>) -> Self {
-@@ -668,7 +765,11 @@ impl OpenAIResponsesModel {
+@@ -668,7 +768,11 @@ impl OpenAIResponsesModel {
  
          Self {
              model_name,
@@ -16910,7 +16944,7 @@ index 9384750..4f5e438 100644
              api_key: api_key.into(),
              base_url: "https://api.openai.com/v1".to_string(),
              organization: None,
-@@ -729,13 +830,6 @@ impl OpenAIResponsesModel {
+@@ -729,13 +833,6 @@ impl OpenAIResponsesModel {
          self
      }
  
@@ -16924,44 +16958,53 @@ index 9384750..4f5e438 100644
      /// Set the default timeout.
      #[must_use]
      pub fn with_timeout(mut self, timeout: Duration) -> Self {
-@@ -761,77 +855,90 @@ impl OpenAIResponsesModel {
+@@ -761,77 +858,77 @@ impl OpenAIResponsesModel {
          }
      }
  
 -    /// Convert our messages to Responses API input format.
-+    /// Convert the complete transcript to ordered Responses API input items.
-     fn map_messages(
-         &self,
-         messages: &[ModelRequest],
+-    fn map_messages(
+-        &self,
+-        messages: &[ModelRequest],
 -        _settings: &OpenAIResponsesModelSettings,
 -    ) -> (Vec<ResponseInput>, Option<String>) {
-+    ) -> Result<(Vec<ResponseInput>, Option<String>), ModelError> {
-         let mut inputs = Vec::new();
+-        let mut inputs = Vec::new();
++    fn validate_history(messages: &[ModelRequest]) -> Result<Option<String>, ModelError> {
          let mut instructions = None;
-+        let mut prior_calls = std::collections::BTreeSet::new();
-+        let mut completed_calls = std::collections::BTreeSet::new();
- 
-         for req in messages {
-             for part in &req.parts {
-                 match part {
-                     ModelRequestPart::SystemPrompt(sys) => {
+-
+-        for req in messages {
+-            for part in &req.parts {
+-                match part {
+-                    ModelRequestPart::SystemPrompt(sys) => {
 -                        // System prompts become instructions in Responses API
-                         instructions = Some(sys.content.clone());
-                     }
+-                        instructions = Some(sys.content.clone());
+-                    }
 -                    ModelRequestPart::UserPrompt(user) => {
 -                        inputs.push(self.convert_user_prompt(user));
 -                    }
-+                    ModelRequestPart::UserPrompt(user) => inputs.push(ResponseInput::Message {
-+                        phase: None,
-+                        role: ResponseInputRole::User,
-+                        content: self.convert_user_content(&user.content)?,
-+                    }),
-                     ModelRequestPart::ToolReturn(tool_ret) => {
+-                    ModelRequestPart::ToolReturn(tool_ret) => {
 -                        inputs.push(self.convert_tool_return(tool_ret));
 -                    }
 -                    ModelRequestPart::RetryPrompt(retry) => {
 -                        inputs.push(self.convert_retry_prompt(retry));
--                    }
++        let mut calls = BTreeSet::new();
++        let mut completed = BTreeSet::new();
++        for part in messages.iter().flat_map(|request| &request.parts) {
++            match part {
++                ModelRequestPart::SystemPrompt(system) => instructions = Some(&system.content),
++                ModelRequestPart::UserPrompt(user) => {
++                    if let UserContent::Parts(parts) = &user.content {
++                        if parts.iter().any(|part| {
++                            !matches!(
++                                part,
++                                UserContentPart::Text { .. } | UserContentPart::Image { .. }
++                            )
++                        }) {
++                            return Err(ModelError::api(
++                                "unsupported user content in Responses request",
++                            ));
++                        }
+                     }
 -                    ModelRequestPart::BuiltinToolReturn(builtin) => {
 -                        // Convert builtin tool return to tool input
 -                        let content_str = serde_json::to_string(&builtin.content)
@@ -16969,98 +17012,99 @@ index 9384750..4f5e438 100644
 -                        inputs.push(ResponseInput::Tool {
 -                            tool_call_id: builtin.tool_call_id.clone(),
 -                            content: content_str,
-+                        let call_id = required_call_id(tool_ret.tool_call_id.as_deref())?;
-+                        if !prior_calls.contains(call_id) {
-+                            return Err(ModelError::api(
-+                                "tool output does not match a prior function call",
-+                            ));
-+                        }
-+                        if !completed_calls.insert(call_id.to_string()) {
-+                            return Err(ModelError::api("duplicate function call output"));
-+                        }
-+                        inputs.push(ResponseInput::FunctionCallOutput {
-+                            item_type: FunctionCallOutputInputType::FunctionCallOutput,
-+                            call_id: call_id.to_string(),
-+                            output: tool_ret.content.to_string_content(),
-                         });
-                     }
-+                    ModelRequestPart::RetryPrompt(retry) => inputs.push(ResponseInput::Message {
-+                        phase: None,
-+                        role: ResponseInputRole::User,
-+                        content: ResponseInputContent::Text(retry.content.message().to_string()),
-+                    }),
-+                    ModelRequestPart::BuiltinToolReturn(_) => {
+-                        });
++                }
++                ModelRequestPart::ToolReturn(ret) => {
++                    let id = required_call_id(ret.tool_call_id.as_deref())?;
++                    if !calls.contains(id) {
 +                        return Err(ModelError::api(
-+                            "built-in tool output is unsupported by this Responses transport",
++                            "tool output does not match a prior function call",
 +                        ));
-+                    }
-                     ModelRequestPart::ModelResponse(response) => {
+                     }
+-                    ModelRequestPart::ModelResponse(response) => {
 -                        // Add the assistant response to inputs for proper alternation
 -                        inputs.push(self.convert_response_to_input(response));
-+                        self.append_response_inputs(response, &mut inputs, &mut prior_calls)?;
++                    if !completed.insert(id) {
++                        return Err(ModelError::api("duplicate function call output"));
                      }
                  }
-             }
-         }
- 
+-            }
+-        }
+-
 -        (inputs, instructions)
 -    }
 -
 -    fn convert_user_prompt(&self, user: &UserPromptPart) -> ResponseInput {
 -        let content = self.convert_user_content(&user.content);
 -        ResponseInput::User { content }
-+        Ok((inputs, instructions))
-     }
- 
+-    }
+-
 -    fn convert_user_content(&self, content: &UserContent) -> ResponseInputContent {
-+    fn convert_user_content(
-+        &self,
-+        content: &UserContent,
-+    ) -> Result<ResponseInputContent, ModelError> {
-         match content {
+-        match content {
 -            UserContent::Text(text) => ResponseInputContent::Text(text.clone()),
-+            UserContent::Text(text) => Ok(ResponseInputContent::Text(text.clone())),
-             UserContent::Parts(parts) => {
+-            UserContent::Parts(parts) => {
 -                let converted: Vec<ResponseInputPart> = parts
-+                let converted = parts
-                     .iter()
+-                    .iter()
 -                    .filter_map(|p| self.convert_content_part(p))
 -                    .collect();
-+                    .map(|part| self.convert_content_part(part))
-+                    .collect::<Result<Vec<_>, _>>()?;
-                 if converted.len() == 1 {
-                     if let ResponseInputPart::Text { text } = &converted[0] {
+-                if converted.len() == 1 {
+-                    if let ResponseInputPart::Text { text } = &converted[0] {
 -                        return ResponseInputContent::Text(text.clone());
-+                        return Ok(ResponseInputContent::Text(text.clone()));
++                ModelRequestPart::RetryPrompt(_) => {}
++                ModelRequestPart::BuiltinToolReturn(_) => {
++                    return Err(ModelError::api(
++                        "built-in tool output is unsupported by this Responses transport",
++                    ));
++                }
++                ModelRequestPart::ModelResponse(response) => {
++                    for part in &response.parts {
++                        match part {
++                            ModelResponsePart::Text(_) => {}
++                            ModelResponsePart::ToolCall(call) => {
++                                let id = required_call_id(call.tool_call_id.as_deref())?;
++                                if !calls.insert(id) {
++                                    return Err(ModelError::api(
++                                        "duplicate function call identifier",
++                                    ));
++                                }
++                            }
++                            ModelResponsePart::Thinking(thinking) => {
++                                reasoning_item(thinking).ok_or_else(|| {
++                                    ModelError::api("missing original Responses reasoning item")
++                                })?;
++                            }
++                            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => {
++                                return Err(ModelError::api(
++                                    "unsupported assistant output in Responses transcript",
++                                ));
++                            }
++                        }
                      }
                  }
 -                ResponseInputContent::Parts(converted)
-+                Ok(ResponseInputContent::Parts(converted))
              }
          }
++        Ok(instructions.cloned())
      }
  
 -    fn convert_content_part(&self, part: &UserContentPart) -> Option<ResponseInputPart> {
-+    fn convert_content_part(
-+        &self,
-+        part: &UserContentPart,
-+    ) -> Result<ResponseInputPart, ModelError> {
++    fn convert_content_part(part: &UserContentPart) -> ResponseInputPart {
          match part {
 -            UserContentPart::Text { text } => Some(ResponseInputPart::Text { text: text.clone() }),
-+            UserContentPart::Text { text } => Ok(ResponseInputPart::Text { text: text.clone() }),
++            UserContentPart::Text { text } => ResponseInputPart::Text { text: text.clone() },
              UserContentPart::Image { image } => {
                  let url = match image {
                      ImageContent::Url(u) => u.url.clone(),
-@@ -843,62 +950,65 @@ impl OpenAIResponsesModel {
+@@ -843,61 +940,12 @@ impl OpenAIResponsesModel {
                          )
                      }
                  };
 -                Some(ResponseInputPart::ImageUrl {
-+                Ok(ResponseInputPart::ImageUrl {
++                ResponseInputPart::ImageUrl {
                      image_url: url,
                      detail: None,
-                 })
-             }
+-                })
+-            }
 -            _ => None, // Skip unsupported types
 -        }
 -    }
@@ -17069,12 +17113,9 @@ index 9384750..4f5e438 100644
 -        ResponseInput::Tool {
 -            tool_call_id: tool_ret.tool_call_id.clone().unwrap_or_default(),
 -            content: tool_ret.content.to_string_content(),
-+            _ => Err(ModelError::api(
-+                "unsupported user content in Responses request",
-+            )),
-         }
-     }
- 
+-        }
+-    }
+-
 -    fn convert_retry_prompt(&self, retry: &RetryPromptPart) -> ResponseInput {
 -        ResponseInput::User {
 -            content: ResponseInputContent::Text(retry.content.message().to_string()),
@@ -17085,14 +17126,8 @@ index 9384750..4f5e438 100644
 -    fn convert_response_to_input(&self, response: &ModelResponse) -> ResponseInput {
 -        let mut content_parts = Vec::new();
 -
-+    fn append_response_inputs(
-+        &self,
-+        response: &ModelResponse,
-+        inputs: &mut Vec<ResponseInput>,
-+        prior_calls: &mut std::collections::BTreeSet<String>,
-+    ) -> Result<(), ModelError> {
-         for part in &response.parts {
-             match part {
+-        for part in &response.parts {
+-            match part {
 -                ModelResponsePart::Text(text) => {
 -                    content_parts.push(text.content.clone());
 -                }
@@ -17101,49 +17136,15 @@ index 9384750..4f5e438 100644
 -                }
 -                ModelResponsePart::Thinking(_) => {
 -                    // Thinking parts are not sent back
-+                ModelResponsePart::Text(text) => inputs.push(ResponseInput::Message {
-+                    role: ResponseInputRole::Assistant,
-+                    content: ResponseInputContent::Text(text.content.clone()),
-+                    phase: text
-+                        .provider_details
-+                        .as_ref()
-+                        .and_then(|d| d.get("phase"))
-+                        .and_then(|v| v.as_str())
-+                        .map(str::to_owned),
-+                }),
-+                ModelResponsePart::ToolCall(call) => {
-+                    let call_id = required_call_id(call.tool_call_id.as_deref())?;
-+                    if !prior_calls.insert(call_id.to_string()) {
-+                        return Err(ModelError::api("duplicate function call identifier"));
-+                    }
-+                    inputs.push(ResponseInput::FunctionCall {
-+                        item_type: FunctionCallInputType::FunctionCall,
-+                        call_id: call_id.to_string(),
-+                        name: call.tool_name.clone(),
-+                        arguments: call.args.to_json_string()?,
-+                    });
-                 }
+-                }
 -                ModelResponsePart::File(_) => {
 -                    // Files are not sent back
-+                ModelResponsePart::Thinking(thinking) => {
-+                    let item = thinking
-+                        .provider_details
-+                        .as_ref()
-+                        .and_then(|d| d.get("reasoning_item"))
-+                        .ok_or_else(|| {
-+                            ModelError::api("missing original Responses reasoning item")
-+                        })?;
-+                    inputs.push(ResponseInput::Reasoning(item.clone()));
-                 }
+-                }
 -                ModelResponsePart::BuiltinToolCall(_) => {
 -                    // Builtin tool calls are not sent back
-+                ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => {
-+                    return Err(ModelError::api(
-+                        "unsupported assistant output in Responses transcript",
-+                    ));
                  }
              }
-         }
+-        }
 -
 -        let content = if content_parts.is_empty() {
 -            ResponseInputContent::Text(String::new())
@@ -17154,23 +17155,31 @@ index 9384750..4f5e438 100644
 -        ResponseInput::Assistant {
 -            content,
 -            reasoning_id: None,
--        }
-+        Ok(())
++            _ => unreachable!("validated input content"),
+         }
      }
  
-     /// Convert tool definitions to Responses API format.
-@@ -926,8 +1036,8 @@ impl OpenAIResponsesModel {
+@@ -920,14 +968,15 @@ impl OpenAIResponsesModel {
+     }
+ 
+     /// Build the request body.
+-    fn build_request(
++    fn build_request<'a>(
+         &self,
+-        messages: &[ModelRequest],
++        messages: &'a [ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
          stream: bool,
 -    ) -> ResponsesApiRequest {
 -        let (input, instructions) = self.map_messages(messages, &self.default_settings);
-+    ) -> Result<ResponsesApiRequest, ModelError> {
-+        let (input, instructions) = self.map_messages(messages)?;
++    ) -> Result<ResponsesApiRequest<ResponsesInputs<'a>>, ModelError> {
++        let instructions = Self::validate_history(messages)?;
++        let input = ResponsesInputs(messages);
  
          let tools = if params.tools.is_empty() {
              None
-@@ -951,7 +1061,8 @@ impl OpenAIResponsesModel {
+@@ -951,7 +1000,8 @@ impl OpenAIResponsesModel {
              .truncation
              .map(|t| TruncationConfig { truncation_type: t });
  
@@ -17180,7 +17189,7 @@ index 9384750..4f5e438 100644
              model: self.model_name.clone(),
              input,
              instructions,
-@@ -965,55 +1076,117 @@ impl OpenAIResponsesModel {
+@@ -965,55 +1015,117 @@ impl OpenAIResponsesModel {
              service_tier: self.default_settings.service_tier,
              truncation,
              user: None,
@@ -17317,7 +17326,7 @@ index 9384750..4f5e438 100644
                              }
                          }
                      }
-@@ -1022,32 +1195,39 @@ impl OpenAIResponsesModel {
+@@ -1022,32 +1134,39 @@ impl OpenAIResponsesModel {
                      call_id,
                      name,
                      arguments,
@@ -17367,7 +17376,7 @@ index 9384750..4f5e438 100644
          };
  
          let usage = resp.usage.map(|u| RequestUsage {
-@@ -1076,31 +1256,21 @@ impl OpenAIResponsesModel {
+@@ -1076,31 +1195,117 @@ impl OpenAIResponsesModel {
              kind: "response".to_string(),
          })
      }
@@ -17388,19 +17397,112 @@ index 9384750..4f5e438 100644
 -            if status == 404 {
 -                return ModelError::NotFound(err.error.message);
 -            }
--
++fn reasoning_item(thinking: &ThinkingPart) -> Option<&JsonValue> {
++    thinking.provider_details.as_ref()?.get("reasoning_item")
++}
+ 
 -            return ModelError::Api {
 -                message: err.error.message,
 -                code,
--            };
--        }
++type WireInput<'a> = ResponseInput<&'a JsonValue, Cow<'a, str>, ResponseInputContent<&'a str>>;
++
++#[derive(Debug)]
++struct ResponsesInputs<'a>(&'a [ModelRequest]);
++
++impl Serialize for ResponsesInputs<'_> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        use serdes_ai_core::messages::ToolReturnContent;
++        let mut seq = serializer.serialize_seq(None)?;
++        for part in self.0.iter().flat_map(|request| &request.parts) {
++            let item: WireInput<'_> = match part {
++                ModelRequestPart::SystemPrompt(_) => continue,
++                ModelRequestPart::UserPrompt(user) => ResponseInput::Message {
++                    phase: None,
++                    role: ResponseInputRole::User,
++                    content: match &user.content {
++                        UserContent::Text(text) => ResponseInputContent::Text(text),
++                        UserContent::Parts(parts) => match parts.as_slice() {
++                            [UserContentPart::Text { text }] => ResponseInputContent::Text(text),
++                            parts => ResponseInputContent::Parts(
++                                parts
++                                    .iter()
++                                    .map(OpenAIResponsesModel::convert_content_part)
++                                    .collect(),
++                            ),
++                        },
++                    },
++                },
++                ModelRequestPart::ToolReturn(ret) => ResponseInput::FunctionCallOutput {
++                    item_type: FunctionCallOutputInputType::FunctionCallOutput,
++                    call_id: ret
++                        .tool_call_id
++                        .as_deref()
++                        .expect("validated call id")
++                        .into(),
++                    output: match &ret.content {
++                        ToolReturnContent::Text { content } => content.as_str().into(),
++                        content => content.to_string_content().into(),
++                    },
++                },
++                ModelRequestPart::RetryPrompt(retry) => ResponseInput::Message {
++                    phase: None,
++                    role: ResponseInputRole::User,
++                    content: ResponseInputContent::Text(retry.content.message()),
++                },
++                ModelRequestPart::BuiltinToolReturn(_) => unreachable!("validated request part"),
++                ModelRequestPart::ModelResponse(response) => {
++                    for part in &response.parts {
++                        let item: WireInput<'_> = match part {
++                            ModelResponsePart::Text(text) => ResponseInput::Message {
++                                role: ResponseInputRole::Assistant,
++                                content: ResponseInputContent::Text(&text.content),
++                                phase: text
++                                    .provider_details
++                                    .as_ref()
++                                    .and_then(|d| d.get("phase"))
++                                    .and_then(JsonValue::as_str)
++                                    .map(Cow::Borrowed),
++                            },
++                            ModelResponsePart::ToolCall(call) => ResponseInput::FunctionCall {
++                                item_type: FunctionCallInputType::FunctionCall,
++                                call_id: call
++                                    .tool_call_id
++                                    .as_deref()
++                                    .expect("validated call id")
++                                    .into(),
++                                name: call.tool_name.as_str().into(),
++                                arguments: match &call.args {
++                                    ToolCallArgs::String(s) => s.as_str().into(),
++                                    ToolCallArgs::Json(v) => {
++                                        serde_json::to_string(v).map_err(S::Error::custom)?.into()
++                                    }
++                                },
++                            },
++                            ModelResponsePart::Thinking(thinking) => ResponseInput::Reasoning(
++                                reasoning_item(thinking).expect("validated reasoning item"),
++                            ),
++                            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => {
++                                unreachable!("validated response part")
++                            }
++                        };
++                        seq.serialize_element(&item)?;
++                    }
++                    continue;
++                }
+             };
++            seq.serialize_element(&item)?;
+         }
++        seq.end()
++    }
++}
+ 
+-        ModelError::http(status, body)
 +fn required_call_id(call_id: Option<&str>) -> Result<&str, ModelError> {
 +    call_id
 +        .filter(|value| !value.is_empty())
 +        .ok_or_else(|| ModelError::api("function call identifier is missing"))
 +}
- 
--        ModelError::http(status, body)
++
 +fn require_completed_status(status: Option<&str>) -> Result<(), ModelError> {
 +    if status != Some("completed") {
 +        return Err(ModelError::api(
@@ -17411,7 +17513,7 @@ index 9384750..4f5e438 100644
  }
  
  #[async_trait]
-@@ -1123,7 +1293,7 @@ impl Model for OpenAIResponsesModel {
+@@ -1123,7 +1328,7 @@ impl Model for OpenAIResponsesModel {
          settings: &ModelSettings,
          params: &ModelRequestParameters,
      ) -> Result<ModelResponse, ModelError> {
@@ -17420,7 +17522,7 @@ index 9384750..4f5e438 100644
  
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
-@@ -1141,18 +1311,18 @@ impl Model for OpenAIResponsesModel {
+@@ -1141,18 +1346,18 @@ impl Model for OpenAIResponsesModel {
              request = request.header("OpenAI-Project", project);
          }
  
@@ -17447,12 +17549,12 @@ index 9384750..4f5e438 100644
  
          self.process_response(resp)
      }
-@@ -1266,22 +1436,206 @@ mod tests {
+@@ -1266,22 +1471,206 @@ mod tests {
  
      #[test]
      fn test_response_input_serialization() {
 -        let input = ResponseInput::User {
-+        let input = ResponseInput::Message {
++        let input: ResponseInput = ResponseInput::Message {
 +            phase: None,
 +            role: ResponseInputRole::User,
              content: ResponseInputContent::Text("Hello".to_string()),
@@ -17471,7 +17573,7 @@ index 9384750..4f5e438 100644
 -        let input = ResponseInput::Tool {
 -            tool_call_id: "call_123".to_string(),
 -            content: "Result: 42".to_string(),
-+        let input = ResponseInput::FunctionCallOutput {
++        let input: ResponseInput = ResponseInput::FunctionCallOutput {
 +            item_type: FunctionCallOutputInputType::FunctionCallOutput,
 +            call_id: "call_123".to_string(),
 +            output: "Result: 42".to_string(),
