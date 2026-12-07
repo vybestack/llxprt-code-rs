@@ -55,7 +55,7 @@ impl ChatBackend for Wire {
             self.seen.borrow_mut().push((
                 requests.as_ptr() as usize,
                 prompt_ptr(requests),
-                collector.snapshot().wire.unwrap(),
+                collector.snapshot().wire.unwrap().to_vec(),
             ));
             if first && matches!(self.first, First::Pending) {
                 return std::future::pending().await;

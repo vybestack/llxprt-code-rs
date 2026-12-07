@@ -1,5 +1,7 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+// Only the counting allocator is used here; the lib-test probe helpers are not.
+#[allow(dead_code)]
 #[path = "../src/allocation_counters.rs"]
 mod allocation_counters;
 #[path = "../src/memory_profile/sample.rs"]
