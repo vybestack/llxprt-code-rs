@@ -2246,6 +2246,25 @@ mod encrypted_artifacts {
     }
 
     #[test]
+    fn empty_replacement_spine_refuses_without_writes() {
+        let store = fixture();
+        let spine = store.session_dir.join("context/committed/sanitized");
+        assert!(!std::fs::read(&spine).unwrap().is_empty());
+        std::fs::write(spine, []).unwrap();
+        let before = inventory(&store.session_dir);
+        let fresh = reopen(&store);
+        let result = fresh.compact_tool_result("read_file", &"additional evidence\n".repeat(128));
+        assert!(
+            result.is_err(),
+            "a valid shorter spine prefix must not replace the committed extent"
+        );
+        assert!(
+            inventory(&store.session_dir) == before,
+            "refusal changed durable files"
+        );
+    }
+
+    #[test]
     fn transcript_refuses_wrong_or_missing_root_without_writes() {
         let store = fixture();
         let path = store.session_dir.join("context-vault-key");
