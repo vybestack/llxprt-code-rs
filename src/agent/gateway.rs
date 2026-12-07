@@ -14,8 +14,6 @@ impl Turn<'_> {
         epoch: u64,
     ) -> Result<LlmResult, RoundFailure> {
         let (store, reserved) = context;
-        let quoted = crate::context_kernel::security::quote_requests(requests);
-        let requests = quoted.as_slice();
         self.check_environment_projection(requests, tools)?;
         gateway::legal_requests(requests).map_err(|e| RoundFailure::Model(e.to_string()))?;
         let publication = self.render_publication(tools)?;

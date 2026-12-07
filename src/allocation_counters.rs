@@ -29,7 +29,31 @@ pub(crate) fn snapshot() -> Snapshot {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LIVE: std::cell::Cell<Option<(isize, isize)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_peak(f: impl FnOnce()) -> usize {
+    TEST_LIVE.set(Some((0, 0)));
+    f();
+    TEST_LIVE.replace(None).unwrap().1 as usize
+}
+
+#[cfg(test)]
+fn test_delta(delta: isize) {
+    let _ = TEST_LIVE.try_with(|cell| {
+        if let Some((live, peak)) = cell.get() {
+            let live = live + delta;
+            cell.set(Some((live, peak.max(live))));
+        }
+    });
+}
+
 fn note_alloc(size: usize) {
+    #[cfg(test)]
+    test_delta(size as isize);
     let size = size as u64;
     ALLOCATED.fetch_add(size, Ordering::Relaxed);
     let live = LIVE.fetch_add(size, Ordering::Relaxed).saturating_add(size);
@@ -37,12 +61,16 @@ fn note_alloc(size: usize) {
 }
 
 fn note_free(size: usize) {
+    #[cfg(test)]
+    test_delta(-(size as isize));
     let size = size as u64;
     FREED.fetch_add(size, Ordering::Relaxed);
     LIVE.fetch_sub(size, Ordering::Relaxed);
 }
 
 fn note_realloc(old_size: usize, new_size: usize) {
+    #[cfg(test)]
+    test_delta(new_size as isize - old_size as isize);
     let old_size = old_size as u64;
     let new_size = new_size as u64;
     ALLOCATED.fetch_add(new_size, Ordering::Relaxed);
