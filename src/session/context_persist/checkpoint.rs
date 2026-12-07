@@ -1,7 +1,6 @@
-use crate::context_store::spine::{Spine, SpineRecord};
+use crate::context_store::spine::Spine;
 use crate::session::keyed_digest::Hmac;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
 
 /// Exact logical prefix: for each named record, little-endian u32 length,
 /// plaintext body, then little-endian u64 content digest. The stamp is the
@@ -15,79 +14,82 @@ pub(crate) struct DurableCheckpoint {
 }
 
 impl DurableCheckpoint {
-    pub(crate) fn at(
+    pub(in crate::session) fn at(
         spine: &Spine,
-        applied: u64,
         logical_time: u64,
-        key: &[u8; 32],
-        cache: &Cell<Option<(u64, u64, u64)>>,
+        prefix: &mut CheckpointPrefix,
     ) -> Self {
-        let (spine_len, spine_digest) = match cache.get() {
-            Some((count, len, digest)) if count == applied => (len, digest),
-            _ => {
-                let (len, digest) = prefix(spine, key, applied);
-                cache.set(Some((applied, len, digest)));
-                (len, digest)
-            }
-        };
+        for record in &spine.records()[prefix.count as usize..] {
+            let bytes = spine.tail_bytes(record);
+            prefix.start(bytes.len());
+            prefix.update(bytes);
+            prefix.end(record.content_digest);
+        }
         Self {
-            applied,
-            spine_len,
-            spine_digest,
+            applied: prefix.count,
+            spine_len: prefix.len,
+            spine_digest: prefix.stamp(),
             logical_time,
         }
     }
 }
 
-fn add(hash: &mut Hmac, spine: &Spine, record: &SpineRecord) -> u64 {
-    let bytes = spine.record_bytes(record);
-    hash.update(&(bytes.len() as u32).to_le_bytes());
-    hash.update(bytes);
-    hash.update(&record.content_digest.to_le_bytes());
-    bytes.len() as u64 + 12
+pub(in crate::session) struct CheckpointPrefix {
+    count: u64,
+    len: u64,
+    hash: Hmac,
 }
 
-fn stamp(hash: Hmac) -> u64 {
-    u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap())
+impl CheckpointPrefix {
+    pub(in crate::session) fn new(key: &[u8; 32]) -> Self {
+        Self {
+            count: 0,
+            len: 0,
+            hash: Hmac::new(key),
+        }
+    }
+
+    pub(in crate::session) fn start(&mut self, len: usize) {
+        self.hash.update(&(len as u32).to_le_bytes());
+        self.len += len as u64 + 12;
+    }
+
+    pub(in crate::session) fn update(&mut self, bytes: &[u8]) {
+        self.hash.update(bytes);
+    }
+
+    pub(in crate::session) fn end(&mut self, digest: u64) {
+        self.hash.update(&digest.to_le_bytes());
+        self.count += 1;
+    }
+
+    fn stamp(&self) -> u64 {
+        u64::from_le_bytes(self.hash.clone().finalize()[..8].try_into().unwrap())
+    }
+
+    pub(in crate::session) fn verify(
+        &self,
+        checkpoints: &mut std::iter::Peekable<impl Iterator<Item = DurableCheckpoint>>,
+    ) -> Result<(), String> {
+        while let Some(checkpoint) = checkpoints.next_if(|line| line.applied <= self.count) {
+            if checkpoint.applied != self.count {
+                return Err("context checkpoint prefix is outside the spine".into());
+            }
+            if checkpoint.spine_len != self.len || checkpoint.spine_digest != self.stamp() {
+                return Err("context checkpoint prefix digest or length mismatch".into());
+            }
+        }
+        Ok(())
+    }
 }
 
-fn prefix(spine: &Spine, key: &[u8; 32], applied: u64) -> (u64, u64) {
-    let mut hash = Hmac::new(key);
-    let len = spine.records()[..applied as usize]
-        .iter()
-        .map(|record| add(&mut hash, spine, record))
-        .sum();
-    (len, stamp(hash))
-}
-
-pub(in crate::session) fn verify(
-    spine: &Spine,
-    key: &[u8; 32],
-    bytes: &[u8],
-) -> Result<(), String> {
-    let mut hash = Hmac::new(key);
-    let mut at = 0;
-    let mut len = 0;
-    for line in bytes
+pub(in crate::session) fn parse(bytes: &[u8]) -> Result<Vec<DurableCheckpoint>, String> {
+    bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
-    {
-        let checkpoint: DurableCheckpoint = serde_json::from_slice(line)
-            .map_err(|error| format!("context checkpoint is invalid: {error}"))?;
-        let end =
-            usize::try_from(checkpoint.applied).map_err(|_| "invalid checkpoint record count")?;
-        let records = spine
-            .records()
-            .get(at..end)
-            .ok_or("context checkpoint prefix is outside the spine")?;
-        len += records
-            .iter()
-            .map(|record| add(&mut hash, spine, record))
-            .sum::<u64>();
-        if checkpoint.spine_len != len || checkpoint.spine_digest != stamp(hash.clone()) {
-            return Err("context checkpoint prefix digest or length mismatch".into());
-        }
-        at = end;
-    }
-    Ok(())
+        .map(|line| {
+            serde_json::from_slice(line)
+                .map_err(|error| format!("context checkpoint is invalid: {error}"))
+        })
+        .collect()
 }

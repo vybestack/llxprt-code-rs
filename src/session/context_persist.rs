@@ -132,13 +132,13 @@ pub(crate) struct ContextState {
     /// re-encoded. In memory only; a recovered state starts empty.
     pub(crate) published: std::cell::Cell<Option<PublishedMarks>>,
     pub(super) spine_manifest_key: [u8; 32],
-    pub(super) checkpoint_key: [u8; 32],
     pub(super) spine_committed: Cell<Option<(u64, super::spine_disk::SpineExtent)>>,
-    pub(crate) checkpoint_cache: Cell<Option<(u64, u64, u64)>>,
+    pub(super) checkpoint_prefix: CheckpointPrefix,
+    pub(super) policy_log: Option<super::policy_disk::PolicyLog>,
+    pub(super) publication_unknown: bool,
     pub(crate) request_prefix_encoding: std::cell::RefCell<Option<Vec<u8>>>,
     /// Live vault slots present in the last committed generation, empty after recovery.
     pub(crate) published_vault_slots: std::cell::RefCell<std::collections::HashSet<String>>,
-    pub(crate) published_spine_identity: Cell<Option<ArtifactIdentity>>,
     pub(crate) published_vault_identities:
         std::cell::RefCell<std::collections::HashMap<String, ArtifactIdentity>>,
 }
@@ -147,6 +147,17 @@ pub(crate) struct ContextState {
 pub(crate) struct ArtifactIdentity {
     pub(crate) device: u64,
     pub(crate) inode: u64,
+}
+
+impl ArtifactIdentity {
+    pub(super) fn of(file: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata()?;
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
 }
 
 /// Change markers of the large artifacts in the committed generation.
@@ -213,8 +224,8 @@ pub(crate) struct PersistedManifest {
 }
 
 mod checkpoint;
-pub(super) use checkpoint::verify as verify_checkpoints;
 pub(crate) use checkpoint::DurableCheckpoint;
+pub(super) use checkpoint::{parse as parse_checkpoints, CheckpointPrefix};
 
 #[cfg(test)]
 pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> ContextState {
@@ -262,12 +273,15 @@ fn context_state(root: &[u8], store: crate::context_store::store::ContextStore) 
         request_prefixes: Default::default(),
         published: std::cell::Cell::new(None),
         spine_manifest_key: super::spine_disk::manifest_key(root),
-        checkpoint_key: super::keyed_digest::derive_key(root, b"llxprt spine checkpoint v11"),
         spine_committed: Cell::new(None),
-        checkpoint_cache: Cell::new(None),
+        checkpoint_prefix: CheckpointPrefix::new(&super::keyed_digest::derive_key(
+            root,
+            b"llxprt spine checkpoint v11",
+        )),
+        policy_log: None,
+        publication_unknown: false,
         request_prefix_encoding: std::cell::RefCell::new(None),
         published_vault_slots: std::cell::RefCell::new(std::collections::HashSet::new()),
-        published_spine_identity: Cell::new(None),
         published_vault_identities: std::cell::RefCell::new(std::collections::HashMap::new()),
     }
 }
@@ -778,10 +792,7 @@ fn digest_bulk_results(state: &mut ContextState, rounds: &mut [RoundRecord]) -> 
 /// of being swallowed into a quiesce marker (issue #106). The run still
 /// records its quiesce marker beside the session so an operator can read it.
 pub(crate) fn finalize_context(store: &SessionStore) -> Result<(), StoreError> {
-    let mut guard = store
-        .context
-        .lock()
-        .map_err(|_| StoreError::Lock("context store lock poisoned".into()))?;
+    let mut guard = store.lock_context()?;
     let Some(state) = guard.as_mut() else {
         return Ok(());
     };
@@ -796,7 +807,9 @@ pub(crate) fn finalize_context(store: &SessionStore) -> Result<(), StoreError> {
         state.quiesce = Some("quiesce_unwritable".to_string());
         state.detail = Some(reason.clone());
         record_quiesce_manifest(store, state);
-        record_quiesce_fallback(store, state);
+        if !state.publication_unknown {
+            record_quiesce_fallback(store, state);
+        }
         return Err(StoreError::Invalid(format!(
             "context store unwritable, refusing to record completion: {reason}"
         )));
@@ -839,10 +852,7 @@ pub(crate) fn context_exchange(
     store: &SessionStore,
     rounds: &[RoundRecord],
 ) -> Result<Vec<RoundRecord>, StoreError> {
-    let mut guard = store
-        .context
-        .lock()
-        .map_err(|_| StoreError::Lock("context store lock poisoned".into()))?;
+    let mut guard = store.lock_context()?;
     if guard.is_none() {
         // Restart recovery: reopen the durable artifacts of the previous
         // process instead of silently starting from an empty store. A corrupt
@@ -920,10 +930,7 @@ pub fn compact_tool_result(
     if result.len() < BULK_RESULT_BYTES {
         return Ok(ToolResultProjection::verbatim(result.to_string()));
     }
-    let mut guard = store
-        .context
-        .lock()
-        .map_err(|_| StoreError::Lock("context store lock poisoned".into()))?;
+    let mut guard = store.lock_context()?;
     if guard.is_none() {
         *guard = Some(recover_context_state(store).map_err(StoreError::Invalid)?);
     }
@@ -957,6 +964,23 @@ pub fn compact_tool_result(
 }
 
 impl SessionStore {
+    pub(super) fn lock_context(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<ContextState>>, StoreError> {
+        let mut guard = self
+            .context
+            .lock()
+            .map_err(|_| StoreError::Lock("context store lock poisoned".into()))?;
+        if guard
+            .as_ref()
+            .is_some_and(|state| state.publication_unknown)
+        {
+            *guard = None;
+            *guard = Some(recover_context_state(self).map_err(StoreError::Invalid)?);
+        }
+        Ok(guard)
+    }
+
     /// Reads one bounded deterministic page from the sanitized context spine.
     pub fn context_read_page(
         &self,
@@ -976,21 +1000,16 @@ pub fn read_context_page(
     if limit == 0 {
         return Err("context read limit must be positive".to_string());
     }
-    let guard = store
-        .context
-        .lock()
-        .map_err(|_| "context store lock poisoned".to_string())?;
-    if let Some(state) = guard.as_ref() {
-        return state
-            .store
-            .read_page(range, limit)
-            .map_err(|error| context_store_error(&error));
+    let mut guard = store.lock_context().map_err(|error| error.to_string())?;
+    if guard.is_none() {
+        *guard = Some(recover_context_state(store)?);
     }
-    super::context_recover::read_committed_spine(store)?
+    guard
+        .as_ref()
+        .expect("context opened")
+        .store
         .read_page(range, limit)
-        .map_err(|error| {
-            context_store_error(&crate::context_store::store::StoreError::Spine(error))
-        })
+        .map_err(|error| context_store_error(&error))
 }
 
 /// Best-effort quiesce marker beside the session, readable when only `context/` was
@@ -1044,6 +1063,9 @@ pub(crate) fn context_dir(store: &SessionStore) -> Result<openat::Dir, StoreErro
 
 /// Best-effort in-place manifest update when an atomic replace is impossible.
 pub(crate) fn record_quiesce_manifest(store: &SessionStore, state: &ContextState) {
+    if state.publication_unknown {
+        return;
+    }
     let Some((generation, extent)) = state.spine_committed.get() else {
         return;
     };
@@ -1072,7 +1094,10 @@ pub(crate) fn record_quiesce_manifest(store: &SessionStore, state: &ContextState
 
 /// One-line wrappers so the session store keeps its old call sites while the
 /// reload and publication halves live in their own modules.
-pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Result<(), String> {
+pub(crate) fn persist_context(
+    store: &SessionStore,
+    state: &mut ContextState,
+) -> Result<(), String> {
     crate::session::context_publish::persist_context(store, state)
         .map_err(|error| error.to_string())
 }

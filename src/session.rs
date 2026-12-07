@@ -61,11 +61,12 @@ pub(crate) use output_ownership::validate_diagnostic_destination;
 pub(crate) mod keyed_digest;
 mod nonce_reservation;
 mod payload_crypto;
+mod policy_disk;
 mod replay;
 pub(crate) mod request_epoch;
 mod reserve;
 mod snapshot;
-mod spine_disk;
+pub(crate) mod spine_disk;
 pub(crate) use snapshot::persisted_version;
 mod validate;
 
@@ -806,9 +807,8 @@ impl SessionStore {
         })
         .map_err(|error| DigestFloorError::Recovery(error.to_string()))?;
         let mut guard = self
-            .context
-            .lock()
-            .map_err(|_| DigestFloorError::Recovery("context store lock poisoned".to_string()))?;
+            .lock_context()
+            .map_err(|error| DigestFloorError::Recovery(error.to_string()))?;
         if guard.is_none() {
             *guard = Some(
                 context_persist::recover_context_state(self).map_err(DigestFloorError::Recovery)?,

@@ -19,9 +19,12 @@ pub fn digest(bytes: &[u8]) -> Digest {
 }
 
 pub(crate) fn digest_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Digest {
-    let mut hash = FNV_OFFSET;
-    for byte in parts.into_iter().flatten() {
-        hash ^= u64::from(*byte);
+    parts.into_iter().fold(FNV_OFFSET, extend_digest)
+}
+
+pub(crate) fn extend_digest(mut hash: Digest, bytes: &[u8]) -> Digest {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash

@@ -26,7 +26,7 @@ pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState
     let Some((dir, manifest)) = open_committed_generation(store)? else {
         return recover_quiesce_marker(store, state);
     };
-    let (spine, extent) = recover_spine(&store.dir, &dir, &manifest, &state.spine_manifest_key)?;
+    let (spine, extent) = recover_spine(&store.dir, &dir, &manifest, &mut state)?;
     state.generation = manifest.generation;
     state.spine_committed.set(Some((state.generation, extent)));
     state.store.install_verified_spine(spine);
@@ -63,7 +63,7 @@ fn recover_spine(
     session: &openat::Dir,
     dir: &openat::Dir,
     manifest: &PersistedManifest,
-    manifest_key: &[u8; 32],
+    state: &mut ContextState,
 ) -> Result<(crate::context_store::spine::Spine, spine_disk::SpineExtent), String> {
     if manifest.format_version != super::STORE_VERSION || manifest.generation == 0 {
         return Err("invalid context manifest format or generation".into());
@@ -71,25 +71,27 @@ fn recover_spine(
     let extent = manifest
         .spine
         .ok_or("context spine proof is missing")?
-        .verify(manifest_key, manifest.generation)?;
+        .verify(&state.spine_manifest_key, manifest.generation)?;
+    let checkpoints =
+        match crate::safe_file::read_artifact(dir, "checkpoints", CHECKPOINT_RELOAD_MAX) {
+            Ok(bytes) => {
+                let parsed = super::context_persist::parse_checkpoints(&bytes)?;
+                state.recovered_checkpoints = Some(bytes);
+                parsed
+            }
+            Err(crate::safe_file::ArtifactError::NotFound { .. }) => Vec::new(),
+            Err(error) => return Err(format!("context checkpoints unreadable: {error}")),
+        };
     let key = spine_disk::read_key(session)?;
-    let spine = spine_disk::open(dir, extent, &key, SPINE_RELOAD_MAX)?;
+    let spine = spine_disk::open(
+        dir,
+        extent,
+        key,
+        SPINE_RELOAD_MAX,
+        &mut state.checkpoint_prefix,
+        checkpoints,
+    )?;
     Ok((spine, extent))
-}
-
-pub(super) fn read_committed_spine(
-    store: &SessionStore,
-) -> Result<crate::context_store::spine::Spine, String> {
-    let (dir, manifest) =
-        open_committed_generation(store)?.ok_or("context store is not initialized")?;
-    let root = super::nonce_reservation::existing_root(&store.dir).map_err(|e| e.to_string())?;
-    recover_spine(
-        &store.dir,
-        &dir,
-        &manifest,
-        &spine_disk::manifest_key(&root),
-    )
-    .map(|(spine, _)| spine)
 }
 
 // Only an absent committed name can select .prev. A present generation with
@@ -146,51 +148,19 @@ fn recover_quiesce_marker(
     }
     Ok(state)
 }
-/// Reloads the durable policy artifacts a previous process published -- the
-/// checkpoint lines, the policy event log, and epoch accounting -- into a
-/// recovering state, and replays them into the controller so the republished
-/// artifacts carry the previous process's records ahead of the new ones
-/// instead of truncating them away (issue 102).
-///
-/// A missing artifact is a fresh session; an unreadable one is a typed error
-/// surfaced to the caller, never a silent absence (issue 102).
 fn recover_durable_policy_artifacts(
     dir: &openat::Dir,
     state: &mut ContextState,
 ) -> Result<(), String> {
-    // Reload the durable checkpoint lines before anything can republish them,
-    // so a restart preserves the previous process's checkpoints instead of
-    // truncating the artifact to this generation's own line (issue 102).
-    match crate::safe_file::read_artifact(dir, "checkpoints", CHECKPOINT_RELOAD_MAX) {
-        Ok(bytes) => {
-            super::context_persist::verify_checkpoints(
-                state.store.spine_ref(),
-                &state.checkpoint_key,
-                &bytes,
-            )?;
-            state.recovered_checkpoints = Some(bytes);
-        }
-        // A missing checkpoint artifact is a fresh session; an unreadable one
-        // fails recovery instead of being read as absence (issue 102).
-        Err(crate::safe_file::ArtifactError::NotFound { .. }) => {}
-        Err(error) => return Err(format!("context checkpoints unreadable: {error}")),
-    }
-    // Reload the policy event log: the republished `events.log` must carry the
-    // previous process's policy history ahead of the new records, never
-    // replace it with a fresh controller's empty log (issue 102).
-    let recovered_events =
-        match crate::safe_file::read_artifact(dir, "events.log", EVENTS_RELOAD_MAX) {
-            Ok(bytes) => Some(load_policy_events(&bytes)?),
-            Err(crate::safe_file::ArtifactError::NotFound { .. }) => None,
-            Err(error) => return Err(format!("context policy events unreadable: {error}")),
-        };
+    let (log, logical_time) = super::policy_disk::open(dir, EVENTS_RELOAD_MAX)?;
+    state.policy_log = log;
     let bytes = crate::safe_file::read_artifact(dir, "epochs.json", EPOCH_RELOAD_MAX)
         .map_err(|error| format!("context epochs unreadable: {error}"))?;
     let cache = serde_json::from_slice(&bytes)
         .map_err(|error| format!("context epochs corrupt: {error}"))?;
     state
         .policy
-        .restore_history(recovered_events.unwrap_or_default(), cache, 0)
+        .restore_history(Vec::new(), cache, logical_time)
         .map_err(|error| error.to_string())?;
     let bytes = crate::safe_file::read_artifact(dir, "request-prefixes.json", EPOCH_RELOAD_MAX)
         .map_err(|error| format!("context request prefixes unreadable: {error}"))?;
@@ -322,29 +292,6 @@ fn restore_manifest_into_state(
     Ok(())
 }
 
-/// Parses the reloaded `events.log`: one JSON `PolicyEvent` per non-empty line.
-/// A malformed line is a corrupt artifact, never a silent truncation (issue 102).
-fn load_policy_events(
-    bytes: &[u8],
-) -> Result<Vec<crate::context_policy::runtime::PolicyEvent>, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| format!("context policy events are not utf-8: {error}"))?;
-    let mut events = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        // `PolicyEvent` names its operation with a `&'static str`, so the
-        // deserialized value cannot borrow from `text`: parse a `serde_json::Value`
-        // first (owned data), then rebuild the event by hand from its fields.
-        let value: serde_json::Value = serde_json::from_str(line)
-            .map_err(|error| format!("context policy event corrupt: {error}"))?;
-        let event = crate::context_policy::runtime::PolicyEvent::from_json(&value)?;
-        events.push(event);
-    }
-    Ok(events)
-}
-
 /// Maps a reloaded manifest terminal outcome back to its stable name; an
 /// unknown name is left unset rather than rewritten into a made-up branch.
 ///
@@ -367,6 +314,9 @@ pub(crate) fn recover_terminal_outcome(outcome: Option<String>) -> Option<&'stat
 /// Stable textual refusal for the external context store seam.
 pub(crate) fn context_store_error(error: &crate::context_store::store::StoreError) -> String {
     match error {
+        crate::context_store::store::StoreError::Spine(
+            crate::context_store::spine::SpineError::StoredFrame(reason),
+        ) => reason.clone(),
         crate::context_store::store::StoreError::Spine(_) => "spine refused the write".to_string(),
         crate::context_store::store::StoreError::Vault(_) => "vault refused the write".to_string(),
         crate::context_store::store::StoreError::Blocked(_) => {

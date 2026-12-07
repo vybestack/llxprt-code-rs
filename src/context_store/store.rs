@@ -241,6 +241,10 @@ impl ContextStore {
         &self.spine
     }
 
+    pub(crate) fn bind_spine(&mut self, disk: crate::session::spine_disk::DiskSpine) {
+        self.spine.bind(disk);
+    }
+
     /// Replaces the spine from encoded bytes, rebuilding the index.
     ///
     /// Returns the corrupt-tail count of the loaded spine.

@@ -41,7 +41,7 @@ fn changed_vault_slots_are_written_and_unchanged_slots_are_linked() {
     let erased = state.store.vault_put(b"to erase", "probe").unwrap();
     state.store.sanitized_append(b"first spine record").unwrap();
 
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let first_inode = inode(&slot_path(&store, &first));
     let erased_path = slot_path(&store, &erased);
     let spine_first = inode(&committed(&store, "sanitized"));
@@ -49,7 +49,7 @@ fn changed_vault_slots_are_written_and_unchanged_slots_are_linked() {
     let second = state.store.vault_put(b"second prefix", "probe").unwrap();
     state.store.vault_erase(&erased).unwrap();
     let mark = std::fs::read(store.session_dir.join(MARK)).unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     assert_eq!(std::fs::read(store.session_dir.join(MARK)).unwrap(), mark);
 
     assert_eq!(
@@ -96,8 +96,8 @@ fn changed_vault_slots_are_written_and_unchanged_slots_are_linked() {
 
 #[test]
 fn alternating_live_siblings_never_mix_prefix_metadata_and_vault_slots() {
-    let (root, store, parent) = prepared_store("alternating-live-siblings");
-    context_publish::persist_context(&store, &parent).unwrap();
+    let (root, store, mut parent) = prepared_store("alternating-live-siblings");
+    context_publish::persist_context(&store, &mut parent).unwrap();
     let id = SessionId::parse(&store.session_id).unwrap();
     let store_b = SessionStore::load_at(&id, root.path()).unwrap();
 
@@ -110,9 +110,9 @@ fn alternating_live_siblings_never_mix_prefix_metadata_and_vault_slots() {
         "sibling contexts allocate the same slot"
     );
 
-    context_publish::persist_context(&store, &a).unwrap();
-    context_publish::persist_context(&store_b, &b).unwrap();
-    context_publish::persist_context(&store, &a).unwrap();
+    context_publish::persist_context(&store, &mut a).unwrap();
+    context_publish::persist_context(&store_b, &mut b).unwrap();
+    context_publish::persist_context(&store, &mut a).unwrap();
 
     let cold = context_recover::recover_context_state(&store).unwrap();
     assert_eq!(cold.store.vault_get(&a_handle).unwrap(), b"A prefix");
@@ -122,11 +122,11 @@ fn alternating_live_siblings_never_mix_prefix_metadata_and_vault_slots() {
 fn recovered_process_writes_each_live_slot_before_linking_it() {
     let (_root, store, mut state) = prepared_store("publish-links-restart");
     let handle = state.store.vault_put(b"retained", "probe").unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let first_inode = inode(&slot_path(&store, &handle));
 
-    let recovered = context_recover::recover_context_state(&store).unwrap();
-    context_publish::persist_context(&store, &recovered).unwrap();
+    let mut recovered = context_recover::recover_context_state(&store).unwrap();
+    context_publish::persist_context(&store, &mut recovered).unwrap();
     assert_ne!(
         inode(&slot_path(&store, &handle)),
         first_inode,
@@ -144,7 +144,7 @@ fn missing_or_truncated_vault_slot_fails_recovery() {
             "missing-slot"
         });
         let handle = state.store.vault_put(b"payload", "probe").unwrap();
-        context_publish::persist_context(&store, &state).unwrap();
+        context_publish::persist_context(&store, &mut state).unwrap();
         let path = slot_path(&store, &handle);
         if truncated {
             std::fs::write(path, [0u8; 12]).unwrap();
@@ -170,7 +170,7 @@ fn missing_or_truncated_vault_slot_fails_recovery() {
 fn invalid_vault_manifest_handle_fails_recovery() {
     let (_root, store, mut state) = prepared_store("invalid-slot-handle");
     let handle = state.store.vault_put(b"payload", "probe").unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let path = committed(&store, "vault-manifest.json");
     let mut manifest: crate::context_store::vault::VaultManifest =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -190,13 +190,14 @@ fn invalid_vault_manifest_handle_fails_recovery() {
 fn context_publication_never_accepts_a_generation_its_reader_refuses() {
     let (_root, store, mut state) = prepared_store("context-publication-reader-bounds");
     let retained = state.store.vault_put(b"prior generation", "probe").unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
 
     let extra = state.store.vault_put(b"next generation", "probe").unwrap();
     let mut count_limits = context_publish::TestPublicationLimits::reader();
     count_limits.live_slots = 1;
-    let error = context_publish::persist_context_with_limits_for_test(&store, &state, count_limits)
-        .expect_err("live count over the reader limit is refused");
+    let error =
+        context_publish::persist_context_with_limits_for_test(&store, &mut state, count_limits)
+            .expect_err("live count over the reader limit is refused");
     assert_eq!(
         error,
         context_publish::ContextPublishError::SlotCountLimit {
@@ -216,8 +217,9 @@ fn context_publication_never_accepts_a_generation_its_reader_refuses() {
     let slot_len = state.store.vault_slot_file(&oversized).unwrap().len();
     let mut slot_limits = context_publish::TestPublicationLimits::reader();
     slot_limits.slot = slot_len - 1;
-    let error = context_publish::persist_context_with_limits_for_test(&store, &state, slot_limits)
-        .expect_err("a slot larger than its read bound is refused");
+    let error =
+        context_publish::persist_context_with_limits_for_test(&store, &mut state, slot_limits)
+            .expect_err("a slot larger than its read bound is refused");
     let exceeded_slot_limit = match error {
         context_publish::ContextPublishError::ArtifactLimit {
             ref artifact,
@@ -243,7 +245,7 @@ fn context_publication_never_accepts_a_generation_its_reader_refuses() {
         let handle = tombstones.store.vault_put(b"x", "probe").unwrap();
         tombstones.store.vault_erase(&handle).unwrap();
     }
-    context_publish::persist_context(&tombstone_store, &tombstones).unwrap();
+    context_publish::persist_context(&tombstone_store, &mut tombstones).unwrap();
     let reopened = context_recover::recover_context_state(&tombstone_store)
         .expect("short tombstones are bounded by manifest bytes, not the live-slot count");
     let manifest = reopened.store.vault_manifest();
@@ -259,7 +261,7 @@ fn check_exact_publication_bounds() {
         .sanitized_append(b"at each configured artifact boundary")
         .unwrap();
     let exact_handle = exact_state.store.vault_put(b"exact", "probe").unwrap();
-    context_publish::persist_context(&exact_store, &exact_state).unwrap();
+    context_publish::persist_context(&exact_store, &mut exact_state).unwrap();
     let committed = exact_store
         .session_dir
         .join("context")
@@ -295,8 +297,12 @@ fn check_exact_publication_bounds() {
     exact_limits.kernel_chain = std::fs::metadata(committed.join("kernel-chain"))
         .unwrap()
         .len() as usize;
-    context_publish::persist_context_with_limits_for_test(&exact_store, &exact_state, exact_limits)
-        .expect("artifacts exactly at their read bounds are accepted");
+    context_publish::persist_context_with_limits_for_test(
+        &exact_store,
+        &mut exact_state,
+        exact_limits,
+    )
+    .expect("artifacts exactly at their read bounds are accepted");
     let reopened = context_recover::recover_context_state(&exact_store).unwrap();
     assert_eq!(reopened.store.vault_get(&exact_handle).unwrap(), b"exact");
     let spine = b"at each configured artifact boundary";
@@ -316,14 +322,14 @@ fn oversized_vault_slot_is_refused_at_the_real_reader_limit() {
     // over the reader's slot limit must be refused before it is committed.
     let (_root, store, mut state) = prepared_store("oversized-slot");
     let kept = state.store.vault_put(b"kept evidence", "probe").unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let plaintext = context_persist::VAULT_SLOT_RELOAD_MAX - 28 + 1;
     state
         .store
         .vault_put(&vec![b'x'; plaintext], "probe")
         .unwrap();
     assert!(
-        context_publish::persist_context(&store, &state).is_err(),
+        context_publish::persist_context(&store, &mut state).is_err(),
         "a slot the reader refuses must not be published"
     );
     assert!(!store.session_dir.join("context/.stage").exists());
@@ -345,7 +351,7 @@ fn crash_writer(root: &std::path::Path) {
         .store
         .sanitized_append(b"uncommitted crash spine")
         .unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     panic!("crash writer published its stage");
 }
 
@@ -394,7 +400,7 @@ fn crashed_and_abandoned_seals_never_reissue_nonces() {
         .store
         .sanitized_append(b"retained crash spine")
         .unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let key = store.session_dir.join("context-vault-key");
     let before = std::fs::read(&key).unwrap();
     drop(state);
@@ -420,12 +426,14 @@ fn crashed_and_abandoned_seals_never_reissue_nonces() {
     let mut limits = context_publish::TestPublicationLimits::reader();
     // Both slot bytes reach the staging path before the metadata limit refuses publication.
     limits.checkpoints = 0;
-    assert!(context_publish::persist_context_with_limits_for_test(&store, &state, limits).is_err());
+    assert!(
+        context_publish::persist_context_with_limits_for_test(&store, &mut state, limits).is_err()
+    );
     drop(state);
     let mut state = context_recover::recover_context_state(&store).unwrap();
     let next = state.store.vault_put(b"next", "probe").unwrap();
     assert_eq!(next, abandoned, "rollback reuses the slot handle");
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let next_bytes = std::fs::read(slot_path(&store, &next)).unwrap();
     assert_eq!(std::fs::read(key).unwrap(), before);
     assert_ne!(
@@ -474,7 +482,7 @@ fn read_paths_do_not_provision_or_reserve() {
 fn missing_nonce_mark_refuses_a_seal() {
     let (_root, store, mut state) = prepared_store("missing-nonce-mark");
     state.store.vault_put(b"already used", "probe").unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let mark = store.session_dir.join(MARK);
     std::fs::remove_file(&mark).unwrap();
     assert!(
@@ -491,7 +499,7 @@ fn reopened_spine_retains_no_historical_payload() {
         .store
         .sanitized_append(&vec![b'x'; 512 << 10])
         .unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let recovered = context_recover::recover_context_state(&store).unwrap();
     assert_eq!(
         recovered.store.spine_ref().resident_payload_bytes(),
@@ -507,7 +515,7 @@ fn reopened_spine_pages_only_covering_fragments_and_authenticates_them() {
     let chunk = 64 << 10;
     let body: Vec<_> = (0..4 * chunk).map(|i| (i % 251) as u8).collect();
     state.store.sanitized_append(&body).unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let recovered = context_recover::recover_context_state(&store).unwrap();
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -535,16 +543,16 @@ fn reopened_spine_pages_only_covering_fragments_and_authenticates_them() {
 
 #[test]
 fn spine_reader_keeps_its_inode_across_divergent_publications() {
-    let (_root, store, state) = prepared_store("disk-spine-rotation");
-    context_publish::persist_context(&store, &state).unwrap();
+    let (_root, store, mut state) = prepared_store("disk-spine-rotation");
+    context_publish::persist_context(&store, &mut state).unwrap();
     let mut a = context_recover::recover_context_state(&store).unwrap();
     let mut b = context_recover::recover_context_state(&store).unwrap();
     let (_, range) = a.store.sanitized_append(b"first").unwrap();
-    context_publish::persist_context(&store, &a).unwrap();
+    context_publish::persist_context(&store, &mut a).unwrap();
     let reader = context_recover::recover_context_state(&store).unwrap();
     let old = inode(&committed(&store, "sanitized"));
     b.store.sanitized_append(b"other").unwrap();
-    context_publish::persist_context(&store, &b).unwrap();
+    context_publish::persist_context(&store, &mut b).unwrap();
     assert_ne!(inode(&committed(&store, "sanitized")), old);
     assert_eq!(
         reader.store.read_page(range.clone(), 5).unwrap().bytes,
@@ -561,7 +569,7 @@ fn wrap_up(state: &mut context_persist::ContextState) {
 fn reopened_policy_retains_time_but_no_event_values() {
     let (_root, store, mut state) = prepared_store("disk-policy-retention");
     wrap_up(&mut state);
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let recovered = context_recover::recover_context_state(&store).unwrap();
     assert_eq!(recovered.policy.logical_time(), 1);
     assert!(
@@ -574,7 +582,7 @@ fn reopened_policy_retains_time_but_no_event_values() {
 fn policy_recovery_refuses_malformed_and_over_bound_lines() {
     let (_root, store, mut state) = prepared_store("disk-policy-invalid");
     wrap_up(&mut state);
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let path = committed(&store, "events.log");
     let valid = std::fs::read(&path).unwrap();
     let early = [b"invalid\n".as_slice(), &valid].concat();
@@ -595,28 +603,30 @@ fn policy_recovery_and_staged_retry_preserve_each_event_once() {
     let (_root, store, mut state) = prepared_store("disk-policy-retry");
     wrap_up(&mut state);
     let first = serde_json::to_string(&state.policy.events()[0]).unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     let path = committed(&store, "events.log");
     let mut state = context_recover::recover_context_state(&store).unwrap();
     wrap_up(&mut state);
     let second = serde_json::to_string(state.policy.events().last().unwrap()).unwrap();
     let mut limits = context_publish::TestPublicationLimits::reader();
     limits.checkpoints = 0;
-    assert!(context_publish::persist_context_with_limits_for_test(&store, &state, limits).is_err());
+    assert!(
+        context_publish::persist_context_with_limits_for_test(&store, &mut state, limits).is_err()
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
     let mut state = context_recover::recover_context_state(&store).unwrap();
     wrap_up(&mut state);
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         format!("{first}\n{second}")
     );
     wrap_up(&mut state);
     let third = serde_json::to_string(state.policy.events().last().unwrap()).unwrap();
-    context_publish::persist_context(&store, &state).unwrap();
-    let reopened = context_recover::recover_context_state(&store).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
+    let mut reopened = context_recover::recover_context_state(&store).unwrap();
     assert_eq!(reopened.policy.logical_time(), 3);
-    context_publish::persist_context(&store, &reopened).unwrap();
+    context_publish::persist_context(&store, &mut reopened).unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         format!("{first}\n{second}\n{third}")
@@ -633,7 +643,7 @@ fn staging_larger_histories_uses_bounded_heap_scratch() {
     for _ in 0..2400 {
         wrap_up(&mut state);
     }
-    context_publish::persist_context(&store, &state).unwrap();
+    context_publish::persist_context(&store, &mut state).unwrap();
     assert!(
         std::fs::metadata(committed(&store, "events.log"))
             .unwrap()
@@ -644,7 +654,7 @@ fn staging_larger_histories_uses_bounded_heap_scratch() {
     state.store.sanitized_append(b"pending spine").unwrap();
     wrap_up(&mut state);
     let peak = crate::allocation_counters::test_peak(|| {
-        context_publish::persist_context(&store, &state).unwrap();
+        context_publish::persist_context(&store, &mut state).unwrap();
     });
     assert!(
         peak <= 128 << 10,

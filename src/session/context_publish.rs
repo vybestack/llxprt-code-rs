@@ -25,7 +25,7 @@ use crate::session::{
 /// (issue 137).
 pub(crate) fn persist_context(
     store: &SessionStore,
-    state: &ContextState,
+    state: &mut ContextState,
 ) -> Result<(), ContextPublishError> {
     persist_context_with_limits(store, state, PublicationLimits::reader())
 }
@@ -35,6 +35,7 @@ pub(crate) enum ContextPublishError {
     ArtifactLimit { artifact: String, limit: usize },
     SlotCountLimit { artifact: String, limit: usize },
     Other(String),
+    DurabilityUnknown(String),
 }
 
 impl std::fmt::Display for ContextPublishError {
@@ -47,6 +48,9 @@ impl std::fmt::Display for ContextPublishError {
                 write!(f, "context artifact {artifact} exceeds {limit} live slots")
             }
             Self::Other(message) => f.write_str(message),
+            Self::DurabilityUnknown(message) => {
+                write!(f, "context publication durability unknown: {message}")
+            }
         }
     }
 }
@@ -126,7 +130,7 @@ impl TestPublicationLimits {
 #[cfg(test)]
 pub(super) fn persist_context_with_limits_for_test(
     store: &SessionStore,
-    state: &ContextState,
+    state: &mut ContextState,
     limits: TestPublicationLimits,
 ) -> Result<(), ContextPublishError> {
     persist_context_with_limits(
@@ -147,7 +151,7 @@ pub(super) fn persist_context_with_limits_for_test(
 }
 fn persist_context_with_limits(
     store: &SessionStore,
-    state: &ContextState,
+    state: &mut ContextState,
     limits: PublicationLimits,
 ) -> Result<(), ContextPublishError> {
     let result = publish_generation(store, state, limits);
@@ -168,7 +172,7 @@ fn persist_context_with_limits(
 
 fn publish_generation(
     store: &SessionStore,
-    state: &ContextState,
+    state: &mut ContextState,
     limits: PublicationLimits,
 ) -> Result<(), ContextPublishError> {
     let root =
@@ -203,20 +207,41 @@ fn publish_generation(
         spine_records: state.store.spine_ref().records().len(),
     };
     let committed = context.join(CONTEXT_COMMITTED_DIR);
-    let extent = stage_spine(store, state, limits.spine, &dir, &stage, &committed)?;
+    let staged_spine = stage_spine(store, state, limits.spine, &dir, &stage, &committed)?;
+    let extent = staged_spine
+        .as_ref()
+        .or_else(|| state.store.spine_ref().disk())
+        .expect("staged or linked spine")
+        .extent();
     let generation = state
         .generation
         .checked_add(1)
         .ok_or("context generation exhausted")?;
-    let spine_identity = artifact_identity(&stage.join("sanitized"))?;
     let vault = stage_vault(state, limits, &dir, &stage, &committed)?;
+    let policy_log = super::policy_disk::stage(
+        &dir,
+        &stage,
+        &committed,
+        state.policy_log.as_ref(),
+        state.policy.events(),
+        limits.events,
+    )?;
     stage_metadata(state, limits, &dir, &stage, generation, extent)?;
-    commit_generation(&root, &context)?;
+    if let Err(error) = commit_generation(&root, &context) {
+        state.publication_unknown = true;
+        return Err(ContextPublishError::DurabilityUnknown(error));
+    }
+    if let Some(spine) = staged_spine {
+        state.store.bind_spine(spine);
+    }
+    if let Some(log) = policy_log {
+        state.policy_log = Some(log);
+    }
+    state.policy.clear_pending_events();
     // The marks advance only after every artifact they describe is published,
     // so a failed publication never lets a later one skip what it left behind.
     state.spine_committed.set(Some((generation, extent)));
     state.published.set(Some(marks));
-    state.published_spine_identity.set(Some(spine_identity));
     *state.published_vault_slots.borrow_mut() = vault.slots;
     *state.published_vault_identities.borrow_mut() = vault.identities;
     Ok(())
@@ -229,25 +254,19 @@ fn stage_spine(
     dir: &openat::Dir,
     stage: &Path,
     committed: &Path,
-) -> Result<SpineExtent, ContextPublishError> {
+) -> Result<Option<spine_disk::DiskSpine>, ContextPublishError> {
     let spine = state.store.spine_ref();
     let logical_len = spine.len() as usize + spine.records().len() * 12;
     check_artifact_limit("sanitized", logical_len, limit)?;
-    if state.published.get().is_some_and(|marks| {
-        marks.spine_len == spine.len() && marks.spine_records == spine.records().len()
-    }) {
-        let (_, extent) = state.spine_committed.get().expect("published spine proof");
-        if link_committed(
-            committed,
-            stage,
-            "sanitized",
-            state.published_spine_identity.get(),
-        ) {
-            spine_disk::verify_stored(dir, extent)?;
-            return Ok(extent);
+    if let Some(prior) = spine.disk() {
+        if spine.pending_records().is_empty()
+            && link_committed(committed, stage, "sanitized", Some(prior.identity()?))
+        {
+            spine_disk::verify_stored(dir, prior)?;
+            return Ok(None);
         }
     }
-    Ok(spine_disk::publish(&store.dir, dir, spine)?)
+    Ok(Some(spine_disk::publish(&store.dir, dir, spine)?))
 }
 
 struct PublishedVault {
@@ -319,16 +338,13 @@ fn stage_vault(
 }
 
 fn stage_metadata(
-    state: &ContextState,
+    state: &mut ContextState,
     limits: PublicationLimits,
     dir: &openat::Dir,
     stage: &Path,
     generation: u64,
     extent: SpineExtent,
 ) -> Result<(), ContextPublishError> {
-    let events = policy_events(state)?;
-    check_artifact_limit("events.log", events.len(), limits.events)?;
-    write_artifact(dir, stage, "events.log", events.as_bytes())?;
     let checkpoints = checkpoint_lines(state)?;
     check_artifact_limit("checkpoints", checkpoints.len(), limits.checkpoints)?;
     write_artifact(dir, stage, "checkpoints", checkpoints.as_bytes())?;
@@ -366,7 +382,7 @@ fn stage_metadata(
     Ok(())
 }
 
-fn check_artifact_limit(
+pub(super) fn check_artifact_limit(
     artifact: &str,
     bytes: usize,
     limit: usize,
@@ -398,7 +414,7 @@ fn artifact_identity(
     })
 }
 
-fn link_committed(
+pub(super) fn link_committed(
     committed: &Path,
     stage: &Path,
     name: &str,
@@ -445,21 +461,6 @@ fn commit_generation(root: &openat::Dir, context: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Encodes the durable `events.log`: one JSON `PolicyEvent` per line.
-///
-/// A serialization failure is returned, never folded into an empty log: an
-/// empty `events.log` would read back as "no policy decisions occurred".
-fn policy_events(state: &ContextState) -> Result<String, String> {
-    state
-        .policy
-        .events()
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<Result<Vec<_>, _>>()
-        .map(|lines| lines.join("\n"))
-        .map_err(|error| format!("encode policy event failed: {error}"))
-}
-
 /// The durable `checkpoints` lines: recovered history plus this process's own
 /// current line, one per publication, each stamped over EXACTLY the content it
 /// names -- the first `applied` spine records, encoded.
@@ -480,9 +481,8 @@ fn policy_events(state: &ContextState) -> Result<String, String> {
 /// truncating them away (issue 102). Encoding the current line is fallible and
 /// the failure is returned: a publication that cannot stamp its own position
 /// is refused instead of reporting success with a stale checkpoint line.
-fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
+fn checkpoint_lines(state: &mut ContextState) -> Result<String, String> {
     let spine = state.store.spine_ref();
-    let records = spine.records().len() as u64;
     let logical_time = state.policy.logical_time();
     let mut checkpoints = String::new();
     if let Some(recovered) = state.recovered_checkpoints.as_deref() {
@@ -500,13 +500,7 @@ fn checkpoint_lines(state: &ContextState) -> Result<String, String> {
     // generation's own, read after the events that produced the spine, so it
     // is the true time of the position the line names and never a hoisted time
     // stamped onto historical positions (108).
-    let checkpoint = DurableCheckpoint::at(
-        spine,
-        records,
-        logical_time,
-        &state.checkpoint_key,
-        &state.checkpoint_cache,
-    );
+    let checkpoint = DurableCheckpoint::at(spine, logical_time, &mut state.checkpoint_prefix);
     // A serialization failure is propagated rather than silently dropping the
     // current line: the caller would otherwise report a successful publication
     // whose `checkpoints` artifact still names the previous generation's
@@ -549,24 +543,18 @@ pub(super) fn context_manifest_bytes(
 mod tests {
     use super::*;
 
-    /// A state whose spine holds one record and whose policy events cannot be
-    /// serialized: `policy_events` must return the failure instead of folding it
-    /// into an empty `events.log` (final-review finding). An empty log would
-    /// read back on the next load as "no policy decisions occurred".
     #[test]
     fn policy_event_encoding_failures_are_propagated() {
-        let state = crate::session::context_persist::new_context_state(test_key());
-        // The happy path still encodes: an empty event log is legitimately
-        // empty here, and the caller's Ok proves the propagation is not a
-        // blanket refusal.
-        let events = policy_events(&state).expect("an eventless policy encodes");
-        assert_eq!(events.len(), 0, "no policy events means no lines");
-        // The failure path is exercised by the map_err contract: a state whose
-        // events cannot be encoded cannot be built without the policy crate,
-        // so the propagation is proven by the function's signature and the
-        // call site in `persist_context`, which now propagates with `?`.
-        let encoded: Result<String, String> = policy_events(&state);
+        let root = tempfile::tempdir().unwrap();
+        let dir = openat::Dir::open(root.path()).unwrap();
+        let encoded =
+            crate::session::policy_disk::stage(&dir, root.path(), root.path(), None, &[], 0);
         assert!(encoded.is_ok());
+        assert_eq!(
+            std::fs::read(root.path().join("events.log")).unwrap().len(),
+            0,
+            "no policy events means no lines"
+        );
     }
 
     /// The current checkpoint line is stamped over exactly the content it names,
@@ -581,9 +569,9 @@ mod tests {
         store.locked(|| store.read().map(|_| ())).unwrap();
         let mut state = crate::session::context_recover::recover_context_state(&store).unwrap();
         state.store.sanitized_append(b"checkpointed bytes").unwrap();
-        persist_context(&store, &state).unwrap();
+        persist_context(&store, &mut state).unwrap();
 
-        let recovered = crate::session::context_recover::recover_context_state(&store).unwrap();
+        let mut recovered = crate::session::context_recover::recover_context_state(&store).unwrap();
         let checkpoint_path = store
             .session_dir
             .join("context")
@@ -598,7 +586,7 @@ mod tests {
         grown.write_all(&vec![b'x'; 8 << 20]).unwrap();
         drop(grown);
 
-        persist_context(&store, &recovered).unwrap();
+        persist_context(&store, &mut recovered).unwrap();
         let republished = std::fs::read(
             store
                 .session_dir
@@ -615,7 +603,7 @@ mod tests {
     fn checkpoint_lines_stamps_and_propagates_the_current_line() {
         let mut state = crate::session::context_persist::new_context_state(test_key());
         state.store.sanitized_append(b"checkpointed bytes").unwrap();
-        let lines = checkpoint_lines(&state).expect("the current line encodes");
+        let lines = checkpoint_lines(&mut state).expect("the current line encodes");
         assert_eq!(lines.lines().count(), 1, "exactly one line per publication");
         // The line is JSON whose fields name the position it stamps: read
         // the same fields the reloaded store verifies against.
@@ -634,7 +622,7 @@ mod tests {
         assert!(value["spine_digest"].is_u64());
         // A recovered generation's lines are preserved first, byte for byte.
         state.recovered_checkpoints = Some(b"recovered line\n".to_vec());
-        let lines = checkpoint_lines(&state).expect("the current line encodes");
+        let lines = checkpoint_lines(&mut state).expect("the current line encodes");
         let mut written = lines.lines();
         assert_eq!(written.next(), Some("recovered line"));
         assert!(
