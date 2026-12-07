@@ -483,3 +483,142 @@ fn missing_nonce_mark_refuses_a_seal() {
     );
     assert!(!mark.exists());
 }
+
+#[test]
+fn reopened_spine_retains_no_historical_payload() {
+    let (_root, store, mut state) = prepared_store("disk-spine-retention");
+    state
+        .store
+        .sanitized_append(&vec![b'x'; 512 << 10])
+        .unwrap();
+    context_publish::persist_context(&store, &state).unwrap();
+    let recovered = context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(
+        recovered.store.spine_ref().resident_payload_bytes(),
+        0,
+        "reopen retained historical spine payload"
+    );
+}
+
+#[test]
+fn reopened_spine_pages_only_covering_fragments_and_authenticates_them() {
+    use std::os::unix::fs::FileExt as _;
+    let (_root, store, mut state) = prepared_store("disk-spine-pages");
+    let chunk = 64 << 10;
+    let body: Vec<_> = (0..4 * chunk).map(|i| (i % 251) as u8).collect();
+    state.store.sanitized_append(&body).unwrap();
+    context_publish::persist_context(&store, &state).unwrap();
+    let recovered = context_recover::recover_context_state(&store).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(committed(&store, "sanitized"))
+        .unwrap();
+    let last_fragment = (3 * (chunk + 40 + 16) + 40) as u64;
+    file.write_all_at(&[0; 8], last_fragment).unwrap();
+    let requested = chunk as u64 - 3..chunk as u64 + 6;
+    let page = recovered.store.read_page(requested.clone(), 7).unwrap();
+    assert_eq!(page.bytes, &body[chunk - 3..chunk + 4]);
+    let rest = page.remaining.unwrap();
+    assert_eq!(rest, chunk as u64 + 4..requested.end);
+    assert_eq!(
+        recovered.store.read_page(rest, 10).unwrap().bytes,
+        &body[chunk + 4..chunk + 6]
+    );
+    assert!(
+        recovered
+            .store
+            .read_page((3 * chunk) as u64..(3 * chunk + 1) as u64, 1)
+            .is_err(),
+        "the requested fragment must be read and authenticated after recovery"
+    );
+}
+
+#[test]
+fn spine_reader_keeps_its_inode_across_divergent_publications() {
+    let (_root, store, state) = prepared_store("disk-spine-rotation");
+    context_publish::persist_context(&store, &state).unwrap();
+    let mut a = context_recover::recover_context_state(&store).unwrap();
+    let mut b = context_recover::recover_context_state(&store).unwrap();
+    let (_, range) = a.store.sanitized_append(b"first").unwrap();
+    context_publish::persist_context(&store, &a).unwrap();
+    let reader = context_recover::recover_context_state(&store).unwrap();
+    let old = inode(&committed(&store, "sanitized"));
+    b.store.sanitized_append(b"other").unwrap();
+    context_publish::persist_context(&store, &b).unwrap();
+    assert_ne!(inode(&committed(&store, "sanitized")), old);
+    assert_eq!(
+        reader.store.read_page(range.clone(), 5).unwrap().bytes,
+        b"first"
+    );
+    assert_eq!(b.store.read_page(range, 5).unwrap().bytes, b"other");
+}
+
+fn wrap_up(state: &mut context_persist::ContextState) {
+    state.policy.wrap_up(1, u64::MAX, true);
+}
+
+#[test]
+fn reopened_policy_retains_time_but_no_event_values() {
+    let (_root, store, mut state) = prepared_store("disk-policy-retention");
+    wrap_up(&mut state);
+    context_publish::persist_context(&store, &state).unwrap();
+    let recovered = context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(recovered.policy.logical_time(), 1);
+    assert!(
+        recovered.policy.events().is_empty(),
+        "reopen retained historical policy events"
+    );
+}
+
+#[test]
+fn policy_recovery_refuses_malformed_and_over_bound_lines() {
+    let (_root, store, mut state) = prepared_store("disk-policy-invalid");
+    wrap_up(&mut state);
+    context_publish::persist_context(&store, &state).unwrap();
+    let path = committed(&store, "events.log");
+    let valid = std::fs::read(&path).unwrap();
+    let early = [b"invalid\n".as_slice(), &valid].concat();
+    let late = [&valid, b"\n{".as_slice()].concat();
+    let oversized = vec![b' '; context_persist::EVENTS_RELOAD_MAX + 1];
+    for invalid in [early, late, oversized] {
+        std::fs::write(&path, &invalid).unwrap();
+        let error = context_recover::recover_context_state(&store)
+            .err()
+            .unwrap();
+        assert!(error.contains("context policy event"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn policy_recovery_and_staged_retry_preserve_each_event_once() {
+    let (_root, store, mut state) = prepared_store("disk-policy-retry");
+    wrap_up(&mut state);
+    let first = serde_json::to_string(&state.policy.events()[0]).unwrap();
+    context_publish::persist_context(&store, &state).unwrap();
+    let path = committed(&store, "events.log");
+    let mut state = context_recover::recover_context_state(&store).unwrap();
+    wrap_up(&mut state);
+    let second = serde_json::to_string(state.policy.events().last().unwrap()).unwrap();
+    let mut limits = context_publish::TestPublicationLimits::reader();
+    limits.checkpoints = 0;
+    assert!(context_publish::persist_context_with_limits_for_test(&store, &state, limits).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+    let mut state = context_recover::recover_context_state(&store).unwrap();
+    wrap_up(&mut state);
+    context_publish::persist_context(&store, &state).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{first}\n{second}")
+    );
+    wrap_up(&mut state);
+    let third = serde_json::to_string(state.policy.events().last().unwrap()).unwrap();
+    context_publish::persist_context(&store, &state).unwrap();
+    let reopened = context_recover::recover_context_state(&store).unwrap();
+    assert_eq!(reopened.policy.logical_time(), 3);
+    context_publish::persist_context(&store, &reopened).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{first}\n{second}\n{third}")
+    );
+}

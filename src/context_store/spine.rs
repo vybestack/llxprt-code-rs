@@ -85,6 +85,11 @@ impl Spine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn resident_payload_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Total bytes in the spine.
     pub fn len(&self) -> u64 {
         self.bytes.len() as u64
