@@ -4,7 +4,7 @@ use super::*;
 impl Turn<'_> {
     pub(super) fn retry_stream(
         &self,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &mut [serdes_ai::core::ModelRequest],
         tools: &[crate::tools::ToolSpec],
         context: (&SessionStore, &ReservedRequest, usize),
     ) -> Result<LlmResult, RoundFailure> {
@@ -18,6 +18,8 @@ impl Turn<'_> {
             .map_err(RoundFailure::RetryStore)?;
         self.checkpoint_pending.set(None);
         self.backend.set_context_epoch(epoch);
+        let projection = super::send_projection::SendProjection::new(requests);
+        let requests = projection.requests();
         for retry in 0..=super::rate_limit::MAX_RETRIES {
             let result = self.gateway_round(requests, tools, retry > 0, (store, reserved), epoch);
             if let Some(call) = self.observations.borrow().rounds.last() {

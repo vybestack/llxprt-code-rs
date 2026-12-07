@@ -55,8 +55,12 @@ pub(crate) fn request_total_bytes(
     requests: &[serdes_ai::core::ModelRequest],
     tools: &[crate::tools::ToolSpec],
 ) -> usize {
-    crate::agent::estimate_request_bytes(&crate::context_kernel::security::quote_requests(requests))
-        .saturating_add(crate::adapter::estimate_tool_schema_bytes(tools))
+    let mut bytes = super::REQUEST_FIXED_OVERHEAD_BYTES;
+    for request in requests {
+        let projected = super::send_projection::request_for_sizing(request);
+        bytes = bytes.saturating_add(super::request_budget::estimate_one_request(&projected));
+    }
+    bytes.saturating_add(crate::adapter::estimate_tool_schema_bytes(tools))
 }
 
 use super::AttemptState;
