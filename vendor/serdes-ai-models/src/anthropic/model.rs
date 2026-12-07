@@ -8,6 +8,7 @@ use crate::profile::{anthropic_claude_profile, ModelProfile};
 use async_trait::async_trait;
 use base64::Engine;
 use reqwest::Client;
+use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serdes_ai_core::messages::{
     DocumentContent, ImageContent, RetryPromptPart, TextPart, ThinkingPart, ToolCallArgs,
     ToolCallPart, ToolReturnPart, UserContent, UserContentPart,
@@ -153,21 +154,17 @@ impl AnthropicModel {
 
     /// Convert our messages to Anthropic format.
     /// Returns (system_content, messages).
+    #[cfg(test)]
     fn convert_messages(
         &self,
         requests: &[ModelRequest],
     ) -> (Option<SystemContent>, Vec<AnthropicMessage>) {
-        let mut system_parts: Vec<String> = Vec::new();
-        let mut checkpoint = false;
         let mut api_messages: Vec<AnthropicMessage> = Vec::new();
 
         for req in requests {
             for part in &req.parts {
                 match part {
-                    ModelRequestPart::SystemPrompt(sys) => {
-                        checkpoint |= sys.dynamic_ref.as_deref() == Some("context-checkpoint");
-                        system_parts.push(sys.content.clone());
-                    }
+                    ModelRequestPart::SystemPrompt(_) => {}
                     ModelRequestPart::UserPrompt(user) => {
                         let content = self.convert_user_content(&user.content);
                         // Anthropic requires alternating messages, merge if last was user
@@ -212,13 +209,7 @@ impl AnthropicModel {
                     }
                     ModelRequestPart::BuiltinToolReturn(builtin) => {
                         // Convert builtin tool return to a tool result block
-                        let content_str = serde_json::to_string(&builtin.content)
-                            .unwrap_or_else(|_| builtin.content_type().to_string());
-                        let block = ContentBlock::ToolResult {
-                            tool_use_id: builtin.tool_call_id.clone(),
-                            content: Some(ToolResultContent::Text(content_str)),
-                            is_error: None,
-                        };
+                        let block = Self::builtin_tool_result(builtin);
                         if let Some(last) = api_messages.last_mut() {
                             if last.role == "user" {
                                 Self::add_block_to_content(&mut last.content, block);
@@ -238,15 +229,35 @@ impl AnthropicModel {
             }
         }
 
-        let system = if system_parts.is_empty() {
+        (self.system_content(requests), api_messages)
+    }
+
+    fn system_content(&self, requests: &[ModelRequest]) -> Option<SystemContent> {
+        let mut system_parts = Vec::new();
+        let mut checkpoint = false;
+        for system in requests.iter().flat_map(ModelRequest::system_prompts) {
+            system_parts.push(system.content.as_str());
+            checkpoint |= system.dynamic_ref.as_deref() == Some("context-checkpoint");
+        }
+        if system_parts.is_empty() {
             None
         } else if self.enable_caching && (system_parts.len() == 1 || checkpoint) {
             Some(SystemContent::cached(system_parts.join("\n\n")))
         } else {
             Some(SystemContent::text(system_parts.join("\n\n")))
-        };
+        }
+    }
 
-        (system, api_messages)
+    fn builtin_tool_result(
+        builtin: &serdes_ai_core::messages::BuiltinToolReturnPart,
+    ) -> ContentBlock {
+        let content = serde_json::to_string(&builtin.content)
+            .unwrap_or_else(|_| builtin.content_type().to_string());
+        ContentBlock::ToolResult {
+            tool_use_id: builtin.tool_call_id.clone(),
+            content: Some(ToolResultContent::Text(content)),
+            is_error: None,
+        }
     }
 
     /// Add an assistant response to messages (for multi-turn).
@@ -255,48 +266,37 @@ impl AnthropicModel {
         messages: &mut Vec<AnthropicMessage>,
         response: &ModelResponse,
     ) {
-        let mut blocks = Vec::new();
-
-        for part in &response.parts {
-            match part {
-                ModelResponsePart::Text(text) => {
-                    blocks.push(ContentBlock::text(&text.content));
-                }
-                ModelResponsePart::ToolCall(tc) => {
-                    blocks.push(ContentBlock::ToolUse {
-                        id: tc.tool_call_id.clone().unwrap_or_default(),
-                        name: tc.tool_name.clone(),
-                        input: tc.args.to_json(),
-                    });
-                }
-                ModelResponsePart::Thinking(think) => {
-                    // Handle redacted vs regular thinking
-                    if think.is_redacted() {
-                        // Redacted thinking must be sent back with the signature
-                        if let Some(sig) = &think.signature {
-                            blocks.push(ContentBlock::RedactedThinking { data: sig.clone() });
-                        }
-                    } else {
-                        blocks.push(ContentBlock::Thinking {
-                            thinking: think.content.clone(),
-                            signature: think.signature.clone(),
-                        });
-                    }
-                }
-                ModelResponsePart::File(_) => {
-                    // Files are not sent back to the model in assistant messages
-                }
-                ModelResponsePart::BuiltinToolCall(_) => {
-                    // Builtin tool calls are handled by the provider, not sent back
-                }
-            }
-        }
-
+        let blocks: Vec<_> = response
+            .parts
+            .iter()
+            .filter_map(Self::response_block)
+            .collect();
         if !blocks.is_empty() {
             messages.push(AnthropicMessage::assistant_blocks(blocks));
         }
     }
 
+    fn response_block(part: &ModelResponsePart) -> Option<ContentBlock> {
+        match part {
+            ModelResponsePart::Text(text) => Some(ContentBlock::text(&text.content)),
+            ModelResponsePart::ToolCall(call) => Some(ContentBlock::ToolUse {
+                id: call.tool_call_id.clone().unwrap_or_default(),
+                name: call.tool_name.clone(),
+                input: call.args.to_json(),
+            }),
+            ModelResponsePart::Thinking(think) if think.is_redacted() => think
+                .signature
+                .as_ref()
+                .map(|sig| ContentBlock::RedactedThinking { data: sig.clone() }),
+            ModelResponsePart::Thinking(think) => Some(ContentBlock::Thinking {
+                thinking: think.content.clone(),
+                signature: think.signature.clone(),
+            }),
+            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => None,
+        }
+    }
+
+    #[cfg(test)]
     fn convert_user_content(&self, content: &UserContent) -> AnthropicContent {
         match content {
             UserContent::Text(text) => AnthropicContent::Text(text.clone()),
@@ -379,6 +379,7 @@ impl AnthropicModel {
     }
 
     /// Merge content into existing content.
+    #[cfg(test)]
     fn merge_content(existing: &mut AnthropicContent, new: AnthropicContent) {
         match (&mut *existing, new) {
             (AnthropicContent::Text(ref mut s), AnthropicContent::Text(t)) => {
@@ -400,6 +401,7 @@ impl AnthropicModel {
     }
 
     /// Add a block to content.
+    #[cfg(test)]
     fn add_block_to_content(content: &mut AnthropicContent, block: ContentBlock) {
         match content {
             AnthropicContent::Text(s) => {
@@ -442,14 +444,14 @@ impl AnthropicModel {
     }
 
     /// Build the request body.
-    fn build_request(
-        &self,
-        messages: &[ModelRequest],
+    fn build_request<'a>(
+        &'a self,
+        messages: &'a [ModelRequest],
         settings: &ModelSettings,
         params: &ModelRequestParameters,
         stream: bool,
-    ) -> MessagesRequest {
-        let (system, api_messages) = self.convert_messages(messages);
+    ) -> MessagesRequest<AnthropicMessages<'a>> {
+        let system = self.system_content(messages);
 
         let tools = if params.tools.is_empty() {
             None
@@ -473,7 +475,10 @@ impl AnthropicModel {
 
         MessagesRequest {
             model: self.model_name.clone(),
-            messages: api_messages,
+            messages: AnthropicMessages {
+                model: self,
+                requests: messages,
+            },
             // Use profile max_tokens as default, or 16384 if not set
             max_tokens: settings
                 .max_tokens
@@ -562,6 +567,167 @@ impl AnthropicModel {
             vendor_details: None,
             kind: "response".to_string(),
         })
+    }
+}
+
+struct AnthropicMessages<'a> {
+    model: &'a AnthropicModel,
+    requests: &'a [ModelRequest],
+}
+
+fn user_text(part: &ModelRequestPart) -> Option<&str> {
+    match part {
+        ModelRequestPart::UserPrompt(user) => match &user.content {
+            UserContent::Text(text) => Some(text),
+            UserContent::Parts(_) => None,
+        },
+        _ => None,
+    }
+}
+
+fn emits_message(part: &ModelRequestPart) -> bool {
+    match part {
+        ModelRequestPart::SystemPrompt(_) => false,
+        ModelRequestPart::ModelResponse(response) => response.parts.iter().any(|part| match part {
+            ModelResponsePart::Text(_) | ModelResponsePart::ToolCall(_) => true,
+            ModelResponsePart::Thinking(think) => !think.is_redacted() || think.signature.is_some(),
+            ModelResponsePart::BuiltinToolCall(_) | ModelResponsePart::File(_) => false,
+        }),
+        _ => true,
+    }
+}
+
+impl Serialize for AnthropicMessages<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut parts = self
+            .requests
+            .iter()
+            .flat_map(|request| &request.parts)
+            .filter(|part| emits_message(part))
+            .peekable();
+        while let Some(first) = parts.next() {
+            if let ModelRequestPart::ModelResponse(response) = first {
+                seq.serialize_element(&AnthropicMessage {
+                    role: "assistant".into(),
+                    content: AssistantBlocks(response),
+                })?;
+                continue;
+            }
+
+            let tail = parts.clone();
+            let mut count = 0;
+            while parts
+                .next_if(|part| !matches!(part, ModelRequestPart::ModelResponse(_)))
+                .is_some()
+            {
+                count += 1;
+            }
+            seq.serialize_element(&AnthropicMessage {
+                role: "user".into(),
+                content: UserRun {
+                    model: self.model,
+                    parts: std::iter::once(first).chain(tail.take(count)),
+                },
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct AssistantBlocks<'a>(&'a ModelResponse);
+
+impl Serialize for AssistantBlocks<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        for block in self
+            .0
+            .parts
+            .iter()
+            .filter_map(AnthropicModel::response_block)
+        {
+            seq.serialize_element(&block)?;
+        }
+        seq.end()
+    }
+}
+
+struct JoinedText<I>(I);
+
+impl<'a, I: Iterator<Item = &'a str> + Clone> std::fmt::Display for JoinedText<I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, text) in self.0.clone().enumerate() {
+            if index != 0 {
+                f.write_str("\n\n")?;
+            }
+            f.write_str(text)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a, I: Iterator<Item = &'a str> + Clone> Serialize for JoinedText<I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+struct UserRun<'a, I> {
+    model: &'a AnthropicModel,
+    parts: I,
+}
+
+impl<'a, I: Iterator<Item = &'a ModelRequestPart> + Clone> Serialize for UserRun<'_, I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Adjacent text is joined until the first block forces array form. Any
+        // text after that point becomes a distinct block, even when empty.
+        let mut parts = self.parts.clone().peekable();
+        let mut leading = 0;
+        while parts.next_if(|part| user_text(part).is_some()).is_some() {
+            leading += 1;
+        }
+        let text = JoinedText(self.parts.clone().take(leading).filter_map(user_text));
+        if parts.peek().is_none() {
+            return text.serialize(serializer);
+        }
+        let mut seq = serializer.serialize_seq(None)?;
+        if leading > 0 {
+            seq.serialize_element(&ContentBlock::Text {
+                text,
+                cache_control: None,
+            })?;
+        }
+        for part in parts {
+            match part {
+                ModelRequestPart::UserPrompt(user) => match &user.content {
+                    UserContent::Text(text) => seq.serialize_element(&ContentBlock::Text {
+                        text,
+                        cache_control: None,
+                    })?,
+                    UserContent::Parts(parts) => {
+                        for block in parts
+                            .iter()
+                            .filter_map(|part| self.model.convert_content_part(part))
+                        {
+                            seq.serialize_element(&block)?;
+                        }
+                    }
+                },
+                ModelRequestPart::ToolReturn(ret) => {
+                    seq.serialize_element(&self.model.convert_tool_return(ret))?
+                }
+                ModelRequestPart::RetryPrompt(retry) => {
+                    seq.serialize_element(&self.model.convert_retry_prompt(retry))?
+                }
+                ModelRequestPart::BuiltinToolReturn(builtin) => {
+                    seq.serialize_element(&AnthropicModel::builtin_tool_result(builtin))?
+                }
+                ModelRequestPart::ModelResponse(_) | ModelRequestPart::SystemPrompt(_) => {
+                    unreachable!("user run")
+                }
+            }
+        }
+        seq.end()
     }
 }
 
@@ -745,6 +911,11 @@ mod tests {
 
         let request = model.build_request(&messages, &settings, &params, false);
 
+        let request = MessagesRequest {
+            messages: model.convert_messages(&messages).1,
+            ..request
+        };
+
         assert_eq!(request.model, "claude-3-5-sonnet-20241022");
         assert!(request.system.is_some());
         assert_eq!(request.messages.len(), 1);
@@ -764,8 +935,9 @@ mod tests {
             ]));
         let mut req = ModelRequest::new();
         req.add_user_prompt("Hello!");
+        let messages = [req];
         let request = model.build_request(
-            &[req],
+            &messages,
             &ModelSettings::default(),
             &Default::default(),
             false,
@@ -793,6 +965,39 @@ mod tests {
         let thinking = request.thinking.unwrap();
         assert_eq!(thinking.thinking_type, "enabled");
         assert_eq!(thinking.budget_tokens, Some(5000));
+    }
+
+    #[test]
+    fn incremental_request_matches_buffered_user_runs_and_cache_breakpoint() {
+        let model = AnthropicModel::new("claude-test", "key")
+            .with_caching()
+            .with_extra(BTreeMap::from([(
+                "vendor_option".into(),
+                serde_json::json!(1),
+            )]));
+        let mut history = ModelRequest::new();
+        history.add_system_prompt("first");
+        let mut checkpoint = serdes_ai_core::messages::SystemPromptPart::new("second");
+        checkpoint.dynamic_ref = Some("context-checkpoint".into());
+        history
+            .parts
+            .push(ModelRequestPart::SystemPrompt(checkpoint));
+        history.add_user_prompt("a\"b");
+        history.add_user_prompt("界\n\r\t");
+        history.add_user_prompt(UserContent::Parts(vec![]));
+        history.add_user_prompt("");
+        history.add_user_prompt("after blocks");
+        let messages = [history];
+        let settings = ModelSettings::new().temperature(0.7);
+        let request = model.build_request(&messages, &settings, &Default::default(), true);
+        let incremental = serde_json::to_vec(&request).unwrap();
+        let (system, messages) = model.convert_messages(&messages);
+        let buffered = MessagesRequest {
+            messages,
+            system,
+            ..request
+        };
+        assert_eq!(incremental, serde_json::to_vec(&buffered).unwrap());
     }
 
     #[test]

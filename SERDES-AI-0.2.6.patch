@@ -7333,18 +7333,20 @@ index b35e397..913af57 100644
  ## Installation
  
 diff --git a/vendor/serdes-ai-models/src/anthropic/model.rs b/vendor/serdes-ai-models/src/anthropic/model.rs
-index 0d35170..a2d7ea9 100644
+index 0d35170..1c7a86c 100644
 --- a/vendor/serdes-ai-models/src/anthropic/model.rs
 +++ b/vendor/serdes-ai-models/src/anthropic/model.rs
-@@ -7,7 +7,6 @@ use crate::model::{Model, ModelRequestParameters, StreamedResponse, ToolChoice};
+@@ -7,8 +7,8 @@ use crate::model::{Model, ModelRequestParameters, StreamedResponse, ToolChoice};
  use crate::profile::{anthropic_claude_profile, ModelProfile};
  use async_trait::async_trait;
  use base64::Engine;
 -use reqwest::header::HeaderMap;
  use reqwest::Client;
++use serde::ser::{Serialize, SerializeSeq, Serializer};
  use serdes_ai_core::messages::{
      DocumentContent, ImageContent, RetryPromptPart, TextPart, ThinkingPart, ToolCallArgs,
-@@ -18,10 +17,11 @@ use serdes_ai_core::{
+     ToolCallPart, ToolReturnPart, UserContent, UserContentPart,
+@@ -18,10 +18,11 @@ use serdes_ai_core::{
      RequestUsage,
  };
  use serdes_ai_tools::ToolDefinition;
@@ -7357,7 +7359,7 @@ index 0d35170..a2d7ea9 100644
  pub struct AnthropicModel {
      model_name: String,
      client: Client,
-@@ -37,6 +37,19 @@ pub struct AnthropicModel {
+@@ -37,6 +38,19 @@ pub struct AnthropicModel {
      enable_caching: bool,
      /// Anthropic API version.
      api_version: String,
@@ -7377,7 +7379,7 @@ index 0d35170..a2d7ea9 100644
  }
  
  impl AnthropicModel {
-@@ -47,7 +60,7 @@ impl AnthropicModel {
+@@ -47,7 +61,7 @@ impl AnthropicModel {
  
          Self {
              model_name,
@@ -7386,7 +7388,7 @@ index 0d35170..a2d7ea9 100644
              api_key: api_key.into(),
              base_url: "https://api.anthropic.com".to_string(),
              profile,
-@@ -56,6 +69,7 @@ impl AnthropicModel {
+@@ -56,6 +70,7 @@ impl AnthropicModel {
              thinking_budget: None,
              enable_caching: false,
              api_version: "2023-06-01".to_string(),
@@ -7394,7 +7396,7 @@ index 0d35170..a2d7ea9 100644
          }
      }
  
-@@ -73,13 +87,6 @@ impl AnthropicModel {
+@@ -73,13 +88,6 @@ impl AnthropicModel {
          self
      }
  
@@ -7408,7 +7410,7 @@ index 0d35170..a2d7ea9 100644
      /// Set the default timeout.
      #[must_use]
      pub fn with_timeout(mut self, timeout: Duration) -> Self {
-@@ -119,6 +126,13 @@ impl AnthropicModel {
+@@ -119,6 +127,13 @@ impl AnthropicModel {
          self
      }
  
@@ -7422,24 +7424,59 @@ index 0d35170..a2d7ea9 100644
      /// Get the appropriate profile for a model name.
      fn profile_for_model(model: &str) -> ModelProfile {
          let mut profile = anthropic_claude_profile();
-@@ -144,12 +158,14 @@ impl AnthropicModel {
+@@ -139,19 +154,17 @@ impl AnthropicModel {
+ 
+     /// Convert our messages to Anthropic format.
+     /// Returns (system_content, messages).
++    #[cfg(test)]
+     fn convert_messages(
+         &self,
          requests: &[ModelRequest],
      ) -> (Option<SystemContent>, Vec<AnthropicMessage>) {
-         let mut system_parts: Vec<String> = Vec::new();
-+        let mut checkpoint = false;
+-        let mut system_parts: Vec<String> = Vec::new();
          let mut api_messages: Vec<AnthropicMessage> = Vec::new();
  
          for req in requests {
              for part in &req.parts {
                  match part {
-                     ModelRequestPart::SystemPrompt(sys) => {
-+                        checkpoint |= sys.dynamic_ref.as_deref() == Some("context-checkpoint");
-                         system_parts.push(sys.content.clone());
-                     }
+-                    ModelRequestPart::SystemPrompt(sys) => {
+-                        system_parts.push(sys.content.clone());
+-                    }
++                    ModelRequestPart::SystemPrompt(_) => {}
                      ModelRequestPart::UserPrompt(user) => {
-@@ -224,10 +240,8 @@ impl AnthropicModel {
+                         let content = self.convert_user_content(&user.content);
+                         // Anthropic requires alternating messages, merge if last was user
+@@ -196,13 +209,7 @@ impl AnthropicModel {
+                     }
+                     ModelRequestPart::BuiltinToolReturn(builtin) => {
+                         // Convert builtin tool return to a tool result block
+-                        let content_str = serde_json::to_string(&builtin.content)
+-                            .unwrap_or_else(|_| builtin.content_type().to_string());
+-                        let block = ContentBlock::ToolResult {
+-                            tool_use_id: builtin.tool_call_id.clone(),
+-                            content: Some(ToolResultContent::Text(content_str)),
+-                            is_error: None,
+-                        };
++                        let block = Self::builtin_tool_result(builtin);
+                         if let Some(last) = api_messages.last_mut() {
+                             if last.role == "user" {
+                                 Self::add_block_to_content(&mut last.content, block);
+@@ -222,17 +229,35 @@ impl AnthropicModel {
+             }
+         }
  
-         let system = if system_parts.is_empty() {
+-        let system = if system_parts.is_empty() {
++        (self.system_content(requests), api_messages)
++    }
++
++    fn system_content(&self, requests: &[ModelRequest]) -> Option<SystemContent> {
++        let mut system_parts = Vec::new();
++        let mut checkpoint = false;
++        for system in requests.iter().flat_map(ModelRequest::system_prompts) {
++            system_parts.push(system.content.as_str());
++            checkpoint |= system.dynamic_ref.as_deref() == Some("context-checkpoint");
++        }
++        if system_parts.is_empty() {
              None
 -        } else if self.enable_caching && system_parts.len() == 1 {
 -            Some(SystemContent::cached(
@@ -7449,8 +7486,148 @@ index 0d35170..a2d7ea9 100644
 +            Some(SystemContent::cached(system_parts.join("\n\n")))
          } else {
              Some(SystemContent::text(system_parts.join("\n\n")))
-         };
-@@ -475,6 +489,7 @@ impl AnthropicModel {
+-        };
++        }
++    }
+ 
+-        (system, api_messages)
++    fn builtin_tool_result(
++        builtin: &serdes_ai_core::messages::BuiltinToolReturnPart,
++    ) -> ContentBlock {
++        let content = serde_json::to_string(&builtin.content)
++            .unwrap_or_else(|_| builtin.content_type().to_string());
++        ContentBlock::ToolResult {
++            tool_use_id: builtin.tool_call_id.clone(),
++            content: Some(ToolResultContent::Text(content)),
++            is_error: None,
++        }
+     }
+ 
+     /// Add an assistant response to messages (for multi-turn).
+@@ -241,48 +266,37 @@ impl AnthropicModel {
+         messages: &mut Vec<AnthropicMessage>,
+         response: &ModelResponse,
+     ) {
+-        let mut blocks = Vec::new();
+-
+-        for part in &response.parts {
+-            match part {
+-                ModelResponsePart::Text(text) => {
+-                    blocks.push(ContentBlock::text(&text.content));
+-                }
+-                ModelResponsePart::ToolCall(tc) => {
+-                    blocks.push(ContentBlock::ToolUse {
+-                        id: tc.tool_call_id.clone().unwrap_or_default(),
+-                        name: tc.tool_name.clone(),
+-                        input: tc.args.to_json(),
+-                    });
+-                }
+-                ModelResponsePart::Thinking(think) => {
+-                    // Handle redacted vs regular thinking
+-                    if think.is_redacted() {
+-                        // Redacted thinking must be sent back with the signature
+-                        if let Some(sig) = &think.signature {
+-                            blocks.push(ContentBlock::RedactedThinking { data: sig.clone() });
+-                        }
+-                    } else {
+-                        blocks.push(ContentBlock::Thinking {
+-                            thinking: think.content.clone(),
+-                            signature: think.signature.clone(),
+-                        });
+-                    }
+-                }
+-                ModelResponsePart::File(_) => {
+-                    // Files are not sent back to the model in assistant messages
+-                }
+-                ModelResponsePart::BuiltinToolCall(_) => {
+-                    // Builtin tool calls are handled by the provider, not sent back
+-                }
+-            }
+-        }
+-
++        let blocks: Vec<_> = response
++            .parts
++            .iter()
++            .filter_map(Self::response_block)
++            .collect();
+         if !blocks.is_empty() {
+             messages.push(AnthropicMessage::assistant_blocks(blocks));
+         }
+     }
+ 
++    fn response_block(part: &ModelResponsePart) -> Option<ContentBlock> {
++        match part {
++            ModelResponsePart::Text(text) => Some(ContentBlock::text(&text.content)),
++            ModelResponsePart::ToolCall(call) => Some(ContentBlock::ToolUse {
++                id: call.tool_call_id.clone().unwrap_or_default(),
++                name: call.tool_name.clone(),
++                input: call.args.to_json(),
++            }),
++            ModelResponsePart::Thinking(think) if think.is_redacted() => think
++                .signature
++                .as_ref()
++                .map(|sig| ContentBlock::RedactedThinking { data: sig.clone() }),
++            ModelResponsePart::Thinking(think) => Some(ContentBlock::Thinking {
++                thinking: think.content.clone(),
++                signature: think.signature.clone(),
++            }),
++            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => None,
++        }
++    }
++
++    #[cfg(test)]
+     fn convert_user_content(&self, content: &UserContent) -> AnthropicContent {
+         match content {
+             UserContent::Text(text) => AnthropicContent::Text(text.clone()),
+@@ -365,6 +379,7 @@ impl AnthropicModel {
+     }
+ 
+     /// Merge content into existing content.
++    #[cfg(test)]
+     fn merge_content(existing: &mut AnthropicContent, new: AnthropicContent) {
+         match (&mut *existing, new) {
+             (AnthropicContent::Text(ref mut s), AnthropicContent::Text(t)) => {
+@@ -386,6 +401,7 @@ impl AnthropicModel {
+     }
+ 
+     /// Add a block to content.
++    #[cfg(test)]
+     fn add_block_to_content(content: &mut AnthropicContent, block: ContentBlock) {
+         match content {
+             AnthropicContent::Text(s) => {
+@@ -428,14 +444,14 @@ impl AnthropicModel {
+     }
+ 
+     /// Build the request body.
+-    fn build_request(
+-        &self,
+-        messages: &[ModelRequest],
++    fn build_request<'a>(
++        &'a self,
++        messages: &'a [ModelRequest],
+         settings: &ModelSettings,
+         params: &ModelRequestParameters,
+         stream: bool,
+-    ) -> MessagesRequest {
+-        let (system, api_messages) = self.convert_messages(messages);
++    ) -> MessagesRequest<AnthropicMessages<'a>> {
++        let system = self.system_content(messages);
+ 
+         let tools = if params.tools.is_empty() {
+             None
+@@ -459,7 +475,10 @@ impl AnthropicModel {
+ 
+         MessagesRequest {
+             model: self.model_name.clone(),
+-            messages: api_messages,
++            messages: AnthropicMessages {
++                model: self,
++                requests: messages,
++            },
+             // Use profile max_tokens as default, or 16384 if not set
+             max_tokens: settings
+                 .max_tokens
+@@ -475,6 +494,7 @@ impl AnthropicModel {
              metadata: None,
              stream: if stream { Some(true) } else { None },
              thinking,
@@ -7458,7 +7635,7 @@ index 0d35170..a2d7ea9 100644
          }
      }
  
-@@ -512,18 +527,26 @@ impl AnthropicModel {
+@@ -512,18 +532,26 @@ impl AnthropicModel {
              }
          }
  
@@ -7494,11 +7671,12 @@ index 0d35170..a2d7ea9 100644
              cache_creation_tokens: resp.usage.cache_creation_input_tokens,
              cache_read_tokens: resp.usage.cache_read_input_tokens,
              details: None,
-@@ -540,47 +563,6 @@ impl AnthropicModel {
+@@ -540,46 +568,166 @@ impl AnthropicModel {
              kind: "response".to_string(),
          })
      }
--
++}
+ 
 -    fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 -        headers
 -            .get("retry-after")
@@ -7525,24 +7703,175 @@ index 0d35170..a2d7ea9 100644
 -                    }
 -                }
 -                _ => {}
--            }
--
++struct AnthropicMessages<'a> {
++    model: &'a AnthropicModel,
++    requests: &'a [ModelRequest],
++}
++
++fn user_text(part: &ModelRequestPart) -> Option<&str> {
++    match part {
++        ModelRequestPart::UserPrompt(user) => match &user.content {
++            UserContent::Text(text) => Some(text),
++            UserContent::Parts(_) => None,
++        },
++        _ => None,
++    }
++}
++
++fn emits_message(part: &ModelRequestPart) -> bool {
++    match part {
++        ModelRequestPart::SystemPrompt(_) => false,
++        ModelRequestPart::ModelResponse(response) => response.parts.iter().any(|part| match part {
++            ModelResponsePart::Text(_) | ModelResponsePart::ToolCall(_) => true,
++            ModelResponsePart::Thinking(think) => !think.is_redacted() || think.signature.is_some(),
++            ModelResponsePart::BuiltinToolCall(_) | ModelResponsePart::File(_) => false,
++        }),
++        _ => true,
++    }
++}
++
++impl Serialize for AnthropicMessages<'_> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let mut seq = serializer.serialize_seq(None)?;
++        let mut parts = self
++            .requests
++            .iter()
++            .flat_map(|request| &request.parts)
++            .filter(|part| emits_message(part))
++            .peekable();
++        while let Some(first) = parts.next() {
++            if let ModelRequestPart::ModelResponse(response) = first {
++                seq.serialize_element(&AnthropicMessage {
++                    role: "assistant".into(),
++                    content: AssistantBlocks(response),
++                })?;
++                continue;
+             }
+ 
 -            return ModelError::Api {
 -                message: err.error.message,
 -                code: Some(code),
 -            };
--        }
--
++            let tail = parts.clone();
++            let mut count = 0;
++            while parts
++                .next_if(|part| !matches!(part, ModelRequestPart::ModelResponse(_)))
++                .is_some()
++            {
++                count += 1;
++            }
++            seq.serialize_element(&AnthropicMessage {
++                role: "user".into(),
++                content: UserRun {
++                    model: self.model,
++                    parts: std::iter::once(first).chain(tail.take(count)),
++                },
++            })?;
++        }
++        seq.end()
++    }
++}
++
++struct AssistantBlocks<'a>(&'a ModelResponse);
++
++impl Serialize for AssistantBlocks<'_> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let mut seq = serializer.serialize_seq(None)?;
++        for block in self
++            .0
++            .parts
++            .iter()
++            .filter_map(AnthropicModel::response_block)
++        {
++            seq.serialize_element(&block)?;
+         }
++        seq.end()
++    }
++}
++
++struct JoinedText<I>(I);
+ 
 -        if status == 429 {
 -            return ModelError::rate_limited(Self::parse_retry_after(headers));
--        }
--
++impl<'a, I: Iterator<Item = &'a str> + Clone> std::fmt::Display for JoinedText<I> {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        for (index, text) in self.0.clone().enumerate() {
++            if index != 0 {
++                f.write_str("\n\n")?;
++            }
++            f.write_str(text)?;
+         }
++        Ok(())
++    }
++}
+ 
 -        ModelError::http(status, body)
--    }
++impl<'a, I: Iterator<Item = &'a str> + Clone> Serialize for JoinedText<I> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        serializer.collect_str(self)
++    }
++}
++
++struct UserRun<'a, I> {
++    model: &'a AnthropicModel,
++    parts: I,
++}
++
++impl<'a, I: Iterator<Item = &'a ModelRequestPart> + Clone> Serialize for UserRun<'_, I> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        // Adjacent text is joined until the first block forces array form. Any
++        // text after that point becomes a distinct block, even when empty.
++        let mut parts = self.parts.clone().peekable();
++        let mut leading = 0;
++        while parts.next_if(|part| user_text(part).is_some()).is_some() {
++            leading += 1;
++        }
++        let text = JoinedText(self.parts.clone().take(leading).filter_map(user_text));
++        if parts.peek().is_none() {
++            return text.serialize(serializer);
++        }
++        let mut seq = serializer.serialize_seq(None)?;
++        if leading > 0 {
++            seq.serialize_element(&ContentBlock::Text {
++                text,
++                cache_control: None,
++            })?;
++        }
++        for part in parts {
++            match part {
++                ModelRequestPart::UserPrompt(user) => match &user.content {
++                    UserContent::Text(text) => seq.serialize_element(&ContentBlock::Text {
++                        text,
++                        cache_control: None,
++                    })?,
++                    UserContent::Parts(parts) => {
++                        for block in parts
++                            .iter()
++                            .filter_map(|part| self.model.convert_content_part(part))
++                        {
++                            seq.serialize_element(&block)?;
++                        }
++                    }
++                },
++                ModelRequestPart::ToolReturn(ret) => {
++                    seq.serialize_element(&self.model.convert_tool_return(ret))?
++                }
++                ModelRequestPart::RetryPrompt(retry) => {
++                    seq.serialize_element(&self.model.convert_retry_prompt(retry))?
++                }
++                ModelRequestPart::BuiltinToolReturn(builtin) => {
++                    seq.serialize_element(&AnthropicModel::builtin_tool_result(builtin))?
++                }
++                ModelRequestPart::ModelResponse(_) | ModelRequestPart::SystemPrompt(_) => {
++                    unreachable!("user run")
++                }
++            }
++        }
++        seq.end()
+     }
  }
  
- #[async_trait]
-@@ -625,19 +607,18 @@ impl Model for AnthropicModel {
+@@ -625,19 +773,18 @@ impl Model for AnthropicModel {
              request = request.header("anthropic-beta", "prompt-caching-2024-07-31");
          }
  
@@ -7570,7 +7899,7 @@ index 0d35170..a2d7ea9 100644
  
          self.parse_response(resp)
      }
-@@ -668,16 +649,18 @@ impl Model for AnthropicModel {
+@@ -668,16 +815,18 @@ impl Model for AnthropicModel {
              request = request.header("anthropic-beta", "prompt-caching-2024-07-31");
          }
  
@@ -7595,7 +7924,17 @@ index 0d35170..a2d7ea9 100644
          let parser = AnthropicStreamParser::new(byte_stream);
  
          Ok(Box::pin(parser))
-@@ -767,6 +750,29 @@ mod tests {
+@@ -762,11 +911,40 @@ mod tests {
+ 
+         let request = model.build_request(&messages, &settings, &params, false);
+ 
++        let request = MessagesRequest {
++            messages: model.convert_messages(&messages).1,
++            ..request
++        };
++
+         assert_eq!(request.model, "claude-3-5-sonnet-20241022");
+         assert!(request.system.is_some());
          assert_eq!(request.messages.len(), 1);
          assert_eq!(request.temperature, Some(0.7));
          assert!(request.stream.is_none());
@@ -7613,8 +7952,9 @@ index 0d35170..a2d7ea9 100644
 +            ]));
 +        let mut req = ModelRequest::new();
 +        req.add_user_prompt("Hello!");
++        let messages = [req];
 +        let request = model.build_request(
-+            &[req],
++            &messages,
 +            &ModelSettings::default(),
 +            &Default::default(),
 +            false,
@@ -7625,7 +7965,47 @@ index 0d35170..a2d7ea9 100644
      }
  
      #[test]
-@@ -822,8 +828,8 @@ mod tests {
+@@ -789,6 +967,39 @@ mod tests {
+         assert_eq!(thinking.budget_tokens, Some(5000));
+     }
+ 
++    #[test]
++    fn incremental_request_matches_buffered_user_runs_and_cache_breakpoint() {
++        let model = AnthropicModel::new("claude-test", "key")
++            .with_caching()
++            .with_extra(BTreeMap::from([(
++                "vendor_option".into(),
++                serde_json::json!(1),
++            )]));
++        let mut history = ModelRequest::new();
++        history.add_system_prompt("first");
++        let mut checkpoint = serdes_ai_core::messages::SystemPromptPart::new("second");
++        checkpoint.dynamic_ref = Some("context-checkpoint".into());
++        history
++            .parts
++            .push(ModelRequestPart::SystemPrompt(checkpoint));
++        history.add_user_prompt("a\"b");
++        history.add_user_prompt("界\n\r\t");
++        history.add_user_prompt(UserContent::Parts(vec![]));
++        history.add_user_prompt("");
++        history.add_user_prompt("after blocks");
++        let messages = [history];
++        let settings = ModelSettings::new().temperature(0.7);
++        let request = model.build_request(&messages, &settings, &Default::default(), true);
++        let incremental = serde_json::to_vec(&request).unwrap();
++        let (system, messages) = model.convert_messages(&messages);
++        let buffered = MessagesRequest {
++            messages,
++            system,
++            ..request
++        };
++        assert_eq!(incremental, serde_json::to_vec(&buffered).unwrap());
++    }
++
+     #[test]
+     fn test_merge_consecutive_user_messages() {
+         let model = AnthropicModel::new("claude-3-5-sonnet-20241022", "key");
+@@ -822,8 +1033,8 @@ mod tests {
              stop_reason: Some("end_turn".to_string()),
              stop_sequence: None,
              usage: AnthropicUsage {
@@ -7636,7 +8016,7 @@ index 0d35170..a2d7ea9 100644
                  cache_creation_input_tokens: None,
                  cache_read_input_tokens: None,
              },
-@@ -868,4 +874,31 @@ mod tests {
+@@ -868,4 +1079,31 @@ mod tests {
          assert!(matches!(&result.parts[1], ModelResponsePart::ToolCall(_)));
          assert!(matches!(result.finish_reason, Some(FinishReason::ToolCall)));
      }
@@ -7881,7 +8261,7 @@ index 8623d2c..9112c5e 100644
          let mut parser = AnthropicStreamParser::new(stream);
  
 diff --git a/vendor/serdes-ai-models/src/anthropic/types.rs b/vendor/serdes-ai-models/src/anthropic/types.rs
-index 90bb06a..5eb2d6d 100644
+index 90bb06a..70c3056 100644
 --- a/vendor/serdes-ai-models/src/anthropic/types.rs
 +++ b/vendor/serdes-ai-models/src/anthropic/types.rs
 @@ -4,6 +4,7 @@
@@ -7892,6 +8272,20 @@ index 90bb06a..5eb2d6d 100644
  
  // ============================================================================
  // Request Types
+@@ -11,11 +12,11 @@ use serde_json::Value as JsonValue;
+ 
+ /// Messages API request.
+ #[derive(Debug, Clone, Serialize)]
+-pub struct MessagesRequest {
++pub struct MessagesRequest<Messages = Vec<AnthropicMessage>> {
+     /// Model to use.
+     pub model: String,
+     /// Conversation messages.
+-    pub messages: Vec<AnthropicMessage>,
++    pub messages: Messages,
+     /// Maximum tokens to generate.
+     pub max_tokens: u64,
+     /// System prompt (separate from messages).
 @@ -48,6 +49,10 @@ pub struct MessagesRequest {
      /// Extended thinking configuration.
      #[serde(skip_serializing_if = "Option::is_none")]
@@ -7911,6 +8305,34 @@ index 90bb06a..5eb2d6d 100644
          }
      }
  }
+@@ -129,11 +135,11 @@ impl CacheControl {
+ 
+ /// A message in the conversation.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+-pub struct AnthropicMessage {
++pub struct AnthropicMessage<Content = AnthropicContent> {
+     /// Role: "user" or "assistant".
+     pub role: String,
+     /// Message content.
+-    pub content: AnthropicContent,
++    pub content: Content,
+ }
+ 
+ impl AnthropicMessage {
+@@ -195,11 +201,11 @@ impl AnthropicContent {
+ /// Content block types.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ #[serde(tag = "type", rename_all = "snake_case")]
+-pub enum ContentBlock {
++pub enum ContentBlock<Text = String> {
+     /// Text content.
+     Text {
+         /// The text.
+-        text: String,
++        text: Text,
+         /// Cache control.
+         #[serde(skip_serializing_if = "Option::is_none")]
+         cache_control: Option<CacheControl>,
 @@ -550,6 +556,7 @@ pub struct MessagesResponse {
      /// Stop sequence if hit.
      pub stop_sequence: Option<String>,
