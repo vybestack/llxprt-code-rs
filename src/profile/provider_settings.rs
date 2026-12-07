@@ -96,47 +96,48 @@ pub(super) fn parse(
     name: &str,
     selection: &super::selection::ProfileSelection,
 ) -> Result<ParsedProviderSettings, String> {
-    if selection.provider == ProviderId::Codex {
+    let parsed = if selection.provider == ProviderId::Codex {
         let parsed = codex::parse(obj, name)?;
-        Ok(ParsedProviderSettings {
+        ParsedProviderSettings {
             ephemeral: parsed.ephemeral,
             model_params: parsed.model_params,
             anthropic_settings: None,
             codex_settings: Some(parsed.settings),
             openai_responses_settings: None,
             chat_missing_discriminator: None,
-        })
+        }
     } else if selection.provider == ProviderId::Anthropic {
         let parsed = anthropic::parse(obj, name)?;
-        Ok(ParsedProviderSettings {
+        ParsedProviderSettings {
             ephemeral: parsed.ephemeral,
             model_params: parsed.model_params,
             anthropic_settings: Some(parsed.settings),
             codex_settings: None,
             openai_responses_settings: None,
             chat_missing_discriminator: parsed.chat_missing_discriminator,
-        })
+        }
     } else if is_responses_selection(selection) {
         let parsed = openai_responses::parse(obj, name)?;
-        Ok(ParsedProviderSettings {
+        ParsedProviderSettings {
             ephemeral: parsed.ephemeral,
             model_params: parsed.model_params,
             anthropic_settings: None,
             codex_settings: None,
             openai_responses_settings: Some(parsed.settings),
             chat_missing_discriminator: None,
-        })
+        }
     } else {
         let (ephemeral, model_params, chat_missing_discriminator) = chat::parse_chat(obj, name)?;
-        Ok(ParsedProviderSettings {
+        ParsedProviderSettings {
             ephemeral,
             model_params,
             anthropic_settings: None,
             codex_settings: None,
             openai_responses_settings: None,
             chat_missing_discriminator,
-        })
-    }
+        }
+    };
+    Ok(parsed)
 }
 
 /// The set of neutral selections that parse with the OpenAI Responses settings

@@ -1,5 +1,6 @@
 use super::*;
 
+mod chat_wire_settings;
 mod codex_settings;
 mod codex_task_timeouts;
 mod codex_tools;
@@ -320,9 +321,6 @@ fn ephemeral_and_modelparam_strict_type_table() {
         ("top_p", json!("p")),
         ("topP", json!([])),
         ("seed", json!("s")),
-        ("top_k", json!("s")),
-        ("top_k", json!(-1)),
-        ("top_k", json!(1.5)),
     ] {
         let p = parse_profile_value(
             &json!({"provider":"openai","model":"m",
@@ -330,6 +328,26 @@ fn ephemeral_and_modelparam_strict_type_table() {
             "bad",
         );
         assert!(p.is_err(), "modelparam '{k}' wrong type must be rejected");
+    }
+    // Chat carries `top_k` verbatim like any untyped key, so its value is not a
+    // parse error there; the Anthropic constructor field still fails fast.
+    for (provider, v) in [
+        ("openai", json!("s")),
+        ("openai", json!(-1)),
+        ("openai", json!(1.5)),
+    ] {
+        let p = parse_profile_value(
+            &json!({"provider": provider, "model":"m", "modelParams": {"top_k": v}}),
+            "bad",
+        );
+        assert!(p.is_ok(), "Chat top_k is verbatim, not typed: {v}");
+    }
+    for v in [json!("s"), json!(-1), json!(1.5)] {
+        let p = parse_profile_value(
+            &json!({"provider":"anthropic","model":"m", "modelParams": {"top_k": v}}),
+            "bad",
+        );
+        assert!(p.is_err(), "anthropic top_k wrong type must be rejected");
     }
     // The well-typed form still parses.
     let p = parse_profile_value(

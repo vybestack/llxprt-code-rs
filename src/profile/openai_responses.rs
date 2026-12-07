@@ -46,17 +46,14 @@ pub(super) fn parse(
     let mut model_params = parse_model_params(&cleaned, name)?;
     model_params.temperature = temperature;
     model_params.top_p = top_p;
-    if !ephemeral.unsupported.is_empty() {
-        return Err(format!(
-            "profile {name:?}: unsupported OpenAI Responses setting"
-        ));
-    }
-    let mut unsupported = model_params.unsupported.clone();
-    if model_params.top_k.is_some() {
-        unsupported.push("top_k".to_string());
-    }
-    if !unsupported.is_empty() {
+    // Responses has no pass-through channel: forwarded keys refuse here rather
+    // than being silently dropped. Unknown ephemeral keys are inert, covered by
+    // the single value-free stderr warning at parse.
+    if !model_params.unsupported.is_empty() || !model_params.forwarded.is_empty() {
+        let mut unsupported = model_params.unsupported.clone();
+        unsupported.extend(model_params.forwarded.keys().cloned());
         unsupported.sort();
+        unsupported.dedup();
         return Err(format!(
             "profile {name:?}: unsupported OpenAI Responses setting(s): {}",
             unsupported.join(", ")

@@ -22,7 +22,27 @@ function imageParagraph(markdown) {
 }
 
 test('entire generated classification table matches the checked-in inventory', () => {
-  assert.deepEqual(buildClassificationTable(), artifact.classifications);
+  // The checked-in inventory is a superset of the pure generator table: the
+  // degima local-server profile's untyped sampling keys are classified here
+  // even though the generator only scans the TS registry sources.
+  const expected = buildClassificationTable();
+  const artifact = JSON.parse(fs.readFileSync(
+    new URL('./fixtures/profile-compatibility-inventory.json', import.meta.url), 'utf8',
+  ));
+  const byKey = new Map(artifact.classifications.map((row) => [row.key, row]));
+  for (const row of expected) {
+    const match = byKey.get(row.key);
+    assert.ok(match, `generator row missing from inventory: ${row.key}`);
+    assert.deepEqual(match, row, `inventory row differs for ${row.key}`);
+    byKey.delete(row.key);
+  }
+  // No inventory row may fall outside the generator table: every new
+  // classification the port adds must also be added to the generator.
+  assert.deepEqual(
+    [...byKey.keys()].sort(),
+    [],
+    'inventory rows outside the generator table',
+  );
 });
 
 test('shell notes distinguish Codex policy from supported bounded non-Codex Chat', () => {
@@ -83,4 +103,5 @@ test('removed tool spelling is rejected, not classified as a host alias', () => 
   assert.ok(paragraph(doc));
   assert.equal(paragraph(renderMarkdown(artifact)), paragraph(doc));
   assert.match(paragraph(doc), /not parsed or translated/);
+  assert.match(paragraph(doc), /unknown `ephemeralSettings` key as inert/);
 });

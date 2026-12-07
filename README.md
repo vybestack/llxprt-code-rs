@@ -289,22 +289,30 @@ to exactly one API suffix. A base whose path already repeats the chat/completion
 suffix, or that carries an empty path segment, fails with a fixed
 `model-config` error before credential lookup or a request. Userinfo, query, and fragment are
 rejected. The redacted
-`scheme://host:port` rendering is never substituted for the request URL. OpenAI Chat has no
-`top_k` field, so a profile that sets it is rejected instead of being silently dropped.
-Anthropic Messages accepts `top_k` and sends it on the request; it rejects `seed` and
-`chat_template_kwargs`. Chat targets support `seed` and (except OpenAI Vercel)
-`chat_template_kwargs`. Codex and public Responses retain their provider-specific
-parameter restrictions.
+`scheme://host:port` rendering is never substituted for the request URL. Typed parsing
+stays limited to the parameters the client itself consumes (`temperature`, `top_p`/`topP`,
+the max-output family, `seed`, `chat_template_kwargs`, `clear_thinking`, and `top_k` for
+the Anthropic constructor field). Every other `modelParams` key, including `top_k`/`topK`
+on Chat, `presence_penalty`, `frequency_penalty`, `min_p`, `repetition_penalty` and
+`thinking_token_budget`, is forwarded verbatim onto the Chat and Anthropic wire, which is
+how OpenAI-compatible local servers (llama.cpp, vLLM and similar) receive sampling knobs
+such as a top-level `top_k` field; OpenAI's own API rejects keys it does not define.
+Anthropic Messages keeps a typed `top_k` on the request; it forwards the untyped keys too
+and refuses `seed` and `chat_template_kwargs` as keys it cannot apply. Codex and public Responses
+retain their provider-specific parameter restrictions. `n` and `best_of` refuse in every
+mode with an error that says why: they change the response shape this client cannot
+parse.
 
 `--model-params-mode loose|known-model|strict` (also `LLXPRT_MODEL_PARAMS_MODE`)
 controls untyped `modelParams` keys. The default `loose` mode forwards them verbatim
 on Chat and Messages requests. `known-model` checks the shipped registry, including
 its per-provider acceptance overrides; `strict` refuses untyped keys. In every mode,
 known parameters that cannot be applied fail with a key/provider diagnostic, not a
-warning followed by success. Applicability uses the resolved provider/API: a registry
+warning followed by success, and so do the response-shape keys `n` and `best_of`.
+Applicability uses the resolved provider/API: a registry
 entry does not add transport support. Responses transports have no extra-field wire
-channel and reject extras rather than silently discarding them. Parameter values are
-not included in these local refusal messages.
+channel and refuse forwarded keys rather than silently discarding them. Parameter values
+are not included in these local refusal messages.
 
 ## JSON output contract
 
@@ -358,16 +366,23 @@ request encrypted reasoning, and replay returned private continuation state. Rea
 thinking is emitted and persisted by default, separate from that private state. Anthropic
 signed/redacted blocks and compatible Chat `reasoning_content` are retained for tool
 continuation; no opaque fields enter transcript display. Public Responses also supports
-validated text verbosity. OpenAI Chat sends non-streaming Chat Completions and does not set a
-reasoning field; compatible `dsflash*` reasoning effort is represented by a local prompt note.
+validated text verbosity. OpenAI Chat sends non-streaming Chat Completions. With
+`reasoning.effortWireFormat: "openai"` it sends `reasoning.effort` (one of `none`, `minimal`,
+`low`, `medium`, `high`, `xhigh`, `max`) as the top-level `reasoning_effort` field; otherwise it
+sets no reasoning field and the effort is a local prompt note. `socket-timeout` (milliseconds)
+sets the provider request timeout and must agree with `stream-first-response-timeout-ms` when
+both are present.
 Request-side keys the Chat path cannot apply are rejected unless existing `dsflash` compatibility
 requires retaining them as local flags. Those compatibility-only fields are not forwarded: `shell-replacement`, `emojifilter`,
 `stream-idle-timeout-ms`, `requires-auth`, `streamIdleTimeoutMs`, `maxRetrywait`,
 `reasoning.maxTokens`, `reasoning.budgetTokens`, `autokimi-style`, `sandbox-base-url`,
 `default-tools`, `tool-format`, `reasoning.enabled`, `reasoning.includeInResponse`,
-`reasoning.includeInContext`, `reasoning.stripFromContext`, `reasoning.effortWireFormat`,
-`reasoning.enabledWireFormat`, `reasoning.enabledMap`, `reasoning.effortMap`,
+`reasoning.includeInContext`, `reasoning.stripFromContext`, `reasoning.effortWireFormat`
+(other than `"openai"`), `reasoning.enabledWireFormat`, `reasoning.enabledMap`, `reasoning.effortMap`,
 `reasoning.format`, `reasoning.fieldName`, `reasoning.update`, and `reasoning.display`.
+An `ephemeralSettings` key the port does not recognize never refuses the profile on any
+provider: it loads as inert metadata and one value-free stderr warning per profile load
+names the ignored keys sorted. Recognized keys with invalid values still fail fast.
 
 ## Scope and platform
 
@@ -659,7 +674,8 @@ all pass.
 - The parity harness preserves the CLI's raw stdout/stderr bytes on disk with an explicit
   truncation flag from the bounded runner; a captured stream larger than the cap is
   truncated, never spliced.
-- OpenAI Chat does not forward Responses reasoning or `top_k`. Responses targets forward only
+- OpenAI Chat does not forward Responses reasoning; it forwards `reasoning_effort` only with
+  `reasoning.effortWireFormat: "openai"`. Responses targets forward only
   their validated reasoning fields. Chat-compatible `dsflash` flags remain prompt notes or
   documented local compatibility fields.
 

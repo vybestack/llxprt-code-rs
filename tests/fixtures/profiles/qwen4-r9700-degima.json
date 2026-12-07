@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "provider": "openai",
+  "model": "qwen-r9700",
+  "modelParams": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "thinking_token_budget": 24576
+  },
+  "ephemeralSettings": {
+    "base-url": "http://127.0.0.1:8317/v1",
+    "auth-key": "loopback-fixture-key",
+    "context-limit": 262144,
+    "maxOutputTokens": 32768,
+    "tool-format": "openai",
+    "socket-timeout": 600000,
+    "stream-first-response-timeout-ms": 600000,
+    "stream-idle-timeout-ms": 600000,
+    "reasoning.effort": "high",
+    "reasoning.effortWireFormat": "openai"
+  }
+}

@@ -49,6 +49,8 @@ pub enum ModelError {
     NoProfileAuth,
     #[error("unsupported profile setting(s): {0}")]
     UnsupportedSetting(String),
+    #[error("{0}")]
+    RefusedSetting(String),
 }
 
 /// Outcome of resolving a named profile.
@@ -272,9 +274,6 @@ impl SerdeAiSettings<'_> {
             if let Some(tp) = mp.top_p {
                 s.top_p = Some(tp);
             }
-            // `top_k` is deliberately NOT mapped: the OpenAI Chat Completions request has no
-            // top_k field, so a profile that sets it is rejected up front as an unsupported
-            // setting rather than silently dropped.
             if let Some(seed) = mp.seed {
                 s.seed = Some(seed);
             }
@@ -471,18 +470,23 @@ impl ModelConfig {
             .transpose()
             .map_err(|error| ModelError::UnsupportedSetting(error.to_string()))?;
 
-        // Target settings (class 6): unsupported keys, non-`auto`/`openai` tool
-        // formats, and a dsflash variant selected on an OpenAI Vercel Chat target.
-        let unsupported: Vec<String> = profile
-            .ephemeral
+        // Target settings (class 6): a dsflash variant selected on an OpenAI Vercel
+        // Chat target, non-`auto`/`openai` tool formats, and the response-shape
+        // modelParams keys. Unrecognized ephemeral keys are not refused here: the
+        // parser loads them as inert metadata and the single stderr warning at the
+        // parse boundary names them.
+        let shape: Vec<String> = profile
+            .model_params
             .unsupported
             .iter()
+            .filter(|key| crate::profile::RESPONSE_SHAPE_KEYS.contains(&key.as_str()))
             .cloned()
-            .chain(profile.model_params.unsupported.iter().cloned())
-            .chain(profile.model_params.top_k.map(|_| "top_k".to_string()))
             .collect();
-        if !unsupported.is_empty() {
-            return Err(ModelError::UnsupportedSetting(unsupported.join(", ")));
+        if !shape.is_empty() {
+            return Err(ModelError::RefusedSetting(format!(
+                "modelParams key(s) {} change the response shape this client cannot parse; it is refused",
+                shape.join(", ")
+            )));
         }
         if let Some(format) = profile.ephemeral.tool_format.as_deref() {
             if format != "auto" && format != "openai" {

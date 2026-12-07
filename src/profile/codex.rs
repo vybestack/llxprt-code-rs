@@ -37,7 +37,9 @@ pub(super) fn parse(obj: &Map<String, Value>, name: &str) -> Result<ParsedCodexS
     };
     let reasoning_effort = parse_reasoning(&ephemeral, name)?;
     validate_provider_constraints(&ephemeral, name)?;
-    reject_unknown_ephemeral(&ephemeral, name)?;
+    // The removed `disabled-tools` spelling and every other unrecognized key
+    // load as inert; the warning at the parse boundary names them.
+    settings.unsupported = ignored_ephemeral(&ephemeral);
     let model_params = parse_model_params(&model_params, name, &mut settings)?;
 
     Ok(ParsedCodexSettings {
@@ -278,7 +280,10 @@ fn validate_inert_settings(map: &Map<String, Value>, name: &str) -> Result<(), S
     Ok(())
 }
 
-fn reject_unknown_ephemeral(map: &Map<String, Value>, name: &str) -> Result<(), String> {
+/// The ephemeral keys this parse does not recognize: they load as inert
+/// metadata. The one stderr warning at the parse boundary names them; refusing
+/// here would block a profile whose extra key belongs to another tool.
+fn ignored_ephemeral(map: &Map<String, Value>) -> Vec<String> {
     const ALLOWED: &[&str] = &[
         "apiMode",
         "openaiResponsesEnabled",
@@ -310,15 +315,11 @@ fn reject_unknown_ephemeral(map: &Map<String, Value>, name: &str) -> Result<(), 
         "image-resize.maxPixels",
         "stream-first-response-timeout-ms",
     ];
-    if let Some(key) = btree(map)
+    btree(map)
         .keys()
-        .find(|key| !ALLOWED.contains(&key.as_str()))
-    {
-        return Err(format!(
-            "profile {name:?}: unsupported Codex setting '{key}'"
-        ));
-    }
-    Ok(())
+        .filter(|key| !ALLOWED.contains(&key.as_str()))
+        .cloned()
+        .collect()
 }
 
 fn required_string<'a>(

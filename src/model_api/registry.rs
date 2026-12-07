@@ -123,7 +123,16 @@ fn construct_chat(
         .get_or_insert_with(Default::default)
         .forwarded;
     // The session owns this routing field, not arbitrary model parameters.
+    // A Chat `top_k` is already in `forwarded` like any other untyped key.
     forwarded.remove("prompt_cache_key");
+    if profile.ephemeral.chat_reasoning_effort_on_wire {
+        let effort = profile
+            .ephemeral
+            .reasoning_effort
+            .clone()
+            .expect("the Chat parse requires reasoning.effort for the wire format");
+        forwarded.insert("reasoning_effort".to_string(), serde_json::json!(effort));
+    }
     if profile.ephemeral.prompt_caching
         != Some(crate::profile::provider_settings::PromptCachingSetting::Off)
     {
@@ -288,8 +297,6 @@ fn construct_anthropic(
         .map(crate::provider_keys::resolve_named_key)
         .transpose()
         .map_err(|error| error.to_string())?;
-    validate_anthropic_settings(profile)?;
-
     let api_key = match named_key {
         Some(key) => key,
         None => crate::model::resolve_api_key(
@@ -352,24 +359,6 @@ fn anthropic_model_settings(
         top_k: profile.model_params.top_k,
         timeout: Some(timeout),
         ..Default::default()
-    }
-}
-
-fn validate_anthropic_settings(profile: &Profile) -> Result<(), String> {
-    let unsupported = profile
-        .ephemeral
-        .unsupported
-        .iter()
-        .chain(profile.model_params.unsupported.iter())
-        .cloned()
-        .collect::<Vec<_>>();
-    if unsupported.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "unsupported Anthropic Messages setting(s): {}",
-            unsupported.join(", ")
-        ))
     }
 }
 

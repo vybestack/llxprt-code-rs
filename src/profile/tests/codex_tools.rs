@@ -57,16 +57,13 @@ fn openai_responses_rejects_dsflash_only_settings_under_any_name() {
     let mut with_dsflash_key = base.clone();
     with_dsflash_key["ephemeralSettings"]["reasoning.maxTokens"] = json!(2048);
 
-    // The old name carve-out is gone: reasoning.maxTokens is unsupported under
-    // every name, and the Responses parser names the failure identically.
-    assert_eq!(
-        parse_profile_value(&with_dsflash_key, "dsflash").unwrap_err(),
-        "profile \"dsflash\": unsupported OpenAI Responses setting"
-    );
-    assert_eq!(
-        parse_profile_value(&with_dsflash_key, "responses").unwrap_err(),
-        "profile \"responses\": unsupported OpenAI Responses setting"
-    );
+    // The old name carve-out is gone: reasoning.maxTokens is not a key this
+    // build recognizes, so under the generic pass-through contract it loads as
+    // inert metadata on Responses (named by the single stderr warning) instead
+    // of refusing the profile. The dsflash inert gate still refuses the typed
+    // marker spellings below.
+    parse_profile_value(&with_dsflash_key, "dsflash").unwrap();
+    parse_profile_value(&with_dsflash_key, "responses").unwrap();
 
     // Typed dsflash markers reach the inert gate (they are valid syntax) and are
     // named once each, in sorted order, under any profile name.
@@ -155,7 +152,7 @@ fn codex_disabled_tools_reject_malformed_lists() {
 }
 
 #[test]
-fn codex_removed_tool_spelling_is_an_unknown_key() {
+fn codex_removed_tool_spelling_loads_as_an_ignored_key() {
     let base: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/profiles/gpt56solhigh.json"
     ))
@@ -175,10 +172,20 @@ fn codex_removed_tool_spelling_is_an_unknown_key() {
                 settings.insert("tools.disabled".to_string(), current.clone());
             }
             settings.insert("disabled-tools".to_string(), removed);
+            // The removed spelling is an unrecognized key: it loads as inert
+            // metadata (named by the single stderr warning) and never becomes a
+            // disabled tool. Only the recognized `tools.disabled` applies.
+            let parsed = parse_profile_value(&value, "gpt56solhigh").unwrap();
             assert_eq!(
-                parse_profile_value(&value, "gpt56solhigh").unwrap_err(),
-                "profile \"gpt56solhigh\": unsupported Codex setting 'disabled-tools'"
+                parsed.ephemeral.unsupported,
+                vec!["disabled-tools".to_string()]
             );
+            let expected = if current == Some(json!(["google_web_fetch"])) {
+                vec!["google_web_fetch".to_string()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(parsed.ephemeral.disabled_tools, expected);
         }
     }
 }
@@ -203,6 +210,8 @@ fn removed_tool_spelling_follows_each_non_codex_parser() {
                     assert!(parsed.ephemeral.disabled_tools.is_empty());
                 }
             }
+            // Responses loads an unrecognized key as inert metadata too: the
+            // single stderr warning names it, and nothing is applied.
             for selection in [json!({}), json!({"apiMode": "responses"})] {
                 let mut settings = selection;
                 settings[key] = value.clone();
@@ -211,10 +220,8 @@ fn removed_tool_spelling_follows_each_non_codex_parser() {
                 } else {
                     "openai-responses"
                 };
-                assert_eq!(
-                    parse_profile_value(&json!({"provider": provider, "model": "fixture-model", "ephemeralSettings": settings}), "unknown").unwrap_err(),
-                    "profile \"unknown\": unsupported OpenAI Responses setting"
-                );
+                let parsed = parse_profile_value(&json!({"provider": provider, "model": "fixture-model", "ephemeralSettings": settings}), "unknown").unwrap();
+                assert!(parsed.ephemeral.disabled_tools.is_empty());
             }
         }
     }
