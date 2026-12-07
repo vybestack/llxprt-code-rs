@@ -15,24 +15,6 @@
 use super::{anthropic, chat, codex, openai_responses, EphemeralSettings, ModelParams};
 use crate::target::{ApiSelector, ProviderId};
 
-/// The stderr warning for one profile load: the unrecognized `ephemeralSettings`
-/// keys that loaded as inert metadata, sorted and value-free (never the values).
-/// The CLI loads the profile file twice per run (settings resolution, then the
-/// run), and each load warns once; recognized keys keep their fail-fast value
-/// validation in their own parsers.
-fn warn_ignored_ephemeral_keys(ephemeral: &EphemeralSettings, name: &str) {
-    if ephemeral.unsupported.is_empty() {
-        return;
-    }
-    let mut ignored = ephemeral.unsupported.clone();
-    ignored.sort();
-    ignored.dedup();
-    eprintln!(
-        "profile {name:?}: ignored unrecognized ephemeralSettings key(s): {}",
-        ignored.join(", ")
-    );
-}
-
 /// The prompt-caching spelling shared by the Anthropic Messages and OpenAI Responses
 /// on-disk keys. `off` disables caching; the retention spellings enable it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,9 +137,6 @@ pub(super) fn parse(
             chat_missing_discriminator,
         }
     };
-    // The single ignored-key warning for this load: every provider grammar records
-    // its unrecognized ephemeral keys on `ephemeral.unsupported` and loads them.
-    warn_ignored_ephemeral_keys(&parsed.ephemeral, name);
     Ok(parsed)
 }
 

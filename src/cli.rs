@@ -754,6 +754,24 @@ fn read_stdin_prompt() -> Result<String, AppError> {
     }
 }
 
+/// Unrecognized `ephemeralSettings` keys load as inert metadata (profiles are
+/// shared with llxprt-code, which has settings this port does not implement).
+/// The run calls this once for the profile it executes; it names the keys
+/// sorted and never prints values.
+pub(crate) fn warn_ignored_ephemeral_keys(profile: &Profile) {
+    let mut ignored = profile.ephemeral.unsupported.clone();
+    if ignored.is_empty() {
+        return;
+    }
+    ignored.sort();
+    ignored.dedup();
+    eprintln!(
+        "profile {:?}: ignored unrecognized ephemeralSettings key(s): {}",
+        profile.name,
+        ignored.join(", ")
+    );
+}
+
 fn resolve_profile(args: &Args, config_root: &std::path::Path) -> Result<Profile, AppError> {
     match &args.profile_load {
         Some(path) => {

@@ -260,17 +260,12 @@ fn unknown_ephemeral_key_loads_with_one_value_free_warning() {
             .lines()
             .filter(|line| line.contains("ignored unrecognized ephemeralSettings"))
             .collect();
-        assert!(
-            !warnings.is_empty(),
-            "{provider}: the ignored key must be named on stderr: {stderr}"
+        assert_eq!(
+            warnings.len(),
+            1,
+            "{provider}: exactly one ignored-key warning per run: {stderr}"
         );
-        // One warning per profile-file load: the run-load line and the
-        // identical settings-resolution line, never a value or a second shape.
         let warning = warnings[0];
-        assert!(
-            warnings.iter().all(|line| *line == warning),
-            "{provider}: every warning line must be identical: {stderr}"
-        );
         assert_eq!(
             warning.matches("aaa-unknown").count(),
             1,
