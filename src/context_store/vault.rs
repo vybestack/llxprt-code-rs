@@ -4,7 +4,7 @@
 //! platform keychain in a later phase, and tests pass a fixed key. Erasure replaces the
 //! ciphertext with a tombstone, after which the plaintext is unreachable through the port.
 
-use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -119,7 +119,7 @@ impl NonceSource {
 
 /// Encrypted vault holding quarantined plaintext outside the sanitized spine.
 pub struct Vault {
-    cipher: Aes256Gcm,
+    cipher: PayloadCipher,
     slots: HashMap<String, Slot>,
     next: u64,
     nonces: NonceSource,
@@ -145,7 +145,7 @@ impl Vault {
 
     fn with_source(key: &VaultKey, nonces: NonceSource) -> Self {
         Self {
-            cipher: Aes256Gcm::new(key),
+            cipher: PayloadCipher(Aes256Gcm::new(key)),
             slots: HashMap::new(),
             next: 0,
             nonces,
@@ -163,21 +163,16 @@ impl Vault {
         let next = slot.checked_add(1).ok_or(VaultError::CorruptSlot)?;
         let nonce_bytes = self.nonces.next(slot)?;
         self.next = next;
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = self
+        let mut ciphertext = Vec::with_capacity(raw.len() + 16);
+        ciphertext.extend_from_slice(raw);
+        let tag = self
             .cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: raw,
-                    aad: handle.as_bytes(),
-                },
-            )
-            .map_err(|_| VaultError::Unavailable)?;
+            .seal(&nonce_bytes, handle.as_bytes(), &mut ciphertext);
+        ciphertext.extend_from_slice(&tag);
         self.slots.insert(
             handle.clone(),
             Slot::Live {
-                nonce: nonce.to_vec(),
+                nonce: nonce_bytes.to_vec(),
                 ciphertext,
             },
         );
@@ -190,16 +185,19 @@ impl Vault {
         match self.slots.get(handle) {
             None | Some(Slot::Tombstone) => Err(VaultError::UnknownHandle),
             Some(Slot::Live { nonce, ciphertext }) => {
-                let nonce = Nonce::from_slice(nonce);
-                self.cipher
-                    .decrypt(
-                        nonce,
-                        Payload {
-                            msg: ciphertext,
-                            aad: handle.as_bytes(),
-                        },
-                    )
-                    .map_err(|_| VaultError::OpenFailure)
+                let tag_at = ciphertext
+                    .len()
+                    .checked_sub(16)
+                    .ok_or(VaultError::OpenFailure)?;
+                let (body, tag) = ciphertext.split_at(tag_at);
+                let mut plaintext = body.to_vec();
+                self.cipher.open(
+                    nonce.as_slice().try_into().unwrap(),
+                    handle.as_bytes(),
+                    &mut plaintext,
+                    tag.try_into().unwrap(),
+                )?;
+                Ok(plaintext)
             }
         }
     }

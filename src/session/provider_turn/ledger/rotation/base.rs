@@ -252,3 +252,63 @@ pub(in crate::session::provider_turn::ledger) fn read_base(
     }
     Ok((turns, digest))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotated_base_authenticates_each_chunk_before_exposing_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = openat::Dir::open(root.path()).unwrap();
+        crate::session::nonce_reservation::initialize(&dir).unwrap();
+        let canary = "violet observatory ledger notes";
+        let reply = canary.repeat(2500).into_bytes();
+        let turns = [TurnRecord {
+            intent: gateway::SendIntent {
+                identity: "base-canary".into(),
+                branch: "b1".into(),
+                owner: "owner".into(),
+                epoch: 1,
+                context_version: 1,
+                request_hash: "a".repeat(64),
+                contract_hash: "b".repeat(64),
+                class: gateway::ProviderClass::AtMostOneAttempt,
+                kind: gateway::TurnKind::Conversation,
+                allowance: reply.len(),
+            },
+            status: gateway::Status::Pending,
+            response: Some(reply.clone()),
+            executions: Vec::new(),
+        }];
+        let mut file = tempfile::tempfile().unwrap();
+        let (len, digest) = write_base(&dir, &mut file, 1, 5, &turns).unwrap();
+        let mut bytes = vec![0; len as usize];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        let (header, stored) = bytes.split_at(HEADER_LEN);
+        let header: &[u8; HEADER_LEN] = header.try_into().unwrap();
+        assert!(u32_at(header, 92) > 2);
+        let encoded_canary = serde_json::to_vec(canary.as_bytes()).unwrap();
+        assert!(!stored
+            .windows(canary.len())
+            .any(|part| part == canary.as_bytes()));
+        assert!(!stored
+            .windows(encoded_canary.len())
+            .any(|part| part == encoded_canary));
+        let key = PayloadKey::open_existing(&dir, LEDGER_PURPOSE).unwrap();
+        let (decoded, observed) = read_base(stored, &key, header).unwrap();
+        assert_eq!(observed, digest);
+        assert_eq!(decoded[0].response.as_deref(), Some(reply.as_slice()));
+        let mut reader = BaseReader::new(stored, &key, header).unwrap();
+        assert_eq!(reader.fill_buf().unwrap().len(), CHUNK);
+        assert!(reader.buffer.capacity() <= CHUNK + TAG_LEN);
+        let (first, rest) = stored.split_at(CHUNK + CHUNK_OVERHEAD);
+        let (second, tail) = rest.split_at(CHUNK + CHUNK_OVERHEAD);
+        let reordered = [second, first, tail].concat();
+        assert!(verify_base(reordered.as_slice(), &key, header)
+            .unwrap_err()
+            .to_string()
+            .contains("authentication failed"));
+        assert!(verify_base(&stored[..stored.len() - 1], &key, header).is_err());
+    }
+}

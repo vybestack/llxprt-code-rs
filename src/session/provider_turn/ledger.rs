@@ -371,7 +371,7 @@ pub(in crate::session) fn inspect_frontier(
         check_base_frame(dir, &file, base)?;
     }
     if installed.sequence != 0 {
-        check_head_frame(dir, &file, &manifest, installed)?;
+        check_head_frame(dir, &file, &manifest, installed, installed == base)?;
     }
     let tail = (!retained && observed.len > proved.end_offset).then_some(Truncation {
         name,
@@ -386,6 +386,7 @@ fn check_head_frame(
     file: &std::fs::File,
     manifest: &LedgerManifest,
     end: &LedgerFrontier,
+    check_body: bool,
 ) -> Result<(), StoreError> {
     let frame_len = end.head_frame_len as usize;
     let offset = end
@@ -437,6 +438,27 @@ fn check_head_frame(
     }
     if is_base {
         check_base_frame(dir, file, end)?;
+    } else if check_body {
+        check_transition_head(dir, file, offset, end)?;
+    }
+    Ok(())
+}
+
+fn check_transition_head(
+    dir: &openat::Dir,
+    file: &std::fs::File,
+    offset: u64,
+    end: &LedgerFrontier,
+) -> Result<(), StoreError> {
+    let key = PayloadKey::open_existing(dir, LEDGER_PURPOSE)?;
+    let mut frame = vec![0; end.head_frame_len as usize];
+    file.read_exact_at(&mut frame, offset)
+        .map_err(|error| StoreError::Io(format!("read provider ledger head: {error}")))?;
+    let (_, digest) = decode_transition(&key, &mut frame)?;
+    if digest != end.head_digest {
+        return Err(StoreError::Corrupt(
+            "provider ledger head disagrees with its proof".into(),
+        ));
     }
     Ok(())
 }
