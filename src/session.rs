@@ -60,6 +60,7 @@ mod output_ownership;
 pub(crate) use output_ownership::validate_diagnostic_destination;
 pub(crate) mod keyed_digest;
 mod nonce_reservation;
+mod payload_crypto;
 mod replay;
 pub(crate) mod request_epoch;
 mod reserve;

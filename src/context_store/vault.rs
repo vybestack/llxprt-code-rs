@@ -4,13 +4,40 @@
 //! platform keychain in a later phase, and tests pass a fixed key. Erasure replaces the
 //! ciphertext with a tombstone, after which the plaintext is unreachable through the port.
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Vault key material (32 bytes for AES-256-GCM).
 pub type VaultKey = Key<Aes256Gcm>;
+
+pub(crate) struct PayloadCipher(Aes256Gcm);
+
+impl PayloadCipher {
+    pub(crate) fn new(key: &[u8; 32]) -> Self {
+        Self(Aes256Gcm::new(key.into()))
+    }
+
+    pub(crate) fn seal(&self, nonce: &[u8; 12], aad: &[u8], bytes: &mut [u8]) -> [u8; 16] {
+        self.0
+            .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, bytes)
+            .expect("bounded AES-GCM payload")
+            .into()
+    }
+
+    pub(crate) fn open(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        bytes: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), VaultError> {
+        self.0
+            .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, bytes, tag.into())
+            .map_err(|_| VaultError::OpenFailure)
+    }
+}
 
 /// Errors raised by the vault.
 #[derive(Debug, Clone, PartialEq, Eq)]

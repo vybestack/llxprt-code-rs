@@ -1,9 +1,8 @@
 //! Immutable bounded round payload frames with a copy-on-write branch/round index.
 //!
-//! This parallel archive is not yet the active session writer or reader. Callers
-//! must hold the session writer lock. Payload bytes are opaque to this module;
-//! storage cutover must provide the approved protected payload representation.
+//! Writers must hold the session writer lock.
 use super::*;
+use crate::session::payload_crypto::{PayloadKey, PayloadWriter, NONCE_LEN, TAG_LEN};
 use crate::session::records::{
     RecordHandle, RecordLocation, RoundFrontier, RoundIndexEntry, RoundIndexPage,
 };
@@ -18,15 +17,21 @@ pub(in crate::session) use recovery::{
     check_unproved_heads, inventory, reconcile_branch, BranchInspection, BranchRepair,
 };
 
-const ROUND_MAGIC: &[u8; 8] = b"LLXRR002";
-const ROUND_FRAME_VERSION: u32 = 2;
-const ROUND_HEADER_LEN: usize = 64;
+const ROUND_MAGIC: &[u8; 8] = b"LLXRR011";
+const ROUND_FRAME_VERSION: u32 = 11;
+const ROUND_HEADER_LEN: usize = 76 + NONCE_LEN;
 const ROUND_DIGEST_LEN: usize = 16;
 const MAX_ROUND_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_ROUND_VALUE_BYTES: usize = crate::session::MAX_SESSION_BYTES + 1024 * 1024;
 const MAX_ROUND_CHUNKS: usize = MAX_ROUND_VALUE_BYTES.div_ceil(MAX_ROUND_CHUNK_BYTES);
 const DESCRIPTOR_CHUNK_INDEX: u32 = u32::MAX;
-const MAX_ROUND_FRAME_BYTES: usize = ROUND_HEADER_LEN + MAX_ROUND_CHUNK_BYTES + ROUND_DIGEST_LEN;
+const MAX_ROUND_FRAME_BYTES: usize = round_frame_len(MAX_ROUND_CHUNK_BYTES);
+const ROUND_PURPOSE: &[u8] = b"llxprt round archive v11";
+
+const fn round_frame_len(payload: usize) -> usize {
+    ROUND_HEADER_LEN + payload + TAG_LEN + ROUND_DIGEST_LEN
+}
+
 const ROUND_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,7 +331,8 @@ fn read_payload_at(
 ) -> Result<Vec<u8>, StoreError> {
     #[cfg(test)]
     PAYLOAD_READS.with_borrow_mut(|reads| reads.push(ordinal));
-    let frame = read_round_frame(dir, branch, ordinal, location)?;
+    let key = PayloadKey::open_existing(dir, ROUND_PURPOSE)?;
+    let frame = read_round_frame(dir, &key, branch, ordinal, location)?;
     if frame.chunk_index == 0 && frame.chunk_count == 1 {
         return Ok(frame.payload);
     }
@@ -362,7 +368,7 @@ fn read_payload_at(
             frame_len: chunk_location.frame_len,
             digest: chunk_location.digest,
         };
-        let decoded = read_round_frame(dir, branch, ordinal, chunk)?;
+        let decoded = read_round_frame(dir, &key, branch, ordinal, chunk)?;
         let expected_len = if index + 1 == expected_chunks {
             total_len - index * MAX_ROUND_CHUNK_BYTES
         } else {
@@ -388,6 +394,7 @@ fn read_payload_at(
 
 fn read_round_frame(
     dir: &openat::Dir,
+    key: &PayloadKey,
     branch: RecordHandle,
     ordinal: u64,
     location: RecordLocation,
@@ -406,7 +413,7 @@ fn read_round_frame(
     let mut frame = vec![0; location.frame_len as usize];
     file.read_exact(&mut frame)
         .map_err(|_| StoreError::Corrupt("indexed round frame is truncated".into()))?;
-    decode_round_frame(&frame, branch, ordinal, location)
+    decode_round_frame(key, frame, branch, ordinal, location)
 }
 
 fn frame_location(
@@ -666,47 +673,54 @@ fn append_segment_frame(
     Ok(())
 }
 
-fn encode_round_frame(
+#[derive(Clone, Copy)]
+struct FrameIdentity {
     branch: RecordHandle,
     ordinal: u64,
     handle: RecordHandle,
+    segment: u32,
+    offset: u64,
+}
+
+fn encode_round_frame(
+    writer: &mut PayloadWriter,
+    identity: FrameIdentity,
     chunk_index: u32,
     chunk_count: u32,
     payload: &[u8],
 ) -> Result<Vec<u8>, StoreError> {
-    if payload.len() > MAX_ROUND_CHUNK_BYTES
-        || chunk_count == 0
-        || (chunk_index != DESCRIPTOR_CHUNK_INDEX && chunk_index >= chunk_count)
-        || (chunk_index == DESCRIPTOR_CHUNK_INDEX && chunk_count < 2)
-    {
-        return Err(StoreError::Invalid(
-            "round frame chunk metadata is invalid".into(),
-        ));
-    }
+    assert!(payload.len() <= MAX_ROUND_CHUNK_BYTES);
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| StoreError::Invalid("round payload exceeds its frame limit".into()))?;
-    let mut frame = Vec::with_capacity(ROUND_HEADER_LEN + payload.len() + ROUND_DIGEST_LEN);
+    let mut frame = Vec::with_capacity(round_frame_len(payload.len()));
     frame.extend_from_slice(ROUND_MAGIC);
     frame.extend_from_slice(&ROUND_FRAME_VERSION.to_le_bytes());
-    frame.extend_from_slice(&branch.0);
-    frame.extend_from_slice(&ordinal.to_le_bytes());
-    frame.extend_from_slice(&handle.0);
+    frame.extend_from_slice(&identity.branch.0);
+    frame.extend_from_slice(&identity.ordinal.to_le_bytes());
+    frame.extend_from_slice(&identity.handle.0);
     frame.extend_from_slice(&payload_len.to_le_bytes());
     frame.extend_from_slice(&chunk_index.to_le_bytes());
     frame.extend_from_slice(&chunk_count.to_le_bytes());
+    frame.extend_from_slice(&identity.segment.to_le_bytes());
+    frame.extend_from_slice(&identity.offset.to_le_bytes());
+    frame.extend_from_slice(&[0; NONCE_LEN]);
     frame.extend_from_slice(payload);
+    let (header, body) = frame.split_at_mut(ROUND_HEADER_LEN);
+    let tag = writer.seal(header, body)?;
+    frame.extend_from_slice(&tag);
     let digest = digest_prefix(&frame);
     frame.extend_from_slice(&digest);
     Ok(frame)
 }
 
 fn decode_round_frame(
-    frame: &[u8],
+    key: &PayloadKey,
+    mut frame: Vec<u8>,
     branch: RecordHandle,
     ordinal: u64,
     location: RecordLocation,
 ) -> Result<DecodedRoundFrame, StoreError> {
-    if frame.len() < ROUND_HEADER_LEN + ROUND_DIGEST_LEN
+    if frame.len() < round_frame_len(0)
         || frame.len() > MAX_ROUND_FRAME_BYTES
         || &frame[..8] != ROUND_MAGIC
         || u32::from_le_bytes(frame[8..12].try_into().expect("fixed round header"))
@@ -714,6 +728,8 @@ fn decode_round_frame(
         || frame[12..28] != branch.0
         || u64::from_le_bytes(frame[28..36].try_into().expect("fixed round header")) != ordinal
         || frame[36..52] != location.handle.0
+        || frame[64..68] != location.segment.to_le_bytes()
+        || frame[68..76] != location.offset.to_le_bytes()
     {
         return Err(StoreError::Corrupt(
             "indexed round frame header is invalid".into(),
@@ -723,10 +739,7 @@ fn decode_round_frame(
         u32::from_le_bytes(frame[52..56].try_into().expect("fixed round header")) as usize;
     let chunk_index = u32::from_le_bytes(frame[56..60].try_into().expect("fixed round header"));
     let chunk_count = u32::from_le_bytes(frame[60..64].try_into().expect("fixed round header"));
-    let expected_len = ROUND_HEADER_LEN
-        .checked_add(payload_len)
-        .and_then(|length| length.checked_add(ROUND_DIGEST_LEN))
-        .ok_or_else(|| StoreError::Corrupt("round frame length overflow".into()))?;
+    let expected_len = round_frame_len(payload_len);
     if payload_len > MAX_ROUND_CHUNK_BYTES
         || chunk_count == 0
         || chunk_count as usize > MAX_ROUND_CHUNKS
@@ -745,10 +758,15 @@ fn decode_round_frame(
             "indexed round frame digest mismatch".into(),
         ));
     }
+    let trailer = frame.len() - ROUND_DIGEST_LEN;
+    let (header, sealed) = frame[..trailer].split_at_mut(ROUND_HEADER_LEN);
+    key.open(header, sealed)?;
+    frame.copy_within(ROUND_HEADER_LEN..ROUND_HEADER_LEN + payload_len, 0);
+    frame.truncate(payload_len);
     Ok(DecodedRoundFrame {
         chunk_index,
         chunk_count,
-        payload: frame[ROUND_HEADER_LEN..ROUND_HEADER_LEN + payload_len].to_vec(),
+        payload: frame,
     })
 }
 

@@ -308,6 +308,7 @@ fn checkpoint_event(round: RoundRecord) -> log::Event {
 
 fn loaded_reserved_session(root: &std::path::Path) -> (openat::Dir, LoadedStore) {
     let dir = open(root);
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     let state = SessionState::empty("round-crash");
     let manifest = initial_manifest(
         &dir,
