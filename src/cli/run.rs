@@ -41,8 +41,7 @@ pub fn run_profiled(
     // Resolve every settings layer before production dependencies can read credentials.
     let settings = resolve_settings_in(&args, config_home.as_path())?;
     let dependencies = RuntimeDependencies::production(config_home, args.localoauth, true);
-    let mut profile = resolve_profile(&args, settings.paths.config_root.value.as_path())?;
-    warn_ignored_ephemeral_keys(&profile);
+    let mut profile = resolve_run_profile(&args, settings.paths.config_root.value.as_path())?;
     apply_runtime_settings(&mut profile, &settings)?;
     profile_event(&profiler, "profile_parsed", Default::default())?;
     let cwd = resolve_cwd(&args)?;
