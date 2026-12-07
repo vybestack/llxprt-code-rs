@@ -96,16 +96,21 @@ pub(crate) fn serialized_len(value: &impl serde::Serialize) -> usize {
 }
 
 pub fn estimate_request_bytes(requests: &[serdes_ai::core::ModelRequest]) -> usize {
-    let mut n = REQUEST_FIXED_OVERHEAD_BYTES;
-    for r in requests {
-        n = n.saturating_add(PER_REQUEST_OVERHEAD_BYTES);
-        for p in &r.parts {
-            n = n
-                .saturating_add(PER_PART_OVERHEAD_BYTES)
-                .saturating_add(serialized_len(p));
-        }
-    }
-    n
+    requests
+        .iter()
+        .fold(REQUEST_FIXED_OVERHEAD_BYTES, |n, request| {
+            n.saturating_add(estimate_one_request(request))
+        })
+}
+
+pub(super) fn estimate_one_request(request: &serdes_ai::core::ModelRequest) -> usize {
+    request
+        .parts
+        .iter()
+        .fold(PER_REQUEST_OVERHEAD_BYTES, |n, part| {
+            n.saturating_add(PER_PART_OVERHEAD_BYTES)
+                .saturating_add(serialized_len(part))
+        })
 }
 
 /// Whether the complete outgoing request (parts + tool schemas) is over the conservative
