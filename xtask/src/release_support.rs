@@ -71,7 +71,7 @@ impl ReleaseChild {
                     std::io::Error::last_os_error()
                 ));
             }
-            // Give helpers (notably the publisher) time to unwind their own private state.
+            // Give helpers time to unwind their own private state.
             let reaped = self.reap_until(self.termination_grace)?;
             // Scope::drop kills descendants even if the command leader exited first.
             drop(self.scope.take());
@@ -155,12 +155,6 @@ pub fn python(root: &Path, script: &str) -> Command {
         .arg(root.join("scripts").join(script))
         .current_dir(root)
         .env("PYTHONDONTWRITEBYTECODE", "1");
-    command
-}
-
-pub fn cargo(root: &Path) -> Command {
-    let mut command = Command::new("cargo");
-    command.arg("+1.88.0").current_dir(root);
     command
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compatibility entrypoint. Release orchestration lives in xtask; keeping this tiny
-# wrapper avoids breaking local callers while CI invokes cargo xtask directly.
+# wrapper keeps existing local callers working.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"

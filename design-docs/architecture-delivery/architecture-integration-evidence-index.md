@@ -79,18 +79,16 @@ For **both** toolchains run the existing CI-equivalent commands:
   `--all-features`, and Responses tests and all-target Clippy as specified by CI.
 
 Also run denied-warning root/xtask rustdoc at MSRV, the coupling comparison gate against
-the exact base, and the existing strict `cargo +1.88.0 xtask release-gates`. The release
-chain includes compat/debt/provenance checks, release builds, adversarial bundle fixtures
-and extracted-source empty-home offline tests/builds/direct-vendor tests. A standalone
-bundle verify does not execute extracted code and cannot substitute for that chain.
+the exact base, and `cargo xtask release-gates`. The release
+gates include compatibility, coupling, provenance, workspace and direct vendor tests,
+and a release build from the checkout.
 Rebuild/hash the stock release binary independently. The local offline advisory-cache
 check is not CI's pinned online audit; report unavailable audit evidence honestly and
-leave the required CI audit job intact. Linux/macOS CI remains authoritative for platforms
+leave the CI audit job intact. Linux/macOS CI remains authoritative for platforms
 not exercised locally. No test, lint, debt, compatibility or required-check exceptions
 are introduced by this index.
 
-Run the skill's source-input pipeline with both `PIPESTATUS` entries recorded. Before
-publishing, confirm the gates still bind the exact candidate and the tracked tree is clean.
+Before opening the PR, confirm the gates ran on the exact candidate and the tracked tree is clean.
 No compatibility exception is authorized unless an Andrew-approved issue is listed in
 `compat-ledger.md`; no such ledger exists at this inventory base.
 

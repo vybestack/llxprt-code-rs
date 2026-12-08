@@ -13,7 +13,7 @@ fn historical_grade_cli_propagates_preservation_and_cargo_failures() {
         .current_dir(root)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
-        .expect("python3 is required by the source-bundle and release gates");
+        .expect("python3 is required for the edit-recovery fixtures");
     assert!(
         output.status.success(),
         "historical grade CLI regression failed: {}\nstdout: {}\nstderr: {}",

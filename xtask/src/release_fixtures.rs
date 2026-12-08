@@ -8,8 +8,6 @@ pub fn run(root: &Path, name: &str) -> Result {
         "test-vendor-provenance" => "vendor_provenance.py",
         "test-provider-features" => "provider_features.py",
         "test-dependency-inventory" => "dependency_inventory.py",
-        "test-release-workflow" => "release_workflow.py",
-        "test-source-bundle-verifier" => "source_bundle.py",
         "test-issue1-operator-protocol-runner" => "operator_protocol.py",
         _ => return Err(format!("unknown release fixture: {name}")),
     };

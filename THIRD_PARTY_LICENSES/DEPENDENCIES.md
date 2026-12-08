@@ -59,6 +59,5 @@ serdes-ai-streaming, serdes-ai-tools, serdes-ai-toolsets, serdes-ai-macros at
 - The transitive closure of those crates' own (registry) dependencies is not enumerated
   here; `Cargo.lock` is the authoritative list of every locked crate if you need it.
 - This document is not a legal license compliance statement. Confirm license texts and any
-  redistribution obligations yourself before distributing anything. Project release gates use
-  the verified source-bundle pipeline rather than `cargo package`; `publish = false` separately
-  prevents publication of this crate to a registry.
+  redistribution obligations yourself before distributing anything. Release gates build from the
+  checkout rather than using `cargo package`; `publish = false` keeps the crate off registries.
