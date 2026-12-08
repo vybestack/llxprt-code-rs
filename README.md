@@ -449,6 +449,11 @@ closure. `python3 scripts/verify-registry-vendor.py` checks its locked package i
 checksums, and file digests. `bash scripts/verify-vendor-licenses.sh` also checks SerdesAI
 provenance by reconstructing the patched vendor tree from the upstream archives.
 
+On pull requests, lint and the Linux stable, Linux 1.88, and macOS stable test legs run
+in parallel. Pushes to `main` and `v*` tags add macOS 1.88 and an offline release build.
+The audit runs on those pushes, daily on `main`, and on pull requests that change a lockfile,
+the root manifest, or `registry-vendor/`.
+
 The CI audit uses pinned `cargo-audit` and fetches advisories. The local gate uses
 `cargo audit --no-fetch` when installed, which requires an existing advisory cache.
 Set `LLXPRT_SKIP_LOCAL_AUDIT=1` to run the rest of the local gates without that cache.

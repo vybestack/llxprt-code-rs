@@ -35,7 +35,7 @@ pub fn run_release_gates(root: &Path) -> Result<(), String> {
     run_release_gate_phase(&mut output, "compat gate", || crate::compat::run(root))?;
     run_release_gate_phase(
         &mut output,
-        "direct vendored SerdesAI feature surfaces and OpenAI tests",
+        "direct vendored SerdesAI lint, tests and feature surfaces",
         || run_direct_vendor_checks(root),
     )?;
     run_release_gate_phase(&mut output, "MSRV rustdoc", || run_docs(root))?;
@@ -206,84 +206,18 @@ fn run_workspace_checks(root: &Path) -> Result<(), String> {
 }
 
 fn run_direct_vendor_checks(root: &Path) -> Result<(), String> {
-    heading("direct vendored SerdesAI feature surfaces and OpenAI tests");
+    heading("direct vendored SerdesAI lint, tests and feature surfaces");
     let target = TempDir::new("llxprt-vendor-target")?;
+    let env = [
+        ("CARGO_TARGET_DIR", target.path().as_os_str()),
+        ("RUSTUP_TOOLCHAIN", OsStr::new("1.88.0")),
+    ];
+    run_with_env(root, "bash", &["scripts/test-vendor-crates.sh"], &env)?;
     run_with_env(
         root,
         "bash",
         &["scripts/test-vendor-feature-surfaces.sh"],
-        &[("CARGO_TARGET_DIR", target.path().as_os_str())],
-    )?;
-    vendor_cargo(
-        root,
-        &target,
-        "clippy",
-        "vendor/serdes-ai-responses/Cargo.toml",
-        &[],
-    )?;
-    vendor_cargo(
-        root,
-        &target,
-        "test",
-        "vendor/serdes-ai-responses/Cargo.toml",
-        &[],
-    )?;
-    let provider_features = ["--no-default-features", "--features", "openai"];
-    vendor_cargo(
-        root,
-        &target,
-        "clippy",
-        "vendor/serdes-ai-providers/Cargo.toml",
-        &provider_features,
-    )?;
-    vendor_cargo(
-        root,
-        &target,
-        "test",
-        "vendor/serdes-ai-providers/Cargo.toml",
-        &provider_features,
-    )?;
-    let model_features = ["--features", "openai"];
-    vendor_cargo(
-        root,
-        &target,
-        "clippy",
-        "vendor/serdes-ai-models/Cargo.toml",
-        &model_features,
-    )?;
-    vendor_cargo(
-        root,
-        &target,
-        "test",
-        "vendor/serdes-ai-models/Cargo.toml",
-        &model_features,
-    )
-}
-
-fn vendor_cargo(
-    root: &Path,
-    target: &TempDir,
-    operation: &str,
-    manifest: &str,
-    features: &[&str],
-) -> Result<(), String> {
-    let mut args = vec![
-        TOOLCHAIN,
-        operation,
-        "--offline",
-        "--locked",
-        "--manifest-path",
-        manifest,
-    ];
-    args.extend_from_slice(features);
-    if operation == "clippy" {
-        args.extend_from_slice(&["--all-targets", "--", "-D", "warnings"]);
-    }
-    run_with_env(
-        root,
-        "cargo",
-        &args,
-        &[("CARGO_TARGET_DIR", target.path().as_os_str())],
+        &env,
     )
 }
 
