@@ -426,6 +426,10 @@ impl ProposalOnlyController {
     pub fn events(&self) -> &[PolicyEvent] {
         &self.events
     }
+    pub(crate) fn clear_pending_events(&mut self) {
+        self.events.clear();
+    }
+
     /// Restores current-format durable policy events and epoch accounting.
     pub fn restore_history(
         &mut self,

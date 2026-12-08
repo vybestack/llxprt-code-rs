@@ -3,6 +3,7 @@ use super::*;
 fn test_dir() -> (tempfile::TempDir, openat::Dir) {
     let root = tempfile::tempdir().unwrap();
     let dir = openat::Dir::open(root.path()).unwrap();
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     (root, dir)
 }
 
@@ -39,7 +40,7 @@ fn index_pages_roll_over_and_locations_track_multiple_segments() {
         0,
         RecordHandle([1; 16]),
         &[1; 96],
-        180,
+        round_frame_len(96) as u64 + 4,
         true,
     )
     .unwrap();
@@ -49,7 +50,7 @@ fn index_pages_roll_over_and_locations_track_multiple_segments() {
         1,
         RecordHandle([2; 16]),
         &[2; 96],
-        180,
+        round_frame_len(96) as u64 + 4,
         true,
     )
     .unwrap();
@@ -77,9 +78,10 @@ fn maximum_round_chunk_descriptor_fits_one_bounded_frame() {
     };
     let bytes = serde_json::to_vec(&descriptor).unwrap();
     assert!(bytes.len() <= MAX_ROUND_CHUNK_BYTES);
-    let frame = encode_round_frame(
+    let (_root, dir) = test_dir();
+    let frame = fixture_frame(
+        &dir,
         RecordHandle([0x35; 16]),
-        0,
         RecordHandle([0x72; 16]),
         DESCRIPTOR_CHUNK_INDEX,
         MAX_ROUND_CHUNKS as u32,
@@ -100,7 +102,7 @@ fn large_round_payload_is_stored_in_bounded_frames_and_replayed_exactly() {
 
     let location = append_round(&dir, branch, 0, handle, &payload).unwrap();
     assert!(location.frame_len as usize <= MAX_ROUND_FRAME_BYTES);
-    let descriptor = read_round_frame(&dir, branch, 0, location).unwrap();
+    let descriptor = read_fixture_frame(&dir, branch, location).unwrap();
     assert_eq!(descriptor.chunk_index, DESCRIPTOR_CHUNK_INDEX);
     assert_eq!(descriptor.chunk_count, 4);
     assert_eq!(read_round(&dir, branch, 0).unwrap().unwrap(), payload);
@@ -115,14 +117,14 @@ fn retry_truncates_unindexed_chunk_tail_and_rebuilds_descriptor() {
         .map(|index| (index % 251) as u8)
         .collect();
     let first_chunk = &payload[..MAX_ROUND_CHUNK_BYTES];
-    let frame = encode_round_frame(branch, 0, handle, 0, 3, first_chunk).unwrap();
+    let frame = fixture_frame(&dir, branch, handle, 0, 3, first_chunk).unwrap();
     let first_location = frame_location(handle, 0, 0, &frame).unwrap();
     append_segment_frame(&dir, branch, &first_location, &frame, true).unwrap();
 
     let location = append_round(&dir, branch, 0, handle, &payload).unwrap();
     assert_eq!(read_round(&dir, branch, 0).unwrap().unwrap(), payload);
     assert_eq!(
-        read_round_frame(&dir, branch, 0, location)
+        read_fixture_frame(&dir, branch, location)
             .unwrap()
             .chunk_index,
         DESCRIPTOR_CHUNK_INDEX
@@ -138,7 +140,7 @@ fn corrupt_committed_round_chunk_is_rejected() {
     let handle = RecordHandle([0x75; 16]);
     let payload = vec![0x5a; MAX_ROUND_CHUNK_BYTES + 19];
     let location = append_round(&dir, branch, 0, handle, &payload).unwrap();
-    let descriptor_frame = read_round_frame(&dir, branch, 0, location).unwrap();
+    let descriptor_frame = read_fixture_frame(&dir, branch, location).unwrap();
     let descriptor: RoundDescriptor = serde_json::from_slice(&descriptor_frame.payload).unwrap();
     let chunk = descriptor.chunks[0];
     let mut file = crate::session::open_regular_at(
@@ -189,7 +191,7 @@ fn frame_larger_than_segment_limit_is_rejected_before_write() {
     let (_root, dir) = test_dir();
     let branch = RecordHandle([0x3b; 16]);
     let payload = [0x7d; 96];
-    let limit = (ROUND_HEADER_LEN + payload.len() + ROUND_DIGEST_LEN - 1) as u64;
+    let limit = (round_frame_len(payload.len()) - 1) as u64;
     assert!(matches!(
         append_round_with_segment_limit(
             &dir,
@@ -216,7 +218,7 @@ fn chunked_round_payload_rolls_across_segments() {
         0,
         RecordHandle([0x77; 16]),
         &payload,
-        65_650,
+        MAX_ROUND_FRAME_BYTES as u64 + 2,
         true,
     )
     .unwrap();
@@ -282,7 +284,7 @@ fn unindexed_frame_tail_is_truncated_before_retry_append() {
     let branch = RecordHandle([0x44; 16]);
     let handle = RecordHandle([0x21; 16]);
     let payload = b"durable frame with no published index";
-    let frame = encode_round_frame(branch, 0, handle, 0, 1, payload).unwrap();
+    let frame = fixture_frame(&dir, branch, handle, 0, 1, payload).unwrap();
     let location = RecordLocation {
         handle,
         segment: 0,
@@ -305,7 +307,7 @@ fn published_page_without_head_is_recovered_idempotently() {
     let branch = RecordHandle([0x45; 16]);
     let handle = RecordHandle([0x22; 16]);
     let payload = b"page precedes branch head";
-    let frame = encode_round_frame(branch, 0, handle, 0, 1, payload).unwrap();
+    let frame = fixture_frame(&dir, branch, handle, 0, 1, payload).unwrap();
     let location = RecordLocation {
         handle,
         segment: 0,
@@ -354,4 +356,62 @@ fn interrupted_index_publication_is_resolved_by_retry() {
 
 fn dir_path_for_test(root: &tempfile::TempDir) -> &std::path::Path {
     root.path()
+}
+
+fn fixture_frame(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    handle: RecordHandle,
+    index: u32,
+    count: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let mut writer = PayloadWriter::open(dir, ROUND_PURPOSE)?;
+    encode_round_frame(
+        &mut writer,
+        FrameIdentity {
+            branch,
+            handle,
+            ordinal: 0,
+            segment: 0,
+            offset: 0,
+        },
+        index,
+        count,
+        payload,
+    )
+}
+
+fn read_fixture_frame(
+    dir: &openat::Dir,
+    branch: RecordHandle,
+    location: RecordLocation,
+) -> Result<DecodedRoundFrame, StoreError> {
+    let key = PayloadKey::open_existing(dir, ROUND_PURPOSE)?;
+    read_round_frame(dir, &key, branch, 0, location)
+}
+
+#[test]
+fn round_authentication_rejects_rebinding_and_modified_ciphertext() {
+    let (_root, dir) = test_dir();
+    let branch = RecordHandle([1; 16]);
+    let handle = RecordHandle([2; 16]);
+    let frame = fixture_frame(&dir, branch, handle, 0, 1, b"round payload").unwrap();
+    let key = PayloadKey::open_existing(&dir, ROUND_PURPOSE).unwrap();
+    let wrong = PayloadKey::new(&[0; 32], ROUND_PURPOSE);
+    let location = frame_location(handle, 0, 0, &frame).unwrap();
+    assert!(decode_round_frame(&wrong, frame.clone(), branch, 0, location).is_err());
+    for change in [12, 68, ROUND_HEADER_LEN, frame.len() - ROUND_DIGEST_LEN - 1] {
+        let mut altered = frame.clone();
+        altered[change] ^= 1;
+        let new_branch = RecordHandle(altered[12..28].try_into().unwrap());
+        let offset = u64::from_le_bytes(altered[68..76].try_into().unwrap());
+        let new_location = frame_location(handle, 0, offset, &altered).unwrap();
+        let trailer = altered.len() - ROUND_DIGEST_LEN;
+        altered[trailer..].copy_from_slice(&new_location.digest);
+        let error = decode_round_frame(&key, altered, new_branch, 0, new_location)
+            .err()
+            .expect("modified authenticated bytes refused");
+        assert!(error.to_string().contains("authentication failed"));
+    }
 }

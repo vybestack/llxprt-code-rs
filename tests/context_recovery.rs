@@ -719,7 +719,7 @@ fn checkpoint_digests_cover_exactly_the_content_they_name() {
 
     // One publication is one generation: read the spine and its checkpoints
     // from the same store state.
-    let spine = artifact(&first, "sanitized");
+    let spine = decoded_spine(&first);
     let checkpoints = artifact(&first, "checkpoints");
     let lines: Vec<&[u8]> = checkpoints.split(|byte| *byte == b'\n').collect();
     assert!(
@@ -754,7 +754,7 @@ fn checkpoint_digests_cover_exactly_the_content_they_name() {
         );
         assert_eq!(
             spine_digest,
-            fnv1a64(&prefix),
+            checkpoint_digest(&first, &prefix),
             "spine_digest covers exactly the {applied}-record prefix the line names"
         );
         applied_seen.push(applied);
@@ -790,7 +790,7 @@ fn checkpoint_digests_cover_exactly_the_content_they_name() {
     );
     assert_eq!(
         last["spine_digest"].as_u64().unwrap(),
-        fnv1a64(&whole),
+        checkpoint_digest(&first, &whole),
         "the final checkpoint digest covers the whole published spine"
     );
 
@@ -818,7 +818,7 @@ fn checkpoint_digests_cover_exactly_the_content_they_name() {
     );
     a.run(&second, &second_turn)
         .expect("the restarted turn runs on the recovered store");
-    let spine2 = artifact(&second, "sanitized");
+    let spine2 = decoded_spine(&second);
     let checkpoints2 = artifact(&second, "checkpoints");
     let frames2 = frame_list(&spine2);
     assert!(
@@ -841,7 +841,7 @@ fn checkpoint_digests_cover_exactly_the_content_they_name() {
         );
         assert_eq!(
             checkpoint["spine_digest"].as_u64().unwrap(),
-            fnv1a64(&prefix),
+            checkpoint_digest(&first, &prefix),
             "the second generation's lines still digest their own prefix"
         );
         last_applied = last_applied.max(applied);
@@ -851,6 +851,62 @@ fn checkpoint_digests_cover_exactly_the_content_they_name() {
         frames2.len(),
         "the second generation's final line names every record it published"
     );
+}
+
+fn root_secret(store: &SessionStore) -> Vec<u8> {
+    std::fs::read(store.session_dir.join("context-vault-key")).unwrap()
+}
+
+fn hmac(key: &[u8], bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut inner_pad = [0x36; 64];
+    let mut outer_pad = [0x5c; 64];
+    for (i, byte) in key.iter().enumerate() {
+        inner_pad[i] ^= byte;
+        outer_pad[i] ^= byte;
+    }
+    let mut inner = Sha256::new_with_prefix(inner_pad);
+    inner.update(bytes);
+    let mut outer = Sha256::new_with_prefix(outer_pad);
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+fn checkpoint_digest(store: &SessionStore, prefix: &[u8]) -> u64 {
+    let key = hmac(&root_secret(store), b"llxprt spine checkpoint v11");
+    u64::from_le_bytes(hmac(&key, prefix)[..8].try_into().unwrap())
+}
+
+/// Reconstructs the logical frame bytes independently from the stored format.
+fn decoded_spine(store: &SessionStore) -> Vec<u8> {
+    use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit as _};
+    let bytes = artifact(store, "sanitized");
+    let key = hmac(&root_secret(store), b"llxprt sanitized spine v11");
+    let cipher = Aes256Gcm::new((&key).into());
+    let mut logical = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let len_bytes: [u8; 4] = bytes[at + 20..at + 24].try_into().unwrap();
+        logical.extend_from_slice(&len_bytes);
+        let len = u32::from_le_bytes(len_bytes) as usize + 8;
+        for offset in (0..len).step_by(65536) {
+            let hdr = &bytes[at..at + 40];
+            at += 40;
+            let n = (len - offset).min(65536);
+            let mut body = bytes[at..at + n].to_vec();
+            cipher
+                .decrypt_in_place_detached(
+                    hdr[28..].into(),
+                    hdr,
+                    &mut body,
+                    bytes[at + n..at + n + 16].into(),
+                )
+                .unwrap();
+            logical.extend_from_slice(&body);
+            at += n + 16;
+        }
+    }
+    logical
 }
 
 /// The spine's framed records, exactly as `Spine::encode` frames them.
@@ -1058,6 +1114,9 @@ fn symlinked_vault_key_artifact_never_mints_a_fresh_key() {
     let key_before = std::fs::read(&key_path).unwrap();
     assert_eq!(key_before.len(), 32, "the vault key artifact exists");
 
+    let second = reopen(&first);
+    let second_turn = reserved(&second, Some(1), None, "P2", &cwd).unwrap();
+
     // Symlink the key artifact: opening it with O_NOFOLLOW fails with a kind
     // other than NotFound, so the key seam must surface the failure instead
     // of minting a NEW key over it.
@@ -1065,8 +1124,6 @@ fn symlinked_vault_key_artifact_never_mints_a_fresh_key() {
     std::fs::rename(&key_path, &target).unwrap();
     std::os::unix::fs::symlink("context-vault-key-real", &key_path).unwrap();
 
-    let second = reopen(&first);
-    let second_turn = reserved(&second, Some(1), None, "P2", &cwd).unwrap();
     let a = agent(Box::new(MockBackend::new(vec![result("done")])), &cwd);
     let refused = a.run(&second, &second_turn);
     assert!(
@@ -1203,7 +1260,7 @@ fn production_secret_corpus_never_reaches_the_durable_artifacts() {
     // The sanitized evidence the redactor produced is still reachable, so the
     // secret was replaced in place rather than dropped.
     assert!(
-        String::from_utf8_lossy(&sanitized).contains("unexpected trailing frame"),
+        String::from_utf8_lossy(&decoded_spine(&store)).contains("unexpected trailing frame"),
         "the preserved exact span is still addressable after redaction"
     );
 }
@@ -1552,7 +1609,7 @@ fn content_and_sanitized_handles_share_one_digest_basis() {
     // The handle names the sanitized bytes the record itself carries: the
     // spine is readable, so the payload that produced the handle is the
     // recorded one, and the re-derivation below compares them exactly.
-    let sanitized = artifact(&store, "sanitized");
+    let sanitized = decoded_spine(&store);
     assert!(
         sanitized.windows(base.len()).any(|w| w == base.as_bytes()),
         "the sanitized spine holds the payload the handle names"
@@ -1584,7 +1641,7 @@ fn content_and_sanitized_handles_share_one_digest_basis() {
     // be recomputed from exactly the recorded bytes. The persisted handle must
     // equal that re-derivation, and it must differ from a handle computed over
     // the RAW input, which is the divergence F11 forbids.
-    let recorded = artifact(&store, "sanitized");
+    let recorded = decoded_spine(&store);
     let filler: String = "y".repeat(1024);
     let payload = frame_bodies(&recorded)
         .into_iter()
@@ -2152,4 +2209,189 @@ fn a_raised_floor_stops_mid_size_results_being_digested() {
         still.starts_with("CTXDIGEST v1 tool=read_file "),
         "the baseline floor still digests the corpus: {still}"
     );
+}
+
+mod encrypted_artifacts {
+    use super::*;
+
+    const CANARY: &str = "field notes from the violet observatory";
+
+    fn fixture() -> SessionStore {
+        let cwd = workspace();
+        let store = store("encrypted-artifacts");
+        std::fs::write(
+            cwd.join("notes.txt"),
+            format!("{CANARY}\n{}", "x".repeat(4096)),
+        )
+        .unwrap();
+        let mut round = result(CANARY);
+        round.finish_reason = Some(FinishReason::ToolCall);
+        round.calls.push(ToolCall {
+            id: CANARY.into(),
+            name: "read_file".into(),
+            args_json: r#"{"path":"notes.txt"}"#.into(),
+        });
+        let turn = reserved(&store, None, None, "Read the notes", &cwd).unwrap();
+        agent(
+            Box::new(MockBackend::new(vec![round, result(CANARY)])),
+            &cwd,
+        )
+        .run(&store, &turn)
+        .unwrap();
+        store
+    }
+
+    fn inventory(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                files.extend(inventory(&path));
+            } else {
+                files.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+        files
+    }
+
+    fn scan(artifact: &str, matches: impl Fn(&str) -> bool) {
+        let store = fixture();
+        let files = inventory(&store.session_dir);
+        let mut count = 0;
+        for (path, bytes) in &files {
+            if matches(path.file_name().unwrap().to_str().unwrap()) {
+                count += 1;
+                assert!(
+                    !windows_contain(bytes, CANARY.as_bytes()),
+                    "plaintext canary in {artifact}"
+                );
+            }
+        }
+        assert!(count > 0, "no {artifact} files scanned");
+        let fresh = reopen(&store);
+        let page = fresh.context_read_page(0..1024, 1024).unwrap();
+        assert!(windows_contain(&page.bytes, CANARY.as_bytes()));
+        assert!(
+            inventory(&store.session_dir) == files,
+            "read-only spine changed files"
+        );
+        assert!(
+            serde_json::to_string(&fresh.read_archived_round("b1", 0).unwrap())
+                .unwrap()
+                .contains(CANARY)
+        );
+    }
+
+    #[test]
+    fn round_archive_does_not_store_the_turn_canary_in_plaintext() {
+        scan("round archive", |name| {
+            name.starts_with("round-data-") || name.starts_with("round-index-")
+        });
+    }
+
+    #[test]
+    fn provider_ledger_does_not_store_the_turn_canary_in_plaintext() {
+        scan("provider ledger", |name| {
+            name.starts_with("provider-turn-ledger")
+        });
+    }
+
+    #[test]
+    fn spine_does_not_store_the_turn_canary_in_plaintext() {
+        scan("spine", |name| name == "sanitized");
+    }
+
+    #[test]
+    fn empty_replacement_spine_refuses_without_writes() {
+        let store = fixture();
+        let spine = store.session_dir.join("context/committed/sanitized");
+        assert!(!std::fs::read(&spine).unwrap().is_empty());
+        std::fs::write(spine, []).unwrap();
+        let before = inventory(&store.session_dir);
+        let fresh = reopen(&store);
+        let result = fresh.compact_tool_result("read_file", &"additional evidence\n".repeat(128));
+        assert!(
+            result.is_err(),
+            "a valid shorter spine prefix must not replace the committed extent"
+        );
+        assert!(
+            inventory(&store.session_dir) == before,
+            "refusal changed durable files"
+        );
+    }
+
+    #[test]
+    fn changed_spine_tag_refuses_without_writes() {
+        let store = fixture();
+        let spine = store.session_dir.join("context/committed/sanitized");
+        let mut bytes = std::fs::read(&spine).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(spine, bytes).unwrap();
+        let before = inventory(&store.session_dir);
+        let fresh = reopen(&store);
+        let error = fresh.context_read_page(0..1024, 1024).err().unwrap();
+        assert!(error.contains("authentication failed"), "{error}");
+        assert!(
+            inventory(&store.session_dir) == before,
+            "refusal changed durable files"
+        );
+    }
+
+    #[test]
+    fn checkpoint_for_a_different_prefix_refuses_without_writes() {
+        let store = fixture();
+        let other = fixture();
+        let target = store.session_dir.join("context/committed/checkpoints");
+        std::fs::write(target, artifact(&other, "checkpoints")).unwrap();
+        let before = inventory(&store.session_dir);
+        let fresh = reopen(&store);
+        let result = fresh.compact_tool_result("read_file", &"additional evidence\n".repeat(128));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("checkpoint prefix digest"));
+        assert!(
+            inventory(&store.session_dir) == before,
+            "refusal changed durable files"
+        );
+    }
+
+    #[test]
+    fn transcript_refuses_wrong_or_missing_root_without_writes() {
+        let store = fixture();
+        let path = store.session_dir.join("context-vault-key");
+        let mut wrong = std::fs::read(&path).unwrap();
+        wrong[0] ^= 1;
+        std::fs::write(&path, wrong).unwrap();
+        let id = SessionId::parse(&store.session_id).unwrap();
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let before = inventory(&store.session_dir);
+            let result = SessionStore::read_transcript_at(&id, &root());
+            assert!(
+                inventory(&store.session_dir) == before,
+                "read-only refusal changed files"
+            );
+            assert!(
+                result.is_err(),
+                "read-only transcript accepted a wrong or missing root"
+            );
+        }
+    }
+
+    #[test]
+    fn transcript_with_encrypted_evidence_leaves_nonce_state_untouched() {
+        let store = fixture();
+        let id = SessionId::parse(&store.session_id).unwrap();
+        let before = inventory(&store.session_dir);
+        let state = SessionStore::read_transcript_at(&id, &root()).unwrap();
+        assert_eq!(state.branches[0].lifecycle, Lifecycle::Completed);
+        assert!(
+            inventory(&store.session_dir) == before,
+            "read-only transcript changed files"
+        );
+    }
 }

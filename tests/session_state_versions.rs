@@ -39,7 +39,7 @@ fn assert_probe(output: Output) {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value, json!({"session_state_versions": [STORE_VERSION]}));
+    assert_eq!(value, json!({"session_state_versions": [11]}));
     assert_eq!(output.stdout, format!("{value}\n").as_bytes());
 }
 
@@ -250,4 +250,44 @@ fn busy_session_error_declares_version_without_waiting_for_lock() {
     assert_eq!(output.status.code(), Some(2));
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["session_state_version"], STORE_VERSION);
+}
+
+#[test]
+fn format_v10_is_refused_without_changing_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SessionId::parse("format-v10").unwrap();
+    let dir = root.path().join("code-rs-sessions/format-v10");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Captured from a8fbeac6 using SessionStore::snapshot on a fresh store.
+    // The segment is stored as .bin: source bundles forbid *.log files.
+    for (name, bytes) in [
+        (".lock", &[][..]),
+        (
+            "session.manifest.json",
+            &include_bytes!("fixtures/session-v10/session.manifest.json")[..],
+        ),
+        (
+            "snapshot-0-0.json",
+            &include_bytes!("fixtures/session-v10/snapshot-0-0.json")[..],
+        ),
+        (
+            "segment-0-1.log",
+            &include_bytes!("fixtures/session-v10/segment-0-1.bin")[..],
+        ),
+    ] {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    let before = tree(root.path());
+    let store = SessionStore::load_at(&id, root.path()).unwrap();
+    assert!(
+        store
+            .start_request(None, None, "hello", root.path())
+            .is_err(),
+        "format 10 accepted for write"
+    );
+    assert!(
+        SessionStore::read_transcript_at(&id, root.path()).is_err(),
+        "format 10 accepted for read"
+    );
+    assert_eq!(tree(root.path()), before);
 }

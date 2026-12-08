@@ -4,6 +4,7 @@
 //! `src/session/` so the session module owns the context-store coupling gate.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -131,11 +132,15 @@ pub(crate) struct ContextState {
     /// unchanged one is linked from the committed generation instead of being
     /// re-encoded. In memory only; a recovered state starts empty.
     pub(crate) published: std::cell::Cell<Option<PublishedMarks>>,
-    pub(crate) checkpoint_cache: Cell<Option<(u64, u64, u64)>>,
+    pub(super) spine_disk: Option<Arc<super::spine_disk::DiskSpine>>,
+    pub(super) spine_manifest_key: [u8; 32],
+    pub(super) spine_committed: Cell<Option<(u64, super::spine_disk::SpineExtent)>>,
+    pub(super) checkpoint_prefix: CheckpointPrefix,
+    pub(super) policy_log: Option<super::policy_disk::PolicyLog>,
+    pub(super) publication_unknown: bool,
     pub(crate) request_prefix_encoding: std::cell::RefCell<Option<Vec<u8>>>,
     /// Live vault slots present in the last committed generation, empty after recovery.
     pub(crate) published_vault_slots: std::cell::RefCell<std::collections::HashSet<String>>,
-    pub(crate) published_spine_identity: Cell<Option<ArtifactIdentity>>,
     pub(crate) published_vault_identities:
         std::cell::RefCell<std::collections::HashMap<String, ArtifactIdentity>>,
 }
@@ -144,6 +149,17 @@ pub(crate) struct ContextState {
 pub(crate) struct ArtifactIdentity {
     pub(crate) device: u64,
     pub(crate) inode: u64,
+}
+
+impl ArtifactIdentity {
+    pub(super) fn of(file: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata()?;
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
 }
 
 /// Change markers of the large artifacts in the committed generation.
@@ -156,6 +172,9 @@ pub(crate) struct PublishedMarks {
 /// Durable context-store facts the CLI envelope re-reads after the run.
 #[derive(Serialize)]
 pub(crate) struct ContextManifest<'a> {
+    pub(super) format_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) spine: Option<super::spine_disk::SpineProof>,
     /// The generation this publication commits (issue 137): one more than the
     /// generation the process recovered, so a reopened store can tell its own
     /// generations apart and a torn slot fails validation.
@@ -179,10 +198,9 @@ pub(crate) struct ContextManifest<'a> {
 /// Owned form of [`ContextManifest`] used when reloading it from disk.
 #[derive(serde::Deserialize)]
 pub(crate) struct PersistedManifest {
-    /// Generation the previous process committed (issue 137). Absent on the
-    /// layouts earlier builds wrote, so it defaults to generation 0 and those
-    /// directories still reload exactly as they did before.
-    #[serde(default)]
+    pub(super) format_version: u32,
+    pub(super) spine: Option<super::spine_disk::SpineProof>,
+    /// Generation the previous process committed.
     pub(crate) generation: u64,
     pub(crate) mode: String,
     pub(crate) quiesce: Option<String>,
@@ -209,69 +227,38 @@ pub(crate) struct PersistedManifest {
 
 mod checkpoint;
 pub(crate) use checkpoint::DurableCheckpoint;
+pub(super) use checkpoint::{parse as parse_checkpoints, CheckpointPrefix};
 
-/// Draws one 64-bit word of OS entropy: the shared bounded `/dev/urandom` read
-/// in `crate::context_store::vault::os_entropy_u64`, with no fallback of any
-/// kind.
-///
-/// The read is exactly 8 bytes and any failure - a missing device, a short
-/// read, an I/O error - is a hard failure (a panic, matching this module's
-/// fail-fast style) rather than a degraded source such as a hashed counter or a
-/// per-thread `RandomState`. The vault key is derived from this, so the
-/// entropy behind a 256-bit AES key must be the OS's own, not one 128-bit seed
-/// stretched by a hasher with no CSPRNG contract.
-fn entropy_u64() -> u64 {
-    crate::context_store::vault::os_entropy_u64()
-}
-
-/// The per-session vault key, stored as a private artifact beside the session
-/// state. The key is drawn from the OS entropy pool once per session, is never
-/// derived from a public seed or the session id, and never leaves the process
-/// except through this 0600 artifact; restarts reopen the same key so sealed
-/// vault slots stay readable while no other session can derive them (issue
-/// #101; platform-keychain derivation stays a later phase).
-pub(crate) fn ensure_vault_key(
-    store: &SessionStore,
-) -> Result<crate::context_store::vault::VaultKey, String> {
-    const KEY_FILE: &str = "context-vault-key";
-    const KEY_LEN: usize = 32;
-    match crate::safe_file::read_artifact(&store.dir, KEY_FILE, KEY_LEN) {
-        Ok(bytes) => {
-            if bytes.len() != KEY_LEN {
-                return Err(format!(
-                    "context vault key artifact is {0} bytes, want {1}",
-                    bytes.len(),
-                    KEY_LEN
-                ));
-            }
-            let key = crate::context_store::vault::VaultKey::from_slice(&bytes);
-            Ok(*key)
-        }
-        // Only a genuine absence mints a key: classified by `ErrorKind` at
-        // the open call site, never by matching the rendered message. Any
-        // other failure (a symlinked name, EACCES, ENOTDIR, EMFILE) is a
-        // typed error surfaced to the caller, so it can never mint a fresh
-        // key over an unreadable artifact and destroy every sealed slot
-        // (issue 102).
-        Err(crate::safe_file::ArtifactError::NotFound { .. }) => {
-            let mut key = [0u8; KEY_LEN];
-            for chunk in key.chunks_mut(8) {
-                chunk.copy_from_slice(&entropy_u64().to_le_bytes()[..chunk.len()]);
-            }
-            crate::safe_file::publish_artifact(&store.dir, KEY_FILE, &key, open_regular_at)
-                .map_err(|error| format!("publish context vault key failed: {error}"))?;
-            Ok(crate::context_store::vault::VaultKey::from(key))
-        }
-        Err(error) => Err(format!("context vault key artifact unreadable: {error}")),
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> ContextState {
+    context_state(
+        key.as_slice(),
+        crate::context_store::store::ContextStore::open(&key),
+    )
+}
+
+pub(super) fn existing_context_state(store: &SessionStore) -> Result<ContextState, StoreError> {
+    use super::nonce_reservation::{existing_root, vault_key, NonceReservation};
+    super::snapshot::require_manifest(&store.dir)?;
+    let root = existing_root(&store.dir)?;
+    let mut reservation = NonceReservation::open(&store.dir, root)?;
+    let vault = crate::context_store::store::ContextStore::with_reservation(
+        &vault_key(&root),
+        Box::new(move || {
+            reservation.next_nonce().map_err(|error| {
+                crate::context_store::vault::VaultError::NonceReservation(error.to_string())
+            })
+        }),
+    );
+    Ok(context_state(&root, vault))
+}
+
+fn context_state(root: &[u8], store: crate::context_store::store::ContextStore) -> ContextState {
     let prefix_digest_key =
-        super::keyed_digest::derive_key(key.as_slice(), b"llxprt request-prefix segment digest v1");
+        super::keyed_digest::derive_key(root, b"llxprt request-prefix segment digest v1");
     ContextState {
         prefix_digest_key,
-        store: crate::context_store::store::ContextStore::open(&key),
+        store,
         generation: 0,
         filters: crate::context_ingress::filter::FilterRegistry::new(),
         quiesce: None,
@@ -287,10 +274,17 @@ pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> C
         recovered_checkpoints: None,
         request_prefixes: Default::default(),
         published: std::cell::Cell::new(None),
-        checkpoint_cache: Cell::new(None),
+        spine_disk: None,
+        spine_manifest_key: super::spine_disk::manifest_key(root),
+        spine_committed: Cell::new(None),
+        checkpoint_prefix: CheckpointPrefix::new(&super::keyed_digest::derive_key(
+            root,
+            b"llxprt spine checkpoint v11",
+        )),
+        policy_log: None,
+        publication_unknown: false,
         request_prefix_encoding: std::cell::RefCell::new(None),
         published_vault_slots: std::cell::RefCell::new(std::collections::HashSet::new()),
-        published_spine_identity: Cell::new(None),
         published_vault_identities: std::cell::RefCell::new(std::collections::HashMap::new()),
     }
 }
@@ -801,10 +795,7 @@ fn digest_bulk_results(state: &mut ContextState, rounds: &mut [RoundRecord]) -> 
 /// of being swallowed into a quiesce marker (issue #106). The run still
 /// records its quiesce marker beside the session so an operator can read it.
 pub(crate) fn finalize_context(store: &SessionStore) -> Result<(), StoreError> {
-    let mut guard = store
-        .context
-        .lock()
-        .map_err(|_| StoreError::Lock("context store lock poisoned".into()))?;
+    let mut guard = store.lock_context()?;
     let Some(state) = guard.as_mut() else {
         return Ok(());
     };
@@ -819,7 +810,9 @@ pub(crate) fn finalize_context(store: &SessionStore) -> Result<(), StoreError> {
         state.quiesce = Some("quiesce_unwritable".to_string());
         state.detail = Some(reason.clone());
         record_quiesce_manifest(store, state);
-        record_quiesce_fallback(store, state);
+        if !state.publication_unknown {
+            record_quiesce_fallback(store, state);
+        }
         return Err(StoreError::Invalid(format!(
             "context store unwritable, refusing to record completion: {reason}"
         )));
@@ -862,10 +855,7 @@ pub(crate) fn context_exchange(
     store: &SessionStore,
     rounds: &[RoundRecord],
 ) -> Result<Vec<RoundRecord>, StoreError> {
-    let mut guard = store
-        .context
-        .lock()
-        .map_err(|_| StoreError::Lock("context store lock poisoned".into()))?;
+    let mut guard = store.lock_context()?;
     if guard.is_none() {
         // Restart recovery: reopen the durable artifacts of the previous
         // process instead of silently starting from an empty store. A corrupt
@@ -943,10 +933,7 @@ pub fn compact_tool_result(
     if result.len() < BULK_RESULT_BYTES {
         return Ok(ToolResultProjection::verbatim(result.to_string()));
     }
-    let mut guard = store
-        .context
-        .lock()
-        .map_err(|_| StoreError::Lock("context store lock poisoned".into()))?;
+    let mut guard = store.lock_context()?;
     if guard.is_none() {
         *guard = Some(recover_context_state(store).map_err(StoreError::Invalid)?);
     }
@@ -980,6 +967,23 @@ pub fn compact_tool_result(
 }
 
 impl SessionStore {
+    pub(super) fn lock_context(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<ContextState>>, StoreError> {
+        let mut guard = self
+            .context
+            .lock()
+            .map_err(|_| StoreError::Lock("context store lock poisoned".into()))?;
+        if guard
+            .as_ref()
+            .is_some_and(|state| state.publication_unknown)
+        {
+            *guard = None;
+            *guard = Some(recover_context_state(self).map_err(StoreError::Invalid)?);
+        }
+        Ok(guard)
+    }
+
     /// Reads one bounded deterministic page from the sanitized context spine.
     pub fn context_read_page(
         &self,
@@ -999,14 +1003,13 @@ pub fn read_context_page(
     if limit == 0 {
         return Err("context read limit must be positive".to_string());
     }
-    let guard = store
-        .context
-        .lock()
-        .map_err(|_| "context store lock poisoned".to_string())?;
-    let state = guard
+    let mut guard = store.lock_context().map_err(|error| error.to_string())?;
+    if guard.is_none() {
+        *guard = Some(recover_context_state(store)?);
+    }
+    guard
         .as_ref()
-        .ok_or_else(|| "context store is not initialized".to_string())?;
-    state
+        .expect("context opened")
         .store
         .read_page(range, limit)
         .map_err(|error| context_store_error(&error))
@@ -1017,6 +1020,8 @@ pub fn read_context_page(
 /// parses either location.
 pub(crate) fn record_quiesce_fallback(store: &SessionStore, state: &ContextState) {
     let manifest = ContextManifest {
+        format_version: super::STORE_VERSION,
+        spine: None,
         generation: state.generation,
         mode: state.store.mode().name(),
         quiesce: state.quiesce.as_deref(),
@@ -1061,30 +1066,22 @@ pub(crate) fn context_dir(store: &SessionStore) -> Result<openat::Dir, StoreErro
 
 /// Best-effort in-place manifest update when an atomic replace is impossible.
 pub(crate) fn record_quiesce_manifest(store: &SessionStore, state: &ContextState) {
-    let manifest = ContextManifest {
-        generation: state.generation,
-        mode: state.store.mode().name(),
-        quiesce: state.quiesce.as_deref(),
-        detail: state.detail.as_deref(),
-        rules: state.filters.rules_history(),
-        vocabularies: state.filters.vocabulary_snapshots(),
-        terminal_outcome: state.policy.terminal_outcome(),
-        terminal_fit_saturated: state.policy.terminal_fit_saturated(),
-        terminal_fit_available: state
-            .policy
-            .terminal_fit_room()
-            .or_else(|| Some(wrap_up_available(state))),
-        preserved: &state.preserved,
+    if state.publication_unknown {
+        return;
+    }
+    let Some((generation, extent)) = state.spine_committed.get() else {
+        return;
     };
-    let Ok(bytes) = serde_json::to_vec(&manifest) else {
+    let Ok(bytes) = super::context_publish::context_manifest_bytes(state, generation, Some(extent))
+    else {
         return;
     };
     let Ok(dir) = context_dir(store) else {
         return;
     };
-    // The update targets the generation a reader opens (137): the committed
-    // slot when the store publishes generations, else the flat directory.
-    let dir = dir.sub_dir(CONTEXT_COMMITTED_DIR).unwrap_or(dir);
+    let Ok(dir) = dir.sub_dir(CONTEXT_COMMITTED_DIR) else {
+        return;
+    };
     let Ok(mut file) = open_regular_at(
         &dir,
         "manifest.json",
@@ -1100,7 +1097,10 @@ pub(crate) fn record_quiesce_manifest(store: &SessionStore, state: &ContextState
 
 /// One-line wrappers so the session store keeps its old call sites while the
 /// reload and publication halves live in their own modules.
-pub(crate) fn persist_context(store: &SessionStore, state: &ContextState) -> Result<(), String> {
+pub(crate) fn persist_context(
+    store: &SessionStore,
+    state: &mut ContextState,
+) -> Result<(), String> {
     crate::session::context_publish::persist_context(store, state)
         .map_err(|error| error.to_string())
 }

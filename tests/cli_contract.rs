@@ -4,7 +4,10 @@
 //! insecure-http error. JSON-on-stdout contract is verified with a deliberately broken
 //! profile so no model request occurs.
 
+use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,6 +57,43 @@ fn uniq() -> String {
     format!("c{}", nanos % 1_000_000_000_000)
 }
 
+fn corrupt_snapshot(root: &Path, session_id: &str, turns: usize, corrupt: impl FnOnce(&mut Value)) {
+    let store = SessionStore::load_at(&SessionId::parse(session_id).unwrap(), root).unwrap();
+    for turn in 1..=turns {
+        let reserved = store.start_request(None, None, "P", root).unwrap();
+        if turn < turns {
+            store
+                .finalize(
+                    &reserved,
+                    "done",
+                    &[RoundRecord {
+                        thinking: String::new(),
+                        continuation: None,
+                        assistant: "done".into(),
+                        calls: Vec::new(),
+                    }],
+                )
+                .unwrap();
+        }
+    }
+    store.replace_snapshot(&store.snapshot().unwrap()).unwrap();
+    let manifest_path = store.session_dir().join("session.manifest.json");
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let snapshot_path = store
+        .session_dir()
+        .join(manifest["current"]["snapshot"].as_str().unwrap());
+    let mut snapshot: Value =
+        serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+    corrupt(&mut snapshot);
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    manifest["current"]["snapshot_digest"] = format!("{:x}", Sha256::digest(&bytes)).into();
+    // A retained valid set would recover the session instead of exposing the corrupt field.
+    manifest["previous"] = Value::Null;
+    std::fs::write(snapshot_path, bytes).unwrap();
+    std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
 /// An ordered corrupt session with an oversized persisted scalar in one required slot:
 /// the corrupt `branch_id`, `cwd`, or `parent_branch` field is 1 MiB, the CLI
 /// must emit exactly one JSON error with a bounded message, and no panic exit.
@@ -67,71 +107,26 @@ fn oversized_corrupt_branch_cwd_parent_field_is_one_bounded_json() {
             "ephemeralSettings":{"base-url":"http://127.0.0.1:1/v1","auth-key":"k"}}"#,
     )
     .unwrap();
-    let sessions_root = dir.path().join("code-rs-sessions");
 
-    // Each case writes an otherwise-valid session with a corrupt 1 MiB field.
     let run_case = |name: &str, session_id: &str| {
-        let big = "a".repeat(1024 * 1024);
-        let payload = match name {
-            "cwd" => serde_json::json!({
-                "version": llxprt_code_rs::session::STORE_VERSION,
-                "session_id": session_id,
-                "cwd": big,
-                "next_branch_seq": 0,
-                "branches": []
-            }),
-            "branch" => serde_json::json!({
-                "version": llxprt_code_rs::session::STORE_VERSION,
-                "session_id": session_id,
-                "cwd": null,
-                "next_branch_seq": 0,
-                "branches": [{
-                    "branch_id": big,
-                    "turn": 1,
-                    "attempt": 1,
-                    "parent_branch": null,
-                    "parent_turn": 0,
-                    "parent_attempt": 0,
-                    "prompt": "P",
-                    "digest": llxprt_code_rs::agent::prompt_digest("P"),
-                    "lifecycle": "completed"
-                }]
-            }),
-            "parent" => serde_json::json!({
-                "version": llxprt_code_rs::session::STORE_VERSION,
-                "session_id": session_id,
-                "cwd": null,
-                "next_branch_seq": 1,
-                "branches": [
-                    {
-                        "branch_id": "b1",
-                        "turn": 1,
-                        "attempt": 1,
-                        "parent_branch": null,
-                        "parent_turn": 0,
-                        "parent_attempt": 0,
-                        "prompt": "P",
-                        "digest": llxprt_code_rs::agent::prompt_digest("P"),
-                        "lifecycle": "completed"
-                    },
-                    {
-                        "branch_id": "b2",
-                        "turn": 2,
-                        "attempt": 1,
-                        "parent_branch": big,
-                        "parent_turn": 1,
-                        "parent_attempt": 1,
-                        "prompt": "P",
-                        "digest": llxprt_code_rs::agent::prompt_digest("P"),
-                        "lifecycle": "completed"
-                    }
-                ]
-            }),
-            other => panic!("unknown case {other}"),
-        };
-        let sdir = sessions_root.join(session_id);
-        std::fs::create_dir_all(&sdir).unwrap();
-        std::fs::write(sdir.join("session.json"), payload.to_string()).unwrap();
+        let turns = if name == "parent" { 2 } else { 1 };
+        corrupt_snapshot(dir.path(), session_id, turns, |snapshot| {
+            let big = "a".repeat(1024 * 1024);
+            match name {
+                "cwd" => snapshot["state"]["cwd"] = big.into(),
+                "branch" => {
+                    // The physical frontier must agree with the ID for semantic validation to run.
+                    let mut digest = Sha256::new();
+                    digest.update(b"llxprt-session-round-branch-v1");
+                    digest.update(big.as_bytes());
+                    snapshot["sidecar_frontier"]["branches"][0]["branch"] =
+                        serde_json::json!(&digest.finalize()[..16]);
+                    snapshot["state"]["branches"][0]["branch_id"] = big.into();
+                }
+                "parent" => snapshot["state"]["branches"][1]["parent_branch"] = big.into(),
+                other => panic!("unknown case {other}"),
+            }
+        });
         let out = bin()
             .env("LLXPRT_CONFIG_DIR", dir.path())
             .arg("--profile-load")
@@ -503,44 +498,17 @@ fn corrupt_parent_turn_max_emits_one_json_error() {
     )
     .unwrap();
 
-    // The child (listed first) parents to a branch at turn u32::MAX, whose own
-    // validation is never reached; the checked parent.turn + 1 must be a typed
-    // corruption instead of an arithmetic panic.
-    let payload = serde_json::json!({
-        "version": llxprt_code_rs::session::STORE_VERSION,
-        "session_id": "maxover",
-        "cwd": null,
-        "next_branch_seq": 2,
-        "branches": [
-            {
-                "stream_retries": [],
-                "branch_id": "b2",
-                "turn": 2,
-                "attempt": 1,
-                "parent_branch": "b1",
-                "parent_turn": 4294967295u32,
-                "parent_attempt": 1,
-                "prompt": "CHILD",
-                "digest": llxprt_code_rs::agent::prompt_digest("CHILD"),
-                "lifecycle": "completed"
-            },
-            {
-                "stream_retries": [],
-                "branch_id": "b1",
-                "turn": 4294967295u32,
-                "attempt": 1,
-                "parent_branch": null,
-                "parent_turn": 0,
-                "parent_attempt": 0,
-                "prompt": "ROOT",
-                "digest": llxprt_code_rs::agent::prompt_digest("ROOT"),
-                "lifecycle": "completed"
-            }
-        ]
+    corrupt_snapshot(dir.path(), "maxover", 2, |snapshot| {
+        // Validate the child before the parent so the checked parent.turn + 1 is reached.
+        let branches = snapshot["state"]["branches"].as_array_mut().unwrap();
+        branches[0]["turn"] = u32::MAX.into();
+        branches[1]["parent_turn"] = u32::MAX.into();
+        branches.swap(0, 1);
+        snapshot["sidecar_frontier"]["branches"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
     });
-    let sessions = dir.path().join("code-rs-sessions").join("maxover");
-    std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(sessions.join("session.json"), payload.to_string()).unwrap();
 
     let out = bin()
         .env("LLXPRT_CONFIG_DIR", dir.path())

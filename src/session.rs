@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 10;
+pub const STORE_VERSION: u32 = 11;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -59,10 +59,14 @@ mod log;
 mod output_ownership;
 pub(crate) use output_ownership::validate_diagnostic_destination;
 pub(crate) mod keyed_digest;
+mod nonce_reservation;
+mod payload_crypto;
+mod policy_disk;
 mod replay;
 pub(crate) mod request_epoch;
 mod reserve;
 mod snapshot;
+mod spine_disk;
 pub(crate) use snapshot::persisted_version;
 mod validate;
 
@@ -503,7 +507,7 @@ impl SessionStore {
     /// Require a retained workspace capability to match the identity pinned by this session.
     pub fn verify_workspace_identity(&self, identity: (u64, u64)) -> Result<(), StoreError> {
         self.locked(|| {
-            let state = self.read()?;
+            let state = self.read_snapshot()?;
             if state.cwd.is_none() || (state.cwd_dev, state.cwd_ino) != identity {
                 return Err(StoreError::Invalid(
                     "session workspace identity changed".to_string(),
@@ -794,10 +798,17 @@ impl SessionStore {
     /// process renders names the floor its re-fetch recipe must stay under. A refusal is
     /// a typed configuration error; a context-recovery failure stays a recovery error.
     pub fn set_digest_size_floor(&self, floor: usize) -> Result<(), DigestFloorError> {
+        // The CLI publishes this policy before reserving the first turn.
+        self.locked(|| {
+            if !snapshot::has_manifest(&self.dir)? {
+                self.with_read(|_| Ok(()))?;
+            }
+            Ok(())
+        })
+        .map_err(|error| DigestFloorError::Recovery(error.to_string()))?;
         let mut guard = self
-            .context
-            .lock()
-            .map_err(|_| DigestFloorError::Recovery("context store lock poisoned".to_string()))?;
+            .lock_context()
+            .map_err(|error| DigestFloorError::Recovery(error.to_string()))?;
         if guard.is_none() {
             *guard = Some(
                 context_persist::recover_context_state(self).map_err(DigestFloorError::Recovery)?,
@@ -899,7 +910,14 @@ impl SessionStore {
 
     /// Snapshot the current validated state (used by the CLI for cwd checks).
     pub fn snapshot(&self) -> Result<SessionState, StoreError> {
-        self.locked(|| self.read())
+        self.locked(|| self.read_snapshot())
+    }
+
+    fn read_snapshot(&self) -> Result<SessionState, StoreError> {
+        match snapshot::unpublished_state(&self.dir, &self.session_id)? {
+            Some(state) => Ok(state),
+            None => self.read(),
+        }
     }
 }
 

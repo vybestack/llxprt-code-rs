@@ -4,18 +4,21 @@
 //! ledger commit point; bytes past its cursor are uncommitted and ignored by replay.
 use super::super::*;
 use crate::context_gateway::{self as gateway, Command, TurnRecord};
+use crate::session::payload_crypto::{PayloadKey, PayloadWriter, NONCE_LEN, TAG_LEN};
 use crate::session::records::LedgerFrontier;
 use crate::session::snapshot::recovery::{inspect_file, FileEvidence, Truncation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::io::{BufReader, BufWriter, Seek as _, Write as _};
+use std::io::{Seek as _, Write as _};
 use std::os::unix::fs::FileExt as _;
 
-const LEDGER_MAGIC: &[u8; 8] = b"LLXPT001";
-const LEDGER_FORMAT: u32 = 1;
-const HEADER_LEN: usize = 72;
+const LEDGER_MAGIC: &[u8; 8] = b"LLXPT011";
+const LEDGER_FORMAT: u32 = 11;
+const HEADER_LEN: usize = 96 + NONCE_LEN;
 const DIGEST_LEN: usize = 16;
 const MAX_PAYLOAD: usize = crate::session::MAX_SESSION_BYTES + 1024 * 1024;
+const LEDGER_PURPOSE: &[u8] = b"llxprt provider ledger v11";
+const TRANSITION_OVERHEAD: usize = HEADER_LEN + TAG_LEN + DIGEST_LEN;
 const LOG_NAME: &str = "provider-turn-ledger.log";
 const MANIFEST_NAME: &str = "provider-turn-ledger.manifest";
 
@@ -126,7 +129,7 @@ pub(in crate::session) fn stage(
         .sequence
         .checked_add(1)
         .ok_or_else(|| StoreError::Corrupt("provider ledger sequence overflow".into()))?;
-    let encoded = encode(sequence, manifest.digest, entry)?;
+    let encoded = encode(dir, &manifest, sequence, entry)?;
     let frame_len = u32::try_from(encoded.bytes.len())
         .map_err(|_| StoreError::Invalid("provider ledger frame exceeds its byte cap".into()))?;
     let mut file = open_log(dir, generation, libc::O_RDWR)?;
@@ -181,9 +184,9 @@ pub(in crate::session) fn read_reference(
     dir: &openat::Dir,
     reference: &LedgerReference,
 ) -> Result<LedgerEntry, StoreError> {
-    let maximum_frame = HEADER_LEN + MAX_PAYLOAD + DIGEST_LEN;
+    let maximum_frame = TRANSITION_OVERHEAD + MAX_PAYLOAD;
     if reference.sequence == 0
-        || (reference.frame_len as usize) < HEADER_LEN + DIGEST_LEN
+        || (reference.frame_len as usize) < TRANSITION_OVERHEAD
         || reference.frame_len as usize > maximum_frame
     {
         return Err(StoreError::Corrupt(
@@ -211,19 +214,10 @@ pub(in crate::session) fn read_reference(
         .map_err(|_| StoreError::Io("seek referenced provider ledger frame failed".into()))?;
     file.read_exact(&mut frame)
         .map_err(|_| StoreError::Corrupt("referenced provider ledger frame is torn".into()))?;
-    if frame.len() < HEADER_LEN + DIGEST_LEN {
-        return Err(StoreError::Corrupt(
-            "referenced provider ledger frame is too short".into(),
-        ));
-    }
     let payload_len = u32_at(&frame, 12) as usize;
     if payload_len > MAX_PAYLOAD
-        || HEADER_LEN
-            .checked_add(payload_len)
-            .and_then(|len| len.checked_add(DIGEST_LEN))
-            != Some(frame.len())
-        || &frame[..8] != LEDGER_MAGIC
-        || u32_at(&frame, 8) != LEDGER_FORMAT
+        || TRANSITION_OVERHEAD + payload_len != frame.len()
+        || !valid_header(&frame, reference.generation, reference.offset)
         || u64_at(&frame, 16) != reference.sequence
         || frame[56..72] != reference.previous_digest
     {
@@ -231,9 +225,9 @@ pub(in crate::session) fn read_reference(
             "referenced provider ledger header is invalid".into(),
         ));
     }
-    let digest_at = HEADER_LEN + payload_len;
-    let digest = digest_prefix(&frame[..digest_at]);
-    if frame[digest_at..] != digest || digest != reference.digest {
+    let key = PayloadKey::open_existing(dir, LEDGER_PURPOSE)?;
+    let (entry, digest) = decode_transition(&key, &mut frame)?;
+    if digest != reference.digest {
         return Err(StoreError::Corrupt(
             "referenced provider ledger digest mismatch".into(),
         ));
@@ -244,22 +238,14 @@ pub(in crate::session) fn read_reference(
             "provider ledger was replaced during reference read".into(),
         ));
     }
-    decode_reference(&frame, digest_at, reference)
+    decode_reference(entry, reference)
 }
 
 fn decode_reference(
-    frame: &[u8],
-    digest_at: usize,
+    entry: LedgerEntry,
     reference: &LedgerReference,
 ) -> Result<LedgerEntry, StoreError> {
-    let entry: LedgerEntry = serde_json::from_slice(&frame[HEADER_LEN..digest_at])
-        .map_err(|_| StoreError::Corrupt("referenced provider ledger payload is invalid".into()))?;
-    entry.validate().map_err(|_| {
-        StoreError::Corrupt("referenced provider ledger identity is invalid".into())
-    })?;
-    if frame[24..40] != entry.transaction_id.0
-        || frame[40..56] != entry.lease_id.0
-        || entry.transaction_id != reference.transaction_id
+    if entry.transaction_id != reference.transaction_id
         || entry.lease_id != reference.lease_id
         || entry.branch != reference.branch
         || entry.owner != reference.owner
@@ -381,8 +367,11 @@ pub(in crate::session) fn inspect_frontier(
             "provider ledger manifest or length disagrees with its proved frontier".into(),
         ));
     }
+    if base.generation != 0 && installed != base {
+        check_base_frame(dir, &file, base)?;
+    }
     if installed.sequence != 0 {
-        check_head_frame(&file, &manifest, installed)?;
+        check_head_frame(dir, &file, &manifest, installed, installed == base)?;
     }
     let tail = (!retained && observed.len > proved.end_offset).then_some(Truncation {
         name,
@@ -393,18 +382,20 @@ pub(in crate::session) fn inspect_frontier(
 }
 
 fn check_head_frame(
+    dir: &openat::Dir,
     file: &std::fs::File,
     manifest: &LedgerManifest,
     end: &LedgerFrontier,
+    check_body: bool,
 ) -> Result<(), StoreError> {
     let frame_len = end.head_frame_len as usize;
     let offset = end
         .end_offset
         .checked_sub(u64::from(end.head_frame_len))
         .filter(|offset| {
-            frame_len >= HEADER_LEN + DIGEST_LEN
+            frame_len >= TRANSITION_OVERHEAD
                 && (is_base_position(end.generation, *offset)
-                    || frame_len <= HEADER_LEN + MAX_PAYLOAD + DIGEST_LEN)
+                    || frame_len <= TRANSITION_OVERHEAD + MAX_PAYLOAD)
         })
         .ok_or_else(|| {
             StoreError::Corrupt("provider ledger head frame length is invalid".into())
@@ -425,9 +416,15 @@ fn check_head_frame(
     } else {
         (manifest.transaction_id, manifest.lease_id)
     };
-    if &header[..8] != LEDGER_MAGIC
-        || u32_at(&header, 8) != LEDGER_FORMAT
-        || u32_at(&header, 12) as usize != frame_len - HEADER_LEN - DIGEST_LEN
+    let is_base = is_base_position(end.generation, offset);
+    if !valid_header(&header, end.generation, offset)
+        || u32_at(&header, 12) as usize
+            != frame_len
+                - if is_base {
+                    HEADER_LEN + DIGEST_LEN
+                } else {
+                    TRANSITION_OVERHEAD
+                }
         || u64_at(&header, 16) != end.sequence
         || trailer != end.head_digest
         || ids != (manifest.transaction_id, manifest.lease_id)
@@ -437,6 +434,52 @@ fn check_head_frame(
     {
         return Err(StoreError::Corrupt(
             "provider ledger head frame disagrees with its manifest or proof".into(),
+        ));
+    }
+    if is_base {
+        check_base_frame(dir, file, end)?;
+    } else if check_body {
+        check_transition_head(dir, file, offset, end)?;
+    }
+    Ok(())
+}
+
+fn check_transition_head(
+    dir: &openat::Dir,
+    file: &std::fs::File,
+    offset: u64,
+    end: &LedgerFrontier,
+) -> Result<(), StoreError> {
+    let key = PayloadKey::open_existing(dir, LEDGER_PURPOSE)?;
+    let mut frame = vec![0; end.head_frame_len as usize];
+    file.read_exact_at(&mut frame, offset)
+        .map_err(|error| StoreError::Io(format!("read provider ledger head: {error}")))?;
+    let (_, digest) = decode_transition(&key, &mut frame)?;
+    if digest != end.head_digest {
+        return Err(StoreError::Corrupt(
+            "provider ledger head disagrees with its proof".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_base_frame(
+    dir: &openat::Dir,
+    mut file: &std::fs::File,
+    base: &LedgerFrontier,
+) -> Result<(), StoreError> {
+    let key = PayloadKey::open_existing(dir, LEDGER_PURPOSE)?;
+    let mut header = [0; HEADER_LEN];
+    file.seek(std::io::SeekFrom::Start(0))
+        .and_then(|_| file.read_exact(&mut header))
+        .map_err(|e| StoreError::Io(format!("read provider ledger base header: {e}")))?;
+    if !valid_header(&header, base.generation, 0)
+        || u64_at(&header, 16) != base.sequence
+        || u64::from(u32_at(&header, 12)) + (HEADER_LEN + DIGEST_LEN) as u64 != base.end_offset
+        || rotation::verify_base(file, &key, &header)? != base.head_digest
+    {
+        return Err(StoreError::Corrupt(
+            "provider ledger base disagrees with its proved digest".into(),
         ));
     }
     Ok(())
@@ -488,7 +531,7 @@ pub(crate) fn append(dir: &openat::Dir, entry: &LedgerEntry) -> Result<(), Store
         .sequence
         .checked_add(1)
         .ok_or_else(|| StoreError::Corrupt("provider ledger sequence overflow".into()))?;
-    let encoded = encode(sequence, manifest.digest, entry)?;
+    let encoded = encode(dir, &manifest, sequence, entry)?;
     let mut file = open_log(dir, 0, libc::O_RDWR)?;
     let installed = open_log(dir, 0, libc::O_RDONLY)?;
     if !super::super::same_file_identity(&file, &installed)? {
@@ -640,35 +683,78 @@ fn initialize(dir: &openat::Dir) -> Result<LedgerManifest, StoreError> {
     Ok(manifest)
 }
 
+fn header(generation: u64, offset: u64, sequence: u64) -> [u8; HEADER_LEN] {
+    let mut header = [0; HEADER_LEN];
+    header[..8].copy_from_slice(LEDGER_MAGIC);
+    header[8..12].copy_from_slice(&LEDGER_FORMAT.to_le_bytes());
+    header[16..24].copy_from_slice(&sequence.to_le_bytes());
+    header[72..80].copy_from_slice(&generation.to_le_bytes());
+    header[80..88].copy_from_slice(&offset.to_le_bytes());
+    header
+}
+
+fn valid_header(header: &[u8], generation: u64, offset: u64) -> bool {
+    &header[..8] == LEDGER_MAGIC
+        && u32_at(header, 8) == LEDGER_FORMAT
+        && u64_at(header, 72) == generation
+        && u64_at(header, 80) == offset
+}
+
 fn encode(
+    dir: &openat::Dir,
+    manifest: &LedgerManifest,
     sequence: u64,
-    previous: [u8; DIGEST_LEN],
     entry: &LedgerEntry,
 ) -> Result<Encoded, StoreError> {
-    let payload = serde_json::to_vec(entry)
+    let mut header = header(manifest.generation, manifest.committed_offset, sequence);
+    header[24..40].copy_from_slice(&entry.transaction_id.0);
+    header[40..56].copy_from_slice(&entry.lease_id.0);
+    header[56..72].copy_from_slice(&manifest.digest);
+    let mut frame = header.to_vec();
+    serde_json::to_writer(&mut frame, entry)
         .map_err(|_| StoreError::Invalid("provider ledger entry encoding failed".into()))?;
-    if payload.len() > MAX_PAYLOAD {
+    let payload_len = frame.len() - HEADER_LEN;
+    if payload_len > MAX_PAYLOAD {
         return Err(StoreError::Invalid(
             "provider ledger entry exceeds its byte cap".into(),
         ));
     }
-    let payload_len = u32::try_from(payload.len())
-        .map_err(|_| StoreError::Invalid("provider ledger entry exceeds its byte cap".into()))?;
-    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len() + DIGEST_LEN);
-    frame.extend_from_slice(LEDGER_MAGIC);
-    frame.extend_from_slice(&LEDGER_FORMAT.to_le_bytes());
-    frame.extend_from_slice(&payload_len.to_le_bytes());
-    frame.extend_from_slice(&sequence.to_le_bytes());
-    frame.extend_from_slice(&entry.transaction_id.0);
-    frame.extend_from_slice(&entry.lease_id.0);
-    frame.extend_from_slice(&previous);
-    frame.extend_from_slice(&payload);
+    let (header, body) = frame.split_at_mut(HEADER_LEN);
+    header[12..16].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    let tag = PayloadWriter::open(dir, LEDGER_PURPOSE)?.seal(header, body)?;
+    frame.extend_from_slice(&tag);
     let digest = digest_prefix(&frame);
     frame.extend_from_slice(&digest);
     Ok(Encoded {
         bytes: frame,
         digest,
     })
+}
+
+fn decode_transition(
+    key: &PayloadKey,
+    frame: &mut [u8],
+) -> Result<(LedgerEntry, [u8; DIGEST_LEN]), StoreError> {
+    let digest_at = frame.len() - DIGEST_LEN;
+    let digest = digest_prefix(&frame[..digest_at]);
+    if frame[digest_at..] != digest {
+        return Err(StoreError::Corrupt(
+            "provider ledger digest mismatch".into(),
+        ));
+    }
+    let (header, body) = frame[..digest_at].split_at_mut(HEADER_LEN);
+    key.open(header, body)?;
+    let entry: LedgerEntry = serde_json::from_slice(&body[..body.len() - TAG_LEN])
+        .map_err(|_| StoreError::Corrupt("provider ledger payload is invalid".into()))?;
+    entry
+        .validate()
+        .map_err(|_| StoreError::Corrupt("provider ledger identity is invalid".into()))?;
+    if header[24..40] != entry.transaction_id.0 || header[40..56] != entry.lease_id.0 {
+        return Err(StoreError::Corrupt(
+            "provider ledger transaction or lease ID mismatch".into(),
+        ));
+    }
+    Ok((entry, digest))
 }
 
 fn read_manifest(dir: &openat::Dir, generation: u64) -> Result<Option<LedgerManifest>, StoreError> {
@@ -758,4 +844,4 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

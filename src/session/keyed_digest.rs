@@ -11,6 +11,7 @@ use std::io;
 const BLOCK: usize = 64;
 
 /// Incremental HMAC-SHA256.
+#[derive(Clone)]
 pub(crate) struct Hmac {
     inner: Sha256,
     outer_pad: [u8; BLOCK],

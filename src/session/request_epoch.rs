@@ -296,10 +296,7 @@ impl SessionStore {
         fallback: impl FnOnce() -> Result<Vec<ModelRequest>, StoreError>,
         tail: impl FnOnce(&HistoryTurn) -> Result<Vec<ModelRequest>, StoreError>,
     ) -> Result<Vec<ModelRequest>, StoreError> {
-        let mut guard = self
-            .context
-            .lock()
-            .map_err(|_| StoreError::Lock("context mutex poisoned".into()))?;
+        let mut guard = self.lock_context()?;
         if guard.is_none() {
             *guard = Some(
                 super::context_persist::recover_context_state(self).map_err(StoreError::Invalid)?,
@@ -343,10 +340,7 @@ impl SessionStore {
         requests: &[ModelRequest],
         trigger: Option<CutTrigger>,
     ) -> Result<u64, StoreError> {
-        let mut guard = self
-            .context
-            .lock()
-            .map_err(|_| StoreError::Lock("context mutex poisoned".into()))?;
+        let mut guard = self.lock_context()?;
         if guard.is_none() {
             *guard = Some(
                 super::context_persist::recover_context_state(self).map_err(StoreError::Invalid)?,
@@ -423,10 +417,7 @@ impl SessionStore {
         cached: Option<u64>,
         pressure_cut: bool,
     ) -> Result<(), StoreError> {
-        let mut guard = self
-            .context
-            .lock()
-            .map_err(|_| StoreError::Lock("context mutex poisoned".into()))?;
+        let mut guard = self.lock_context()?;
         let state = guard
             .as_mut()
             .ok_or_else(|| StoreError::Lock("context state missing".into()))?;

@@ -1,9 +1,10 @@
 //! The store facade: modes, retrieval index, checkpoints, and the quiesce contract.
 
 use crate::context_ingress::ingress::SpinePlacement;
-use crate::context_store::spine::{Spine, SpineError, SpineFrame, SpineLoadError};
+use crate::context_store::spine::{Spine, SpineError, SpineFrame, SpineLoadError, SpinePrefix};
 use crate::context_store::vault::{Vault, VaultError, VaultKey};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Explicit store mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,10 +71,18 @@ pub struct ContextStore {
 impl ContextStore {
     /// Opens a store in normal mode with the given vault key.
     pub fn open(key: &VaultKey) -> Self {
+        Self::with_vault(Vault::open(key))
+    }
+
+    pub(crate) fn with_reservation(key: &VaultKey, nonce: super::vault::ReserveNonce) -> Self {
+        Self::with_vault(Vault::with_reservation(key, nonce))
+    }
+
+    fn with_vault(vault: Vault) -> Self {
         Self {
             mode: StoreMode::Normal,
             spine: Spine::new(),
-            vault: Vault::open(key),
+            vault,
             index: Vec::new(),
             checkpoint: None,
         }
@@ -233,6 +242,10 @@ impl ContextStore {
         &self.spine
     }
 
+    pub(crate) fn bind_spine(&mut self, prefix: Arc<dyn SpinePrefix>) {
+        self.spine.bind(prefix);
+    }
+
     /// Replaces the spine from encoded bytes, rebuilding the index.
     ///
     /// Returns the corrupt-tail count of the loaded spine.
@@ -246,9 +259,13 @@ impl ContextStore {
     /// an integrity failure, never a silent truncation (issue #102).
     pub fn load_spine_typed(&mut self, encoded: &[u8]) -> Result<(), SpineLoadError> {
         let spine = Spine::load_typed(encoded)?;
+        self.install_verified_spine(spine);
+        Ok(())
+    }
+
+    pub(crate) fn install_verified_spine(&mut self, spine: Spine) {
         self.spine = spine;
         self.rebuild_index();
-        Ok(())
     }
 
     /// Corrupt-tail count of the loaded spine.

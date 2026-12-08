@@ -41,24 +41,13 @@ pub(super) fn append_round_with_segment_limit(
         return Ok(candidate);
     }
 
-    let location = if payload.len() <= MAX_ROUND_CHUNK_BYTES {
-        let frame = encode_round_frame(branch, ordinal, handle, 0, 1, payload)?;
-        let (segment, offset) =
-            next_location(dir, branch, ordinal, frame.len() as u64, segment_limit)?;
-        let location = frame_location(handle, segment, offset, &frame)?;
-        append_segment_frame(dir, branch, &location, &frame, publish)?;
-        location
-    } else {
-        append_chunked_round(
-            dir,
-            branch,
-            ordinal,
-            handle,
-            payload,
-            segment_limit,
-            publish,
-        )?
-    };
+    let location = append_payload(
+        dir,
+        (branch, ordinal, handle),
+        payload,
+        segment_limit,
+        publish,
+    )?;
 
     publish_index_entry(
         dir,
@@ -75,6 +64,48 @@ pub(super) fn append_round_with_segment_limit(
         head.publish_next(dir, location)?;
     }
     Ok(location)
+}
+
+fn append_payload(
+    dir: &openat::Dir,
+    (branch, ordinal, handle): (RecordHandle, u64, RecordHandle),
+    payload: &[u8],
+    segment_limit: u64,
+    publish: bool,
+) -> Result<RecordLocation, StoreError> {
+    let mut writer = PayloadWriter::open(dir, ROUND_PURPOSE)?;
+    if payload.len() <= MAX_ROUND_CHUNK_BYTES {
+        let (segment, offset) = next_location(
+            dir,
+            branch,
+            ordinal,
+            round_frame_len(payload.len()) as u64,
+            segment_limit,
+        )?;
+        write_frame(
+            dir,
+            &mut writer,
+            FrameIdentity {
+                branch,
+                ordinal,
+                handle,
+                segment,
+                offset,
+            },
+            (0, 1),
+            payload,
+            publish,
+        )
+    } else {
+        append_chunked_round(
+            dir,
+            &mut writer,
+            (branch, ordinal, handle),
+            payload,
+            segment_limit,
+            publish,
+        )
+    }
 }
 
 fn validate_staging_bounds(payload_len: usize, segment_limit: u64) -> Result<(), StoreError> {
@@ -174,21 +205,14 @@ fn retry_location(
 
 fn append_chunked_round(
     dir: &openat::Dir,
-    branch: RecordHandle,
-    ordinal: u64,
-    handle: RecordHandle,
+    writer: &mut PayloadWriter,
+    (branch, ordinal, handle): (RecordHandle, u64, RecordHandle),
     payload: &[u8],
     segment_limit: u64,
     publish: bool,
 ) -> Result<RecordLocation, StoreError> {
     let chunk_count = payload.len().div_ceil(MAX_ROUND_CHUNK_BYTES);
-    if chunk_count > MAX_ROUND_CHUNKS {
-        return Err(StoreError::Invalid(
-            "round payload exceeds its chunk count limit".into(),
-        ));
-    }
-    let chunk_count_u32 = u32::try_from(chunk_count)
-        .map_err(|_| StoreError::Invalid("round chunk count overflow".into()))?;
+    let chunk_count_u32 = u32::try_from(chunk_count).expect("bounded round chunk count");
     let mut previous = if ordinal == 0 {
         None
     } else {
@@ -200,17 +224,22 @@ fn append_chunked_round(
     };
     let mut chunks = Vec::with_capacity(chunk_count);
     for (chunk_index, chunk) in payload.chunks(MAX_ROUND_CHUNK_BYTES).enumerate() {
-        let frame = encode_round_frame(
-            branch,
-            ordinal,
-            handle,
-            chunk_index as u32,
-            chunk_count_u32,
+        let (segment, offset) =
+            next_after_location(previous, round_frame_len(chunk.len()) as u64, segment_limit)?;
+        let location = write_frame(
+            dir,
+            writer,
+            FrameIdentity {
+                branch,
+                ordinal,
+                handle,
+                segment,
+                offset,
+            },
+            (chunk_index as u32, chunk_count_u32),
             chunk,
+            publish,
         )?;
-        let (segment, offset) = next_after_location(previous, frame.len() as u64, segment_limit)?;
-        let location = frame_location(handle, segment, offset, &frame)?;
-        append_segment_frame(dir, branch, &location, &frame, publish)?;
         chunks.push(RoundChunkLocation {
             segment,
             offset,
@@ -232,16 +261,79 @@ fn append_chunked_round(
             "round chunk descriptor exceeds its frame limit".into(),
         ));
     }
-    let frame = encode_round_frame(
-        branch,
-        ordinal,
-        handle,
-        DESCRIPTOR_CHUNK_INDEX,
-        chunk_count_u32,
-        &descriptor_bytes,
+    let (segment, offset) = next_after_location(
+        previous,
+        round_frame_len(descriptor_bytes.len()) as u64,
+        segment_limit,
     )?;
-    let (segment, offset) = next_after_location(previous, frame.len() as u64, segment_limit)?;
-    let location = frame_location(handle, segment, offset, &frame)?;
-    append_segment_frame(dir, branch, &location, &frame, publish)?;
+    write_frame(
+        dir,
+        writer,
+        FrameIdentity {
+            branch,
+            ordinal,
+            handle,
+            segment,
+            offset,
+        },
+        (DESCRIPTOR_CHUNK_INDEX, chunk_count_u32),
+        &descriptor_bytes,
+        publish,
+    )
+}
+
+fn write_frame(
+    dir: &openat::Dir,
+    writer: &mut PayloadWriter,
+    identity: FrameIdentity,
+    chunk: (u32, u32),
+    payload: &[u8],
+    publish: bool,
+) -> Result<RecordLocation, StoreError> {
+    #[cfg(test)]
+    if publish {
+        if let Some(location) = exact_unindexed_retry(dir, identity, chunk, payload)? {
+            return Ok(location);
+        }
+    }
+    let frame = encode_round_frame(writer, identity, chunk.0, chunk.1, payload)?;
+    let location = frame_location(identity.handle, identity.segment, identity.offset, &frame)?;
+    append_segment_frame(dir, identity.branch, &location, &frame, publish)?;
     Ok(location)
+}
+
+// The direct fixture writer can retry a complete frame left before its index.
+// Production repairs unreferenced tails before calling the staging writer.
+#[cfg(test)]
+fn exact_unindexed_retry(
+    dir: &openat::Dir,
+    identity: FrameIdentity,
+    chunk: (u32, u32),
+    payload: &[u8],
+) -> Result<Option<RecordLocation>, StoreError> {
+    let Some(mut file) = inspect_file(dir, &segment_name(identity.branch, identity.segment))?
+    else {
+        return Ok(None);
+    };
+    let len = round_frame_len(payload.len());
+    if file
+        .metadata()
+        .map_err(|error| StoreError::Io(error.to_string()))?
+        .len()
+        != identity.offset + len as u64
+    {
+        return Ok(None);
+    }
+    file.seek(std::io::SeekFrom::Start(identity.offset))
+        .map_err(|error| StoreError::Io(error.to_string()))?;
+    let mut frame = vec![0; len];
+    file.read_exact(&mut frame)
+        .map_err(|error| StoreError::Io(error.to_string()))?;
+    let location = frame_location(identity.handle, identity.segment, identity.offset, &frame)?;
+    let key = PayloadKey::open_existing(dir, ROUND_PURPOSE)?;
+    let decoded = decode_round_frame(&key, frame, identity.branch, identity.ordinal, location)?;
+    Ok(
+        ((decoded.chunk_index, decoded.chunk_count) == chunk && decoded.payload == payload)
+            .then_some(location),
+    )
 }

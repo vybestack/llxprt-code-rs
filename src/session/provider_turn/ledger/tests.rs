@@ -19,6 +19,7 @@ fn entry(tx: u8, lease: u8, command: Command, _transient_projection: Option<&str
 fn response_staging_execution_replay_omits_transient_projection() {
     let root = tempfile::tempdir().unwrap();
     let dir = openat::Dir::open(root.path()).unwrap();
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     let intent = crate::context_gateway::SendIntent {
         identity: "turn-1".into(),
         branch: "branch-a".into(),
@@ -96,6 +97,7 @@ fn response_staging_execution_replay_omits_transient_projection() {
 fn transaction_ids_are_unique_across_committed_history() {
     let root = tempfile::tempdir().unwrap();
     let dir = openat::Dir::open(root.path()).unwrap();
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     let first = entry(
         1,
         9,
@@ -122,6 +124,7 @@ fn transaction_ids_are_unique_across_committed_history() {
 fn uncommitted_tail_is_ignored_then_removed_before_next_commit() {
     let root = tempfile::tempdir().unwrap();
     let dir = openat::Dir::open(root.path()).unwrap();
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     let first = entry(
         1,
         9,
@@ -133,8 +136,9 @@ fn uncommitted_tail_is_ignored_then_removed_before_next_commit() {
     append(&dir, &first).unwrap();
     let manifest = read_manifest(&dir, 0).unwrap().unwrap();
     let orphan = encode(
+        &dir,
+        &manifest,
         2,
-        manifest.digest,
         &entry(
             2,
             9,
@@ -184,6 +188,7 @@ fn uncommitted_tail_is_ignored_then_removed_before_next_commit() {
 fn manifest_publication_failure_leaves_retryable_uncommitted_tail() {
     let root = tempfile::tempdir().unwrap();
     let dir = openat::Dir::open(root.path()).unwrap();
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     let first = entry(
         1,
         9,
@@ -213,6 +218,7 @@ fn manifest_publication_failure_leaves_retryable_uncommitted_tail() {
 fn manifest_cannot_commit_a_partial_frame() {
     let root = tempfile::tempdir().unwrap();
     let dir = openat::Dir::open(root.path()).unwrap();
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     append(
         &dir,
         &entry(
@@ -238,6 +244,7 @@ fn manifest_cannot_commit_a_partial_frame() {
 fn committed_frame_corruption_fails_closed() {
     let root = tempfile::tempdir().unwrap();
     let dir = openat::Dir::open(root.path()).unwrap();
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
     let completed = entry(
         1,
         9,
@@ -263,4 +270,68 @@ fn committed_frame_corruption_fails_closed() {
         replay(&dir, |_| Ok(())),
         Err(StoreError::Corrupt(_))
     ));
+}
+
+pub(in crate::session::provider_turn) fn decoded_log_bytes(
+    dir: &openat::Dir,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let generation = if name == LOG_NAME {
+        0
+    } else {
+        let hex = name
+            .strip_prefix("provider-turn-ledger-")?
+            .strip_suffix(".log")?;
+        u64::from_str_radix(hex, 16).unwrap()
+    };
+    let mut bytes = Vec::new();
+    if generation != 0 {
+        let mut file = open_log(dir, generation, libc::O_RDONLY).unwrap();
+        let mut header = [0; HEADER_LEN];
+        file.read_exact(&mut header).unwrap();
+        let key = PayloadKey::open_existing(dir, LEDGER_PURPOSE).unwrap();
+        serde_json::to_writer(&mut bytes, &read_base(file, &key, &header).unwrap().0).unwrap();
+    }
+
+    let mut turns = Vec::new();
+    replay_from(
+        dir,
+        generation,
+        ReplayCursor::default(),
+        &mut turns,
+        &mut |turns, entry| {
+            serde_json::to_writer(&mut bytes, entry).unwrap();
+            super::super::apply_ledger_entry(turns, entry)
+        },
+    )
+    .unwrap();
+    serde_json::to_writer(&mut bytes, &turns).unwrap();
+    Some(bytes)
+}
+
+#[test]
+fn transition_authentication_rejects_modified_digest_consistent_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = openat::Dir::open(root.path()).unwrap();
+    crate::session::nonce_reservation::initialize(&dir).unwrap();
+    let manifest = initialize(&dir).unwrap();
+    let entry = entry(
+        1,
+        2,
+        Command::Recover {
+            branch: "branch-a".into(),
+        },
+        None,
+    );
+    let bytes = encode(&dir, &manifest, 1, &entry).unwrap().bytes;
+    let key = PayloadKey::open_existing(&dir, LEDGER_PURPOSE).unwrap();
+    for at in [72, 80, HEADER_LEN, bytes.len() - DIGEST_LEN - 1] {
+        let mut changed = bytes.clone();
+        let trailer = changed.len() - DIGEST_LEN;
+        changed[at] ^= 1;
+        let digest = digest_prefix(&changed[..trailer]);
+        changed[trailer..].copy_from_slice(&digest);
+        let error = decode_transition(&key, &mut changed).unwrap_err();
+        assert!(error.to_string().contains("authentication failed"));
+    }
 }

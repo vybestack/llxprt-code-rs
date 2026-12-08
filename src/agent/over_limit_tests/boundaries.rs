@@ -136,15 +136,16 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
 #[test]
 fn compacted_history_keeps_semantic_summary_and_tool_pairs() {
     let (cwd, store) = super::store_at("semantic-history");
+    let prior = store
+        .start_request(None, None, "prior routing", cwd.path())
+        .unwrap();
     let round = admitted_round(&store, "prior-call", &"prior evidence\n".repeat(100));
-    let reserved = super::reserve_after_prior(
-        &cwd,
-        &store,
-        "prior routing",
-        "current prompt verbatim",
-        "Completed task and test status verbatim",
-        &[round],
-    );
+    let summary = "Completed task and test status verbatim";
+    let completed = super::completed_history_rounds(summary, &[round]);
+    store.finalize(&prior, summary, &completed).unwrap();
+    let reserved = store
+        .start_request(None, None, "current prompt verbatim", cwd.path())
+        .unwrap();
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
         cwd.path().to_path_buf(),

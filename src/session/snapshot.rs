@@ -75,36 +75,8 @@ pub(super) fn load_state(dir: &openat::Dir, session_id: &str) -> Result<LoadedSt
             }
         }
         None => {
-            // A directory without a manifest is legitimate only before the
-            // first persist (open creates the directory and its lock file).
-            // State files beside a missing manifest belong to a session
-            // written by an older build; the no-compat policy refuses them.
-            if super::open_regular_at(dir, "session.json", libc::O_RDONLY, 0).is_ok()
-                || super::open_regular_at(dir, "session.alt.json", libc::O_RDONLY, 0).is_ok()
-            {
-                return Err(StoreError::Corrupt(
-                    "no snapshot manifest: the session predates the slot format; start a new session"
-                        .into(),
-                ));
-            }
-            let state = SessionState::empty(session_id);
-            check_logical_read(&state)?;
-            let frontier = SidecarFrontier::empty(&state);
-            let cursor = ReplayCursor {
-                seq: 0,
-                offset: 0,
-                digest: [0; 16],
-                events: 0,
-            };
-            recovery::preflight(
-                dir,
-                &frontier,
-                &frontier,
-                &ReplayScan::at_cursor(cursor, 0),
-                None,
-                None,
-                false,
-            )?;
+            let (state, frontier) = preflight_unpublished(dir, session_id)?;
+            super::nonce_reservation::initialize(dir)?;
             let manifest = initial_manifest(dir, &state, &frontier, 0, [0; 16], None)?;
             let candidate =
                 load_candidate(dir, &manifest, &manifest.current, true, Some(session_id))
@@ -112,6 +84,64 @@ pub(super) fn load_state(dir: &openat::Dir, session_id: &str) -> Result<LoadedSt
             finish_current(dir, candidate)
         }
     }
+}
+
+pub(super) fn unpublished_state(
+    dir: &openat::Dir,
+    session_id: &str,
+) -> Result<Option<SessionState>, StoreError> {
+    if has_manifest(dir)? {
+        return Ok(None);
+    }
+    preflight_unpublished(dir, session_id).map(|(state, _)| Some(state))
+}
+
+pub(super) fn has_manifest(dir: &openat::Dir) -> Result<bool, StoreError> {
+    Ok(read_manifest(dir)?.is_some())
+}
+
+pub(super) fn require_manifest(dir: &openat::Dir) -> Result<(), StoreError> {
+    if !has_manifest(dir)? {
+        return Err(StoreError::Corrupt("session manifest is missing".into()));
+    }
+    Ok(())
+}
+
+fn preflight_unpublished(
+    dir: &openat::Dir,
+    session_id: &str,
+) -> Result<(SessionState, SidecarFrontier), StoreError> {
+    // A directory without a manifest is legitimate only before the
+    // first persist (open creates the directory and its lock file).
+    // State files beside a missing manifest belong to a session
+    // written by an older build; the no-compat policy refuses them.
+    if super::open_regular_at(dir, "session.json", libc::O_RDONLY, 0).is_ok()
+        || super::open_regular_at(dir, "session.alt.json", libc::O_RDONLY, 0).is_ok()
+    {
+        return Err(StoreError::Corrupt(
+            "no snapshot manifest: the session predates the slot format; start a new session"
+                .into(),
+        ));
+    }
+    let state = SessionState::empty(session_id);
+    check_logical_read(&state)?;
+    let frontier = SidecarFrontier::empty(&state);
+    let cursor = ReplayCursor {
+        seq: 0,
+        offset: 0,
+        digest: [0; 16],
+        events: 0,
+    };
+    recovery::preflight(
+        dir,
+        &frontier,
+        &frontier,
+        &ReplayScan::at_cursor(cursor, 0),
+        None,
+        None,
+        false,
+    )?;
+    Ok((state, frontier))
 }
 
 pub(super) fn replace_materialized(
