@@ -1,7 +1,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use xtask::release::{run_release_fixtures, run_release_gates, run_source_bundle};
+use xtask::release::run_release_gates;
 use xtask::{compat, coupling, run_gate, Gate};
 
 fn main() -> ExitCode {
@@ -36,15 +36,10 @@ fn real_main() -> Result<(), String> {
         "lint" => no_args(&remaining).and_then(|()| run_lint(&root)),
         "release-gates" => no_args(&remaining).and_then(|()| run_release_gates(&root)),
         "envelope-schema" => run_envelope_schema(&root, &remaining),
-        "release-fixtures" => no_args(&remaining).and_then(|()| run_release_fixtures(&root)),
-        "source-bundle" => run_source_bundle(&root, &remaining),
-        "publish-release" => xtask::publication::run(&root, &remaining),
         "run-issue1-operator-protocol" => xtask::operator_protocol::run(&root, &remaining),
         "test-vendor-provenance"
         | "test-provider-features"
         | "test-dependency-inventory"
-        | "test-release-workflow"
-        | "test-source-bundle-verifier"
         | "test-issue1-operator-protocol-runner" => {
             no_args(&remaining).and_then(|()| xtask::release_fixtures::run(&root, &command))
         }
@@ -146,7 +141,7 @@ fn no_args(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask [--root ROOT] <lint|quality|loc|complexity|compat|coupling-check [--base-ref REF] [--owner-check] [--accept-new-coupling]|envelope-schema [--check]|release-gates|release-fixtures|source-bundle <build [OUT]|list|verify [--run-local-source-code] [BUNDLE]|test>|publish-release [--verify-tag-only]|verify-vendor-provenance|run-issue1-operator-protocol MODE|test-source-bundle-verifier|test-release-workflow|test-provider-features|test-dependency-inventory|test-vendor-provenance|test-issue1-operator-protocol-runner|context-evals>"
+    "usage: cargo xtask [--root ROOT] <lint|quality|loc|complexity|compat|coupling-check [--base-ref REF] [--owner-check] [--accept-new-coupling]|envelope-schema [--check]|release-gates|verify-vendor-provenance|run-issue1-operator-protocol MODE|test-provider-features|test-dependency-inventory|test-vendor-provenance|test-issue1-operator-protocol-runner|context-evals>"
         .to_string()
 }
 

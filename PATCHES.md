@@ -224,8 +224,8 @@ reproduced tree exactly matches `vendor/`. Its regression suite also rejects a m
 or vendored file. `provenance/serdes-ai-0.2.6.json` records independently checkable crates.io
 URLs and checksums plus the upstream Git commit, tree, and license blob. Run
 `python3 scripts/verify-upstream-evidence.py` to bind the retained inputs to that record. The trust
-roots, online checking procedure, unsigned upstream-commit status, and release-attestation
-procedure are documented in `docs/release-provenance.md`.
+roots, online checking procedure, and unsigned upstream-commit status are documented in
+`docs/release-provenance.md`.
 
 ## Patch 1 - fail-closed provider finish reasons
 

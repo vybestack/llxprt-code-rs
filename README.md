@@ -432,20 +432,26 @@ cargo clippy --offline --locked --manifest-path xtask/Cargo.toml --all-targets -
 cargo xtask quality
 cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --offline --locked --workspace --all-targets --all-features   # the full suite
-cargo +1.88.0 check --offline --locked --workspace --all-targets --all-features
+cargo +1.88.0 clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo +1.88.0 doc --offline --locked --workspace --all-features --no-deps
 cargo audit --no-fetch               # works only when a local advisory cache exists
 bash scripts/verify-vendor-licenses.sh
 cargo build --offline --release --locked --workspace --all-features
-bash scripts/build-source-bundle.sh
 ```
 
-`cargo package` is explicitly **not** a release gate and is never run in CI: the crate is
-`publish = false`, and the release artifact is the source tree built in place with its `vendor/`
-path dependencies. The local `cargo` gates above use `--offline`; loopback provider tests never
-contact an installed endpoint. In CI the audit job installs a pinned `cargo-audit` and runs
-`cargo audit` with a normal network fetch. A local `cargo audit --no-fetch` only works
-when a local advisory cache already exists (it is a local-only gate, never a CI command).
+Maintainers can run `cargo xtask release-gates` (or `bash scripts/release-gates.sh`) to
+run the full local suite. Install stable Rust, Rust 1.88.0, and ShellCheck. The release
+build uses the checked-out source and `vendor/` path dependencies. `publish = false`
+keeps the crate off registries; `cargo package` is not a gate. CI does not publish artifacts.
+
+Cargo build, lint, and test commands run offline against the committed `registry-vendor/`
+closure. `python3 scripts/verify-registry-vendor.py` checks its locked package inventory,
+checksums, and file digests. `bash scripts/verify-vendor-licenses.sh` also checks SerdesAI
+provenance by reconstructing the patched vendor tree from the upstream archives.
+
+The CI audit uses pinned `cargo-audit` and fetches advisories. The local gate uses
+`cargo audit --no-fetch` when installed, which requires an existing advisory cache.
+Set `LLXPRT_SKIP_LOCAL_AUDIT=1` to run the rest of the local gates without that cache.
 
 ### Rust size and complexity limits
 
@@ -488,13 +494,10 @@ it distinguishes the existing acyclic/debt enforcement from a fixed layer policy
 ## Documentation layout
 
 - `docs/` is user/operator documentation: configuration, commands, supported behavior,
-  troubleshooting and release verification. Its eligible committed contents ship recursively.
+  and troubleshooting.
 - `design-docs/` is repository-only system/architecture design and cross-delivery coordination.
 - `project-plans/` is repository-only spec proposals, implementation plans and issue-specific
   investigation/acceptance evidence. It is distinct from the broader architecture designs.
-
-The internal links in the following development section refer to the full Git repository;
-those documents are intentionally absent from distributed source archives.
 
 ## Architecture delivery evidence
 
@@ -507,97 +510,6 @@ source inventory, production integration and independently demonstrated workload
 or a clean tree does not prove composed acceptance or transfer an API lease. OCR/external
 review is disabled per Andrew directive 2026-10-09; all other gates remain required and the
 handoff is an open PR, not a merge.
-
-## Source release bundle
-
-Because there is no `cargo package` (see above), the distributable source artifact is a tarball
-archived from one clean committed Git snapshot. Membership is selected by the explicit
-[directory/glob release policy](scripts/source-bundle-policy.txt), not by tracking alone or a
-hand-maintained inventory of source files. The generated manifest inventories that selection.
-Publication fails when `HEAD` is absent, tracked changes or untracked inputs exist, required
-inputs are missing, or the archive differs from the policy-selected committed member set.
-Build and verify it with:
-
-```bash
-bash scripts/build-source-bundle.sh            # build dist/... then verify it
-bash scripts/verify-source-bundle.sh         # verify the existing dist/... tarball
-bash scripts/build-source-bundle.sh --list   # print the exact member list, no build
-```
-
-What it contains: explicitly selected root build metadata, license, README, patch notes and
-`SERDES-AI-*.patch`; eligible committed contents recursively under `src/`, `tests/`, `scripts/`,
-`xtask/`, `.cargo/`, `.github/`, `docs/`, `examples/`, `evals/`, `evalwork/`, `provenance/`,
-`THIRD_PARTY_LICENSES/`, `vendor/`, `vendor-upstream/` and `registry-vendor/`.
-New source files and user guides under those trees ship without a packaging-list edit.
-Unknown root files do not automatically ship. `design-docs/`, `project-plans/` and `.agents/`
-are repository-only and excluded entirely, including their directory entries and manifest
-members. Internal documents are neither embedded in executables nor needed by offline tests.
-The required-input floor, vendor provenance pairing and integrity checks still apply. Retaining
-all vendor lockfiles permits byte-for-byte reconstruction from the upstream archives and patch;
-the models lockfile is also required by its direct locked provider tests. The bundle includes the
-generated member manifest `THIRD_PARTY_LICENSES/source-bundle.txt` and the per-file content
-manifest `THIRD_PARTY_LICENSES/source-bundle.sha256`. The 11 retained
-`vendor-upstream/*.crate` archives have the crates.io SHA-256 values recorded in `PATCHES.md`;
-`scripts/verify-vendor-provenance.sh` applies the retained patch to fresh extractions and requires
-an exact match with `vendor/`. It never contains `.git`,
-`target/`, `dist/`, `llxprt-parity-out/`, logs, `.DS_Store`, or cargo-vendor
-scratch, and the build fails if one is found where it would be bundled. The archive has a
-single top-level `bundle/` directory. The builder rejects symlink inputs. An output must be outside
-the physical source tree or a proper descendant of its physical `dist/` directory; `dist/` itself
-is not a file destination. Verification snapshots the archive before
-validation, validates all member names and types before extraction, rejects paths outside
-`bundle/`, links, and special files, requires zero-size directory payloads, and enforces limits
-of 128 MiB compressed input, 16 MiB per regular member, less than 384 MiB aggregate
-regular-member bytes, and 448 MiB for the complete expanded tar stream, including concatenated
-gzip members, headers, and metadata. It requires the byte-sorted embedded manifest to match the
-trusted verifier tree's selected member set, generated from the same directory/glob policy rather than from
-archive-authored data, checks the extraction in both directions, and compares every regular source
-file digest with the verifier's checked tree. Release verification must use
-`verify-source-bundle.sh` from the matching reviewed tag so that this content comparison binds the
-artifact to that tag; another revision may intentionally have different source bytes or policy.
-Standalone verification stops there and does not execute archive-controlled code.
-Before checking the committed source identity or constructing an archive, the builder starts the
-publisher and waits until it has walked the physical output path no-follow and retained its deepest
-existing directory. After the commit check, the publisher creates only components that were absent
-during setup, pins the final output directory, and acknowledges it. It then waits on an inherited
-anonymous pipe for the candidate pathname, opens and unlinks the candidate, and retains both
-publication descriptors through explicit local-source verification. Rust 1.88 xtask tests and the production quality gate, strict root test/release gates,
-and direct locked SerdesAI provider and model tests use private target directories. On success, the
-publisher installs the retained, digest-checked bytes through a descriptor-bound, create-only
-primitive. Linux copies into an anonymous `O_TMPFILE` and links that descriptor into the retained
-output directory. macOS clones the retained, already-unlinked source descriptor with
-`fclonefileat`, which requires clone-compatible source and destination filesystems and otherwise
-fails before publication. A concurrent final-destination winner is never replaced. Source-name,
-output-parent, and destination-directory substitution cannot redirect publication. The builder's
-original writable pathname is never published.
-
-The retained archives are also bound to crates.io checksums, upstream Git commit/tree identity, and
-the upstream license Git blob by `provenance/serdes-ai-0.2.6.json`. See
-[`docs/release-provenance.md`](docs/release-provenance.md) for independent verification, immutable
-tag and release requirements, atomic release-record publication, and signed GitHub attestation
-verification.
-
-Before the one-shot zero-asset GitHub Release `POST`, the tagged workflow publishes the archive and
-sidecar as OCI blobs in the public `ghcr.io/<owner>/<repo>-source` package. A deterministic OCI
-manifest binds those digest-addressed files to the tag and commit. A preflight check refuses an
-observed same-commit-tag collision. OCI Distribution has no portable create-only tag update, so the
-commit-qualified tag is mutable discovery metadata; same-ref workflow serialization prevents normal
-publication runs from racing, while digest-qualified references remain authoritative. Publication
-anonymously retrieves the manifest, config, archive, and sidecar by digest and attests the files and
-OCI manifest. The release body contains the stable digest URLs. A package's first GHCR
-publication defaults private, so it must fail before release creation until an administrator makes
-the package public; the exact-content rerun is safe. GHCR has no default automatic package expiry and
-this repository has no cleanup automation. Package administrators retain the ability to delete
-objects. See the provenance guide for bootstrap and verification details.
-
-The bundle contains the complete crates.io source closure for all 13 retained lockfiles.
-`scripts/verify-registry-vendor.py` checks the package inventory, package checksums, file inventory,
-and every vendored file digest. Bundle verification runs with an empty temporary `CARGO_HOME`,
-`--offline --locked`, unusable network proxies, and fresh target directories. The manifest is
-written inside the staged bundle and the checked tree is never mutated, so repeated builds over the
-same sources are repeatable. `bash -n` and ShellCheck on
-`scripts/*.sh` are CI gates; on GNU tar the archive is byte-reproducible, on BSD/macOS
-tar (no GNU ordering flags) it is well-formed but not byte-reproducible.
 
 ## Parity harness
 

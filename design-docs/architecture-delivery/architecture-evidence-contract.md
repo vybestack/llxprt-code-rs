@@ -91,11 +91,7 @@ exact commands/statuses:  git rev-parse HEAD -> <candidate SHA>, exit 0
                             spelling of the same command and its output is accepted too)
                           cargo test --offline --locked --lib context_policy -> exit 0
                           cargo build --release --offline --locked -> exit 0
-                          git -c core.quotePath=false ls-tree -r --name-only HEAD |
-                            bash scripts/verify-source-inputs-git.sh "$(pwd -P)" "$(git rev-parse HEAD)"
-                            -> PIPESTATUS[0] 0 (ls-tree), PIPESTATUS[1] 0 (verifier);
-                            the relative `scripts/` path means the pipeline runs with
-                            the repo root as cwd
+                          cargo xtask release-gates -> exit 0
                           <invocation of target/release/llxprt-code-rs> -> exit 1
                           git status --porcelain -> empty, exit 0   # after the run
 binary hash/dirty delta/instrumentation:

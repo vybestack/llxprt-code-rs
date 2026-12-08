@@ -107,7 +107,7 @@ cargo +1.88.0 xtask coupling-check --base-ref 5024b439b6d2c00d6a58c200a193eb6ac1
 ```
 
 The owner-check requires a GitHub read token; ordinary coupling/release checks
-stay offline. Full CI-equivalent suites and strict release/source-bundle gates
+stay offline. Full CI-equivalent suites and local release gates
 are required in addition to these focused commands.
 
 The lease refactor preserves bytes and behavior at the current 3600-second value;

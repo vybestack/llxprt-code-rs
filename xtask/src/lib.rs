@@ -1,5 +1,5 @@
 //! The llxprt-code-rs offline quality and release gates: source analysis plus the
-//! coordinating lint, fixture, source-bundle, and release commands.
+//! coordinating lint, fixture, and release commands.
 //!
 //! The LOC and complexity gates measure exactly the root crate's `src/**/*.rs`
 //! (including library and binary sources), with no baselines, allow-lists, or
@@ -8,19 +8,16 @@
 //! module's production Rust files, and enforces a checked-in burn-down debt ledger.
 
 pub mod analyze;
-mod bundle_policy;
 pub mod compat;
 pub mod complexity;
 pub mod coupling;
 mod coupling_graph;
 pub mod loc;
 pub mod operator_protocol;
-pub mod publication;
 pub mod release;
 mod release_cancellation;
 pub mod release_fixtures;
 mod release_support;
-pub mod source_bundle;
 pub mod vendor_provenance;
 
 pub use analyze::{find_production_sources, run_gate, Gate, Report, Violation};

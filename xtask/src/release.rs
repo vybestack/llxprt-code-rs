@@ -1,9 +1,4 @@
 //! Release-gate orchestration.
-//!
-//! Bundle policy, construction, verification, publication, and fixture dispatch live in
-//! xtask. Existing Python archive and descriptor helpers retain their security boundaries.
-//! This module owns gate order, temporary targets, audit discovery, and reproducibility.
-
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -18,36 +13,19 @@ const TOOLCHAIN: &str = "+1.88.0";
 
 pub fn run_release_gates(root: &Path) -> Result<(), String> {
     let mut output = io::stdout();
-    let archive =
-        run_release_gate_phase(&mut output, "release metadata and prerequisites", || {
-            require_python(root)?;
-            command_output(
-                root,
-                "python3",
-                &["scripts/release-version.py", "--value", "archive"],
-            )
-        })?;
-
     run_release_gate_phase(
         &mut output,
         "checksum-locked registry source closure",
         || run(root, "python3", &["scripts/verify-registry-vendor.py"]),
     )?;
-    run_release_gate_phase(&mut output, "fmt", || run_format(root))?;
+    run_release_gate_phase(&mut output, "fmt and shellcheck", || run_format(root))?;
     run_release_gate_phase(&mut output, "production module coupling debt", || {
         crate::coupling::run(root)
     })?;
     run_release_gate_phase(&mut output, "xtask tests and lint", || {
         run_xtask_checks(root)
     })?;
-    run_release_gate_phase(
-        &mut output,
-        "source and release publication adversarial cases",
-        || run_release_fixtures(root),
-    )?;
-    run_release_gate_phase(&mut output, "vendor provenance regression cases", || {
-        run_vendor_policy_fixtures(root)
-    })?;
+    run_release_gate_phase(&mut output, "fixture suites", || run_fixtures(root))?;
     run_release_gate_phase(&mut output, "published envelope schema drift", || {
         cargo(root, &["xtask", "envelope-schema", "--check"])
     })?;
@@ -60,7 +38,7 @@ pub fn run_release_gates(root: &Path) -> Result<(), String> {
         "direct vendored SerdesAI feature surfaces and OpenAI tests",
         || run_direct_vendor_checks(root),
     )?;
-    run_release_gate_phase(&mut output, "MSRV and rustdoc", || run_msrv_and_docs(root))?;
+    run_release_gate_phase(&mut output, "MSRV rustdoc", || run_docs(root))?;
     run_release_gate_phase(&mut output, "vendor + license inventory", || {
         run(root, "bash", &["scripts/verify-vendor-licenses.sh"])
     })?;
@@ -82,11 +60,6 @@ pub fn run_release_gates(root: &Path) -> Result<(), String> {
                 ],
             )
         },
-    )?;
-    run_release_gate_phase(
-        &mut output,
-        "source bundle build + verify (extract -> test --offline -> build --release --offline)",
-        || build_and_compare_source_bundle(root, &archive),
     )?;
     emit_release_gate_heartbeat(&mut output, format_args!("all release gates passed"));
     Ok(())
@@ -127,27 +100,7 @@ fn emit_release_gate_heartbeat(output: &mut impl Write, message: std::fmt::Argum
     let _ = writeln!(output, "{message}").and_then(|()| output.flush());
 }
 
-pub fn run_release_fixtures(root: &Path) -> Result<(), String> {
-    heading("source and release publication adversarial cases");
-    run(root, "python3", &["scripts/verify-source-object-policy.py"])?;
-    run(root, "python3", &["scripts/test-source-oci-publication.py"])?;
-    crate::release_fixtures::run(root, "test-source-bundle-verifier")?;
-    crate::release_fixtures::run(root, "test-release-workflow")
-}
-
-pub fn run_source_bundle(root: &Path, args: &[String]) -> Result<(), String> {
-    if args == ["test"] {
-        return crate::release_fixtures::run(root, "test-source-bundle-verifier");
-    }
-    crate::source_bundle::run(root, args)
-}
-
-pub fn source_bundle_usage() -> String {
-    "usage: cargo xtask source-bundle <build [OUT]|list|verify [BUNDLE]|test>".to_string()
-}
-
 fn run_format(root: &Path) -> Result<(), String> {
-    heading("fmt");
     cargo(root, &["fmt", "--all", "--", "--check"])?;
     cargo(
         root,
@@ -159,7 +112,8 @@ fn run_format(root: &Path) -> Result<(), String> {
             "--",
             "--check",
         ],
-    )
+    )?;
+    run(root, "bash", &["-c", "shellcheck -x scripts/*.sh"])
 }
 
 fn run_xtask_checks(root: &Path) -> Result<(), String> {
@@ -193,10 +147,20 @@ fn run_xtask_checks(root: &Path) -> Result<(), String> {
     cargo(root, &["xtask", "quality"])
 }
 
-fn run_vendor_policy_fixtures(root: &Path) -> Result<(), String> {
-    heading("vendor provenance regression cases");
-    crate::release_fixtures::run(root, "test-vendor-provenance")?;
-    crate::release_fixtures::run(root, "test-dependency-inventory")?;
+fn run_fixtures(root: &Path) -> Result<(), String> {
+    for fixture in [
+        "test-issue1-operator-protocol-runner",
+        "test-vendor-provenance",
+        "test-dependency-inventory",
+        "test-provider-features",
+    ] {
+        crate::release_fixtures::run(root, fixture)?;
+    }
+    run(
+        root,
+        "python3",
+        &["scripts/test-validate-coupling-owners.py"],
+    )?;
     for script in [
         "scripts/test-vendor-license.sh",
         "scripts/test-upstream-evidence.sh",
@@ -204,56 +168,29 @@ fn run_vendor_policy_fixtures(root: &Path) -> Result<(), String> {
         run(root, "bash", &[script])?;
     }
     heading("resolved provider feature graph");
-    crate::release_fixtures::run(root, "test-provider-features")?;
     run(root, "python3", &["scripts/verify-provider-features.py"])
 }
 
 fn run_workspace_checks(root: &Path) -> Result<(), String> {
-    heading("clippy (all targets, warnings denied)");
-    cargo(
-        root,
-        &[
-            "clippy",
-            "--offline",
-            "--locked",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    heading("MSRV clippy (Rust 1.88, all targets, warnings denied)");
-    cargo(
-        root,
-        &[
-            "clippy",
-            "--offline",
-            "--locked",
-            "--manifest-path",
-            "xtask/Cargo.toml",
-            "--all-targets",
-            "--all-features",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    cargo(
-        root,
-        &[
-            "clippy",
-            "--offline",
-            "--locked",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
+    // Clippy at the MSRV also replaces a separate cargo check of the same targets.
+    for toolchain in ["+stable", TOOLCHAIN] {
+        run(
+            root,
+            "cargo",
+            &[
+                toolchain,
+                "clippy",
+                "--offline",
+                "--locked",
+                "--workspace",
+                "--all-targets",
+                "--all-features",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        )?;
+    }
     heading("tests");
     cargo(
         root,
@@ -350,32 +287,7 @@ fn vendor_cargo(
     )
 }
 
-fn run_msrv_and_docs(root: &Path) -> Result<(), String> {
-    heading("MSRV (rust-version = 1.88)");
-    cargo(
-        root,
-        &[
-            "check",
-            "--offline",
-            "--locked",
-            "--manifest-path",
-            "xtask/Cargo.toml",
-            "--all-targets",
-            "--all-features",
-        ],
-    )?;
-    cargo(
-        root,
-        &[
-            "check",
-            "--offline",
-            "--locked",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-        ],
-    )?;
-    heading("rustdoc (warnings denied)");
+fn run_docs(root: &Path) -> Result<(), String> {
     cargo_with_env(
         root,
         &[
@@ -452,59 +364,6 @@ fn vendor_lockfiles(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(locks)
 }
 
-fn build_and_compare_source_bundle(root: &Path, archive: &str) -> Result<(), String> {
-    heading(
-        "source bundle build + verify (extract -> test --offline -> build --release --offline)",
-    );
-    let output = Path::new("dist").join(archive);
-    run_build_with_umask(root, "022", &output)?;
-    if !gnu_tar(root) {
-        return Ok(());
-    }
-    heading("GNU tar source-bundle byte reproducibility");
-    let comparison = TempDir::new("llxprt-bundle-comparison")?;
-    let comparison_bundle = comparison.path().join(archive);
-    run_build_with_umask(root, "077", &comparison_bundle)?;
-    run_os(
-        root,
-        "cmp",
-        &[output.into_os_string(), comparison_bundle.into_os_string()],
-        &[],
-    )
-}
-
-fn run_build_with_umask(root: &Path, mask: &str, output: &Path) -> Result<(), String> {
-    let args = [
-        OsString::from("-c"),
-        OsString::from("umask \"$1\"; shift; exec \"$@\""),
-        OsString::from("xtask-umask"),
-        OsString::from(mask),
-        std::env::current_exe()
-            .map_err(|e| format!("xtask executable: {e}"))?
-            .into_os_string(),
-        OsString::from("--root"),
-        root.as_os_str().to_os_string(),
-        OsString::from("source-bundle"),
-        OsString::from("build"),
-        output.as_os_str().to_os_string(),
-    ];
-    run_os(root, "bash", &args, &[])
-}
-
-fn require_python(root: &Path) -> Result<(), String> {
-    if command_succeeds(root, "python3", &["--version"]) {
-        Ok(())
-    } else {
-        Err("python3 (for scripts/source-bundle-validate.py) is required for release gates".into())
-    }
-}
-
-fn gnu_tar(root: &Path) -> bool {
-    command_output(root, "tar", &["--version"])
-        .map(|output| output.contains("GNU"))
-        .unwrap_or(false)
-}
-
 fn cargo(root: &Path, args: &[&str]) -> Result<(), String> {
     let mut full_args = vec![TOOLCHAIN];
     full_args.extend_from_slice(args);
@@ -566,26 +425,6 @@ fn run_os(
     } else {
         Err(format_command_failure(program, args, status.to_string()))
     }
-}
-
-fn command_output(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .map_err(|error| format!("run {program}: {error}"))?;
-    if !output.status.success() {
-        let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        return Err(format_command_failure(
-            program,
-            &os_args,
-            output.status.to_string(),
-        ));
-    }
-    String::from_utf8(output.stdout)
-        .map(|value| value.trim().to_string())
-        .map_err(|error| format!("{program} output is not UTF-8: {error}"))
 }
 
 fn command_succeeds(root: &Path, program: &str, args: &[&str]) -> bool {
@@ -668,7 +507,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::{run_release_gate_phase, source_bundle_usage, vendor_lockfiles, TempDir};
+    use super::{run_release_gate_phase, vendor_lockfiles, TempDir};
 
     #[test]
     fn release_gate_phase_reports_success_in_order() {
@@ -731,13 +570,5 @@ mod tests {
             vendor_lockfiles(root.path()).expect("discover vendor lockfiles"),
             [PathBuf::from("vendor/visible/Cargo.lock")]
         );
-    }
-
-    #[test]
-    fn source_bundle_usage_names_every_operation() {
-        let usage = source_bundle_usage();
-        for operation in ["build", "list", "verify", "test"] {
-            assert!(usage.contains(operation));
-        }
     }
 }

@@ -15,10 +15,7 @@ license = "Apache-2.0"
 readme = "README.md"
 keywords = ["llxprt", "agent", "cli", "serdes-ai", "coding-agent"]
 categories = ["command-line-utilities", "development-tools"]
-# The `exclude` list does not remove vendor from any claimed source bundle: the vendored
-# patched serdes-ai tree is required to build, and `cargo package`/`cargo publish`
-# are never run (publish=false). The exclude patterns only keep stray dirs out of any
-# accidental tarball; the release build builds directly from this source tree.
+# Keep local scratch directories out of Cargo package metadata.
 exclude = ["theirs/", "llxprt-parity-out/"]
 # Vendored patched serdes-ai 0.2.6 (transport) so the raw finish reason and raw
 # malformed tool-call arguments survive parsing, and provider response bodies are read

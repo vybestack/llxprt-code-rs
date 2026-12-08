@@ -49,7 +49,7 @@ contract, or the template. Pass each input as an explicit argument:
 2. Rebuild independently: `cargo build --release --offline --locked` at that head, from the
    clean tree.
    Also run the MSRV and stable CI-equivalent fmt, strict Clippy, xtask quality/tests,
-   direct-vendor suites, MSRV rustdoc and strict release/extracted-source gates recorded
+   direct-vendor suites, MSRV rustdoc and local release gates recorded
    in `.github/workflows/ci.yml` and `design-docs/architecture-delivery/architecture-integration-evidence-index.md`.
    Keep Cargo home, targets and temporary directories in the worktree, retaining any
    ancestor-workspace sandbox workaround; use short/relative Unix-socket fixture paths.
@@ -60,12 +60,8 @@ contract, or the template. Pass each input as an explicit argument:
    report names, then the repo's standard workspace suite, the same gate CI runs:
    `cargo test --offline --locked --workspace --all-targets --all-features`. Focused
    worker-named tests alone can pass against a cherry-picked scope, so the workspace suite
-   is the floor before merge. Then run the input verifier the way
-   `scripts/build-source-bundle.sh` runs it, feeding it the member list on stdin:
-   `git -c core.quotePath=false ls-tree -r --name-only HEAD | bash scripts/verify-source-inputs-git.sh "$(pwd -P)" "$(git rev-parse HEAD)"`,
-   recording both stages' statuses (`${PIPESTATUS[0]}` for `ls-tree`, `${PIPESTATUS[1]}` for
-   the verifier) and running it with the repo root as cwd, since the `scripts/` path is
-   relative. A gate the driver did not run counts as not run.
+   is the floor before merge. Run `cargo xtask release-gates` from the root of the
+   checked-out candidate. A gate the driver did not run counts as not run.
 5. Run the stock binary for every `workload demonstrated` claim with no worker-added
    instrumentation, using the driver-side invocation in
    `design-docs/architecture-delivery/architecture-evidence-handoff-template.md`: a fresh unused `--session` id plus a

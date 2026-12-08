@@ -122,12 +122,8 @@ jobs:
     permissions:
       contents: read
       issues: read
-    # Resolve only from the shipped checksum-locked registry closure, then run the same strict
-    # offline gates used by maintainers. The script builds and verifies the allow-listed bundle.
-    name: release build + source bundle
+    name: local release gates
     runs-on: ubuntu-latest
-    # The full offline gate chain (workspace + vendored suites, bundle build and verify)
-    # measures ~35 min on 2-core runners; 40 left no headroom for runner variance.
     timeout-minutes: 60
     steps:
       # actions/checkout@v4
@@ -139,20 +135,6 @@ jobs:
         with:
           toolchain: 1.88.0
           components: rustfmt, clippy
-      - name: Derive package release identity
-        id: release
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-        run: |
-          args=(--github-output "$GITHUB_OUTPUT")
-          if [[ "$REF_TYPE" == tag ]]; then
-            args+=(--tag "$RELEASE_TAG")
-            test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = tag
-            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
-          fi
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 scripts/release-version.py "${args[@]}"
       - name: Verify clean-cache offline dependency closure
         run: |
           python3 scripts/verify-registry-vendor.py
@@ -164,12 +146,6 @@ jobs:
             HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \
             cargo metadata --offline --locked --no-deps --format-version 1 >/dev/null
           test ! -e "$empty_home/registry/cache"
-      - name: Source-bundle tooling present (python3 runs the robust archive validator)
-        run: |
-          python3 --version
-          bash -n scripts/*.sh
-      - name: Test coupling owner validator without network
-        run: python3 scripts/test-validate-coupling-owners.py
       - name: Derive exact coupling comparison base
         id: coupling-base
         env:
@@ -208,114 +184,6 @@ jobs:
         env:
           LLXPRT_SKIP_LOCAL_AUDIT: "1"
         run: cargo xtask release-gates
-
-      - name: Record source-bundle digest
-        env:
-          RELEASE_ARCHIVE: ${{ steps.release.outputs.archive }}
-        run: |
-          cd dist
-          sha256sum "$RELEASE_ARCHIVE" > "$RELEASE_ARCHIVE.sha256"
-
-      - name: Retain verified source bundle
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: llxprt-code-rs-source-${{ github.sha }}
-          path: |
-            dist/${{ steps.release.outputs.archive }}
-            dist/${{ steps.release.outputs.sidecar }}
-          if-no-files-found: error
-          retention-days: 90
-
-  publish-release:
-    name: publish immutable tagged source bundle
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [release-build]
-    runs-on: ubuntu-latest
-    concurrency:
-      group: publish-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: false
-    permissions:
-      contents: write
-      packages: write
-      id-token: write
-      attestations: write
-    steps:
-      # actions/checkout@v4
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 0
-      # dtolnay/rust-toolchain@1.88.0
-      - uses: dtolnay/rust-toolchain@2eae45db285e407f22119950686d47e1101e071b
-        with:
-          toolchain: 1.88.0
-      - name: Validate local tag and derive package release identity
-        id: release
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = tag
-          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 scripts/release-version.py --tag "$RELEASE_TAG" --github-output "$GITHUB_OUTPUT"
-      - name: Download exact-commit source bundle
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
-        with:
-          name: llxprt-code-rs-source-${{ github.sha }}
-          path: dist
-      - name: Verify remote annotated tag before attestation
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          EXPECTED_COMMIT: ${{ github.sha }}
-        run: cargo +1.88.0 xtask publish-release --verify-tag-only
-      - name: Publish durable digest-addressed source objects
-        id: source-oci
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          EXPECTED_COMMIT: ${{ github.sha }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_ARCHIVE: ${{ steps.release.outputs.archive }}
-          RELEASE_SIDECAR: ${{ steps.release.outputs.sidecar }}
-        run: |
-          python3 scripts/verify-source-object-policy.py
-          (cd dist && sha256sum --check "${{ steps.release.outputs.sidecar }}")
-          python3 scripts/publish-source-oci.py
-      - name: Attest exact source files
-        # actions/attest-build-provenance@v4.2.2
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
-        with:
-          subject-path: |
-            dist/${{ steps.release.outputs.archive }}
-            dist/${{ steps.release.outputs.sidecar }}
-      - name: Attest published OCI manifest
-        # actions/attest-build-provenance@v4.2.2
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
-        with:
-          subject-name: ${{ steps.source-oci.outputs.repository }}
-          subject-digest: ${{ steps.source-oci.outputs.manifest-digest }}
-          push-to-registry: true
-      - name: Create atomic immutable release record
-        env:
-          # Administration-read is required to verify immutable-release policy. This fine-grained
-          # token also needs contents-write to create the release record.
-          GH_TOKEN: ${{ secrets.RELEASE_ADMIN_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_SERVER_URL: ${{ github.server_url }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          EXPECTED_COMMIT: ${{ github.sha }}
-          RELEASE_ARCHIVE: ${{ steps.release.outputs.archive }}
-          RELEASE_SIDECAR: ${{ steps.release.outputs.sidecar }}
-          SOURCE_OCI_MANIFEST_DIGEST: ${{ steps.source-oci.outputs.manifest-digest }}
-          SOURCE_OCI_MANIFEST_URL: ${{ steps.source-oci.outputs.manifest-url }}
-          SOURCE_OCI_ARCHIVE_URL: ${{ steps.source-oci.outputs.archive-url }}
-          SOURCE_OCI_SIDECAR_URL: ${{ steps.source-oci.outputs.sidecar-url }}
-        run: |
-          (cd dist && sha256sum --check "$RELEASE_SIDECAR")
-          cargo +1.88.0 xtask publish-release
 
   doc:
     name: rustdoc with denied warnings (MSRV)
