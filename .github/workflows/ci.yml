@@ -130,7 +130,7 @@ jobs:
         run: |
           cargo +1.88.0 doc --offline --locked --manifest-path xtask/Cargo.toml --all-features --no-deps
           cargo +1.88.0 doc --offline --locked --workspace --all-features --no-deps
-          test ! -e "$CARGO_HOME/registry"
+          test -z "$(find "$CARGO_HOME/registry" -mindepth 1 ! -name CACHEDIR.TAG 2>/dev/null)"
 
   test:
     if: github.event_name != 'schedule'
@@ -177,8 +177,10 @@ jobs:
       - name: Compile individual vendored feature surfaces at MSRV
         if: matrix.os == 'ubuntu-latest' && matrix.rust == '1.88.0'
         run: bash scripts/test-vendor-feature-surfaces.sh
+      # Recent Cargo writes registry/CACHEDIR.TAG even for offline vendored
+      # builds; anything else there means a crate was fetched.
       - name: Check that no Cargo registry cache was populated
-        run: test ! -e "$CARGO_HOME/registry"
+        run: test -z "$(find "$CARGO_HOME/registry" -mindepth 1 ! -name CACHEDIR.TAG 2>/dev/null)"
 
   release-build:
     if: github.event_name == 'push'
@@ -204,7 +206,7 @@ jobs:
           mkdir "$CARGO_HOME" "$CARGO_TARGET_DIR"
           cargo metadata --offline --locked --all-features --format-version 1 >/dev/null
           cargo build --offline --locked --release --workspace --all-features
-          test ! -e "$CARGO_HOME/registry"
+          test -z "$(find "$CARGO_HOME/registry" -mindepth 1 ! -name CACHEDIR.TAG 2>/dev/null)"
 
   audit:
     name: cargo audit (pinned, advisory fetch)
