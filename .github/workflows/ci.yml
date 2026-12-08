@@ -140,6 +140,7 @@ jobs:
     env:
       CARGO_NET_OFFLINE: true
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         rust: [stable, '1.88.0']
@@ -166,6 +167,11 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Workspace tests (all targets and features)
         run: cargo test --offline --locked --workspace --all-targets --all-features
+      # Lint compiles only Linux code; keychain, memory sampling and other
+      # target_os = "macos" code is linted here.
+      - name: Workspace Clippy for macOS-only code (warnings denied)
+        if: matrix.os == 'macos-latest' && matrix.rust == 'stable'
+        run: cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
       - name: Direct vendored SerdesAI Clippy and tests
         run: bash scripts/test-vendor-crates.sh
       - name: Compile individual vendored feature surfaces at MSRV
