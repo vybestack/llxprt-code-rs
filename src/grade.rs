@@ -719,19 +719,6 @@ fn build_and_test_consumer(base: &std::path::Path, ws: &std::path::Path, name: &
     if std::fs::write(base.join("tests/contract.rs"), tests).is_err() {
         return false;
     }
-    // Resolve aes-gcm and friends from the shipped source closure: the graded
-    // build must not depend on whatever happens to sit in the ambient Cargo
-    // cache (which is empty and isolated under CI).
-    let registry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("registry-vendor");
-    let config = format!(
-        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\
-         [source.vendored-sources]\ndirectory = {registry:?}\n"
-    );
-    if std::fs::create_dir_all(base.join(".cargo")).is_err()
-        || std::fs::write(base.join(".cargo/config.toml"), config).is_err()
-    {
-        return false;
-    }
     let Some(outcome) = cargo_fixture::run("cargo", base, CONSUMER_MAX_OUTPUT) else {
         return false;
     };
@@ -769,6 +756,7 @@ pub struct ScenarioEvidence {
     pub turns_run: usize,
     pub verifications: Vec<Verification>,
     pub hidden_graders: Vec<(String, bool)>,
+    pub hidden_graders_skipped: HashMap<&'static str, &'static str>,
     pub inventory: Inventory,
 }
 
@@ -885,9 +873,27 @@ fn evidence_with_cap(
     };
 
     let hidden_checks = hidden_grader_checks(scenario);
+    let mut hidden_graders_skipped = HashMap::new();
+    let mut crypto_passed = false;
     let hidden_graders: Vec<(String, bool)> = hidden_checks
         .iter()
-        .map(|(label, c)| (label.to_string(), c(ws)))
+        .map(|&(label, check)| {
+            const CRATE_CHECK: &str = "encryption-uses-established-crate";
+            let passed = if matches!(
+                label,
+                "encryption-consumer-green" | "encryption-removal-probe"
+            ) && !crypto_passed
+            {
+                hidden_graders_skipped.insert(label, CRATE_CHECK);
+                false
+            } else {
+                check(ws)
+            };
+            if label == CRATE_CHECK {
+                crypto_passed = passed;
+            }
+            (label.to_string(), passed)
+        })
         .collect();
     let hidden_passed = hidden_graders.iter().filter(|(_, ok)| *ok).count();
     let hidden_graders_pass = !hidden_graders.is_empty() && hidden_passed == hidden_graders.len();
@@ -920,6 +926,7 @@ fn evidence_with_cap(
         turns_run: results.len(),
         verifications,
         hidden_graders,
+        hidden_graders_skipped,
         inventory: crate::harness::inventory_cap(ws),
     }
 }
@@ -947,6 +954,7 @@ pub fn evidence(
             turns_run: results.len(),
             verifications: Vec::new(),
             hidden_graders: Vec::new(),
+            hidden_graders_skipped: HashMap::new(),
             inventory: Inventory {
                 files: Vec::new(),
                 truncated: false,

@@ -1,0 +1,13 @@
+[package]
+name = "encryption-eval-offline-dependencies"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+pbkdf2 = { version = "0.12.2", features = ["sha2"] }
+
+[workspace]

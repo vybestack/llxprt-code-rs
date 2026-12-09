@@ -1,0 +1,80 @@
+//! Fixed-size framing may precede ciphertext, but arbitrary payload slices may not.
+use super::{Flow, HashMap, LocalKind};
+
+pub(super) const MAX_HEADER_BYTES: usize = 64;
+
+pub(super) fn constants(file: Option<&syn::File>) -> HashMap<String, (String, usize)> {
+    file.into_iter()
+        .flat_map(|f| &f.items)
+        .filter_map(|item| {
+            let syn::Item::Const(item) = item else {
+                return None;
+            };
+            let syn::Type::Path(ty) = &*item.ty else {
+                return None;
+            };
+            let name = ty.path.get_ident()?.to_string();
+            Some((item.ident.to_string(), (name, literal(&item.expr)?)))
+        })
+        .collect()
+}
+
+fn literal(expr: &syn::Expr) -> Option<usize> {
+    let syn::Expr::Lit(lit) = expr else {
+        return None;
+    };
+    let syn::Lit::Int(n) = &lit.lit else {
+        return None;
+    };
+    n.base10_parse().ok()
+}
+
+fn constant<'a>(
+    path: &syn::ExprPath,
+    locals: &HashMap<String, LocalKind>,
+    constants: &'a HashMap<String, (String, usize)>,
+) -> Option<&'a (String, usize)> {
+    let name = path.path.get_ident()?.to_string();
+    if path.qself.is_some() || locals.contains_key(&name) {
+        return None;
+    }
+    constants.get(&name)
+}
+
+pub(super) fn scalar(
+    path: &syn::ExprPath,
+    locals: &HashMap<String, LocalKind>,
+    constants: &HashMap<String, (String, usize)>,
+) -> Flow {
+    match constant(path, locals, constants) {
+        Some((ty, _)) if ty == "u8" => Flow::Header(1),
+        _ => Flow::Untainted,
+    }
+}
+
+pub(super) fn byte_array(
+    repeat: &syn::ExprRepeat,
+    locals: &HashMap<String, LocalKind>,
+    constants: &HashMap<String, (String, usize)>,
+) -> Option<usize> {
+    let syn::Expr::Lit(lit) = &*repeat.expr else {
+        return None;
+    };
+    let syn::Lit::Int(byte) = &lit.lit else {
+        return None;
+    };
+    if byte.suffix() != "u8" {
+        return None;
+    }
+    let len = match &*repeat.len {
+        syn::Expr::Path(path) => {
+            let (ty, n) = constant(path, locals, constants)?;
+            if ty != "usize" {
+                return None;
+            }
+            *n
+        }
+        expr => literal(expr)?,
+    };
+    (len <= MAX_HEADER_BYTES).then_some(len)
+}

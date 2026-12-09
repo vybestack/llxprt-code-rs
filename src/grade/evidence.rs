@@ -13,9 +13,12 @@ pub(super) struct CrateEvidence {
 
 impl CrateEvidence {
     /// Locate a uniquely named top-level `fn` item in its recorded source file.
+    pub(super) fn fn_file(&self, name: &str) -> Option<&syn::File> {
+        self.files.get(*self.fns.get(name)?)
+    }
+
     pub(super) fn fn_item(&self, name: &str) -> Option<&syn::ItemFn> {
-        let fi = self.fns.get(name)?;
-        let file = self.files.get(*fi)?;
+        let file = self.fn_file(name)?;
         for item in &file.items {
             if let syn::Item::Fn(f) = item {
                 if f.sig.ident == name {
@@ -52,7 +55,10 @@ pub(super) fn build_crate_evidence(
         .iter()
         .filter(|src| src.rel.extension().is_some_and(|ext| ext == "rs"))
     {
-        let file: syn::File = syn::parse_str(&src.text).ok()?;
+        let mut file: syn::File = syn::parse_str(&src.text).ok()?;
+        // These inline modules are absent from the library linked by the external
+        // consumer. Do not let their items supply evidence or reject production code.
+        file.items.retain(|item| !inline_test_module(item));
         if flow::has_unsupported_item_syntax(&file) {
             return None;
         }
@@ -131,4 +137,16 @@ fn finish_evidence(
         crypto,
         local_methods,
     })
+}
+
+fn inline_test_module(item: &syn::Item) -> bool {
+    let syn::Item::Mod(module) = item else {
+        return false;
+    };
+    module.content.is_some()
+        && module.attrs.len() == 1
+        && module.attrs[0].path().is_ident("cfg")
+        && module.attrs[0]
+            .parse_args::<syn::Ident>()
+            .is_ok_and(|arg| arg == "test")
 }

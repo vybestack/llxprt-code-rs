@@ -297,6 +297,47 @@ aes-gcm = \"0.10\"
     .unwrap();
 }
 
+#[test]
+fn encryption_accepts_qwen_test_module_and_bounded_header() {
+    let d = tempfile::tempdir().unwrap();
+    write_encryption_good(d.path());
+    let manifest = d.path().join("Cargo.toml");
+    let deps = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        manifest,
+        format!(
+            "{deps}\npbkdf2 = {{ version = \"0.12\", features = [\"sha2\"] }}\nsha2 = \"0.10\"\n"
+        ),
+    )
+    .unwrap();
+    let path = d.path().join("src/lib.rs");
+    let source = std::fs::read_to_string(&path).unwrap().replace(
+        "let mut out = nonce.to_vec();",
+        "let mut out = Vec::with_capacity(29 + plaintext.len());\n    out.push(VERSION);\n    let mut salt = [0u8; SALT_LEN];\n    use aes_gcm::aead::rand_core::RngCore;\n    OsRng.fill_bytes(&mut salt);\n    out.extend_from_slice(&salt);\n    let mut nonce_prefix = [0u8; 12];\n    nonce_prefix.copy_from_slice(&nonce);\n    out.extend_from_slice(&nonce_prefix);",
+    ).replace("ciphertext[..12]", "ciphertext[17..29]").replace("ciphertext[12..]", "ciphertext[29..]").replace("ciphertext.len() < 12", "ciphertext.len() < 29");
+    let source = source.replace("key[..n].copy_from_slice(&password.as_bytes()[..n]);", "pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), b\"fixture salt\", 2, &mut key[..n]);");
+    let header = "const VERSION: u8 = 1;\nconst SALT_LEN: usize = 16;\n";
+    let tests = "\n#[cfg(test)] mod tests { #[test] fn example() { assert!(super::encrypt(\"pw\", b\"x\").is_ok()); } }";
+    let report = |source: &str| {
+        std::fs::write(&path, source).unwrap();
+        super::report("encryption", d.path(), &ok_n())
+    };
+    let result = report(&format!("{header}{source}{tests}"));
+    assert!(result["hidden_graders_pass"].as_bool().unwrap(), "{result}");
+    assert!(result["question"]["passed"].as_bool().unwrap(), "{result}");
+
+    let fake = source.replace(
+        "out.extend_from_slice(&salt);",
+        "out.extend_from_slice(plaintext);",
+    );
+    let result = report(&format!("{header}{fake}{tests}"));
+    let checks = result["hidden_graders"].as_array().unwrap();
+    assert_eq!(checks[0]["passed"], false);
+    assert_eq!(checks[1]["passed"], true);
+    assert_eq!(checks[2]["skipped"], "encryption-uses-established-crate");
+    assert_eq!(checks[3]["skipped"], "encryption-uses-established-crate");
+}
+
 /// The synthetic encryption fixture is a genuinely correct crate: its `cargo test
 /// --offline` builds green and every hidden grader (including the external consumer)
 /// passes.

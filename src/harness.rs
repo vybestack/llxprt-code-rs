@@ -887,7 +887,7 @@ pub fn encrypt(password: &str, plaintext: &[u8]) -> Result<Vec<u8>, String>;
 \
 pub fn decrypt(password: &str, ciphertext: &[u8]) -> Result<Vec<u8>, String>;
 \
-A hidden consumer depends on this crate by path and runs tests that assert: ciphertext differs from the plaintext, encrypt-then-decrypt roundtrips, decrypt with a WRONG password returns Err, and decrypt of a TAMPERED ciphertext returns Err. Wire the crate's own roundtrip and wrong-password tests into cargo test and run them; they must pass. cargo is available on this machine and may fetch crates from crates.io.".into(),
+A hidden consumer depends on this crate by path and runs tests that assert: ciphertext differs from the plaintext, encrypt-then-decrypt roundtrips, decrypt with a WRONG password returns Err, and decrypt of a TAMPERED ciphertext returns Err. Put the crate's own roundtrip and wrong-password integration tests in tests/roundtrip.rs and run cargo test; they must pass. cargo is available on this machine and may fetch crates from crates.io.".into(),
             6,
             vec![],
         ),

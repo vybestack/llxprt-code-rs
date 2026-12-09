@@ -184,7 +184,14 @@ fn report_value(scenario: &str, workspace: &Path, evidence: ScenarioEvidence) ->
     let hidden_graders: Vec<_> = evidence
         .hidden_graders
         .iter()
-        .map(|(label, ok)| json!({ "check": label, "passed": ok }))
+        .map(
+            |(label, ok)| match evidence.hidden_graders_skipped.get(label.as_str()) {
+                Some(prerequisite) => {
+                    json!({ "check": label, "passed": ok, "skipped": prerequisite })
+                }
+                None => json!({ "check": label, "passed": ok }),
+            },
+        )
         .collect();
     json!({
         "question": {
