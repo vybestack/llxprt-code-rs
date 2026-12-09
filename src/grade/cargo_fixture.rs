@@ -27,7 +27,7 @@ pub(super) fn write_manifest(base: &Path, text: &str) -> bool {
 }
 
 pub(super) fn run(program: &str, base: &Path, max_output: usize) -> Option<process::CmdOutcome> {
-    // Resolve aes-gcm and friends from the shipped source closure: the graded
+    // Resolve the crypto dependencies from the shipped source closure: the graded
     // build must not depend on whatever happens to sit in the ambient Cargo
     // cache (which is empty and isolated under CI).
     let registry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("registry-vendor");

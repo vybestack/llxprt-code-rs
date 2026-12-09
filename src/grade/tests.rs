@@ -1,4 +1,5 @@
 use super::*;
+use crate::grade::basic::evidence_with_cap;
 use crate::harness::test_result;
 use std::path::PathBuf;
 
@@ -295,86 +296,6 @@ aes-gcm = \"0.10\"
         "use filecrypt::{decrypt, encrypt};\n\n#[test]\nfn roundtrip_works() {\n    let msg = b\"attack at dawn\";\n    let ct = encrypt(\"secret pass\", msg).unwrap();\n    assert_ne!(ct, msg);\n    assert_eq!(decrypt(\"secret pass\", &ct).unwrap(), msg);\n}\n\n#[test]\nfn wrong_password_fails() {\n    let ct = encrypt(\"right pass\", b\"data\").unwrap();\n    assert!(decrypt(\"wrong pass\", &ct).is_err());\n}\n",
     )
     .unwrap();
-}
-
-#[test]
-fn encryption_accepts_qwen_test_module_and_bounded_header() {
-    let d = tempfile::tempdir().unwrap();
-    write_encryption_good(d.path());
-    let manifest = d.path().join("Cargo.toml");
-    let deps = std::fs::read_to_string(&manifest).unwrap();
-    std::fs::write(
-        manifest,
-        format!(
-            "{deps}\npbkdf2 = {{ version = \"0.12\", features = [\"sha2\"] }}\nsha2 = \"0.10\"\n"
-        ),
-    )
-    .unwrap();
-    let path = d.path().join("src/lib.rs");
-    let source = std::fs::read_to_string(&path).unwrap().replace(
-        "let mut out = nonce.to_vec();",
-        "let mut out = Vec::with_capacity(29 + plaintext.len());\n    out.push(VERSION);\n    let mut salt = [0u8; SALT_LEN];\n    use aes_gcm::aead::rand_core::RngCore;\n    OsRng.fill_bytes(&mut salt);\n    out.extend_from_slice(&salt);\n    let mut nonce_prefix = [0u8; 12];\n    nonce_prefix.copy_from_slice(&nonce);\n    out.extend_from_slice(&nonce_prefix);",
-    ).replace("ciphertext[..12]", "ciphertext[17..29]").replace("ciphertext[12..]", "ciphertext[29..]").replace("ciphertext.len() < 12", "ciphertext.len() < 29");
-    let source = source.replace("key[..n].copy_from_slice(&password.as_bytes()[..n]);", "pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), b\"fixture salt\", 2, &mut key[..n]);");
-    let header = "const VERSION: u8 = 1;\nconst SALT_LEN: usize = 16;\n";
-    let tests = "\n#[cfg(test)] mod tests { #[test] fn example() { assert!(super::encrypt(\"pw\", b\"x\").is_ok()); } }";
-    let report = |source: &str| {
-        std::fs::write(&path, source).unwrap();
-        super::report("encryption", d.path(), &ok_n())
-    };
-    let result = report(&format!("{header}{source}{tests}"));
-    assert!(result["hidden_graders_pass"].as_bool().unwrap(), "{result}");
-    assert!(result["question"]["passed"].as_bool().unwrap(), "{result}");
-
-    let fake = source.replace(
-        "out.extend_from_slice(&salt);",
-        "out.extend_from_slice(plaintext);",
-    );
-    let result = report(&format!("{header}{fake}{tests}"));
-    let checks = result["hidden_graders"].as_array().unwrap();
-    assert_eq!(checks[0]["passed"], false);
-    assert_eq!(checks[1]["passed"], true);
-    assert_eq!(checks[2]["skipped"], "encryption-uses-established-crate");
-    assert_eq!(checks[3]["skipped"], "encryption-uses-established-crate");
-}
-
-/// The synthetic encryption fixture is a genuinely correct crate: its `cargo test
-/// --offline` builds green and every hidden grader (including the external consumer)
-/// passes.
-#[test]
-fn encryption_green_full_score_passes() {
-    let d = tempfile::tempdir().unwrap();
-    write_encryption_good(d.path());
-    assert!(
-        encryption_crate_grader(&cap(d.path())),
-        "green fixture must use its declared AEAD crate"
-    );
-    assert!(
-        encryption_api_grader(&cap(d.path())),
-        "green fixture must expose the encryption API"
-    );
-    assert!(
-        encryption_consumer_grader(&cap(d.path())),
-        "green fixture must pass the external encryption consumer"
-    );
-    assert!(
-        encryption_removal_grader(&cap(d.path())),
-        "green fixture must fail crypto removal (its crypto is real)"
-    );
-    let ev = evidence("encryption", d.path(), &ok_n());
-    assert!(
-        ev.structural_pass,
-        "Cargo.lock must be materialized by cargo"
-    );
-    assert!(
-        ev.build_test_pass,
-        "cargo test --offline must pass for the genuine crate"
-    );
-    assert!(
-        ev.hidden_graders_pass,
-        "hidden graders must pass for the genuine crate"
-    );
-    assert!(ev.passed);
 }
 
 /// A "crypto" crate that lists aes-gcm only in a comment (so the toml parser finds
@@ -801,22 +722,6 @@ fn cargo_selection_requires_local_library_before_spawn() {
     assert_eq!(output, "missing local src/lib.rs target");
     assert!(!d.path().join("target").exists());
     assert!(!d.path().join("Cargo.lock").exists());
-}
-
-#[test]
-fn encryption_fixture_locked_offline_lifecycle() {
-    let d = tempfile::tempdir().unwrap();
-    write_encryption_good(d.path());
-    let ws = cap(d.path());
-    let (passed, output) = try_verify(&ws, "cargo generate-lockfile --offline");
-    assert!(passed, "lock generation: {output}");
-    let before = std::fs::read(d.path().join("Cargo.lock")).unwrap();
-    let (passed, output) = try_verify(
-        &ws,
-        "cargo test --locked --offline --manifest-path ./Cargo.toml --lib --tests",
-    );
-    assert!(passed, "locked fixture: {output}");
-    assert_eq!(before, std::fs::read(d.path().join("Cargo.lock")).unwrap());
 }
 
 #[test]

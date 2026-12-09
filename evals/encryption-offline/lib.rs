@@ -1,1 +1,1 @@
-//! Offline dependency closure for password derivation in encryption eval submissions.
+//! Offline dependency closure for authenticated encryption and password derivation in parity submissions.

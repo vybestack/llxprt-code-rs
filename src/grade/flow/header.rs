@@ -1,7 +1,7 @@
 //! Fixed-size framing may precede ciphertext, but arbitrary payload slices may not.
 use super::{Flow, HashMap, LocalKind};
 
-pub(super) const MAX_HEADER_BYTES: usize = 64;
+const MAX_HEADER_BYTES: usize = 64;
 
 pub(super) fn constants(file: Option<&syn::File>) -> HashMap<String, (String, usize)> {
     file.into_iter()
@@ -77,4 +77,31 @@ pub(super) fn byte_array(
         expr => literal(expr)?,
     };
     (len <= MAX_HEADER_BYTES).then_some(len)
+}
+
+pub(super) fn combine_injected_flow(receiver: Flow, injected: Flow, method: &str) -> Flow {
+    match (receiver, injected) {
+        (Flow::Prefix(_), Flow::Tainted) if matches!(method, "extend_from_slice" | "append") => {
+            Flow::Tainted
+        }
+        (prefix @ (Flow::Empty | Flow::Prefix(_)), Flow::Header(bytes))
+            if method == "extend_from_slice" || (method == "push" && bytes == 1) =>
+        {
+            let used = match prefix {
+                Flow::Prefix(n) => n,
+                _ => 0,
+            };
+            if used + bytes <= MAX_HEADER_BYTES {
+                Flow::Prefix(used + bytes)
+            } else {
+                Flow::Untainted
+            }
+        }
+        (Flow::Empty, Flow::Crypto) | (Flow::Crypto, Flow::Crypto) => Flow::Crypto,
+        (Flow::Empty, Flow::Tainted)
+        | (Flow::Crypto, Flow::Tainted)
+        | (Flow::Tainted, Flow::Crypto)
+        | (Flow::Tainted, Flow::Tainted) => Flow::Tainted,
+        _ => Flow::Untainted,
+    }
 }

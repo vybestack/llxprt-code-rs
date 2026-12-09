@@ -130,7 +130,7 @@ mod cargo_fixture;
 mod targets;
 use targets::intended_cargo_targets;
 mod basic;
-pub use basic::{report, report_with_cap};
+pub use basic::{evidence, report, report_with_cap};
 
 use basic::{
     add_grader, flappy_probe_grader, flappy_runner_grader, grader_file, pong_probe_grader,
@@ -832,135 +832,6 @@ fn run_verification(
         o.status == Some(0) && !o.timed_out,
         out.chars().take(800).collect(),
     )
-}
-
-/// Build the graded evidence for a scenario from the `results` already collected. Every
-/// verification command runs exactly once here, and every structural/hidden check walks the
-/// workspace no-follow. The caller reuses this value for both the pass/fail decision and
-/// the report.
-fn evidence_with_cap(
-    scenario: &str,
-    ws: &crate::tools::WorkspaceCap,
-    results: &[crate::harness::BbResult],
-) -> ScenarioEvidence {
-    // Run real verifications first so (for encryption) `cargo test --offline` materializes
-    // Cargo.lock before the structural walk.
-    let mut verifications = Vec::new();
-    for (label, cmd) in verify_commands(scenario) {
-        let (ok, tail) = try_verify(ws, cmd);
-        verifications.push(Verification {
-            label,
-            command: cmd,
-            passed: ok,
-            tail,
-        });
-    }
-    let structural_score = crate::harness::score_present_cap(ws, required_files(scenario));
-    let build_test_passed = verifications.iter().filter(|v| v.passed).count();
-    let build_total = verifications.len();
-
-    // The aggregate tool-call count is saturated (never a wrapping/overflow panic), so a
-    // pathologically large reported count cannot crash the grader on any host.
-    let tool_count: usize = results
-        .iter()
-        .fold(0usize, |acc, r| acc.saturating_add(r.tool_calls));
-    let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
-    let protocol_score = if all_ok { 1.0 } else { 0.0 };
-    let tool_use_score = if tool_count >= 2 {
-        1.0
-    } else {
-        tool_count as f64 / 2.0
-    };
-
-    let hidden_checks = hidden_grader_checks(scenario);
-    let mut hidden_graders_skipped = HashMap::new();
-    let mut crypto_passed = false;
-    let hidden_graders: Vec<(String, bool)> = hidden_checks
-        .iter()
-        .map(|&(label, check)| {
-            const CRATE_CHECK: &str = "encryption-uses-established-crate";
-            let passed = if matches!(
-                label,
-                "encryption-consumer-green" | "encryption-removal-probe"
-            ) && !crypto_passed
-            {
-                hidden_graders_skipped.insert(label, CRATE_CHECK);
-                false
-            } else {
-                check(ws)
-            };
-            if label == CRATE_CHECK {
-                crypto_passed = passed;
-            }
-            (label.to_string(), passed)
-        })
-        .collect();
-    let hidden_passed = hidden_graders.iter().filter(|(_, ok)| *ok).count();
-    let hidden_graders_pass = !hidden_graders.is_empty() && hidden_passed == hidden_graders.len();
-
-    let build_test_score = if build_total == 0 {
-        0.0
-    } else {
-        build_test_passed as f64 / build_total as f64
-    };
-
-    let protocol_pass = all_ok;
-    let tool_use_pass = tool_count >= 2;
-    let build_test_pass = build_test_score >= 1.0;
-    let structural_pass = structural_score >= 1.0;
-    let passed =
-        protocol_pass && tool_use_pass && build_test_pass && structural_pass && hidden_graders_pass;
-
-    ScenarioEvidence {
-        passed,
-        protocol_pass,
-        tool_use_pass,
-        build_test_pass,
-        structural_pass,
-        hidden_graders_pass,
-        protocol_score,
-        tool_use_score,
-        build_test_score,
-        structural_score,
-        tool_count,
-        turns_run: results.len(),
-        verifications,
-        hidden_graders,
-        hidden_graders_skipped,
-        inventory: crate::harness::inventory_cap(ws),
-    }
-}
-/// Path-based convenience wrapper for isolated callers. The parity runner uses
-/// [`report_with_cap`] so it never re-resolves the workspace after agent execution.
-pub fn evidence(
-    scenario: &str,
-    workspace: &Path,
-    results: &[crate::harness::BbResult],
-) -> ScenarioEvidence {
-    match crate::tools::WorkspaceCap::open(workspace) {
-        Ok(capability) => evidence_with_cap(scenario, &capability, results),
-        Err(_) => ScenarioEvidence {
-            passed: false,
-            protocol_pass: false,
-            tool_use_pass: false,
-            build_test_pass: false,
-            structural_pass: false,
-            hidden_graders_pass: false,
-            protocol_score: 0.0,
-            tool_use_score: 0.0,
-            build_test_score: 0.0,
-            structural_score: 0.0,
-            tool_count: 0,
-            turns_run: results.len(),
-            verifications: Vec::new(),
-            hidden_graders: Vec::new(),
-            hidden_graders_skipped: HashMap::new(),
-            inventory: Inventory {
-                files: Vec::new(),
-                truncated: false,
-            },
-        },
-    }
 }
 
 #[cfg(test)]

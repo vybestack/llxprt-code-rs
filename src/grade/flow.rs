@@ -415,36 +415,9 @@ fn scan_method_call(
     if !INJECT_METHODS.contains(&name.as_str()) {
         return preserved;
     }
-    let updated = combine_injected_flow(receiver, injected, &name);
+    let updated = header::combine_injected_flow(receiver, injected, &name);
     set_receiver_flow(&call.receiver, flow, updated);
     Flow::Untainted
-}
-
-fn combine_injected_flow(receiver: Flow, injected: Flow, method: &str) -> Flow {
-    match (receiver, injected) {
-        (Flow::Prefix(_), Flow::Tainted) if matches!(method, "extend_from_slice" | "append") => {
-            Flow::Tainted
-        }
-        (prefix @ (Flow::Empty | Flow::Prefix(_)), Flow::Header(bytes))
-            if method == "extend_from_slice" || (method == "push" && bytes == 1) =>
-        {
-            let used = match prefix {
-                Flow::Prefix(n) => n,
-                _ => 0,
-            };
-            if used + bytes <= header::MAX_HEADER_BYTES {
-                Flow::Prefix(used + bytes)
-            } else {
-                Flow::Untainted
-            }
-        }
-        (Flow::Empty, Flow::Crypto) | (Flow::Crypto, Flow::Crypto) => Flow::Crypto,
-        (Flow::Empty, Flow::Tainted)
-        | (Flow::Crypto, Flow::Tainted)
-        | (Flow::Tainted, Flow::Crypto)
-        | (Flow::Tainted, Flow::Tainted) => Flow::Tainted,
-        _ => Flow::Untainted,
-    }
 }
 
 fn set_receiver_flow(receiver: &syn::Expr, flow: &mut HashMap<String, Flow>, updated: Flow) {
