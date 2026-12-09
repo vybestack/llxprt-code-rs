@@ -195,7 +195,7 @@ fn calibrated_admission_refuses_before_send_after_restart() {
 }
 
 #[test]
-fn observed_margin_failure_is_typed_not_silently_accepted() {
+fn completed_calibration_miss_is_visible_and_widens_margin_after_restart() {
     let work = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     profile(
@@ -206,22 +206,44 @@ fn observed_margin_failure_is_typed_not_silently_accepted() {
         None,
     );
     let server = loopback::spawn(listener, move |listener| {
-        for input in [10000, 50000] {
+        for input in [10000, 50000, 11000, 12000] {
             let (mut stream, _) = listener.accept().unwrap();
             request(&mut stream);
             send(&mut stream, &reply("openai", input));
         }
+        listener
     });
-    bound(&run(work.path(), "train"));
-    let output = run(work.path(), "held out");
-    server.join().unwrap();
+    let first = bound(&run(work.path(), "train"));
+    let output = run(work.path(), "private miss prompt 中文");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(6));
-    assert_eq!(value["status"], "error");
-    assert!(value.to_string().contains("request-calibration"));
-    let measured = &value["telemetry"]["rounds"][0]["request_bound"];
+    assert!(output.status.success(), "{value}");
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["summary"], "done");
+    let call = &value["telemetry"]["rounds"][0];
+    assert_eq!(call["outcome"], "completed");
+    assert!(!call.to_string().contains("private miss prompt"));
+    let measured = &call["request_bound"];
     assert_eq!(measured["observed_input"], 50000);
-    assert!(measured["bounded_input"].as_u64().unwrap() < 50000);
+    let under_by = 50000 - measured["bounded_input"].as_u64().unwrap();
+    assert!(under_by > 0);
+    assert_eq!(call["calibration_miss_tokens"], under_by);
+    let widened = 50000 - measured["estimated_input"].as_u64().unwrap();
+    assert!(widened > 10000 - first["estimated_input"].as_u64().unwrap());
+    let state = llxprt_code_rs::session::SessionStore::read_transcript_at(
+        &llxprt_code_rs::session::SessionId::parse("calibration").unwrap(),
+        work.path(),
+    )
+    .unwrap();
+    let persisted = serde_json::to_value(state.branches[1].telemetry.as_ref().unwrap()).unwrap();
+    assert_eq!(persisted["rounds"][0], *call);
+    for prompt in ["after restart", "after a smaller observation"] {
+        let next = bound(&run(work.path(), prompt));
+        assert_eq!(next["contract"], measured["contract"]);
+        assert_eq!(next["margin"], widened);
+    }
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err());
 }
 
 #[test]

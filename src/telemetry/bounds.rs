@@ -44,6 +44,12 @@ pub struct RequestBound {
 }
 
 impl RequestBound {
+    pub(crate) fn miss_tokens(&self) -> Option<u64> {
+        self.observed_input?
+            .checked_sub(self.bounded_input?)
+            .filter(|&tokens| tokens > 0)
+    }
+
     pub(crate) fn valid(&self) -> bool {
         let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
         digest(&self.wire_digest)

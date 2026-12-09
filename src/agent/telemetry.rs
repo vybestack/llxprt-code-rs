@@ -79,8 +79,11 @@ impl Turn<'_> {
         call.request_bound = self
             .measure_bound(observed.wire.take().as_deref(), call.input_tokens)
             .map_err(RoundFailure::Calibration)?;
+        call.calibration_miss_tokens = call
+            .request_bound
+            .as_ref()
+            .and_then(crate::telemetry::bounds::RequestBound::miss_tokens);
         result = self.validated_reply(result);
-        result = enforce_calibration(&call, result);
         if let Err(failure) = &result {
             call.outcome = outcome(failure).into();
         }
@@ -238,17 +241,4 @@ fn outcome(failure: &RoundFailure) -> &'static str {
         | RoundFailure::TransportRetryStopped { failure: f, .. } => f.kind.token(),
         _ => "failed",
     }
-}
-
-fn enforce_calibration(
-    call: &ModelCall,
-    result: Result<LlmResult, RoundFailure>,
-) -> Result<LlmResult, RoundFailure> {
-    if let Some(bound) = &call.request_bound {
-        if bound.bounded_input.is_some() && bound.observed_input.is_some() {
-            request_budget::calibration::check_held_out(bound)
-                .map_err(RoundFailure::Calibration)?;
-        }
-    }
-    result
 }

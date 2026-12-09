@@ -35,10 +35,10 @@ pub fn margin(contract: &RequestContract, observations: &[RequestBound]) -> Opti
 }
 
 pub fn check_held_out(bound: &RequestBound) -> Result<(), CalibrationError> {
-    let (Some(input), Some(observed)) = (bound.bounded_input, bound.observed_input) else {
+    if bound.bounded_input.is_none() || bound.observed_input.is_none() {
         return Err(CalibrationError::Unavailable);
-    };
-    if observed > input {
+    }
+    if bound.miss_tokens().is_some() {
         Err(CalibrationError::Underbound)
     } else {
         Ok(())
