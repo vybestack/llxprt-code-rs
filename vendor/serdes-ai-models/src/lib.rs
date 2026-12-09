@@ -59,6 +59,16 @@
 pub mod error;
 pub mod telemetry;
 
+// The turn runtime cannot observe server closes between model calls. Expire
+// idle sockets before common server limits: Gunicorn (2 s), or uvicorn,
+// vLLM, Node and llama.cpp (5 s).
+const MODEL_HTTP_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Start building a model HTTP client with the shared pool idle timeout.
+pub fn model_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().pool_idle_timeout(MODEL_HTTP_POOL_IDLE_TIMEOUT)
+}
+
 #[cfg(any(
     feature = "anthropic",
     feature = "chatgpt-oauth",
@@ -67,10 +77,11 @@ pub mod telemetry;
     feature = "huggingface",
     feature = "mistral",
     feature = "ollama",
+    feature = "openai",
     feature = "openrouter"
 ))]
 fn no_redirect_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    model_http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()

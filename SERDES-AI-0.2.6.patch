@@ -8435,7 +8435,7 @@ index 90bb06a..70c3056 100644
  
      #[test]
 diff --git a/vendor/serdes-ai-models/src/antigravity/model.rs b/vendor/serdes-ai-models/src/antigravity/model.rs
-index c98b56f..ae13904 100644
+index c98b56f..286407b 100644
 --- a/vendor/serdes-ai-models/src/antigravity/model.rs
 +++ b/vendor/serdes-ai-models/src/antigravity/model.rs
 @@ -31,7 +31,7 @@ You are pair programming with a USER to solve their coding task. The task may re
@@ -8478,10 +8478,12 @@ index c98b56f..ae13904 100644
      /// Set a custom profile.
      #[must_use]
      pub fn with_profile(mut self, profile: ModelProfile) -> Self {
-@@ -136,6 +139,8 @@ impl AntigravityModel {
+@@ -135,7 +138,9 @@ impl AntigravityModel {
+     }
  
      fn build_client() -> Client {
-         Client::builder()
+-        Client::builder()
++        crate::model_http_client_builder()
 +            .redirect(reqwest::redirect::Policy::none())
 +            .no_proxy()
              .timeout(Duration::from_secs(180))
@@ -12738,7 +12740,7 @@ index 541c112..2980293 100644
 +    }
 +}
 diff --git a/vendor/serdes-ai-models/src/claude_code_oauth/model.rs b/vendor/serdes-ai-models/src/claude_code_oauth/model.rs
-index 61e49cb..55f2b88 100644
+index 61e49cb..1ad29bb 100644
 --- a/vendor/serdes-ai-models/src/claude_code_oauth/model.rs
 +++ b/vendor/serdes-ai-models/src/claude_code_oauth/model.rs
 @@ -29,7 +29,7 @@ const TOOL_PREFIX: &str = "cp_";
@@ -12781,10 +12783,12 @@ index 61e49cb..55f2b88 100644
      /// Set a custom profile.
      #[must_use]
      pub fn with_profile(mut self, profile: ModelProfile) -> Self {
-@@ -100,6 +103,8 @@ impl ClaudeCodeOAuthModel {
+@@ -99,7 +102,9 @@ impl ClaudeCodeOAuthModel {
+     }
  
      fn build_client() -> Client {
-         Client::builder()
+-        Client::builder()
++        crate::model_http_client_builder()
 +            .redirect(reqwest::redirect::Policy::none())
 +            .no_proxy()
              .timeout(Duration::from_secs(180))
@@ -15016,7 +15020,7 @@ index 2807447..78a78fc 100644
          Ok(Box::pin(mapped))
      }
 diff --git a/vendor/serdes-ai-models/src/lib.rs b/vendor/serdes-ai-models/src/lib.rs
-index 8dd0e9e..c4c7dc7 100644
+index 8dd0e9e..2a68751 100644
 --- a/vendor/serdes-ai-models/src/lib.rs
 +++ b/vendor/serdes-ai-models/src/lib.rs
 @@ -11,7 +11,6 @@
@@ -15035,11 +15039,21 @@ index 8dd0e9e..c4c7dc7 100644
  //! - `azure`: Azure OpenAI support
  //! - `full`: Enable all providers
  //!
-@@ -59,11 +57,74 @@
+@@ -59,11 +57,85 @@
  #![deny(unsafe_code)]
  
  pub mod error;
 +pub mod telemetry;
++
++// The turn runtime cannot observe server closes between model calls. Expire
++// idle sockets before common server limits: Gunicorn (2 s), or uvicorn,
++// vLLM, Node and llama.cpp (5 s).
++const MODEL_HTTP_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
++
++/// Start building a model HTTP client with the shared pool idle timeout.
++pub fn model_http_client_builder() -> reqwest::ClientBuilder {
++    reqwest::Client::builder().pool_idle_timeout(MODEL_HTTP_POOL_IDLE_TIMEOUT)
++}
 +
 +#[cfg(any(
 +    feature = "anthropic",
@@ -15049,10 +15063,11 @@ index 8dd0e9e..c4c7dc7 100644
 +    feature = "huggingface",
 +    feature = "mistral",
 +    feature = "ollama",
++    feature = "openai",
 +    feature = "openrouter"
 +))]
 +fn no_redirect_client() -> reqwest::Client {
-+    reqwest::Client::builder()
++    model_http_client_builder()
 +        .redirect(reqwest::redirect::Policy::none())
 +        .no_proxy()
 +        .build()
@@ -15110,7 +15125,7 @@ index 8dd0e9e..c4c7dc7 100644
  // Provider modules (feature-gated)
  
  /// OpenAI models (GPT-4, GPT-4o, o1, etc.).
-@@ -96,11 +157,6 @@ pub mod mistral;
+@@ -96,11 +168,6 @@ pub mod mistral;
  #[cfg_attr(docsrs, doc(cfg(feature = "ollama")))]
  pub mod ollama;
  
@@ -15122,7 +15137,7 @@ index 8dd0e9e..c4c7dc7 100644
  /// Azure OpenAI models.
  #[cfg(feature = "azure")]
  #[cfg_attr(docsrs, doc(cfg(feature = "azure")))]
-@@ -162,7 +218,10 @@ pub use antigravity::AntigravityModel;
+@@ -162,7 +229,10 @@ pub use antigravity::AntigravityModel;
  pub mod mock;
  
  // Re-exports
@@ -15134,7 +15149,7 @@ index 8dd0e9e..c4c7dc7 100644
  pub use fallback::{FallbackModel, RetryOn};
  pub use mock::{FunctionModel, MockModel, TestModel};
  pub use model::{
-@@ -198,9 +257,6 @@ pub use mistral::MistralModel;
+@@ -198,9 +268,6 @@ pub use mistral::MistralModel;
  #[cfg(feature = "ollama")]
  pub use ollama::OllamaModel;
  
@@ -15144,7 +15159,7 @@ index 8dd0e9e..c4c7dc7 100644
  /// Prelude for common imports.
  pub mod prelude {
      pub use crate::{
-@@ -232,9 +288,6 @@ pub mod prelude {
+@@ -232,9 +299,6 @@ pub mod prelude {
      #[cfg(feature = "ollama")]
      pub use crate::ollama::OllamaModel;
  
@@ -15154,7 +15169,7 @@ index 8dd0e9e..c4c7dc7 100644
      #[cfg(feature = "openrouter")]
      pub use crate::openrouter::OpenRouterModel;
  
-@@ -271,8 +324,6 @@ pub mod prelude {
+@@ -271,8 +335,6 @@ pub mod prelude {
  /// ```
  #[cfg(feature = "openai")]
  pub fn infer_model(identifier: &str) -> ModelResult<std::sync::Arc<dyn Model>> {
@@ -15163,7 +15178,7 @@ index 8dd0e9e..c4c7dc7 100644
      let (provider, model_name) = if identifier.contains(':') {
          let parts: Vec<&str> = identifier.splitn(2, ':').collect();
          (parts[0], parts[1])
-@@ -285,7 +336,7 @@ pub fn infer_model(identifier: &str) -> ModelResult<std::sync::Arc<dyn Model>> {
+@@ -285,7 +347,7 @@ pub fn infer_model(identifier: &str) -> ModelResult<std::sync::Arc<dyn Model>> {
              #[cfg(feature = "openai")]
              {
                  let model = OpenAIChatModel::from_env(model_name)?;
@@ -15172,7 +15187,7 @@ index 8dd0e9e..c4c7dc7 100644
              }
              #[cfg(not(feature = "openai"))]
              {
-@@ -298,7 +349,7 @@ pub fn infer_model(identifier: &str) -> ModelResult<std::sync::Arc<dyn Model>> {
+@@ -298,7 +360,7 @@ pub fn infer_model(identifier: &str) -> ModelResult<std::sync::Arc<dyn Model>> {
              #[cfg(feature = "anthropic")]
              {
                  let model = AnthropicModel::from_env(model_name)?;
@@ -15181,7 +15196,7 @@ index 8dd0e9e..c4c7dc7 100644
              }
              #[cfg(not(feature = "anthropic"))]
              {
-@@ -310,41 +361,35 @@ pub fn infer_model(identifier: &str) -> ModelResult<std::sync::Arc<dyn Model>> {
+@@ -310,41 +372,35 @@ pub fn infer_model(identifier: &str) -> ModelResult<std::sync::Arc<dyn Model>> {
          #[cfg(feature = "groq")]
          "groq" => {
              let model = GroqModel::from_env(model_name)?;
@@ -15230,7 +15245,7 @@ index 8dd0e9e..c4c7dc7 100644
          ))),
      }
  }
-@@ -368,8 +413,6 @@ pub fn build_model_with_config(
+@@ -368,8 +424,6 @@ pub fn build_model_with_config(
      base_url: Option<&str>,
      timeout: Option<std::time::Duration>,
  ) -> ModelResult<std::sync::Arc<dyn Model>> {
@@ -15239,7 +15254,7 @@ index 8dd0e9e..c4c7dc7 100644
      match provider {
          "openai" | "gpt" => {
              #[cfg(feature = "openai")]
-@@ -392,7 +435,7 @@ pub fn build_model_with_config(
+@@ -392,7 +446,7 @@ pub fn build_model_with_config(
                      model
                  };
  
@@ -15248,7 +15263,7 @@ index 8dd0e9e..c4c7dc7 100644
              }
              #[cfg(not(feature = "openai"))]
              {
-@@ -423,7 +466,7 @@ pub fn build_model_with_config(
+@@ -423,7 +477,7 @@ pub fn build_model_with_config(
                      model
                  };
  
@@ -15257,7 +15272,7 @@ index 8dd0e9e..c4c7dc7 100644
              }
              #[cfg(not(feature = "anthropic"))]
              {
-@@ -444,7 +487,7 @@ pub fn build_model_with_config(
+@@ -444,7 +498,7 @@ pub fn build_model_with_config(
              // GroqModel doesn't have with_base_url/with_timeout
              let _ = (base_url, timeout);
  
@@ -15266,7 +15281,7 @@ index 8dd0e9e..c4c7dc7 100644
          }
          #[cfg(feature = "mistral")]
          "mistral" => {
-@@ -466,7 +509,7 @@ pub fn build_model_with_config(
+@@ -466,7 +520,7 @@ pub fn build_model_with_config(
                  model
              };
  
@@ -15275,7 +15290,7 @@ index 8dd0e9e..c4c7dc7 100644
          }
          #[cfg(feature = "ollama")]
          "ollama" => {
-@@ -481,7 +524,7 @@ pub fn build_model_with_config(
+@@ -481,7 +535,7 @@ pub fn build_model_with_config(
              // Ollama doesn't use API keys or timeouts in the same way
              let _ = (api_key, timeout);
  
@@ -15284,7 +15299,7 @@ index 8dd0e9e..c4c7dc7 100644
          }
          #[cfg(feature = "google")]
          "google" | "gemini" => {
-@@ -507,12 +550,11 @@ pub fn build_model_with_config(
+@@ -507,12 +561,11 @@ pub fn build_model_with_config(
  
              let _ = timeout; // Google model doesn't have with_timeout
  
@@ -15300,7 +15315,7 @@ index 8dd0e9e..c4c7dc7 100644
          ))),
      }
  }
-@@ -533,13 +575,51 @@ mod tests {
+@@ -533,13 +586,51 @@ mod tests {
          let result = build_model_with_config("unknown", "model", None, None, None);
          assert!(result.is_err());
      }
@@ -15353,7 +15368,7 @@ index 8dd0e9e..c4c7dc7 100644
  pub struct ExtendedModelConfig {
      /// API key (overrides environment variable)
      pub api_key: Option<String>,
-@@ -557,6 +637,21 @@ pub struct ExtendedModelConfig {
+@@ -557,6 +648,21 @@ pub struct ExtendedModelConfig {
      pub reasoning_effort: Option<String>,
  }
  
@@ -15375,7 +15390,7 @@ index 8dd0e9e..c4c7dc7 100644
  impl ExtendedModelConfig {
      /// Create a new empty config
      pub fn new() -> Self {
-@@ -628,8 +723,11 @@ pub fn build_model_extended(
+@@ -628,8 +734,11 @@ pub fn build_model_extended(
      model_name: &str,
      config: ExtendedModelConfig,
  ) -> ModelResult<std::sync::Arc<dyn Model>> {
@@ -15389,7 +15404,7 @@ index 8dd0e9e..c4c7dc7 100644
      match provider {
          "openai" | "gpt" => {
              #[cfg(feature = "openai")]
-@@ -654,13 +752,13 @@ pub fn build_model_extended(
+@@ -654,13 +763,13 @@ pub fn build_model_extended(
  
                  // TODO: Add reasoning_effort support when available in OpenAIChatModel
  
@@ -15409,7 +15424,7 @@ index 8dd0e9e..c4c7dc7 100644
              }
              #[cfg(not(feature = "openai"))]
              {
-@@ -698,13 +796,7 @@ pub fn build_model_extended(
+@@ -698,13 +807,7 @@ pub fn build_model_extended(
                      model
                  };
  
@@ -15424,7 +15439,7 @@ index 8dd0e9e..c4c7dc7 100644
              }
              #[cfg(not(feature = "anthropic"))]
              {
-@@ -716,19 +808,18 @@ pub fn build_model_extended(
+@@ -716,19 +819,18 @@ pub fn build_model_extended(
          }
          #[cfg(feature = "groq")]
          "groq" => {
@@ -15450,7 +15465,7 @@ index 8dd0e9e..c4c7dc7 100644
          }
          #[cfg(feature = "mistral")]
          "mistral" => {
-@@ -750,13 +841,7 @@ pub fn build_model_extended(
+@@ -750,13 +852,7 @@ pub fn build_model_extended(
                  model
              };
  
@@ -15465,7 +15480,7 @@ index 8dd0e9e..c4c7dc7 100644
          }
          #[cfg(feature = "ollama")]
          "ollama" => {
-@@ -768,13 +853,7 @@ pub fn build_model_extended(
+@@ -768,13 +864,7 @@ pub fn build_model_extended(
                  model
              };
  
@@ -15480,7 +15495,7 @@ index 8dd0e9e..c4c7dc7 100644
          }
          #[cfg(feature = "google")]
          "google" | "gemini" => {
-@@ -796,17 +875,79 @@ pub fn build_model_extended(
+@@ -796,17 +886,79 @@ pub fn build_model_extended(
                  model
              };
  
@@ -15915,7 +15930,7 @@ index 97d1a2d..a67f673 100644
 +    }
  }
 diff --git a/vendor/serdes-ai-models/src/openai/chat.rs b/vendor/serdes-ai-models/src/openai/chat.rs
-index 9471b5b..53680eb 100644
+index 9471b5b..6dc9ef6 100644
 --- a/vendor/serdes-ai-models/src/openai/chat.rs
 +++ b/vendor/serdes-ai-models/src/openai/chat.rs
 @@ -2,13 +2,13 @@
@@ -16004,16 +16019,12 @@ index 9471b5b..53680eb 100644
  }
  
  impl OpenAIChatModel {
-@@ -41,13 +92,18 @@ impl OpenAIChatModel {
+@@ -41,13 +92,14 @@ impl OpenAIChatModel {
  
          Self {
              model_name,
 -            client: Client::new(),
-+            client: Client::builder()
-+                .redirect(reqwest::redirect::Policy::none())
-+                .no_proxy()
-+                .build()
-+                .expect("the fixed no-redirect HTTP client configuration is valid"),
++            client: crate::no_redirect_client(),
              api_key: api_key.into(),
              base_url: "https://api.openai.com/v1".to_string(),
              organization: None,
@@ -16024,7 +16035,7 @@ index 9471b5b..53680eb 100644
          }
      }
  
-@@ -80,17 +136,17 @@ impl OpenAIChatModel {
+@@ -80,17 +132,17 @@ impl OpenAIChatModel {
          self
      }
  
@@ -16048,7 +16059,7 @@ index 9471b5b..53680eb 100644
          self
      }
  
-@@ -111,50 +167,24 @@ impl OpenAIChatModel {
+@@ -111,50 +163,24 @@ impl OpenAIChatModel {
          }
      }
  
@@ -16111,7 +16122,7 @@ index 9471b5b..53680eb 100644
              role: "system".to_string(),
              content: Some(MessageContent::Text(sys.content.clone())),
              name: None,
-@@ -165,6 +195,7 @@ impl OpenAIChatModel {
+@@ -165,6 +191,7 @@ impl OpenAIChatModel {
  
      fn convert_user_prompt(&self, user: &UserPromptPart) -> ChatMessage {
          ChatMessage {
@@ -16119,7 +16130,7 @@ index 9471b5b..53680eb 100644
              role: "user".to_string(),
              content: Some(self.convert_user_content(&user.content)),
              name: None,
-@@ -209,6 +240,7 @@ impl OpenAIChatModel {
+@@ -209,6 +236,7 @@ impl OpenAIChatModel {
      fn convert_tool_return(&self, tool_ret: &ToolReturnPart) -> ChatMessage {
          let content = tool_ret.content.to_string_content();
          ChatMessage {
@@ -16127,7 +16138,7 @@ index 9471b5b..53680eb 100644
              role: "tool".to_string(),
              content: Some(MessageContent::Text(content)),
              name: None,
-@@ -219,6 +251,7 @@ impl OpenAIChatModel {
+@@ -219,6 +247,7 @@ impl OpenAIChatModel {
  
      fn convert_retry_prompt(&self, retry: &RetryPromptPart) -> ChatMessage {
          ChatMessage {
@@ -16135,7 +16146,7 @@ index 9471b5b..53680eb 100644
              role: "user".to_string(),
              content: Some(MessageContent::Text(retry.content.message().to_string())),
              name: None,
-@@ -229,6 +262,7 @@ impl OpenAIChatModel {
+@@ -229,6 +258,7 @@ impl OpenAIChatModel {
  
      /// Convert a ModelResponse to an assistant ChatMessage.
      pub fn convert_response_to_message(&self, resp: &ModelResponse) -> ChatMessage {
@@ -16143,7 +16154,7 @@ index 9471b5b..53680eb 100644
          let mut content_parts = Vec::new();
          let mut tool_calls = Vec::new();
  
-@@ -247,8 +281,10 @@ impl OpenAIChatModel {
+@@ -247,8 +277,10 @@ impl OpenAIChatModel {
                          },
                      });
                  }
@@ -16156,7 +16167,7 @@ index 9471b5b..53680eb 100644
                  }
                  ModelResponsePart::File(_) => {
                      // File parts not sent back to OpenAI
-@@ -264,6 +300,7 @@ impl OpenAIChatModel {
+@@ -264,6 +296,7 @@ impl OpenAIChatModel {
          let content = Some(MessageContent::Text(content_parts.join("")));
  
          ChatMessage {
@@ -16164,7 +16175,7 @@ index 9471b5b..53680eb 100644
              role: "assistant".to_string(),
              content,
              name: None,
-@@ -313,14 +350,17 @@ impl OpenAIChatModel {
+@@ -313,14 +346,17 @@ impl OpenAIChatModel {
      }
  
      /// Build the request body.
@@ -16187,7 +16198,7 @@ index 9471b5b..53680eb 100644
  
          let tools = if params.tools.is_empty() {
              None
-@@ -338,6 +378,20 @@ impl OpenAIChatModel {
+@@ -338,6 +374,20 @@ impl OpenAIChatModel {
              ResponseFormat::json_schema("output", schema_value, true)
          });
  
@@ -16208,7 +16219,7 @@ index 9471b5b..53680eb 100644
          ChatCompletionRequest {
              model: self.model_name.clone(),
              messages,
-@@ -364,10 +418,17 @@ impl OpenAIChatModel {
+@@ -364,10 +414,17 @@ impl OpenAIChatModel {
              },
              logprobs: None,
              top_logprobs: None,
@@ -16226,7 +16237,7 @@ index 9471b5b..53680eb 100644
      fn parse_response(&self, resp: ChatCompletionResponse) -> Result<ModelResponse, ModelError> {
          let choice = resp
              .choices
-@@ -375,6 +436,12 @@ impl OpenAIChatModel {
+@@ -375,6 +432,12 @@ impl OpenAIChatModel {
              .next()
              .ok_or_else(|| ModelError::invalid_response("No choices in response"))?;
  
@@ -16239,7 +16250,7 @@ index 9471b5b..53680eb 100644
          let mut parts = Vec::new();
  
          // Check for refusal
-@@ -397,22 +464,29 @@ impl OpenAIChatModel {
+@@ -397,22 +460,29 @@ impl OpenAIChatModel {
  
          if let Some(tool_calls) = choice.message.tool_calls {
              for tc in tool_calls {
@@ -16274,7 +16285,7 @@ index 9471b5b..53680eb 100644
          });
  
          let usage = resp.usage.map(|u| RequestUsage {
-@@ -421,7 +495,10 @@ impl OpenAIChatModel {
+@@ -421,7 +491,10 @@ impl OpenAIChatModel {
              total_tokens: Some(u.total_tokens),
              cache_creation_tokens: None,
              cache_read_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
@@ -16286,7 +16297,7 @@ index 9471b5b..53680eb 100644
          });
  
          Ok(ModelResponse {
-@@ -436,42 +513,38 @@ impl OpenAIChatModel {
+@@ -436,42 +509,38 @@ impl OpenAIChatModel {
          })
      }
  
@@ -16356,7 +16367,7 @@ index 9471b5b..53680eb 100644
      }
  }
  
-@@ -499,12 +572,16 @@ impl Model for OpenAIChatModel {
+@@ -499,12 +568,16 @@ impl Model for OpenAIChatModel {
  
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
@@ -16375,7 +16386,7 @@ index 9471b5b..53680eb 100644
  
          if let Some(ref org) = self.organization {
              request = request.header("OpenAI-Organization", org);
-@@ -513,21 +590,22 @@ impl Model for OpenAIChatModel {
+@@ -513,21 +586,22 @@ impl Model for OpenAIChatModel {
              request = request.header("OpenAI-Project", project);
          }
  
@@ -16408,7 +16419,7 @@ index 9471b5b..53680eb 100644
      }
  
      async fn request_stream(
-@@ -540,12 +618,15 @@ impl Model for OpenAIChatModel {
+@@ -540,12 +614,15 @@ impl Model for OpenAIChatModel {
  
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
@@ -16426,7 +16437,7 @@ index 9471b5b..53680eb 100644
  
          if let Some(ref org) = self.organization {
              request = request.header("OpenAI-Organization", org);
-@@ -554,18 +635,22 @@ impl Model for OpenAIChatModel {
+@@ -554,18 +631,22 @@ impl Model for OpenAIChatModel {
              request = request.header("OpenAI-Project", project);
          }
  
@@ -16456,7 +16467,7 @@ index 9471b5b..53680eb 100644
  
          Ok(Box::pin(parser))
      }
-@@ -582,6 +667,61 @@ mod tests {
+@@ -582,6 +663,61 @@ mod tests {
          assert_eq!(model.system(), "openai");
      }
  
@@ -16518,7 +16529,7 @@ index 9471b5b..53680eb 100644
      #[test]
      fn test_openai_model_builder() {
          let model = OpenAIChatModel::new("gpt-4o", "sk-test-key")
-@@ -661,4 +801,154 @@ mod tests {
+@@ -661,4 +797,154 @@ mod tests {
          assert_eq!(req.stream, Some(true));
          assert!(req.stream_options.is_some());
      }
@@ -16701,7 +16712,7 @@ index c1e00c9..34b9981 100644
  
  /// Create a new OpenAI chat model.
 diff --git a/vendor/serdes-ai-models/src/openai/responses.rs b/vendor/serdes-ai-models/src/openai/responses.rs
-index 9384750..c54ec37 100644
+index 9384750..481ff46 100644
 --- a/vendor/serdes-ai-models/src/openai/responses.rs
 +++ b/vendor/serdes-ai-models/src/openai/responses.rs
 @@ -15,18 +15,20 @@ use crate::profile::{openai_o1_profile, ModelProfile};
@@ -17002,20 +17013,16 @@ index 9384750..c54ec37 100644
  impl OpenAIResponsesModel {
      /// Create a new OpenAI Responses model.
      pub fn new(model_name: impl Into<String>, api_key: impl Into<String>) -> Self {
-@@ -668,7 +768,11 @@ impl OpenAIResponsesModel {
+@@ -668,7 +768,7 @@ impl OpenAIResponsesModel {
  
          Self {
              model_name,
 -            client: Client::new(),
-+            client: Client::builder()
-+                .redirect(reqwest::redirect::Policy::none())
-+                .no_proxy()
-+                .build()
-+                .expect("the fixed no-redirect HTTP client configuration is valid"),
++            client: crate::no_redirect_client(),
              api_key: api_key.into(),
              base_url: "https://api.openai.com/v1".to_string(),
              organization: None,
-@@ -729,13 +833,6 @@ impl OpenAIResponsesModel {
+@@ -729,13 +829,6 @@ impl OpenAIResponsesModel {
          self
      }
  
@@ -17029,7 +17036,7 @@ index 9384750..c54ec37 100644
      /// Set the default timeout.
      #[must_use]
      pub fn with_timeout(mut self, timeout: Duration) -> Self {
-@@ -761,77 +858,77 @@ impl OpenAIResponsesModel {
+@@ -761,77 +854,77 @@ impl OpenAIResponsesModel {
          }
      }
  
@@ -17166,7 +17173,7 @@ index 9384750..c54ec37 100644
              UserContentPart::Image { image } => {
                  let url = match image {
                      ImageContent::Url(u) => u.url.clone(),
-@@ -843,61 +940,12 @@ impl OpenAIResponsesModel {
+@@ -843,61 +936,12 @@ impl OpenAIResponsesModel {
                          )
                      }
                  };
@@ -17230,7 +17237,7 @@ index 9384750..c54ec37 100644
          }
      }
  
-@@ -920,14 +968,15 @@ impl OpenAIResponsesModel {
+@@ -920,14 +964,15 @@ impl OpenAIResponsesModel {
      }
  
      /// Build the request body.
@@ -17250,7 +17257,7 @@ index 9384750..c54ec37 100644
  
          let tools = if params.tools.is_empty() {
              None
-@@ -951,7 +1000,8 @@ impl OpenAIResponsesModel {
+@@ -951,7 +996,8 @@ impl OpenAIResponsesModel {
              .truncation
              .map(|t| TruncationConfig { truncation_type: t });
  
@@ -17260,7 +17267,7 @@ index 9384750..c54ec37 100644
              model: self.model_name.clone(),
              input,
              instructions,
-@@ -965,55 +1015,117 @@ impl OpenAIResponsesModel {
+@@ -965,55 +1011,117 @@ impl OpenAIResponsesModel {
              service_tier: self.default_settings.service_tier,
              truncation,
              user: None,
@@ -17397,7 +17404,7 @@ index 9384750..c54ec37 100644
                              }
                          }
                      }
-@@ -1022,32 +1134,39 @@ impl OpenAIResponsesModel {
+@@ -1022,32 +1130,39 @@ impl OpenAIResponsesModel {
                      call_id,
                      name,
                      arguments,
@@ -17447,7 +17454,7 @@ index 9384750..c54ec37 100644
          };
  
          let usage = resp.usage.map(|u| RequestUsage {
-@@ -1076,31 +1195,117 @@ impl OpenAIResponsesModel {
+@@ -1076,31 +1191,117 @@ impl OpenAIResponsesModel {
              kind: "response".to_string(),
          })
      }
@@ -17584,7 +17591,7 @@ index 9384750..c54ec37 100644
  }
  
  #[async_trait]
-@@ -1123,7 +1328,7 @@ impl Model for OpenAIResponsesModel {
+@@ -1123,7 +1324,7 @@ impl Model for OpenAIResponsesModel {
          settings: &ModelSettings,
          params: &ModelRequestParameters,
      ) -> Result<ModelResponse, ModelError> {
@@ -17593,7 +17600,7 @@ index 9384750..c54ec37 100644
  
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
-@@ -1141,18 +1346,18 @@ impl Model for OpenAIResponsesModel {
+@@ -1141,18 +1342,18 @@ impl Model for OpenAIResponsesModel {
              request = request.header("OpenAI-Project", project);
          }
  
@@ -17620,7 +17627,7 @@ index 9384750..c54ec37 100644
  
          self.process_response(resp)
      }
-@@ -1266,22 +1471,206 @@ mod tests {
+@@ -1266,22 +1467,206 @@ mod tests {
  
      #[test]
      fn test_response_input_serialization() {
@@ -28158,7 +28165,7 @@ index 0000000..45d03c3
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/client/mod.rs b/vendor/serdes-ai-responses/src/client/mod.rs
-index f90cc22..01a2e66 100644
+index f90cc22..22b713a 100644
 --- a/vendor/serdes-ai-responses/src/client/mod.rs
 +++ b/vendor/serdes-ai-responses/src/client/mod.rs
 @@ -6,17 +6,20 @@
@@ -28210,18 +28217,22 @@ index f90cc22..01a2e66 100644
      http: reqwest::Client,
      profile: ModelProfile,
      session: Mutex<Session>,
-@@ -168,8 +181,10 @@ impl OpenResponsesModel {
+@@ -168,9 +181,13 @@ impl OpenResponsesModel {
                  model_name,
                  endpoint,
                  transport,
 +                codex_http: false,
                  headers: Vec::new(),
                  reasoning: None,
+-                http: reqwest::Client::new(),
 +                prompt_cache_key: None,
-                 http: reqwest::Client::new(),
++                http: serdes_ai_models::model_http_client_builder()
++                    .build()
++                    .expect("model HTTP client construction must succeed"),
                  profile: openai_gpt4o_profile(),
                  session: Mutex::new(Session {
-@@ -181,6 +196,12 @@ impl OpenResponsesModel {
+                     socket: None,
+@@ -181,6 +198,12 @@ impl OpenResponsesModel {
          }
      }
  
@@ -28234,7 +28245,7 @@ index f90cc22..01a2e66 100644
      /// Override the transport inferred from the URL scheme.
      ///
      /// Builder methods must be called before the model is shared (used to
-@@ -193,6 +214,19 @@ impl OpenResponsesModel {
+@@ -193,6 +216,19 @@ impl OpenResponsesModel {
          self
      }
  
@@ -28254,7 +28265,7 @@ index f90cc22..01a2e66 100644
      /// Authenticate with a bearer token (HTTP `Authorization` header, or the
      /// same header on the websocket handshake).
      #[must_use]
-@@ -214,6 +248,15 @@ impl OpenResponsesModel {
+@@ -214,6 +250,15 @@ impl OpenResponsesModel {
          self
      }
  
@@ -28270,7 +28281,7 @@ index f90cc22..01a2e66 100644
      /// Configure reasoning (effort/summary) for every turn.
      #[must_use]
      pub fn with_reasoning(mut self, reasoning: ReasoningSettings) -> Self {
-@@ -288,6 +331,7 @@ async fn run_ws_turn(
+@@ -288,6 +333,7 @@ async fn run_ws_turn(
      let mut last_cause: Option<String> = None;
  
      for _attempt in 0..MAX_ATTEMPTS {
@@ -28278,7 +28289,7 @@ index f90cc22..01a2e66 100644
          // Reconnect if needed. A fresh socket means a fresh server-side
          // session, so continuation state from the old socket is void.
          if session.socket.is_none() {
-@@ -317,6 +361,8 @@ async fn run_ws_turn(
+@@ -317,6 +363,8 @@ async fn run_ws_turn(
          tracing::debug!(frame = %serde_json::to_string(&frame).unwrap_or_default(), "sending response.create");
  
          let socket = session.socket.as_mut().expect("socket ensured above");
@@ -28287,7 +28298,7 @@ index f90cc22..01a2e66 100644
          let mut outcome = match socket.send_json(&frame).await {
              Ok(()) => None,
              Err(e) => Some(if streamed_any {
-@@ -333,6 +379,14 @@ async fn run_ws_turn(
+@@ -333,6 +381,14 @@ async fn run_ws_turn(
  
          match outcome.expect("outcome set") {
              AttemptOutcome::Finished(response, _reason) => {
@@ -28302,7 +28313,7 @@ index f90cc22..01a2e66 100644
                  session.previous_response_id = Some(response.id.clone());
                  session.sent_requests = messages.len();
                  return Ok(*response);
-@@ -346,7 +400,12 @@ async fn run_ws_turn(
+@@ -346,7 +402,12 @@ async fn run_ws_turn(
                  session.socket = None;
                  continue;
              }
@@ -28316,7 +28327,7 @@ index f90cc22..01a2e66 100644
          }
      }
  
-@@ -366,6 +425,7 @@ async fn read_ws_events(
+@@ -366,6 +427,7 @@ async fn read_ws_events(
      sink: &mut dyn EventSink,
      streamed_any: &mut bool,
  ) -> AttemptOutcome {
@@ -28324,7 +28335,7 @@ index f90cc22..01a2e66 100644
      loop {
          let message = match socket.next_message().await {
              Some(Ok(message)) => message,
-@@ -393,7 +453,12 @@ async fn read_ws_events(
+@@ -393,7 +455,12 @@ async fn read_ws_events(
              }
          };
          let text = match message {
@@ -28338,7 +28349,7 @@ index f90cc22..01a2e66 100644
              WsStreamMessage::Close => {
                  if !*streamed_any {
                      tracing::warn!("close frame before any event; reconnecting");
-@@ -429,6 +494,11 @@ async fn read_ws_events(
+@@ -429,6 +496,11 @@ async fn read_ws_events(
              },
          };
  
@@ -28350,7 +28361,7 @@ index f90cc22..01a2e66 100644
          // Capture the terminal response object before translation consumes
          // the event; the terminal model event must be the last one sent.
          let mut terminal: Option<(ResponseObject, FinishReason)> = None;
-@@ -445,7 +515,11 @@ async fn read_ws_events(
+@@ -445,7 +517,11 @@ async fn read_ws_events(
              _ => {}
          }
  
@@ -28363,7 +28374,7 @@ index f90cc22..01a2e66 100644
              match translated {
                  Ok(event) => {
                      if sink.send(event).await.is_err() {
-@@ -472,7 +546,33 @@ fn build_request(
+@@ -472,7 +548,33 @@ fn build_request(
      previous_response_id: Option<String>,
      store: bool,
  ) -> Result<CreateResponseRequest, ModelError> {
@@ -28397,7 +28408,7 @@ index f90cc22..01a2e66 100644
      let tools: Option<Vec<_>> = if params.tools.is_empty() {
          None
      } else {
-@@ -484,19 +584,35 @@ fn build_request(
+@@ -484,19 +586,35 @@ fn build_request(
                  .collect(),
          )
      };
@@ -28440,7 +28451,7 @@ index f90cc22..01a2e66 100644
          stream: None,
          background: None,
          store: Some(store),
-@@ -506,41 +622,29 @@ fn build_request(
+@@ -506,41 +624,29 @@ fn build_request(
          metadata: None,
          user: None,
          truncation: None,
@@ -28494,7 +28505,7 @@ index f90cc22..01a2e66 100644
      }
  }
  
-@@ -571,6 +675,9 @@ impl Model for OpenResponsesModel {
+@@ -571,6 +677,9 @@ impl Model for OpenResponsesModel {
                      &response.id,
                  ))
              }
@@ -28504,7 +28515,7 @@ index f90cc22..01a2e66 100644
              Transport::Http => self.run_http_turn(messages, settings, params).await,
          }
      }
-@@ -587,7 +694,7 @@ impl Model for OpenResponsesModel {
+@@ -587,7 +696,7 @@ impl Model for OpenResponsesModel {
          let settings = settings.clone();
          let params = params.clone();
  
@@ -28513,7 +28524,7 @@ index f90cc22..01a2e66 100644
              let result = match inner.transport {
                  Transport::WebSocket => {
                      let mut sink = ChannelSink(&tx);
-@@ -602,11 +709,15 @@ impl Model for OpenResponsesModel {
+@@ -602,11 +711,15 @@ impl Model for OpenResponsesModel {
              if let Err(error) = result {
                  // A failure after events escaped still reaches the caller as
                  // an error item; a failure before that is the only item.
@@ -28531,7 +28542,7 @@ index f90cc22..01a2e66 100644
      }
  
      fn profile(&self) -> &ModelProfile {
-@@ -620,7 +731,7 @@ fn response_from_events(
+@@ -620,7 +733,7 @@ fn response_from_events(
      model_name: &str,
      response_id: &str,
  ) -> ModelResponse {
@@ -28540,7 +28551,7 @@ index f90cc22..01a2e66 100644
  
      let mut parts: Vec<serdes_ai_core::messages::ModelResponsePart> = Vec::new();
      let mut finish_reason = None;
-@@ -654,8 +765,8 @@ fn response_from_events(
+@@ -654,8 +767,8 @@ fn response_from_events(
                      request_tokens: complete.input_tokens,
                      response_tokens: complete.output_tokens,
                      total_tokens: match (complete.input_tokens, complete.output_tokens) {
@@ -28551,7 +28562,7 @@ index f90cc22..01a2e66 100644
                      },
                      cache_creation_tokens: complete.cache_creation_tokens,
                      cache_read_tokens: complete.cache_read_tokens,
-@@ -665,6 +776,40 @@ fn response_from_events(
+@@ -665,6 +778,40 @@ fn response_from_events(
          }
      }
  
@@ -28592,7 +28603,7 @@ index f90cc22..01a2e66 100644
      ModelResponse {
          parts,
          model_name: Some(model_name.to_string()),
-@@ -678,7 +823,62 @@ fn response_from_events(
+@@ -678,7 +825,62 @@ fn response_from_events(
  }
  
  impl OpenResponsesModel {
@@ -28656,7 +28667,7 @@ index f90cc22..01a2e66 100644
      async fn run_http_turn(
          &self,
          messages: &[ModelRequest],
-@@ -700,19 +900,28 @@ impl OpenResponsesModel {
+@@ -700,19 +902,28 @@ impl OpenResponsesModel {
                  build_request(inner, messages, settings, params, skip, previous, true)?;
              request.stream = Some(false);
  
@@ -28693,7 +28704,7 @@ index f90cc22..01a2e66 100644
                      .ok()
                      .map(|envelope| envelope.error.code)
                      .unwrap_or_default();
-@@ -721,13 +930,16 @@ impl OpenResponsesModel {
+@@ -721,13 +932,16 @@ impl OpenResponsesModel {
                      session.sent_requests = 0;
                      continue;
                  }
@@ -28715,7 +28726,7 @@ index f90cc22..01a2e66 100644
              session.previous_response_id = Some(object.id.clone());
              session.sent_requests = messages.len();
              return Ok(ModelResponse {
-@@ -744,7 +956,9 @@ impl OpenResponsesModel {
+@@ -744,7 +958,9 @@ impl OpenResponsesModel {
                      response_tokens: usage.output_tokens,
                      total_tokens: usage.total_tokens,
                      cache_creation_tokens: None,
@@ -28726,7 +28737,7 @@ index f90cc22..01a2e66 100644
                      details: None,
                  }),
                  vendor_id: Some(object.id),
-@@ -759,22 +973,42 @@ impl OpenResponsesModel {
+@@ -759,22 +975,42 @@ impl OpenResponsesModel {
      }
  }
  
@@ -28775,7 +28786,7 @@ index f90cc22..01a2e66 100644
      let mut session = inner.session.lock().await;
  
      let response = loop {
-@@ -788,20 +1022,15 @@ async fn run_http_stream(
+@@ -788,20 +1024,15 @@ async fn run_http_stream(
          let mut request = build_request(inner, messages, settings, params, skip, previous, true)?;
          request.stream = Some(true);
  
@@ -28802,7 +28813,7 @@ index f90cc22..01a2e66 100644
              .ok()
              .map(|envelope| envelope.error.code)
              .unwrap_or_default();
-@@ -810,32 +1039,115 @@ async fn run_http_stream(
+@@ -810,32 +1041,115 @@ async fn run_http_stream(
              session.sent_requests = 0;
              continue;
          }
@@ -28933,7 +28944,7 @@ index f90cc22..01a2e66 100644
                  match translated {
                      Ok(event) => {
                          tx.send(Ok(event))
-@@ -846,14 +1158,91 @@ async fn run_http_stream(
+@@ -846,14 +1160,91 @@ async fn run_http_stream(
                          // Error delivered as a stream item; returning Ok
                          // avoids the task re-sending it.
                          let _ = tx.send(Err(error)).await;

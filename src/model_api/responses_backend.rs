@@ -151,6 +151,7 @@ mod transport_tests;
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use serdes_ai::models::model_http_client_builder;
 
     /// One current-thread executor per test, mirroring the single runtime a
     /// `Turn` owns in production (src/agent/deadline.rs).
@@ -319,7 +320,7 @@ pub(super) mod tests {
         OpenResponsesModel::new(draft.model(), format!("http://127.0.0.1:{port}/responses"))
             .with_reasoning(draft.responses_reasoning().unwrap())
             .codex_http()
-            .with_http_client(reqwest::Client::builder().no_proxy().build().unwrap())
+            .with_http_client(model_http_client_builder().no_proxy().build().unwrap())
             .with_prompt_cache_key(Some("loopback-session".to_string()))
             .bearer("loopback-codex-key")
     }
@@ -556,7 +557,7 @@ Connection: close
             "loopback-codex",
             format!("http://127.0.0.1:{port}/responses"),
         )
-        .with_http_client(reqwest::Client::builder().no_proxy().build().unwrap())
+        .with_http_client(model_http_client_builder().no_proxy().build().unwrap())
         .codex_http();
         let backend = ResponsesBackend::new(model, ModelSettings::default());
         let error = test_runtime()
