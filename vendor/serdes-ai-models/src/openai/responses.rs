@@ -768,11 +768,7 @@ impl OpenAIResponsesModel {
 
         Self {
             model_name,
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()
-                .expect("the fixed no-redirect HTTP client configuration is valid"),
+            client: crate::no_redirect_client(),
             api_key: api_key.into(),
             base_url: "https://api.openai.com/v1".to_string(),
             organization: None,

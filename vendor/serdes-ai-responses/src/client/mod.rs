@@ -185,7 +185,9 @@ impl OpenResponsesModel {
                 headers: Vec::new(),
                 reasoning: None,
                 prompt_cache_key: None,
-                http: reqwest::Client::new(),
+                http: serdes_ai_models::model_http_client_builder()
+                    .build()
+                    .expect("model HTTP client construction must succeed"),
                 profile: openai_gpt4o_profile(),
                 session: Mutex::new(Session {
                     socket: None,

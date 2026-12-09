@@ -1,5 +1,13 @@
 # Vendored local patches on serdes-ai 0.2.6
 
+## Model HTTP pool idle timeout
+
+Use a shared 1-second idle timeout for default model HTTP clients. The turn
+runtime cannot observe server closes between requests. Expiring idle sockets
+before common server keep-alive limits prevents stale reuse while allowing
+back-to-back requests to share a connection. Redirect, proxy and request timeout
+settings are unchanged. No request is retried by this change.
+
 ## Shared provider request bytes
 
 The JSON HTTP transports hand the finished buffer to Reqwest as `Bytes` and
@@ -205,7 +213,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `005f60b4db265068a0ad482a57c3ab9d8729c750543958825cc205a790192cf8`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `812fc97ff0d18dba6cdefa58003056e279f8b4bdb70bc702ebeb3b987eea897e`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:

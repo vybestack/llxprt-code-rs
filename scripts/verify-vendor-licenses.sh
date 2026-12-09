@@ -51,7 +51,7 @@ for manifest in "${required_vendor[@]}"; do
 done
 
 patch_file=SERDES-AI-0.2.6.patch
-expected_patch='005f60b4db265068a0ad482a57c3ab9d8729c750543958825cc205a790192cf8'
+expected_patch='812fc97ff0d18dba6cdefa58003056e279f8b4bdb70bc702ebeb3b987eea897e'
 if [[ ! -f "$patch_file" ]]; then
   echo "missing reproducible vendor patch: $patch_file" >&2
   fail=1

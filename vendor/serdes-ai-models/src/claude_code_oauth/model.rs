@@ -102,7 +102,7 @@ impl ClaudeCodeOAuthModel {
     }
 
     fn build_client() -> Client {
-        Client::builder()
+        crate::model_http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(Duration::from_secs(180))
