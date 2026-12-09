@@ -1351,5 +1351,8 @@ fn compiled_loopback_provider_refusal_of_forwarded_unknown_key_surfaces_in_envel
 
 #[path = "compiled_loopback/directory_root.rs"]
 mod directory_root;
+#[cfg(unix)]
+#[path = "compiled_loopback/idle_pool.rs"]
+mod idle_pool;
 #[path = "compiled_loopback/model_params.rs"]
 mod model_params;
