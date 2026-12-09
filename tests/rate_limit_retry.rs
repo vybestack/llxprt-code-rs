@@ -317,13 +317,46 @@ fn transient_server_recovers_without_changing_the_request() {
 }
 
 #[test]
+fn stock_cli_retries_a_refused_connection_once_only_for_stateless_chat() {
+    for (params, retries) in [(json!({}), 1), (json!({"store": true}), 0)] {
+        let f = Fixture::new();
+        let path = f.root.path().join("profiles/loopback.json");
+        let mut profile: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        profile["modelParams"] = params;
+        std::fs::write(path, profile.to_string()).unwrap();
+        let mut command = f.command("0");
+        let Fixture {
+            root: _root,
+            listener,
+        } = f;
+        drop(listener);
+        let output = envelope(command.output().unwrap(), 5);
+        assert_eq!(output["error"]["code"], "model-connectivity");
+        assert_eq!(output["error"]["retry_attempts"], retries);
+        assert!(output["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cause connection-refused"));
+        assert_eq!(output["telemetry"]["model_calls"], retries + 1);
+        if retries == 1 {
+            assert_eq!(
+                output["telemetry"]["rounds"][0]["retry"]["succeeded"],
+                false
+            );
+        }
+        assert!(output["telemetry"]["rounds"][retries as usize]["retry"].is_null());
+    }
+}
+
+#[test]
 fn connection_loss_after_request_send_is_not_replayed() {
-    let f = Fixture::new();
-    let (raw, ()) = loopback::run_listener(
+    for partial_response in [false, true] {
+        let f = Fixture::new();
+        let (raw, ()) = loopback::run_listener(
         f.listener.try_clone().unwrap(),
         &mut f.command("0"),
-        |listener, _| {
-            let stream = accept(&listener);
+        move |listener, _| {
+            let mut stream = accept(&listener);
             // Ensure the peer has received the entire request before dropping it.
             let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
             let mut length = 0;
@@ -341,18 +374,22 @@ fn connection_loss_after_request_send_is_not_replayed() {
             }
             reader.read_exact(&mut vec![0; length]).unwrap();
             drop(reader);
-            drop(stream);
+            if partial_response {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"choices\":[").unwrap();
+            }
         },
     )
     .unwrap();
-    let output = envelope(raw, 5);
-    assert_eq!(output["error"]["code"], "model-connectivity");
-    assert_eq!(output["error"]["retry_attempts"], 0);
-    assert!(output["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("request not replayed"));
-    f.no_more_requests();
+        let output = envelope(raw, 5);
+        assert_eq!(output["error"]["code"], "model-connectivity");
+        assert_eq!(output["error"]["retry_attempts"], 0);
+        assert!(output["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("request not replayed"));
+        assert_eq!(output["telemetry"]["model_calls"], 1);
+        f.no_more_requests();
+    }
 }
 
 #[test]

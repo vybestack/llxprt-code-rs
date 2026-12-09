@@ -531,8 +531,6 @@ impl From<reqwest::Error> for ModelError {
         // the host already knows the configured timeout it passed to the request.
         if err.is_timeout() {
             ModelError::Timeout
-        } else if err.is_connect() {
-            ModelError::Connection("provider connection failed".to_string())
         } else if let Some(status) = err.status() {
             ModelError::Http {
                 status: status.as_u16(),
@@ -541,8 +539,7 @@ impl From<reqwest::Error> for ModelError {
             }
         } else {
             // Every remaining transport failure keeps its structured, value-free facts
-            // (the origin, the URL scheme class, and a status when reqwest has one)
-            // instead of collapsing into a bare, unclassifiable string.
+            // (origin, URL scheme class, terminal cause), including connect errors.
             ModelError::Transport(TransportDetail::from_reqwest(&err))
         }
     }
@@ -828,6 +825,9 @@ mod tests {
         assert_eq!(detail.url_class, Some(UrlClass::Https));
         assert!(retryable);
         assert!(detail.body_prefix.is_none() && detail.body_bytes == 0);
+        assert!(matches!(mapped, ModelError::Transport(detail)
+            if detail.origin == TransportOrigin::Connect
+                && detail.terminal_cause == cause::TerminalCause::ConnectionRefused));
         assert!(ModelError::Transport(detail)
             .to_string()
             .starts_with("Model transport failed (origin connect"));

@@ -13247,7 +13247,7 @@ index ed106b6..9090fbc 100644
  }
  
 diff --git a/vendor/serdes-ai-models/src/error.rs b/vendor/serdes-ai-models/src/error.rs
-index 58b6fc1..f134821 100644
+index 58b6fc1..7d78a29 100644
 --- a/vendor/serdes-ai-models/src/error.rs
 +++ b/vendor/serdes-ai-models/src/error.rs
 @@ -1,14 +1,247 @@
@@ -13721,7 +13721,7 @@ index 58b6fc1..f134821 100644
      /// Get the retry-after duration if applicable.
      #[must_use]
      pub fn retry_after(&self) -> Option<Duration> {
-@@ -199,18 +527,23 @@ impl ModelError {
+@@ -199,18 +527,20 @@ impl ModelError {
  
  impl From<reqwest::Error> for ModelError {
      fn from(err: reqwest::Error) -> Self {
@@ -13729,10 +13729,9 @@ index 58b6fc1..f134821 100644
 +        // the host already knows the configured timeout it passed to the request.
          if err.is_timeout() {
 -            ModelError::Timeout(Duration::from_secs(30)) // Default timeout
-+            ModelError::Timeout
-         } else if err.is_connect() {
+-        } else if err.is_connect() {
 -            ModelError::Connection(err.to_string())
-+            ModelError::Connection("provider connection failed".to_string())
++            ModelError::Timeout
          } else if let Some(status) = err.status() {
              ModelError::Http {
                  status: status.as_u16(),
@@ -13743,13 +13742,12 @@ index 58b6fc1..f134821 100644
          } else {
 -            ModelError::Other(err.into())
 +            // Every remaining transport failure keeps its structured, value-free facts
-+            // (the origin, the URL scheme class, and a status when reqwest has one)
-+            // instead of collapsing into a bare, unclassifiable string.
++            // (origin, URL scheme class, terminal cause), including connect errors.
 +            ModelError::Transport(TransportDetail::from_reqwest(&err))
          }
      }
  }
-@@ -222,9 +555,19 @@ pub type ModelResult<T> = Result<T, ModelError>;
+@@ -222,9 +552,19 @@ pub type ModelResult<T> = Result<T, ModelError>;
  mod tests {
      use super::*;
  
@@ -13770,7 +13768,7 @@ index 58b6fc1..f134821 100644
          assert!(ModelError::rate_limited(None).is_retryable());
          assert!(ModelError::Connection("failed".into()).is_retryable());
          assert!(ModelError::http(500, "Server error").is_retryable());
-@@ -244,16 +587,249 @@ mod tests {
+@@ -244,16 +584,252 @@ mod tests {
          let err = ModelError::rate_limited(None);
          assert_eq!(err.retry_after(), None);
  
@@ -14021,6 +14019,9 @@ index 58b6fc1..f134821 100644
 +        assert_eq!(detail.url_class, Some(UrlClass::Https));
 +        assert!(retryable);
 +        assert!(detail.body_prefix.is_none() && detail.body_bytes == 0);
++        assert!(matches!(mapped, ModelError::Transport(detail)
++            if detail.origin == TransportOrigin::Connect
++                && detail.terminal_cause == cause::TerminalCause::ConnectionRefused));
 +        assert!(ModelError::Transport(detail)
 +            .to_string()
 +            .starts_with("Model transport failed (origin connect"));

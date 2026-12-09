@@ -415,7 +415,21 @@ impl ChatBackend for ModelAdapter {
         self.max_output_tokens
     }
     fn provider_class(&self) -> crate::context_gateway::ProviderClass {
-        crate::context_gateway::ProviderClass::StatelessAttested
+        use crate::context_gateway::ProviderClass;
+        // Loose Chat settings can ask a compatible endpoint to retain or continue state.
+        if self.model_params.as_ref().is_some_and(|params| {
+            let extra = &params.forwarded;
+            extra
+                .get("store")
+                .is_some_and(|v| v.as_bool() != Some(false) && !v.is_null())
+                || ["conversation", "previous_response_id"]
+                    .iter()
+                    .any(|key| extra.get(*key).is_some_and(|v| !v.is_null()))
+        }) {
+            ProviderClass::AtMostOneAttempt
+        } else {
+            ProviderClass::StatelessAttested
+        }
     }
 
     fn set_context_epoch(&self, epoch: u64) {

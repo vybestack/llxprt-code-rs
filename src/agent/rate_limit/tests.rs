@@ -9,8 +9,15 @@ struct Script {
     replies: RefCell<VecDeque<Result<LlmResult, crate::adapter::BackendError>>>,
     inputs: Rc<RefCell<Vec<String>>>,
     interruption: Cell<Option<usize>>,
+    provider_class: crate::context_gateway::ProviderClass,
+    retry_delay: Duration,
+    cancelled: Rc<Cell<usize>>,
 }
 impl ChatBackend for Script {
+    fn provider_class(&self) -> crate::context_gateway::ProviderClass {
+        self.provider_class
+    }
+
     fn stream_interruption(&self) -> Option<usize> {
         self.interruption.get()
     }
@@ -28,6 +35,16 @@ impl ChatBackend for Script {
                 .borrow_mut()
                 .pop_front()
                 .expect("unexpected retry");
+            if self.inputs.borrow().len() == 2 && !self.retry_delay.is_zero() {
+                struct Pending<'a>(&'a Cell<usize>);
+                impl Drop for Pending<'_> {
+                    fn drop(&mut self) {
+                        self.0.set(self.0.get() + 1);
+                    }
+                }
+                let _pending = Pending(&self.cancelled);
+                tokio::time::sleep(self.retry_delay).await;
+            }
             self.interruption.set(match &reply {
                 Err(crate::adapter::BackendError::Message(message)) if message == "interrupted" => {
                     Some(1)
@@ -54,25 +71,46 @@ fn failure(
         observation: Default::default(),
     })
 }
-fn run(
-    replies: Vec<Result<LlmResult, crate::adapter::BackendError>>,
-    budget: Option<Duration>,
-) -> (
+type Run = (
     Result<CompletedRun, AgentError>,
     Vec<String>,
     Lifecycle,
     Duration,
-) {
+);
+
+fn run(
+    replies: Vec<Result<LlmResult, crate::adapter::BackendError>>,
+    budget: Option<Duration>,
+) -> Run {
+    run_with(
+        replies,
+        budget,
+        crate::context_gateway::ProviderClass::StatelessAttested,
+        Duration::ZERO,
+    )
+    .0
+}
+
+fn run_with(
+    replies: Vec<Result<LlmResult, crate::adapter::BackendError>>,
+    budget: Option<Duration>,
+    provider_class: crate::context_gateway::ProviderClass,
+    retry_delay: Duration,
+) -> (Run, usize) {
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::parse("rate-limit").unwrap();
     let store = SessionStore::load_at(&id, root.path()).unwrap();
     let reserved = store.start_request(None, None, "P", root.path()).unwrap();
     let inputs = Rc::new(RefCell::new(Vec::new()));
+    let cancelled = Rc::new(Cell::new(0));
     let agent = CodingAgent::with_backend(
         Box::new(Script {
             replies: RefCell::new(replies.into()),
             inputs: inputs.clone(),
             interruption: Cell::new(None),
+            provider_class,
+            retry_delay,
+            cancelled: cancelled.clone(),
         }),
         root.path().into(),
         false,
@@ -89,10 +127,13 @@ fn run(
     let elapsed = start.elapsed();
     let captured = inputs.borrow().clone();
     (
-        result,
-        captured,
-        store.snapshot().unwrap().branches[0].lifecycle,
-        elapsed,
+        (
+            result,
+            captured,
+            store.snapshot().unwrap().branches[0].lifecycle,
+            elapsed,
+        ),
+        cancelled.get(),
     )
 }
 fn healthy() -> LlmResult {
@@ -228,43 +269,130 @@ fn permanent_failure_after_a_throttle_stops_immediately() {
     assert_eq!(inputs.len(), 2);
 }
 
+fn connection_failure(
+    cause: serdes_ai::models::error::cause::TerminalCause,
+) -> crate::adapter::BackendError {
+    crate::adapter::BackendError::from_model(serdes_ai::models::ModelError::Transport(
+        serdes_ai::models::error::TransportDetail {
+            origin: serdes_ai::models::error::TransportOrigin::Connect,
+            url_class: Some(serdes_ai::models::error::UrlClass::Http),
+            body_prefix: None,
+            body_bytes: 0,
+            retry_after: None,
+            terminal_cause: cause,
+        },
+    ))
+}
+
+fn refused() -> crate::adapter::BackendError {
+    connection_failure(serdes_ai::models::error::cause::TerminalCause::ConnectionRefused)
+}
+
 #[test]
-fn typed_transient_failures_share_backoff_and_budget() {
-    use crate::transport::TransportKind::*;
-    let connect = TransportFailure {
-        kind: Connectivity,
-        status: None,
-        origin: "connect",
-        url_class: None,
-        body_prefix: None,
-        body_bytes: 0,
-        retry_after: None,
-        observation: Default::default(),
-    };
-    let (result, inputs, lifecycle, elapsed) = run(
+fn proven_unsent_request_recovers_with_exactly_one_identical_retry() {
+    let (result, inputs, lifecycle, _) = run(vec![Err(refused()), Ok(healthy())], None);
+    let recovered = result.unwrap();
+    assert_eq!(recovered.summary, "recovered");
+    assert_eq!(recovered.retry_attempts, 1);
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0], inputs[1]);
+    assert_eq!(lifecycle, Lifecycle::Completed);
+}
+
+#[test]
+fn repeated_connection_refusal_stops_after_one_retry() {
+    let (result, inputs, lifecycle, _) = run((0..4).map(|_| Err(refused())).collect(), None);
+    let error = result.unwrap_err();
+    assert_eq!(error.envelope_code, Some("model-connectivity"));
+    assert_eq!(error.retry_attempts, Some(1));
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(lifecycle, Lifecycle::Failed);
+}
+
+#[test]
+fn unsent_retry_does_not_stack_with_status_retries() {
+    use crate::transport::TransportKind::TransientServer;
+    for replies in [
         vec![
-            Err(failure(503, TransientServer, 2)),
-            Err(crate::adapter::BackendError::Transport(connect.clone())),
+            Err(refused()),
+            Err(failure(503, TransientServer, 0)),
+            Ok(healthy()),
+        ],
+        vec![
+            Err(failure(503, TransientServer, 0)),
+            Err(refused()),
+            Ok(healthy()),
+        ],
+    ] {
+        let (result, inputs, _, _) = run(replies, None);
+        assert_eq!(result.unwrap_err().retry_attempts, Some(1));
+        assert_eq!(inputs.len(), 2);
+    }
+}
+
+#[test]
+fn unknown_connect_cause_and_stateful_backend_do_not_retry() {
+    let (result, inputs, _, elapsed) = run(
+        vec![
+            Err(connection_failure(
+                serdes_ai::models::error::cause::TerminalCause::Unknown,
+            )),
             Ok(healthy()),
         ],
         None,
     );
-    assert_eq!(result.unwrap().retry_attempts, 2);
-    assert_eq!(inputs.len(), 3);
-    assert!(inputs.iter().all(|request| request == &inputs[0]));
-    assert_eq!(lifecycle, Lifecycle::Completed);
-    assert!(elapsed >= Duration::from_secs(2));
-    let (result, inputs, _, _) = run(
-        (0..4)
-            .map(|_| Err(crate::adapter::BackendError::Transport(connect.clone())))
-            .collect(),
+    assert_eq!(result.unwrap_err().retry_attempts, Some(0));
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(elapsed, Duration::ZERO);
+    let ((result, inputs, _, elapsed), _) = run_with(
+        vec![Err(refused()), Ok(healthy())],
         None,
+        crate::context_gateway::ProviderClass::AtMostOneAttempt,
+        Duration::ZERO,
+    );
+    assert_eq!(result.unwrap_err().retry_attempts, Some(0));
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(elapsed, Duration::ZERO);
+}
+
+#[test]
+fn connection_refusal_after_tool_work_does_not_retry() {
+    let mut tool = healthy();
+    tool.finish_reason = Some(serdes_ai::core::FinishReason::ToolCall);
+    tool.calls.push(ToolCall {
+        id: "list-1".into(),
+        name: "list_directory".into(),
+        args_json: r#"{"path":"."}"#.into(),
+    });
+    let (result, inputs, _, _) = run(vec![Ok(tool), Err(refused()), Ok(healthy())], None);
+    assert_eq!(result.unwrap_err().retry_attempts, Some(0));
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[1].contains("list-1"));
+}
+
+#[test]
+fn unsent_retry_respects_deadline_during_backoff_and_in_flight() {
+    let (result, inputs, _, _) = run(
+        vec![Err(refused()), Ok(healthy())],
+        Some(Duration::from_millis(100)),
     );
     let error = result.unwrap_err();
-    assert_eq!(error.envelope_code, Some("model-connectivity"));
-    assert_eq!(error.retry_attempts, Some(3));
-    assert_eq!(inputs.len(), 4);
-    assert!(error.message.contains("retry cap exhausted"));
+    assert_eq!(error.key, "turn-time-exhausted");
+    assert_eq!(error.retry_attempts, Some(0));
+    assert_eq!(inputs.len(), 1);
+
+    let ((result, inputs, _, elapsed), cancelled) = run_with(
+        vec![Err(refused()), Ok(healthy())],
+        Some(Duration::from_secs(1)),
+        crate::context_gateway::ProviderClass::StatelessAttested,
+        Duration::from_secs(10),
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.key, "turn-time-exhausted");
+    assert_eq!(error.retry_attempts, Some(1));
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(cancelled, 1);
+    assert!(elapsed < Duration::from_secs(2));
 }
 
 #[test]
