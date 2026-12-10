@@ -621,6 +621,7 @@ fn symlinked_required_file_is_not_present() {
 }
 mod fixtures;
 mod flow;
+mod magic_header;
 
 #[test]
 fn retained_workspace_capability_survives_path_replacement_before_grading() {

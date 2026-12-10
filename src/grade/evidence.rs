@@ -108,11 +108,12 @@ fn collect_crypto_imports(file: &syn::File, crypto: &mut HashSet<String>) {
 fn finish_evidence(
     files: Vec<syn::File>,
     lib_file: usize,
-    crypto: HashSet<String>,
+    mut crypto: HashSet<String>,
     local_methods: HashSet<String>,
 ) -> Option<CrateEvidence> {
     let mut fns = HashMap::new();
     let mut root_exports = HashSet::new();
+    let mut constructors = Vec::new();
     for (file_index, file) in files.iter().enumerate() {
         for item in &file.items {
             let syn::Item::Fn(function) = item else {
@@ -125,9 +126,15 @@ fn finish_evidence(
             if file_index == lib_file && matches!(function.vis, syn::Visibility::Public(..)) {
                 root_exports.insert(name.clone());
             }
+            if returns_crypto_type(&function.sig.output, &crypto) {
+                constructors.push(name.clone());
+            }
             fns.insert(name, file_index);
         }
     }
+    // A helper declared to return a crypto type can only hand back a value that crate built,
+    // so calling it is the same evidence as calling the crate's constructor directly.
+    crypto.extend(constructors);
     let fn_names = fns.keys().cloned().collect();
     Some(CrateEvidence {
         files,
@@ -137,6 +144,44 @@ fn finish_evidence(
         crypto,
         local_methods,
     })
+}
+
+/// Whether a signature returns a type rooted in an imported crypto name, directly or as the
+/// success value of `Result`/`Option`.
+fn returns_crypto_type(output: &syn::ReturnType, crypto: &HashSet<String>) -> bool {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    let syn::Type::Path(ty) = &**ty else {
+        return false;
+    };
+    if ty.qself.is_some() {
+        return false;
+    }
+    let Some(root) = ty.path.segments.first() else {
+        return false;
+    };
+    if crypto.contains(&root.ident.to_string()) {
+        return true;
+    }
+    let [wrapper] = ty.path.segments.iter().collect::<Vec<_>>()[..] else {
+        return false;
+    };
+    if wrapper.ident != "Result" && wrapper.ident != "Option" {
+        return false;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &wrapper.arguments else {
+        return false;
+    };
+    let Some(syn::GenericArgument::Type(syn::Type::Path(inner))) = args.args.first() else {
+        return false;
+    };
+    inner.qself.is_none()
+        && inner
+            .path
+            .segments
+            .first()
+            .is_some_and(|root| crypto.contains(&root.ident.to_string()))
 }
 
 fn inline_test_module(item: &syn::Item) -> bool {

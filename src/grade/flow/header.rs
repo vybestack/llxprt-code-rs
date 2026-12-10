@@ -10,6 +10,9 @@ pub(super) fn constants(file: Option<&syn::File>) -> HashMap<String, (String, us
             let syn::Item::Const(item) = item else {
                 return None;
             };
+            if let Some(len) = byte_string(&item.ty, &item.expr) {
+                return Some((item.ident.to_string(), (BYTES.to_string(), len)));
+            }
             let syn::Type::Path(ty) = &*item.ty else {
                 return None;
             };
@@ -17,6 +20,35 @@ pub(super) fn constants(file: Option<&syn::File>) -> HashMap<String, (String, us
             Some((item.ident.to_string(), (name, literal(&item.expr)?)))
         })
         .collect()
+}
+
+/// Type tag for a `&[u8]`/`&[u8; N]` constant initialized from a byte-string literal.
+const BYTES: &str = "&[u8]";
+
+/// The length of a byte-string literal bound to a `&[u8]` or `&[u8; N]` constant, such as a
+/// file magic. A compile-time literal cannot carry plaintext or key material, so it is framing.
+fn byte_string(ty: &syn::Type, expr: &syn::Expr) -> Option<usize> {
+    let syn::Type::Reference(reference) = ty else {
+        return None;
+    };
+    let element = match &*reference.elem {
+        syn::Type::Slice(slice) => &slice.elem,
+        syn::Type::Array(array) => &array.elem,
+        _ => return None,
+    };
+    let syn::Type::Path(element) = &**element else {
+        return None;
+    };
+    if !element.path.is_ident("u8") {
+        return None;
+    }
+    let syn::Expr::Lit(lit) = expr else {
+        return None;
+    };
+    let syn::Lit::ByteStr(bytes) = &lit.lit else {
+        return None;
+    };
+    Some(bytes.value().len())
 }
 
 fn literal(expr: &syn::Expr) -> Option<usize> {
@@ -48,6 +80,7 @@ pub(super) fn scalar(
 ) -> Flow {
     match constant(path, locals, constants) {
         Some((ty, _)) if ty == "u8" => Flow::Header(1),
+        Some((ty, len)) if ty == BYTES && *len <= MAX_HEADER_BYTES => Flow::Header(*len),
         _ => Flow::Untainted,
     }
 }
