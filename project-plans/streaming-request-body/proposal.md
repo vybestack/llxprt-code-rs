@@ -108,12 +108,26 @@ Offer upstream the known-length JSON adapter, owned history API, item-wise seria
 
 For every vendor edit, keep the upstream inputs and license evidence unchanged unless updating upstream. Edit `vendor/`, run `bash scripts/regenerate-serdes-patch.sh`, document the delta in `PATCHES.md`, and update the aggregate SHA-256 in `PATCHES.md`, `xtask/src/vendor_provenance.rs` and `scripts/verify-vendor-licenses.sh` in the same commit. Preserve the documented reconstruction command. If dependencies change, update affected manifests, locked inputs and the dependency inventory. Run `bash scripts/verify-vendor-licenses.sh`, `cargo xtask verify-vendor-provenance` and the provenance regression, then run offline workspace tests, direct vendor suites and retained feature checks on MSRV. The verifier reconstructs `vendor/` from pinned archives and the patch and compares the tree (`PATCHES.md:164-189,196-236`; `scripts/regenerate-serdes-patch.sh:1-63`; `xtask/src/vendor_provenance.rs:54-134`; `scripts/verify-vendor-licenses.sh:14-17,41-68`; `.github/workflows/ci.yml:107-120,168-179`).
 
-## Open questions for Andrew
+## Decisions
 
-The proposed defaults are fixed-length streaming, identical admission decisions, and unchanged disk formats for the first HTTP delivery. The implementation plan needs the following decisions:
+Andrew settled the open questions on 2026-12-10. Where he left a question to us, the answer below states the evidence.
 
-1. Which Codex endpoint and compatible gateways belong in the smoke matrix? Do any supported deployments rely on body-preserving redirects or reqwest-level retries?
-2. Is the owning history API acceptable for vendored direct callers? Should it be offered upstream before the local transport migration?
-3. Should selected-contract identities and historical calibration observations remain identical for every profile, including flattened extras? The plan requires parity unless a separate policy change is approved.
-4. What CPU or time-to-headers regression is acceptable for the extra serialization pass, and which baseline run and machine should be used for the memory targets?
-5. Should the WebSocket cleanup ship in this series? Should disk-backed projection stop if the current format cannot bound plaintext scratch?
+1. **Live test set, redirects and retries.** The installed profiles reach 26 distinct endpoints. Each reachable one was sent an unauthenticated `POST` with redirects disabled. None redirected: the remote services answered `400`, `401` or `402` directly, and the local and Tailscale servers that were not running were not tested. The pinned reqwest is built without HTTP/2 (`Cargo.lock` lists no `h2` dependency for `reqwest 0.12.28`), so every request uses HTTP/1.1 and reqwest's built-in retry, which only covers HTTP/2 refusals, never fires (`registry-vendor/reqwest-0.12.28/src/retry.rs:270-312`). Chat, Anthropic and OpenAI Responses already refuse redirects (`vendor/serdes-ai-models/src/lib.rs:83-89`), so nothing on those routes can depend on one. Production Codex builds its client from `model_http_client_builder()` with reqwest's default redirect policy (`vendor/serdes-ai-responses/src/client/mod.rs:188-190`; `src/model_api/registry.rs:386-396`); `chatgpt.com/backend-api/codex/responses` answered `401` without a redirect. Stage 3 sets `Policy::none()` on the Codex client so every route refuses redirects the same way, and a streamed body never needs to be resent by the transport.
+
+   With HTTP/1.1 and an exact `Content-Length`, a streamed body is the same bytes on the wire as a buffered one; only the timing of the writes changes. Gateway acceptance of chunked uploads therefore does not arise. The live smoke set covers each route once, plus the local server path where earlier connection problems appeared:
+
+   | Route | Endpoint | Example profile |
+   | --- | --- | --- |
+   | Codex HTTP | `chatgpt.com/backend-api/codex/responses` | `astra` (15 installed profiles use this route) |
+   | Anthropic Messages | `api.anthropic.com/v1/messages` | `haiku` |
+   | Anthropic-compatible | `api.z.ai/api/anthropic/v1/messages` | `zai` |
+   | OpenAI Chat, gateway | `openrouter.ai/api/v1/chat/completions` | `glm53-or` |
+   | OpenAI Chat, direct | `api.deepseek.com/chat/completions` | `deepseekchat` |
+   | OpenAI Chat, local server | `127.0.0.1:8317/v1/chat/completions` | `qwen4-r9700-degima` |
+
+   No installed profile uses the OpenAI Responses route against `api.openai.com`, so that route is covered by the loopback and wire-identity tests only.
+
+2. **Upstream.** Do not wait for serdes-ai. Carry the change as a local vendor patch and offer the known-length body adapter, the owning history API and the item-wise serializers upstream once stage 3 lands.
+3. **Calibration parity.** Keep the default: the same contract identity and margin selection for every profile, proven against the buffered calculator before the transport changes.
+4. **Cost of the second pass.** Streaming with a known length serializes each request twice, once to count and hash and once to send. Stage 0 measures that cost. Accept it if the extra pass adds less than 10 ms of CPU per request at the 80-turn benchmark size and does not move the median time to the first response byte outside the run-to-run spread of the baseline. If it fails, measure before choosing between caching the count across retries and accepting the cost.
+5. **Scope.** The WebSocket cleanup (stage 4) ships in this series. Stage 5 stops if the current on-disk format cannot bound how much decrypted history is in memory at once; a format change would be a separate proposal.
