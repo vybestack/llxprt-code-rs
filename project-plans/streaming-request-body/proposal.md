@@ -116,16 +116,13 @@ Andrew settled the open questions on 2026-12-10. Where he left a question to us,
 
    With HTTP/1.1 and an exact `Content-Length`, a streamed body is the same bytes on the wire as a buffered one; only the timing of the writes changes. Gateway acceptance of chunked uploads therefore does not arise. The live smoke set covers each route once, plus the local server path where earlier connection problems appeared:
 
-   | Route | Endpoint | Example profile |
+   | Route | Endpoint | Profile |
    | --- | --- | --- |
-   | Codex HTTP | `chatgpt.com/backend-api/codex/responses` | `astra` (15 installed profiles use this route) |
+   | Codex HTTP | `chatgpt.com/backend-api/codex/responses` | `gpt-6-luna` |
    | Anthropic Messages | `api.anthropic.com/v1/messages` | `haiku` |
-   | Anthropic-compatible | `api.z.ai/api/anthropic/v1/messages` | `zai` |
-   | OpenAI Chat, gateway | `openrouter.ai/api/v1/chat/completions` | `glm53-or` |
-   | OpenAI Chat, direct | `api.deepseek.com/chat/completions` | `deepseekchat` |
    | OpenAI Chat, local server | `127.0.0.1:8317/v1/chat/completions` | `qwen4-r9700-degima` |
 
-   No installed profile uses the OpenAI Responses route against `api.openai.com`, so that route is covered by the loopback and wire-identity tests only.
+   Z.ai, OpenRouter and DeepSeek are out of the live set. No installed profile uses the OpenAI Responses route against `api.openai.com`, so that route and the remote Chat gateways are covered by the loopback and wire-identity tests only.
 
 2. **Upstream.** Do not wait for serdes-ai. Carry the change as a local vendor patch and offer the known-length body adapter, the owning history API and the item-wise serializers upstream once stage 3 lands.
 3. **Calibration parity.** Keep the default: the same contract identity and margin selection for every profile, proven against the buffered calculator before the transport changes.
