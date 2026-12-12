@@ -119,10 +119,11 @@ Andrew settled the open questions on 2026-12-10. Where he left a question to us,
    | Route | Endpoint | Profile |
    | --- | --- | --- |
    | Codex HTTP | `chatgpt.com/backend-api/codex/responses` | `gpt-6-luna` |
-   | Anthropic Messages | `api.anthropic.com/v1/messages` | `haiku` |
    | OpenAI Chat, local server | `127.0.0.1:8317/v1/chat/completions` | `qwen4-r9700-degima` |
 
-   Z.ai, OpenRouter and DeepSeek are out of the live set. No installed profile uses the OpenAI Responses route against `api.openai.com`, so that route and the remote Chat gateways are covered by the loopback and wire-identity tests only.
+   Z.ai, OpenRouter and DeepSeek are out of the live set. Anthropic is deferred: every installed Anthropic profile uses Claude Code OAuth (`claudecode`), which the port does not support yet, so the Anthropic route is covered by the loopback and wire-identity tests until that OAuth is ported.
+
+   A chunked HTTP/1.1 request with no `Content-Length` was sent to the local qwen server on 2026-12-10: an 18,291-byte body written in pieces with pauses between them returned `200 OK` and the expected reply (`/tmp/chunked-qwen.py`). No installed profile uses the OpenAI Responses route against `api.openai.com`, so that route and the remote Chat gateways are covered by the loopback and wire-identity tests only.
 
 2. **Upstream.** Do not wait for serdes-ai. Carry the change as a local vendor patch and offer the known-length body adapter, the owning history API and the item-wise serializers upstream once stage 3 lands.
 3. **Calibration parity.** Keep the default: the same contract identity and margin selection for every profile, proven against the buffered calculator before the transport changes.
