@@ -35,10 +35,13 @@ isn't input + output. Codex's terminal total/reasoning counters are collected
 before the stream folding adapter loses these fields. Missing usage on any
 attempt makes the corresponding whole-turn total unknown.
 
-`request_estimate_bytes` uses the existing full-request + tool-schema estimator;
-`request_token_estimate` is its ceiling at 3 bytes/token, not a tokenizer result
-or exact wire-byte count. `materialized_history_bytes` uses the existing history
-estimator. Neither number is used to change admission or context economics.
+`request_estimate_bytes` uses the existing full-request + tool-schema estimator.
+`request_token_estimate` is the input estimate made before the provider body is
+built: the last accepted reply's reported input and output tokens plus a 3
+bytes/token estimate of what was added since, or that ceiling over the whole
+neutral request when no earlier reply provably matches (see "Request bounds").
+It is not a tokenizer result or a wire-byte count. `materialized_history_bytes`
+uses the existing history estimator.
 
 OpenAI input includes cached reads. Anthropic's input excludes cache reads and
 cache creation, so normalized input includes both; uncached input includes cache
@@ -109,10 +112,32 @@ override was added. Public services, billing accuracy and network conditions
 outside these deterministic loopback workloads are not established by those tests.
 
 
-## Request bounds (issue 171)
+## Request bounds
 
-Telemetry version 2 requires the nullable `request_bound` slot on each call. Session payload
-version 6 rejects previous payload versions through the existing version check; there is no
-old-shape reader. `request_token_estimate` remains the explicitly labelled historical abstract
-byte estimate, not the newly measured wire bound. See `issue-171-request-bounds.md` for exact
-projection, unavailable-tokenizer policy, margin invalidation and acceptance limitations.
+The context-limit check runs before any provider body is serialized. A request that
+extends the last accepted reply is estimated as that call's provider-reported input
+(normalized, so Anthropic includes cache reads and creation) plus its reported output
+tokens plus an estimate for the new tool results and prompt. With no matching reply
+(the first call, another provider, model, tools or settings, a compaction that
+rewrote the prefix, missing usage, or a restart whose last reply the ledger and
+telemetry cannot be shown to describe) the estimate comes from neutral content and tool
+schema sizes. The learned margin and the output and terminal reserves are added before
+the comparison with `context-limit`; a request that cannot fit is refused with
+`calibrated request exceeds context limit N; no request sent` before any I/O.
+
+After a completed call the estimate and the provider's input count form a pair. The
+largest positive residual under the same render contract is the margin for later
+estimates and never shrinks. A completed reply above its bound stays successful and
+reports `calibration_miss_tokens`. The contract carries the estimator version
+(`MARGIN_VERSION`), so residuals of the earlier wire-byte estimator are never mixed in.
+
+New calls write `request_bound: null`; telemetry version 2 still requires the nullable
+slot, and sessions written by the wire-byte estimator keep their `request_bound`
+values, which are read but not used. After a restart the pairs and the resumed branch's
+baseline are recovered from the persisted `request_token_estimate` and usage fields,
+bound to the render contract recorded in the provider ledger. See
+`issue-171-request-bounds.md` for the earlier wire-measurement design.
+
+A context-overflow error from the provider arrives after admission. It is returned on
+that attempt (`context-limit`), not compacted and not sent again. Local pressure before
+dispatch still compacts.
