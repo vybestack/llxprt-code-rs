@@ -82,9 +82,12 @@ fn profile(work: &Path, address: std::net::SocketAddr, provider: &str) {
     .unwrap();
 }
 
-fn read_request(stream: &mut loopback::Connection) -> Value {
+/// Read one provider request, framed by `Content-Length` or chunked transfer
+/// coding, and return its exact raw body bytes plus the parsed JSON.
+fn read_request(stream: &mut loopback::Connection) -> (usize, Value) {
     let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
     let mut length = None;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         assert!(
@@ -95,14 +98,25 @@ fn read_request(stream: &mut loopback::Connection) -> Value {
             break;
         }
         if let Some((key, value)) = line.split_once(':') {
+            let value = value.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                length = Some(value.trim().parse::<usize>().unwrap());
+                length = Some(value.parse::<usize>().unwrap());
+            }
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && value.eq_ignore_ascii_case("chunked")
+            {
+                chunked = true;
             }
         }
     }
-    let mut body = vec![0; length.expect("request has content-length")];
-    reader.read_exact(&mut body).unwrap();
-    serde_json::from_slice(&body).unwrap()
+    let body = if chunked {
+        loopback::dechunk_body(&mut reader).unwrap()
+    } else {
+        let mut body = vec![0; length.expect("request has content-length")];
+        reader.read_exact(&mut body).unwrap();
+        body
+    };
+    (body.len(), serde_json::from_slice(&body).unwrap())
 }
 
 fn response(provider: &str, tool: bool, turn: usize, assistant_bytes: usize) -> Value {
@@ -224,7 +238,7 @@ fn run_server_turn(
             let (mut stream, _) = listener
                 .accept()
                 .map_err(|error| format!("loopback accept failed: {error}"))?;
-            let _request = read_request(&mut stream);
+            let (_length, _request) = read_request(&mut stream);
             let body = response(&server_provider, is_tool, turn, payload_bytes).to_string();
             write!(
                 stream,

@@ -88,14 +88,32 @@ fn read_request(reader: &mut BufReader<loopback::Connection>) -> CapturedRequest
         let (key, value) = line.trim_end().split_once(':').unwrap();
         headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
     }
-    let length = headers["content-length"].parse::<usize>().unwrap();
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
+    let body = read_body(reader, &headers);
     CapturedRequest {
         method,
         path,
         headers,
         body,
+    }
+}
+
+/// Read one request body framed by `Content-Length` or chunked transfer coding.
+/// Content-Length keeps the original fixed-length read; chunked framing decodes
+/// to the raw payload so both framings compare against the same fixture bytes.
+fn read_body(
+    reader: &mut BufReader<loopback::Connection>,
+    headers: &BTreeMap<String, String>,
+) -> Vec<u8> {
+    if headers
+        .get("transfer-encoding")
+        .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
+    {
+        loopback::dechunk_body(reader).unwrap()
+    } else {
+        let length = headers["content-length"].parse::<usize>().unwrap();
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        body
     }
 }
 
@@ -257,11 +275,22 @@ fn run_provider(provider: &'static str) {
             request.headers["content-type"], "application/json",
             "{provider}/{case}"
         );
-        assert_eq!(
-            request.headers["content-length"],
-            request.body.len().to_string(),
-            "{provider}/{case}"
-        );
+        let framed = request
+            .headers
+            .get("transfer-encoding")
+            .is_some_and(|value| value.eq_ignore_ascii_case("chunked"));
+        if framed {
+            assert!(
+                !request.headers.contains_key("content-length"),
+                "{provider}/{case}: chunked request must omit content-length"
+            );
+        } else {
+            assert_eq!(
+                request.headers["content-length"],
+                request.body.len().to_string(),
+                "{provider}/{case}"
+            );
+        }
         let fixture = fixture_dir.join(case);
         let actual = portable_body(&request.body, &cwd);
         if bless {

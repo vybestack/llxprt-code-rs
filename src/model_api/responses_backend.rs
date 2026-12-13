@@ -345,8 +345,11 @@ pub(super) mod tests {
         assert_eq!(second.thinking, "codex reasoning two");
     }
 
-    /// Reads one full HTTP request (headers plus a content-length body) off
-    /// the accepted codex connection.
+    /// Reads one full HTTP request (headers plus a fixed-length or chunked
+    /// body) off the accepted codex connection. Chunked framing is collected
+    /// only through the zero-size chunk terminator, so the returned request
+    /// always carries the complete raw payload; a malformed chunk size or a
+    /// truncated chunk fails the read instead of ending it early.
     pub(crate) fn read_codex_request(stream: &mut crate::test_loopback::Connection) -> Vec<u8> {
         use std::io::Read as _;
 
@@ -356,8 +359,23 @@ pub(super) mod tests {
             let n = stream.read(&mut buf).expect("read codex request");
             assert!(n > 0, "codex connection closed before the body arrived");
             request.extend_from_slice(&buf[..n]);
-            if let Some(body_start) = find_body_start(&request) {
-                let headers = String::from_utf8_lossy(&request[..body_start]).to_lowercase();
+            let Some(body_start) = find_body_start(&request) else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..body_start]).to_lowercase();
+            if is_chunked_request(&request, body_start) {
+                if complete_chunked_body(&request, body_start) {
+                    // Replace the chunk framing with the raw payload so callers
+                    // parse provider JSON bytes, not chunk markers.
+                    let payload = crate::test_loopback::dechunk_body(&mut std::io::BufReader::new(
+                        &request[body_start..],
+                    ))
+                    .expect("chunked body just verified complete");
+                    request.truncate(body_start);
+                    request.extend_from_slice(&payload);
+                    break;
+                }
+            } else {
                 let length = headers
                     .lines()
                     .find_map(|line| line.strip_prefix("content-length:"))
@@ -369,6 +387,26 @@ pub(super) mod tests {
             }
         }
         request
+    }
+
+    fn is_chunked_request(request: &[u8], body_start: usize) -> bool {
+        String::from_utf8_lossy(&request[..body_start])
+            .to_lowercase()
+            .lines()
+            .any(|line| line.starts_with("transfer-encoding:") && line.contains("chunked"))
+    }
+
+    /// True once the chunked body in `request` decodes through its zero-size
+    /// chunk. An incomplete buffer is `false` (more bytes may still arrive);
+    /// any other framing failure panics, because a codex request never
+    /// legitimately breaks chunked framing.
+    fn complete_chunked_body(request: &[u8], body_start: usize) -> bool {
+        let mut reader = std::io::BufReader::new(&request[body_start..]);
+        match crate::test_loopback::dechunk_body(&mut reader) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => false,
+            Err(error) => panic!("codex chunked request: {error}"),
+        }
     }
 
     /// Provider-reported usage shared by each synthetic completed turn.

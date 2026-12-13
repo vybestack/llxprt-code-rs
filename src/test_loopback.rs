@@ -1,4 +1,8 @@
 //! Shared cancellable loopback support. Fixture lifetime follows the client, not machine speed.
+//!
+//! Request bodies arrive framed either by `Content-Length` or by HTTP/1.1
+//! chunked transfer coding. `dechunk_body` decodes both to the raw payload;
+//! it is the single reader for every loopback peer in this crate and its tests.
 use serde_json::Value;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -8,6 +12,72 @@ use std::time::Duration;
 
 // A polling interval, NOT a deadline: shutdown wakes the worker immediately.
 const POLL: Duration = Duration::from_millis(5);
+
+/// Decode an HTTP/1.1 chunked message body to the raw payload bytes.
+///
+/// Chunk sizes are hexadecimal and may carry `;`-delimited extensions, which
+/// are ignored. The body ends at the zero-size chunk; any trailer fields that
+/// follow are skipped. Every other framing deviation is an error, never a
+/// silently shortened payload.
+pub(crate) fn dechunk_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(eof("chunk size line"));
+        }
+        let line = line
+            .strip_suffix("\r\n")
+            .ok_or_else(|| malformed("chunk size line without CRLF"))?;
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16)
+            .map_err(|_| malformed("invalid chunk size"))?;
+        if size == 0 {
+            break;
+        }
+        let mut chunk = vec![0; size];
+        reader.read_exact(&mut chunk).map_err(incomplete_chunk)?;
+        body.extend_from_slice(&chunk);
+        let mut terminator = [0; 2];
+        reader
+            .read_exact(&mut terminator)
+            .map_err(incomplete_chunk)?;
+        if &terminator != b"\r\n" {
+            return Err(malformed("chunk data without CRLF terminator"));
+        }
+    }
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line == "\r\n" {
+            break;
+        }
+    }
+    Ok(body)
+}
+
+fn malformed(reason: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("chunked body: {reason}"),
+    )
+}
+
+fn eof(context: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("chunked body ended before {context}"),
+    )
+}
+
+fn incomplete_chunk(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        eof("chunk data")
+    } else {
+        error
+    }
+}
 
 struct RunningChild(Child);
 
@@ -89,6 +159,7 @@ fn exchange(
     let mut stream = Connection(stream, stop.clone());
     let mut reader = io::BufReader::new(&mut stream);
     let mut length = None;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
@@ -98,13 +169,26 @@ fn exchange(
             break;
         }
         if let Some((key, value)) = line.split_once(':') {
-            if key.eq_ignore_ascii_case("content-length") {
-                length = Some(value.trim().parse::<usize>().map_err(|e| e.to_string())?);
+            let key = key.to_ascii_lowercase();
+            let value = value.trim();
+            match key.as_str() {
+                "content-length" => {
+                    length = Some(value.parse::<usize>().map_err(|e| e.to_string())?);
+                }
+                "transfer-encoding" if value.eq_ignore_ascii_case("chunked") => {
+                    chunked = true;
+                }
+                _ => {}
             }
         }
     }
-    let mut body = vec![0; length.ok_or("request missing content-length")?];
-    reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    let body = if chunked {
+        dechunk_body(&mut reader).map_err(|e| e.to_string())?
+    } else {
+        let mut body = vec![0; length.ok_or("request missing content-length")?];
+        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+        body
+    };
     let captured = serde_json::from_slice(&body).map_err(|e| format!("request JSON: {e}"))?;
     let body = reply.to_string();
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
@@ -590,5 +674,53 @@ mod tests {
             rejected.is_err(),
             "cancellation hid an unexpected queued request"
         );
+    }
+}
+
+#[cfg(test)]
+mod chunked_body_tests {
+    use super::*;
+    use std::io::BufReader;
+
+    #[test]
+    fn decodes_multi_chunk_bodies_with_extensions_and_ignores_trailers() {
+        let wire = b"5;ext=1\r\nhello\r\n3\r\nabc\r\n0\r\nX-Note: ignored\r\n\r\n";
+        let mut reader = BufReader::new(&wire[..]);
+        assert_eq!(dechunk_body(&mut reader).unwrap(), b"helloabc");
+    }
+
+    #[test]
+    fn chunk_boundaries_do_not_need_to_align_to_reads() {
+        // The payload contains the CRLF-like byte pairs that a line-oriented
+        // decoder would mistake for framing: only chunk sizes delimit chunks.
+        let payload = b"line\r\nstill data";
+        let mut wire = format!("{:x}\r\n", payload.len()).into_bytes();
+        wire.extend_from_slice(payload);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut reader = BufReader::new(&wire[..]);
+        assert_eq!(dechunk_body(&mut reader).unwrap(), payload);
+    }
+
+    #[test]
+    fn empty_chunked_body_decodes_to_no_bytes() {
+        let mut reader = BufReader::new(&b"0\r\n\r\n"[..]);
+        assert!(dechunk_body(&mut reader).unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_chunk_sizes_and_truncated_chunks_are_errors() {
+        for (wire, kind) in [
+            (&b"z\r\nx\r\n0\r\n\r\n"[..], io::ErrorKind::InvalidData),
+            (&b"\r\n"[..], io::ErrorKind::InvalidData),
+            (&b"5\r\nhel"[..], io::ErrorKind::UnexpectedEof),
+            // Both terminator bytes present but not CRLF; one byte alone is truncation.
+            (&b"5\r\nhelloXY"[..], io::ErrorKind::InvalidData),
+            (&b"5\r\nhelloX"[..], io::ErrorKind::UnexpectedEof),
+            (&b""[..], io::ErrorKind::UnexpectedEof),
+        ] {
+            let mut reader = BufReader::new(wire);
+            let error = dechunk_body(&mut reader).expect_err("malformed framing must fail");
+            assert_eq!(error.kind(), kind, "wire: {wire:?}: {error}");
+        }
     }
 }

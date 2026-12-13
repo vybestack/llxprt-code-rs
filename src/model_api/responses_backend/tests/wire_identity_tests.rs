@@ -257,11 +257,22 @@ fn production_codex_wire_bodies_match_fixtures_across_agent_restart() {
             request.headers["content-type"], "application/json",
             "codex/{case}"
         );
-        assert_eq!(
-            request.headers["content-length"],
-            request.body.len().to_string(),
-            "codex/{case}"
-        );
+        let framed = request
+            .headers
+            .get("transfer-encoding")
+            .is_some_and(|value| value.eq_ignore_ascii_case("chunked"));
+        if framed {
+            assert!(
+                !request.headers.contains_key("content-length"),
+                "codex/{case}: chunked request must omit content-length"
+            );
+        } else {
+            assert_eq!(
+                request.headers["content-length"],
+                request.body.len().to_string(),
+                "codex/{case}"
+            );
+        }
     }
 
     assert_codex_request_history(&requests);
