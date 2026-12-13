@@ -28166,7 +28166,7 @@ index 0000000..45d03c3
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/client/mod.rs b/vendor/serdes-ai-responses/src/client/mod.rs
-index f90cc22..22b713a 100644
+index f90cc22..1ea3cad 100644
 --- a/vendor/serdes-ai-responses/src/client/mod.rs
 +++ b/vendor/serdes-ai-responses/src/client/mod.rs
 @@ -6,17 +6,20 @@
@@ -28218,7 +28218,7 @@ index f90cc22..22b713a 100644
      http: reqwest::Client,
      profile: ModelProfile,
      session: Mutex<Session>,
-@@ -168,9 +181,13 @@ impl OpenResponsesModel {
+@@ -168,9 +181,14 @@ impl OpenResponsesModel {
                  model_name,
                  endpoint,
                  transport,
@@ -28228,12 +28228,13 @@ index f90cc22..22b713a 100644
 -                http: reqwest::Client::new(),
 +                prompt_cache_key: None,
 +                http: serdes_ai_models::model_http_client_builder()
++                    .redirect(reqwest::redirect::Policy::none())
 +                    .build()
 +                    .expect("model HTTP client construction must succeed"),
                  profile: openai_gpt4o_profile(),
                  session: Mutex::new(Session {
                      socket: None,
-@@ -181,6 +198,12 @@ impl OpenResponsesModel {
+@@ -181,6 +199,12 @@ impl OpenResponsesModel {
          }
      }
  
@@ -28246,7 +28247,7 @@ index f90cc22..22b713a 100644
      /// Override the transport inferred from the URL scheme.
      ///
      /// Builder methods must be called before the model is shared (used to
-@@ -193,6 +216,19 @@ impl OpenResponsesModel {
+@@ -193,6 +217,19 @@ impl OpenResponsesModel {
          self
      }
  
@@ -28266,7 +28267,7 @@ index f90cc22..22b713a 100644
      /// Authenticate with a bearer token (HTTP `Authorization` header, or the
      /// same header on the websocket handshake).
      #[must_use]
-@@ -214,6 +250,15 @@ impl OpenResponsesModel {
+@@ -214,6 +251,15 @@ impl OpenResponsesModel {
          self
      }
  
@@ -28282,7 +28283,7 @@ index f90cc22..22b713a 100644
      /// Configure reasoning (effort/summary) for every turn.
      #[must_use]
      pub fn with_reasoning(mut self, reasoning: ReasoningSettings) -> Self {
-@@ -288,6 +333,7 @@ async fn run_ws_turn(
+@@ -288,6 +334,7 @@ async fn run_ws_turn(
      let mut last_cause: Option<String> = None;
  
      for _attempt in 0..MAX_ATTEMPTS {
@@ -28290,7 +28291,7 @@ index f90cc22..22b713a 100644
          // Reconnect if needed. A fresh socket means a fresh server-side
          // session, so continuation state from the old socket is void.
          if session.socket.is_none() {
-@@ -317,6 +363,8 @@ async fn run_ws_turn(
+@@ -317,6 +364,8 @@ async fn run_ws_turn(
          tracing::debug!(frame = %serde_json::to_string(&frame).unwrap_or_default(), "sending response.create");
  
          let socket = session.socket.as_mut().expect("socket ensured above");
@@ -28299,7 +28300,7 @@ index f90cc22..22b713a 100644
          let mut outcome = match socket.send_json(&frame).await {
              Ok(()) => None,
              Err(e) => Some(if streamed_any {
-@@ -333,6 +381,14 @@ async fn run_ws_turn(
+@@ -333,6 +382,14 @@ async fn run_ws_turn(
  
          match outcome.expect("outcome set") {
              AttemptOutcome::Finished(response, _reason) => {
@@ -28314,7 +28315,7 @@ index f90cc22..22b713a 100644
                  session.previous_response_id = Some(response.id.clone());
                  session.sent_requests = messages.len();
                  return Ok(*response);
-@@ -346,7 +402,12 @@ async fn run_ws_turn(
+@@ -346,7 +403,12 @@ async fn run_ws_turn(
                  session.socket = None;
                  continue;
              }
@@ -28328,7 +28329,7 @@ index f90cc22..22b713a 100644
          }
      }
  
-@@ -366,6 +427,7 @@ async fn read_ws_events(
+@@ -366,6 +428,7 @@ async fn read_ws_events(
      sink: &mut dyn EventSink,
      streamed_any: &mut bool,
  ) -> AttemptOutcome {
@@ -28336,7 +28337,7 @@ index f90cc22..22b713a 100644
      loop {
          let message = match socket.next_message().await {
              Some(Ok(message)) => message,
-@@ -393,7 +455,12 @@ async fn read_ws_events(
+@@ -393,7 +456,12 @@ async fn read_ws_events(
              }
          };
          let text = match message {
@@ -28350,7 +28351,7 @@ index f90cc22..22b713a 100644
              WsStreamMessage::Close => {
                  if !*streamed_any {
                      tracing::warn!("close frame before any event; reconnecting");
-@@ -429,6 +496,11 @@ async fn read_ws_events(
+@@ -429,6 +497,11 @@ async fn read_ws_events(
              },
          };
  
@@ -28362,7 +28363,7 @@ index f90cc22..22b713a 100644
          // Capture the terminal response object before translation consumes
          // the event; the terminal model event must be the last one sent.
          let mut terminal: Option<(ResponseObject, FinishReason)> = None;
-@@ -445,7 +517,11 @@ async fn read_ws_events(
+@@ -445,7 +518,11 @@ async fn read_ws_events(
              _ => {}
          }
  
@@ -28375,7 +28376,7 @@ index f90cc22..22b713a 100644
              match translated {
                  Ok(event) => {
                      if sink.send(event).await.is_err() {
-@@ -472,7 +548,33 @@ fn build_request(
+@@ -472,7 +549,33 @@ fn build_request(
      previous_response_id: Option<String>,
      store: bool,
  ) -> Result<CreateResponseRequest, ModelError> {
@@ -28409,7 +28410,7 @@ index f90cc22..22b713a 100644
      let tools: Option<Vec<_>> = if params.tools.is_empty() {
          None
      } else {
-@@ -484,19 +586,35 @@ fn build_request(
+@@ -484,19 +587,35 @@ fn build_request(
                  .collect(),
          )
      };
@@ -28452,7 +28453,7 @@ index f90cc22..22b713a 100644
          stream: None,
          background: None,
          store: Some(store),
-@@ -506,41 +624,29 @@ fn build_request(
+@@ -506,41 +625,29 @@ fn build_request(
          metadata: None,
          user: None,
          truncation: None,
@@ -28506,7 +28507,7 @@ index f90cc22..22b713a 100644
      }
  }
  
-@@ -571,6 +677,9 @@ impl Model for OpenResponsesModel {
+@@ -571,6 +678,9 @@ impl Model for OpenResponsesModel {
                      &response.id,
                  ))
              }
@@ -28516,7 +28517,7 @@ index f90cc22..22b713a 100644
              Transport::Http => self.run_http_turn(messages, settings, params).await,
          }
      }
-@@ -587,7 +696,7 @@ impl Model for OpenResponsesModel {
+@@ -587,7 +697,7 @@ impl Model for OpenResponsesModel {
          let settings = settings.clone();
          let params = params.clone();
  
@@ -28525,7 +28526,7 @@ index f90cc22..22b713a 100644
              let result = match inner.transport {
                  Transport::WebSocket => {
                      let mut sink = ChannelSink(&tx);
-@@ -602,11 +711,15 @@ impl Model for OpenResponsesModel {
+@@ -602,11 +712,15 @@ impl Model for OpenResponsesModel {
              if let Err(error) = result {
                  // A failure after events escaped still reaches the caller as
                  // an error item; a failure before that is the only item.
@@ -28543,7 +28544,7 @@ index f90cc22..22b713a 100644
      }
  
      fn profile(&self) -> &ModelProfile {
-@@ -620,7 +733,7 @@ fn response_from_events(
+@@ -620,7 +734,7 @@ fn response_from_events(
      model_name: &str,
      response_id: &str,
  ) -> ModelResponse {
@@ -28552,7 +28553,7 @@ index f90cc22..22b713a 100644
  
      let mut parts: Vec<serdes_ai_core::messages::ModelResponsePart> = Vec::new();
      let mut finish_reason = None;
-@@ -654,8 +767,8 @@ fn response_from_events(
+@@ -654,8 +768,8 @@ fn response_from_events(
                      request_tokens: complete.input_tokens,
                      response_tokens: complete.output_tokens,
                      total_tokens: match (complete.input_tokens, complete.output_tokens) {
@@ -28563,7 +28564,7 @@ index f90cc22..22b713a 100644
                      },
                      cache_creation_tokens: complete.cache_creation_tokens,
                      cache_read_tokens: complete.cache_read_tokens,
-@@ -665,6 +778,40 @@ fn response_from_events(
+@@ -665,6 +779,40 @@ fn response_from_events(
          }
      }
  
@@ -28604,7 +28605,7 @@ index f90cc22..22b713a 100644
      ModelResponse {
          parts,
          model_name: Some(model_name.to_string()),
-@@ -678,7 +825,62 @@ fn response_from_events(
+@@ -678,7 +826,62 @@ fn response_from_events(
  }
  
  impl OpenResponsesModel {
@@ -28668,7 +28669,7 @@ index f90cc22..22b713a 100644
      async fn run_http_turn(
          &self,
          messages: &[ModelRequest],
-@@ -700,19 +902,28 @@ impl OpenResponsesModel {
+@@ -700,19 +903,28 @@ impl OpenResponsesModel {
                  build_request(inner, messages, settings, params, skip, previous, true)?;
              request.stream = Some(false);
  
@@ -28705,7 +28706,7 @@ index f90cc22..22b713a 100644
                      .ok()
                      .map(|envelope| envelope.error.code)
                      .unwrap_or_default();
-@@ -721,13 +932,16 @@ impl OpenResponsesModel {
+@@ -721,13 +933,16 @@ impl OpenResponsesModel {
                      session.sent_requests = 0;
                      continue;
                  }
@@ -28727,7 +28728,7 @@ index f90cc22..22b713a 100644
              session.previous_response_id = Some(object.id.clone());
              session.sent_requests = messages.len();
              return Ok(ModelResponse {
-@@ -744,7 +958,9 @@ impl OpenResponsesModel {
+@@ -744,7 +959,9 @@ impl OpenResponsesModel {
                      response_tokens: usage.output_tokens,
                      total_tokens: usage.total_tokens,
                      cache_creation_tokens: None,
@@ -28738,7 +28739,7 @@ index f90cc22..22b713a 100644
                      details: None,
                  }),
                  vendor_id: Some(object.id),
-@@ -759,22 +975,42 @@ impl OpenResponsesModel {
+@@ -759,22 +976,42 @@ impl OpenResponsesModel {
      }
  }
  
@@ -28787,7 +28788,7 @@ index f90cc22..22b713a 100644
      let mut session = inner.session.lock().await;
  
      let response = loop {
-@@ -788,20 +1024,15 @@ async fn run_http_stream(
+@@ -788,20 +1025,15 @@ async fn run_http_stream(
          let mut request = build_request(inner, messages, settings, params, skip, previous, true)?;
          request.stream = Some(true);
  
@@ -28814,7 +28815,7 @@ index f90cc22..22b713a 100644
              .ok()
              .map(|envelope| envelope.error.code)
              .unwrap_or_default();
-@@ -810,32 +1041,115 @@ async fn run_http_stream(
+@@ -810,32 +1042,115 @@ async fn run_http_stream(
              session.sent_requests = 0;
              continue;
          }
@@ -28945,7 +28946,7 @@ index f90cc22..22b713a 100644
                  match translated {
                      Ok(event) => {
                          tx.send(Ok(event))
-@@ -846,14 +1160,91 @@ async fn run_http_stream(
+@@ -846,14 +1161,91 @@ async fn run_http_stream(
                          // Error delivered as a stream item; returning Ok
                          // avoids the task re-sending it.
                          let _ = tx.send(Err(error)).await;
@@ -34065,6 +34066,100 @@ index 0000000..b0092f2
 +            "done_only={done_only} case={case}: {error:?}"
 +        );
 +        server.await.unwrap();
++    }
++}
+diff --git a/vendor/serdes-ai-responses/tests/codex_redirect.rs b/vendor/serdes-ai-responses/tests/codex_redirect.rs
+new file mode 100644
+index 0000000..ee3ba90
+--- /dev/null
++++ b/vendor/serdes-ai-responses/tests/codex_redirect.rs
+@@ -0,0 +1,88 @@
++//! The production Codex client must report a redirect as a typed status error and never
++//! follow it: the bearer token and request body belong to the configured endpoint only.
++use serdes_ai_core::messages::ModelRequest;
++use serdes_ai_core::ModelSettings;
++use serdes_ai_models::error::TransportOrigin;
++use serdes_ai_models::model::{Model, ModelRequestParameters};
++use serdes_ai_models::ModelError;
++use serdes_ai_responses::client::OpenResponsesModel;
++use std::io::{Read, Write};
++use std::net::TcpListener;
++
++/// Read one request (fixed-length or chunked) so the peer never resets on unread bytes.
++fn drain_request(socket: &mut std::net::TcpStream) {
++    socket
++        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
++        .unwrap();
++    let mut request = Vec::new();
++    loop {
++        let mut buffer = [0; 4096];
++        let n = socket.read(&mut buffer).unwrap();
++        assert!(n > 0, "peer closed before the request completed");
++        request.extend_from_slice(&buffer[..n]);
++        let Some(start) = request.windows(4).position(|v| v == b"\r\n\r\n") else {
++            continue;
++        };
++        let headers = String::from_utf8_lossy(&request[..start]).to_lowercase();
++        let body = &request[start + 4..];
++        let complete = match headers
++            .lines()
++            .find_map(|line| line.strip_prefix("content-length: "))
++        {
++            Some(length) => body.len() >= length.parse::<usize>().unwrap(),
++            None => body.ends_with(b"0\r\n\r\n"),
++        };
++        if complete {
++            return;
++        }
++    }
++}
++
++#[tokio::test]
++async fn codex_http_reports_307_and_308_without_following_them() {
++    // The loopback fixture must not inherit an ambient proxy; this test binary builds
++    // the production default client, so the exemption has to come from the environment.
++    std::env::set_var("NO_PROXY", "127.0.0.1");
++    std::env::set_var("no_proxy", "127.0.0.1");
++    for status in [307u16, 308] {
++        let target = TcpListener::bind("127.0.0.1:0").unwrap();
++        target.set_nonblocking(true).unwrap();
++        let target_url = format!("http://{}/stolen", target.local_addr().unwrap());
++        let source = TcpListener::bind("127.0.0.1:0").unwrap();
++        let port = source.local_addr().unwrap().port();
++        let server = std::thread::spawn(move || {
++            let (mut socket, _) = source.accept().unwrap();
++            drain_request(&mut socket);
++            write!(
++                socket,
++                "HTTP/1.1 {status} Redirect\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
++            )
++            .unwrap();
++        });
++        let model = OpenResponsesModel::new("fixture", format!("http://127.0.0.1:{port}/responses"))
++            .codex_http()
++            .bearer("secret-token");
++
++        let error = model
++            .request(
++                &[ModelRequest::default()],
++                &ModelSettings {
++                    timeout: Some(std::time::Duration::from_secs(5)),
++                    ..Default::default()
++                },
++                &ModelRequestParameters::default(),
++            )
++            .await
++            .unwrap_err();
++
++        let ModelError::Transport(detail) = error else {
++            panic!("HTTP {status} must be a typed transport error: {error:?}");
++        };
++        assert!(matches!(detail.origin, TransportOrigin::Status(code) if code == status));
++        server.join().unwrap();
++        assert!(
++            matches!(target.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
++            "HTTP {status} redirect target received a request"
++        );
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/tests/common/mod.rs b/vendor/serdes-ai-responses/tests/common/mod.rs

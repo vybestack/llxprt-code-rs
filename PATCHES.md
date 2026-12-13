@@ -8,6 +8,15 @@ before common server keep-alive limits prevents stale reuse while allowing
 back-to-back requests to share a connection. Redirect, proxy and request timeout
 settings are unchanged. No request is retried by this change.
 
+## Codex HTTP refuses redirects
+
+The default `OpenResponsesModel` HTTP client now uses `redirect::Policy::none()`, like the
+Chat, Anthropic and OpenAI Responses clients. A 307 or 308 reaches the caller as a typed
+status error, so the bearer token and request body are never replayed to a redirect target.
+Streamed request bodies cannot be cloned for a redirect, so this precedes the streamed send.
+The shared pool idle timeout and every other client setting are unchanged. A direct loopback
+test (`tests/codex_redirect.rs`) checks that 307 and 308 are reported and not followed.
+
 ## Shared provider request bytes
 
 The JSON HTTP transports hand the finished buffer to Reqwest as `Bytes` and
@@ -213,7 +222,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `e6be5bac03cb9178e8bdcb4031db8163f072d91700ca89986a04ce43af1226cb`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `f0b1a095a4f9cf6995829e5e1d3eab9d39bb3fba4b2c0bfc5d71f1357d6c8575`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:

@@ -186,6 +186,7 @@ impl OpenResponsesModel {
                 reasoning: None,
                 prompt_cache_key: None,
                 http: serdes_ai_models::model_http_client_builder()
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .expect("model HTTP client construction must succeed"),
                 profile: openai_gpt4o_profile(),
