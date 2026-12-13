@@ -4,17 +4,17 @@ Target: https://github.com/janfeddersen-wq/serdesAI (issue first, then a PR if t
 
 ---
 
-**Title:** Stream request bodies with a known length instead of building a full JSON buffer
+**Title:** Stream request bodies in one pass instead of building a full JSON buffer
 
-We vendor serdes-ai in [llxprt-code-rs](https://github.com/vybestack/llxprt-code-rs) and send long conversations. Every HTTP model path today serializes the whole request with `serde_json::to_vec` and passes the finished buffer to `reqwest::RequestBuilder::body` (for example `openai/chat.rs`, `anthropic/model.rs` and the Responses client). For a long session that buffer is the largest single allocation in the send, and it is held until the upload finishes. The public Responses `request_stream` also deep-copies the message history with `messages.to_vec()` so the spawned task can own it.
+We vendor serdes-ai in [llxprt-code-rs](https://github.com/vybestack/llxprt-code-rs) and send long conversations. The HTTP paths in scope today serialize the whole request with `serde_json::to_vec` and pass the finished buffer to `reqwest::RequestBuilder::body` (see `openai/chat.rs`, `anthropic/model.rs` and the Responses client). That buffer grows with the conversation and stays live through upload. The public Responses `request_stream` also deep-copies the message history with `messages.to_vec()` so the spawned task can own it.
 
 We have changed this locally and would like to offer it back. The change has three parts, each usable on its own:
 
-1. **Known-length streaming body.** A provider describes its request as a plan that can write JSON into any `std::io::Write`. A first pass writes to a counter to get the exact length; a second pass writes the same bytes through a small bounded channel into `reqwest::Body::wrap_stream`, with an exact `Content-Length`. The bytes on the wire are identical to today's buffered request, and the upload needs at most about 128 KiB of staging regardless of request size.
+1. **One-pass streaming body.** A provider writes compact JSON once to a `std::io::Write` adapter feeding a bounded channel into `reqwest::Body::wrap_stream`. HTTP/1.1 uses `Transfer-Encoding: chunked` and no `Content-Length`. The adapter can compute SHA-256 as it writes. The JSON payload matches today's buffered output, with a target of at most 128 KiB of application upload staging.
 2. **Owning history handle.** `Model::request` and `request_stream` take a cheap shared handle to the history instead of a borrowed slice, which removes the `messages.to_vec()` copy in the Responses streaming path.
 3. **Item-wise serializers.** Request types serialize history one message at a time from borrowed data, without first building a converted vector of provider messages. The Chat and Anthropic models already do most of this; the change brings the Responses client in line.
 
-Behavior notes: a streamed body cannot be replayed by reqwest, so redirects that resend the body become errors, and each retry rebuilds the body. Everything else, including headers, field order and escaping, stays the same; our tests compare streamed bytes to the buffered output for every provider.
+Behavior notes: a streamed body cannot be replayed by reqwest. The affected clients refuse redirects, and each permitted retry rebuilds the body. Request framing changes, while field order and escaping stay the same. Our tests compare the dechunked payload to the buffered output for each affected provider.
 
 Would you be interested in a PR? We can split it into the three parts above, and we will follow whatever API shape you prefer for the history handle.
 
