@@ -67,6 +67,9 @@ struct Event<'a> {
     heap_freed_bytes: u64,
     heap_live_bytes: u64,
     heap_peak_live_bytes: u64,
+    /// Peak live heap since the last `model_call_before`; at `model_call_after` it
+    /// is the peak during that provider call, including building and sending its body.
+    heap_interval_peak_live_bytes: u64,
     round_index: Option<u64>,
     call_index: Option<u64>,
     executed_tool_calls: u64,
@@ -196,6 +199,9 @@ impl Profiler {
     ) -> Result<(), ProfilingError> {
         let mut state = self.lock_state("write")?;
         let allocations = crate::allocation_counters::snapshot();
+        if phase == "model_call_before" {
+            crate::allocation_counters::restart_interval_peak();
+        }
         let heap_allocated_bytes = allocations
             .allocated
             .saturating_sub(state.last_allocations.allocated);
@@ -234,6 +240,7 @@ impl Profiler {
             heap_freed_bytes,
             heap_live_bytes: allocations.live,
             heap_peak_live_bytes: allocations.peak_live,
+            heap_interval_peak_live_bytes: allocations.interval_peak_live,
             round_index: data.round_index,
             call_index: data.call_index,
             executed_tool_calls: state.executed_tool_calls,
