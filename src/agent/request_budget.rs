@@ -7,8 +7,8 @@
 //! backend call. Every accumulator here uses saturated arithmetic so an oversized request
 //! or history can never wrap a smaller value.
 
+pub(super) mod baseline;
 pub mod calibration;
-pub(super) mod live;
 #[cfg(test)]
 mod wire_tests;
 use super::LlmResult;

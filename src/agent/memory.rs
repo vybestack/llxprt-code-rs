@@ -99,9 +99,6 @@ impl super::Turn<'_> {
         rounds: &[RoundRecord],
     ) -> AgentError {
         match failure {
-            RoundFailure::Calibration(error) => self.dead_coded(
-                store, reserved, crate::envelope::Code::Turn, "request-calibration",
-                &error.to_string(), rounds),
             RoundFailure::RequestBound { limit } => self.dead_coded(
                 store, reserved, crate::envelope::Code::Turn, "request-bound",
                 &format!("calibrated request exceeds context limit {limit}; no request sent"), rounds),
@@ -131,6 +128,11 @@ impl super::Turn<'_> {
             RoundFailure::FinishReason(message) => {
                 self.dead(store, reserved, "finish-reason", &message, rounds)
             }
+            RoundFailure::Model(message) if is_context_limit_error(&message) => self.dead(
+                store, reserved, "context-limit",
+                &format!("provider context-limit: {message}; the request was already admitted, so it is not compacted or resent"),
+                rounds,
+            ),
             RoundFailure::Model(message) => self.dead(store, reserved, "model", &message, rounds),
             RoundFailure::ProtocolUnsupported(message) => {
                 self.dead(store, reserved, "model-protocol-unsupported", &message, rounds)

@@ -894,7 +894,6 @@ enum ToolCallFailure {
 }
 
 enum RoundFailure {
-    Calibration(request_budget::calibration::CalibrationError),
     RequestBound {
         limit: u64,
     },
@@ -918,9 +917,10 @@ enum RoundFailure {
 }
 
 impl RoundFailure {
+    /// Only the local pre-send refusal is recoverable by compaction. A provider's own
+    /// context verdict arrives after admission and is returned as it is.
     fn context_limit_message(&self) -> Option<String> {
         match self {
-            Self::Model(message) if is_context_limit_error(message) => Some(message.clone()),
             Self::RequestBound { limit } => {
                 Some(format!("calibrated request exceeds context limit {limit}"))
             }
@@ -931,6 +931,9 @@ impl RoundFailure {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod baseline_tests;
 
 #[cfg(test)]
 mod naming_projection_tests;

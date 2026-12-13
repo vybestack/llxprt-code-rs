@@ -21,7 +21,12 @@ pub(super) struct Turn<'a> {
     /// A committed compaction in this turn already cleared eligible narration,
     /// so later compactions do not count narration as a change.
     pub(super) narration_cleared: std::cell::Cell<bool>,
-    pub(super) calibration: std::cell::RefCell<Vec<crate::telemetry::bounds::RequestBound>>,
+    pub(super) calibration: std::cell::RefCell<Vec<request_budget::calibration::Observation>>,
+    /// The last accepted reply later requests extend, if one is provably matched.
+    pub(super) baseline: std::cell::RefCell<Option<request_budget::baseline::Baseline>>,
+    /// The resumed branch's reply has been looked up once for this turn.
+    pub(super) baseline_restored: std::cell::Cell<bool>,
+    pub(super) latest_usage: std::cell::Cell<request_budget::baseline::ReportedUsage>,
     pub(super) observations: std::cell::RefCell<crate::telemetry::Telemetry>,
     pub(super) telemetry_round: std::cell::Cell<usize>,
     pub(super) telemetry_attempt: std::cell::Cell<u64>,
@@ -81,6 +86,9 @@ impl<'a> Turn<'a> {
             checkpoint_pending: Default::default(),
             narration_cleared: Default::default(),
             calibration: Default::default(),
+            baseline: Default::default(),
+            baseline_restored: Default::default(),
+            latest_usage: Default::default(),
             observations: Default::default(),
             telemetry_round: std::cell::Cell::new(1),
             telemetry_attempt: std::cell::Cell::new(0),
@@ -149,8 +157,9 @@ impl<'a> Turn<'a> {
         requests: &[serdes_ai::core::ModelRequest],
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
+        basis: &request_budget::baseline::SendBasis,
     ) -> Result<LlmResult, RoundFailure> {
-        self.observed_round(requests, tools, reattempt)
+        self.observed_round(requests, tools, reattempt, basis)
     }
 
     pub(super) fn round_once_inner(

@@ -36,7 +36,7 @@ impl BoundBackend {
             identity: format!("{:x}", Sha256::digest(contract_identity.as_bytes())),
             serializer_version: 1,
             render_version: 1,
-            margin_version: 1,
+            margin_version: crate::telemetry::bounds::MARGIN_VERSION,
             tokenizer: None,
             tokenizer_version: None,
             input_accounting: if anthropic {

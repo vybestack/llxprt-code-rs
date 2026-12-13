@@ -203,7 +203,7 @@ impl super::Turn<'_> {
                     &mut attempt.requests,
                     &attempt.rounds,
                 )? {
-                    return Err(self.provider_context_unchanged_dead(
+                    return Err(self.bound_unchanged_dead(
                         store,
                         reserved,
                         &first,
@@ -230,7 +230,7 @@ impl super::Turn<'_> {
                         let second = failure
                             .context_limit_message()
                             .expect("context limit guard");
-                        Err(self.provider_context_limit_dead(
+                        Err(self.bound_still_over_dead(
                             store,
                             reserved,
                             &first,
@@ -333,7 +333,7 @@ impl super::Turn<'_> {
         compact_observed_results(&mut candidate[current..], rounds, true)
     }
 
-    pub(super) fn provider_context_unchanged_dead(
+    pub(super) fn bound_unchanged_dead(
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
@@ -341,13 +341,15 @@ impl super::Turn<'_> {
         rounds: &[RoundRecord],
     ) -> AgentError {
         self.dead(
-            store, reserved, "context-limit",
-            &format!("provider context-limit: {first}; compaction did not shrink the request; no retry sent"),
+            store,
+            reserved,
+            "context-limit",
+            &format!("{first}; compaction did not shrink the request; no retry sent"),
             rounds,
         )
     }
 
-    pub(super) fn provider_context_limit_dead(
+    pub(super) fn bound_still_over_dead(
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
@@ -359,7 +361,7 @@ impl super::Turn<'_> {
             store,
             reserved,
             "context-limit",
-            &format!("provider context-limit attempt 1: {first}; retry after compaction: {second}"),
+            &format!("calibrated bound attempt 1: {first}; retry after compaction: {second}"),
             rounds,
         )
     }

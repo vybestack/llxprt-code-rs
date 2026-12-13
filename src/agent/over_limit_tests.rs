@@ -162,7 +162,7 @@ fn over_limit_preflight_compacts_once_and_proceeds() {
 }
 
 #[test]
-fn over_limit_provider_verdict_compacts_once_and_proceeds() {
+fn over_limit_provider_verdict_is_returned_without_compaction_or_replay() {
     let (cwd, store, reserved) = recovery_store_with_prior(
         "over-provider",
         "current prompt verbatim",
@@ -177,8 +177,10 @@ fn over_limit_provider_verdict_compacts_once_and_proceeds() {
         cwd.path().to_path_buf(),
         false,
     );
-    assert_eq!(agent.run(&store, &reserved).unwrap().status, "ok");
-    assert_eq!(agent.model_calls(), 2);
+    let error = agent.run(&store, &reserved).unwrap_err();
+    assert_eq!(error.key, "context-limit");
+    assert!(error.message.contains("not compacted or resent"));
+    assert_eq!(agent.model_calls(), 1);
 }
 
 #[test]
@@ -195,30 +197,6 @@ fn over_limit_twice_fails_naming_both_attempts() {
     assert_eq!(error.key, "context-limit");
     assert!(error.message.contains("estimated request would be "));
     assert!(error.message.contains("still "));
-}
-
-#[test]
-fn provider_verdict_twice_fails_naming_both_attempts() {
-    let (cwd, store, reserved) = recovery_store_with_prior(
-        "provider-twice",
-        "current prompt verbatim",
-        "Full completed summary retained",
-        &[compactable_round()],
-    );
-    let message = "Model context length exceeded (1 tokens maximum, 2 requested)".to_string();
-    let agent = CodingAgent::with_backend(
-        Box::new(RecoveryBackend::new(vec![
-            Err(message.clone()),
-            Err(message),
-        ])),
-        cwd.path().to_path_buf(),
-        false,
-    );
-    let error = agent.run(&store, &reserved).unwrap_err();
-    assert_eq!(error.key, "context-limit");
-    assert_eq!(agent.model_calls(), 2);
-    assert!(error.message.contains("attempt 1"));
-    assert!(error.message.contains("retry after compaction"));
 }
 
 #[test]
@@ -259,7 +237,7 @@ fn unchanged_provider_rejection_is_not_replayed() {
     let error = agent.run(&store, &reserved).unwrap_err();
     assert_eq!(error.key, "context-limit");
     assert_eq!(agent.model_calls(), 1);
-    assert!(error.message.contains("no retry sent"));
+    assert!(error.message.contains("not compacted or resent"));
 }
 
 fn quoted_payload(part: &serdes_ai::core::ToolReturnPart) -> String {

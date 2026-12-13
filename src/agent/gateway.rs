@@ -21,9 +21,14 @@ impl Turn<'_> {
             .publish_render_contract(reserved, publication.clone())
             .map_err(RoundFailure::RetryStore)?;
         if changed {
-            self.calibration.borrow_mut().clear();
             self.check_quoted_request(requests, tools)?;
         }
+        let basis = request_budget::baseline::SendBasis {
+            branch_id: &reserved.branch_id,
+            epoch,
+            contract_hash: &publication.contract_hash,
+        };
+        self.restore_baseline(store, reserved, requests, &basis)?;
         store
             .record_provider_boundary()
             .map_err(RoundFailure::RetryStore)?;
@@ -36,7 +41,7 @@ impl Turn<'_> {
             request_hash: publication
                 .request_hash(requests, epoch)
                 .map_err(|e| RoundFailure::Model(e.to_string()))?,
-            contract_hash: publication.contract_hash,
+            contract_hash: publication.contract_hash.clone(),
             class: self.backend.provider_class(),
             kind: TurnKind::Conversation,
             allowance: crate::limits::MAX_TURN_ASSISTANT_BYTES
@@ -51,29 +56,15 @@ impl Turn<'_> {
             .map_err(RoundFailure::RetryStore)?;
         crate::context_kernel::security::legal_quotes(requests)
             .map_err(|e| RoundFailure::Model(e.to_string()))?;
-        let reply = match self.round_once(requests, tools, reattempt) {
+        let reply = match self.round_once(requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
-                store
-                    .provider_command(
-                        reserved,
-                        Command::Reject {
-                            identity: admitted.identity,
-                        },
-                    )
-                    .map_err(RoundFailure::RetryStore)?;
+                Self::reject_send(store, reserved, admitted.identity)?;
                 return Err(error);
             }
         };
         if is_output_truncation(&reply) {
-            store
-                .provider_command(
-                    reserved,
-                    Command::Reject {
-                        identity: admitted.identity,
-                    },
-                )
-                .map_err(RoundFailure::RetryStore)?;
+            Self::reject_send(store, reserved, admitted.identity)?;
             return Ok(reply);
         }
         // Complete structural validation precedes durable execution admission.
@@ -83,7 +74,17 @@ impl Turn<'_> {
         // This live lease check suppresses a response from an old owner before any
         // response bytes, execution intent, transcript, or world effect are released.
         self.admit_reply(store, reserved, &admitted.identity, &reply)?;
+        self.accept_reply(&basis, requests.len());
         Ok(reply)
+    }
+    fn reject_send(
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        identity: String,
+    ) -> Result<(), RoundFailure> {
+        store
+            .provider_command(reserved, Command::Reject { identity })
+            .map_err(RoundFailure::RetryStore)
     }
     fn check_environment_projection(
         &self,

@@ -22,6 +22,13 @@ pub(crate) struct RequestPrefix {
     pub requests: usize,
 }
 
+/// The head of a branch's request prefix that it shares unchanged with its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InheritedPrefix {
+    pub epoch: u64,
+    pub requests: usize,
+}
+
 fn resolve_segments<'a>(
     prefixes: &'a RequestPrefixes,
     branch: &str,
@@ -408,6 +415,26 @@ impl SessionStore {
         super::context_publish::persist_context(self, state)
             .map_err(|error| StoreError::Invalid(error.to_string()))?;
         Ok(epoch)
+    }
+
+    /// The prefix this branch inherited from `parent` and has not replaced by a
+    /// checkpoint since: its epoch and how many of its requests the parent had sent.
+    pub(crate) fn inherited_prefix(
+        &self,
+        branch: &str,
+        parent: &str,
+    ) -> Result<Option<InheritedPrefix>, StoreError> {
+        let guard = self.lock_context()?;
+        let state = guard
+            .as_ref()
+            .ok_or_else(|| StoreError::Lock("context state missing".into()))?;
+        Ok(state.request_prefixes.get(branch).and_then(|prefix| {
+            let (base, requests) = prefix.base.as_ref()?;
+            (base == parent).then_some(InheritedPrefix {
+                epoch: prefix.epoch,
+                requests: *requests,
+            })
+        }))
     }
 
     pub(crate) fn observe_epoch_usage(

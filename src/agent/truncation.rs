@@ -65,7 +65,7 @@ impl super::Turn<'_> {
                     .context_limit_message()
                     .expect("context limit guard");
                 if !self.compact_provider_context(store, reserved, requests, &[])? {
-                    return Err(self.provider_context_unchanged_dead(store, reserved, &first, &[]));
+                    return Err(self.bound_unchanged_dead(store, reserved, &first, &[]));
                 }
                 self.check_request_budget(store, reserved, requests, tools, &[])?;
                 match self.opening_round(requests, tools, &usage, (store, reserved, 1)) {
@@ -74,7 +74,7 @@ impl super::Turn<'_> {
                         let second = failure
                             .context_limit_message()
                             .expect("context limit guard");
-                        return Err(self.provider_context_limit_dead(
+                        return Err(self.bound_still_over_dead(
                             store,
                             reserved,
                             &first,

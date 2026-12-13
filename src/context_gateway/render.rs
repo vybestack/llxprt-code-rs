@@ -77,14 +77,24 @@ impl RenderPublication {
         requests: &[ModelRequest],
         version: u64,
     ) -> Result<String, super::GatewayError> {
-        let mut hasher = Sha256::new();
-        serde_json::to_writer(
-            &mut HashWriter(&mut hasher),
-            &("context-request", &self.contract_hash, version, requests),
-        )
-        .map_err(|_| super::GatewayError::Identity)?;
-        Ok(format!("{:x}", hasher.finalize()))
+        request_hash(&self.contract_hash, requests, version)
     }
+}
+
+/// [`RenderPublication::request_hash`] for a contract known only by its hash, as the
+/// provider ledger records it.
+pub fn request_hash(
+    contract_hash: &str,
+    requests: &[ModelRequest],
+    version: u64,
+) -> Result<String, super::GatewayError> {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(
+        &mut HashWriter(&mut hasher),
+        &("context-request", contract_hash, version, requests),
+    )
+    .map_err(|_| super::GatewayError::Identity)?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 /// Structural call/result legality at the actual send boundary. The typed kernel
 /// remains the region/lane legality authority; this checks provider pairing/order.

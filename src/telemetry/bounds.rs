@@ -2,6 +2,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Estimator generation carried in the render contract. Version 1 measured serialized
+/// wire bytes and persisted a `RequestBound` for each call; version 2 extends the last
+/// provider-reported usage (or estimates neutral content) before any body exists and
+/// persists no bound. A different version is a different contract, so residuals never
+/// cross generations.
+pub const MARGIN_VERSION: u64 = 2;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequestContract {
@@ -44,12 +51,6 @@ pub struct RequestBound {
 }
 
 impl RequestBound {
-    pub(crate) fn miss_tokens(&self) -> Option<u64> {
-        self.observed_input?
-            .checked_sub(self.bounded_input?)
-            .filter(|&tokens| tokens > 0)
-    }
-
     pub(crate) fn valid(&self) -> bool {
         let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
         digest(&self.wire_digest)
