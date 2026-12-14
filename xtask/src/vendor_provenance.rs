@@ -55,7 +55,7 @@ pub fn run(root: &Path) -> Result {
     checked(&mut python(root, "verify-upstream-evidence.py"))?;
     checked(&mut python(root, "verify-serdes-responses-evidence.py"))?;
     let patch = root.join("SERDES-AI-0.2.6.patch");
-    if digest(&patch)? != "26595a98a17704d8637b9725414eae34a3ada7d21accb329ce292e0a06c00a62" {
+    if digest(&patch)? != "1feb27396273af903b99d876c0ad9b8fc179e0149b13904f751f2af1f53b4534" {
         return Err("retained SerdesAI patch digest mismatch".into());
     }
     documentation(root)?;

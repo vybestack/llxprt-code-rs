@@ -29288,7 +29288,7 @@ index 0000000..45d03c3
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/client/mod.rs b/vendor/serdes-ai-responses/src/client/mod.rs
-index f90cc22..08ab3a5 100644
+index f90cc22..e0178f2 100644
 --- a/vendor/serdes-ai-responses/src/client/mod.rs
 +++ b/vendor/serdes-ai-responses/src/client/mod.rs
 @@ -6,27 +6,59 @@
@@ -29438,15 +29438,21 @@ index f90cc22..08ab3a5 100644
          // Reconnect if needed. A fresh socket means a fresh server-side
          // session, so continuation state from the old socket is void.
          if session.socket.is_none() {
-@@ -317,6 +385,8 @@ async fn run_ws_turn(
-         tracing::debug!(frame = %serde_json::to_string(&frame).unwrap_or_default(), "sending response.create");
+@@ -314,10 +382,12 @@ async fn run_ws_turn(
+             kind: "response.create",
+             response: &request,
+         };
+-        tracing::debug!(frame = %serde_json::to_string(&frame).unwrap_or_default(), "sending response.create");
++        // One serialization: the digest covers the exact text that is sent.
++        let text = serde_json::to_string(&frame).map_err(ModelError::Serialization)?;
++        serdes_ai_models::telemetry::observe_request(text.as_bytes());
  
          let socket = session.socket.as_mut().expect("socket ensured above");
-+        let bytes = serde_json::to_vec(&frame).map_err(ModelError::Serialization)?;
-+        serdes_ai_models::telemetry::observe_request(&bytes);
-         let mut outcome = match socket.send_json(&frame).await {
+-        let mut outcome = match socket.send_json(&frame).await {
++        let mut outcome = match socket.send_text(text).await {
              Ok(()) => None,
              Err(e) => Some(if streamed_any {
+                 AttemptOutcome::Failed(ModelError::Connection(e.to_string()))
 @@ -333,6 +403,14 @@ async fn run_ws_turn(
  
          match outcome.expect("outcome set") {
@@ -35085,10 +35091,10 @@ index 0000000..b5d2764
 +}
 diff --git a/vendor/serdes-ai-responses/tests/client_ws.rs b/vendor/serdes-ai-responses/tests/client_ws.rs
 new file mode 100644
-index 0000000..b0092f2
+index 0000000..f24cce5
 --- /dev/null
 +++ b/vendor/serdes-ai-responses/tests/client_ws.rs
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,506 @@
 +//! Scripted WebSocket tests retained from the live-tested Responses client.
 +
 +use futures::{SinkExt, StreamExt};
@@ -35288,6 +35294,126 @@ index 0000000..b0092f2
 +        .expect("second turn after stale-continuation recovery");
 +    assert_eq!(text_of(&second), "ok");
 +    server.await.unwrap();
++}
++
++/// Read one `response.create` frame and return its raw text next to the decoded request.
++async fn read_raw_turn(ws: &mut FakeWs) -> (String, CreateResponseRequest) {
++    loop {
++        let message = ws.next().await.expect("frame").expect("ws ok");
++        match message {
++            Message::Text(text) => {
++                let raw = text.to_string();
++                let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
++                assert_eq!(value["type"], "response.create", "unexpected frame: {raw}");
++                value.as_object_mut().expect("frame object").remove("type");
++                return (raw, serde_json::from_value(value).unwrap());
++            }
++            Message::Close(_) => panic!("client closed before sending a turn"),
++            _ => continue,
++        }
++    }
++}
++
++#[tokio::test]
++async fn each_frame_is_serialized_once_and_the_digest_covers_the_sent_text() {
++    use serdes_ai_models::telemetry::{Collector, RequestDigest};
++
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    let server = tokio::spawn(async move {
++        let mut ws = accept_ws(&listener).await;
++        let (fresh, request) = read_raw_turn(&mut ws).await;
++        send_completed_turn(&mut ws, "resp_1", &request).await;
++
++        // Chained turn: only the new item, with the continuation id.
++        let (chained, request) = read_raw_turn(&mut ws).await;
++        assert_eq!(request.previous_response_id.as_deref(), Some("resp_1"));
++        let envelope = serde_json::json!({
++            "type": "error",
++            "status_code": 404,
++            "error": {"code": "previous_response_not_found", "message": "gone"}
++        });
++        ws.send(Message::Text(envelope.to_string().into()))
++            .await
++            .unwrap();
++
++        // Stale continuation: the client replays the full input as a new frame.
++        let (replay, request) = read_raw_turn(&mut ws).await;
++        assert!(request.previous_response_id.is_none());
++        send_completed_turn(&mut ws, "resp_2", &request).await;
++        (fresh, chained, replay)
++    });
++
++    let client = OpenResponsesModel::new("test-model", format!("ws://{addr}/v1/responses"));
++    let mut history = vec![system_turn("sys"), user_turn("first \u{e9}\u{1f980}")];
++    let first_collector = Collector::default();
++    let first = first_collector
++        .scope(client.request(&history, &settings(), &params()))
++        .await
++        .expect("first turn");
++    history.push(ModelRequest::with_parts(vec![
++        ModelRequestPart::ModelResponse(Box::new(first)),
++    ]));
++    history.push(user_turn("second"));
++    let second_collector = Collector::default();
++    second_collector
++        .scope(client.request(&history, &settings(), &params()))
++        .await
++        .expect("second turn after stale-continuation recovery");
++    let (fresh, chained, replay) = server.await.unwrap();
++
++    assert_eq!(
++        first_collector.snapshot().request,
++        Some(RequestDigest::of(fresh.as_bytes()))
++    );
++    // The collector keeps the last frame of the call: the replay after the stale chain.
++    assert_eq!(
++        second_collector.snapshot().request,
++        Some(RequestDigest::of(replay.as_bytes()))
++    );
++    assert_ne!(chained, replay);
++    assert!(chained.contains("\"previous_response_id\":\"resp_1\""));
++    assert!(!replay.contains("previous_response_id"));
++}
++
++#[tokio::test]
++async fn reconnect_resends_the_same_frame_text_and_the_digest_covers_it() {
++    use serdes_ai_models::telemetry::{Collector, RequestDigest};
++
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    let server = tokio::spawn(async move {
++        let mut ws = accept_ws(&listener).await;
++        let (first, _) = read_raw_turn(&mut ws).await;
++        let envelope = serde_json::json!({
++            "type": "error",
++            "status_code": 429,
++            "error": {"code": "websocket_connection_limit_reached", "message": "limit"}
++        });
++        ws.send(Message::Text(envelope.to_string().into()))
++            .await
++            .unwrap();
++        ws.send(Message::Close(None)).await.unwrap();
++        drop(ws);
++
++        let mut ws = accept_ws(&listener).await;
++        let (second, request) = read_raw_turn(&mut ws).await;
++        send_completed_turn(&mut ws, "resp_1", &request).await;
++        (first, second)
++    });
++
++    let client = OpenResponsesModel::new("test-model", format!("ws://{addr}/v1/responses"));
++    let collector = Collector::default();
++    collector
++        .scope(client.request(&[user_turn("hello \u{e9}")], &settings(), &params()))
++        .await
++        .expect("turn succeeds after reconnect");
++    let (first, second) = server.await.unwrap();
++    assert_eq!(first, second, "a fresh socket carries the same full frame");
++    assert_eq!(
++        collector.snapshot().request,
++        Some(RequestDigest::of(second.as_bytes()))
++    );
 +}
 +
 +#[tokio::test]

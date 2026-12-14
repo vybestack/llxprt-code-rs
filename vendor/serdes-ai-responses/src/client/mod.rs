@@ -382,12 +382,12 @@ async fn run_ws_turn(
             kind: "response.create",
             response: &request,
         };
-        tracing::debug!(frame = %serde_json::to_string(&frame).unwrap_or_default(), "sending response.create");
+        // One serialization: the digest covers the exact text that is sent.
+        let text = serde_json::to_string(&frame).map_err(ModelError::Serialization)?;
+        serdes_ai_models::telemetry::observe_request(text.as_bytes());
 
         let socket = session.socket.as_mut().expect("socket ensured above");
-        let bytes = serde_json::to_vec(&frame).map_err(ModelError::Serialization)?;
-        serdes_ai_models::telemetry::observe_request(&bytes);
-        let mut outcome = match socket.send_json(&frame).await {
+        let mut outcome = match socket.send_text(text).await {
             Ok(()) => None,
             Err(e) => Some(if streamed_any {
                 AttemptOutcome::Failed(ModelError::Connection(e.to_string()))

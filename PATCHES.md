@@ -52,6 +52,15 @@ is returned as its own typed error and is never reported as a connection failure
 retained Responses tests read `Content-Length` or chunked requests; wire identity is
 checked against the buffered serializers.
 
+## Codex WebSocket single serialization
+
+A `response.create` frame is serialized once into an owned string. The telemetry digest
+(`telemetry::observe_request`) covers those exact UTF-8 bytes and the same string moves to
+`send_text`. The debug-level copy of the frame and the second serialization inside
+`send_json` are removed. Continuation suffixes, reconnects and stale-continuation replay are
+unchanged, and each resend serializes its own frame. WebSocket sends one complete text
+message; there is no fragmentation.
+
 ## Incremental OpenAI Chat messages
 
 Serialize one wire message at a time into the final JSON buffer. The request
@@ -249,7 +258,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `26595a98a17704d8637b9725414eae34a3ada7d21accb329ce292e0a06c00a62`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `1feb27396273af903b99d876c0ad9b8fc179e0149b13904f751f2af1f53b4534`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:
