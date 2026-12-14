@@ -145,16 +145,16 @@ fn requests(evidence: &str) -> Vec<ModelRequest> {
     requests
 }
 
+/// The saved prefix as the JSON array it encodes, read back through the cursor.
 fn segment(store: &SessionStore, reserved: &ReservedRequest) -> Vec<u8> {
-    let guard = store.context.lock().unwrap();
-    let state = guard.as_ref().unwrap();
-    let [segment] = state.request_prefixes[&reserved.branch_id]
-        .segments
-        .as_slice()
-    else {
-        panic!("expected one prefix segment")
-    };
-    state.store.vault_get(&segment.handle).unwrap()
+    let pinned = store
+        .pin_current_prefix(&reserved.branch_id)
+        .unwrap()
+        .expect("a saved prefix");
+    let saved =
+        crate::session::prefix::collect_bounded(&pinned, crate::session::prefix::COLLECT_BUDGET)
+            .unwrap();
+    serde_json::to_vec(&saved).unwrap()
 }
 
 #[test]

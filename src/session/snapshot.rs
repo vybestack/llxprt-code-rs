@@ -96,6 +96,27 @@ pub(super) fn unpublished_state(
     preflight_unpublished(dir, session_id).map(|(state, _)| Some(state))
 }
 
+/// Refuses an existing session whose manifest is another format, touching nothing.
+pub(super) fn refuse_other_format(config: &openat::Dir, session: &str) -> Result<(), StoreError> {
+    use std::io::ErrorKind::NotFound;
+    let sessions = match config.sub_dir("code-rs-sessions") {
+        Ok(sessions) => sessions,
+        Err(error) if error.kind() == NotFound => return Ok(()),
+        Err(_) => {
+            return Err(StoreError::Io(
+                "open existing sessions directory failed".into(),
+            ))
+        }
+    };
+    match sessions.sub_dir(session) {
+        Ok(dir) => preflight_format(&dir),
+        Err(error) if error.kind() == NotFound => Ok(()),
+        Err(_) => Err(StoreError::Io(
+            "open existing session directory failed".into(),
+        )),
+    }
+}
+
 pub(super) fn has_manifest(dir: &openat::Dir) -> Result<bool, StoreError> {
     Ok(read_manifest(dir)?.is_some())
 }

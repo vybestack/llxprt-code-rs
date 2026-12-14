@@ -50,21 +50,34 @@ pub fn quote_requests(requests: &[ModelRequest]) -> Vec<ModelRequest> {
 }
 /// Same predicate at intent publication and send admission over the actual bytes.
 pub fn legal_quotes(requests: &[ModelRequest]) -> Result<(), super::SecurityError> {
-    for part in requests.iter().flat_map(|r| &r.parts) {
-        if let ModelRequestPart::ToolReturn(result) = part {
-            let envelope: EnvironmentEnvelope = if let Some(value) = result.content.as_json() {
-                serde_json::from_value(value.clone()).map_err(|_| super::SecurityError::Quoting)?
-            } else {
-                serde_json::from_str(
-                    result
-                        .content
-                        .as_text()
-                        .ok_or(super::SecurityError::Quoting)?,
-                )
-                .map_err(|_| super::SecurityError::Quoting)?
-            };
-            if !envelope.valid() {
-                return Err(super::SecurityError::Quoting);
+    legal_quotes_from(&mut crate::request_source::SliceSource::new(requests))
+}
+
+/// [`legal_quotes`] over a fallible source, one request at a time.
+pub fn legal_quotes_from(
+    source: &mut dyn crate::request_source::RequestSource,
+) -> Result<(), super::SecurityError> {
+    while let Some(request) = source
+        .next_request()
+        .map_err(|error| super::SecurityError::Source(error.to_string()))?
+    {
+        for part in &request.parts {
+            if let ModelRequestPart::ToolReturn(result) = part {
+                let envelope: EnvironmentEnvelope = if let Some(value) = result.content.as_json() {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| super::SecurityError::Quoting)?
+                } else {
+                    serde_json::from_str(
+                        result
+                            .content
+                            .as_text()
+                            .ok_or(super::SecurityError::Quoting)?,
+                    )
+                    .map_err(|_| super::SecurityError::Quoting)?
+                };
+                if !envelope.valid() {
+                    return Err(super::SecurityError::Quoting);
+                }
             }
         }
     }

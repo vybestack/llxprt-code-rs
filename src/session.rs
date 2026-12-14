@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 11;
+pub const STORE_VERSION: u32 = 12;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -62,6 +62,7 @@ pub(crate) mod keyed_digest;
 mod nonce_reservation;
 mod payload_crypto;
 mod policy_disk;
+pub(crate) mod prefix;
 mod replay;
 pub(crate) mod request_epoch;
 mod reserve;
@@ -228,6 +229,11 @@ pub enum StoreError {
     AppendDurabilityUnknown(String),
     /// The event is durable, but post-commit snapshot maintenance failed.
     CommittedMaintenance(String),
+    /// The stored session uses another storage format. This build has no reader or
+    /// migration for it and changed nothing.
+    UnsupportedFormat {
+        found: u32,
+    },
 }
 
 impl std::fmt::Display for StoreError {
@@ -252,6 +258,9 @@ impl std::fmt::Display for StoreError {
             StoreError::CommittedMaintenance(m) => {
                 format!("session event committed but maintenance failed: {m}")
             }
+            StoreError::UnsupportedFormat { found } => format!(
+                "Session uses storage format {found}, but this build supports only format {STORE_VERSION}. Start a new session or use a format-{found} build to open this session. No files were changed."
+            ),
         };
         f.write_str(&crate::redact::scrub_and_bound_diagnostic(&rendered))
     }
@@ -431,6 +440,9 @@ impl SessionStore {
             .map_err(|_| StoreError::Io("create configuration directory failed".into()))?;
         let config = crate::tools::open_root(config_path)
             .map_err(|_| StoreError::Io("open configuration directory safely failed".into()))?;
+        // An existing session in another format is refused before the opener creates a
+        // lock file or changes any mode.
+        snapshot::refuse_other_format(&config, &session.id)?;
         let sessions = ensure_private_subdir(&config, "code-rs-sessions")?;
         let dir_cap = ensure_private_subdir(&sessions, &session.id)?;
         let file = open_regular_at(&dir_cap, ".lock", libc::O_RDWR | libc::O_CREAT, 0o600)

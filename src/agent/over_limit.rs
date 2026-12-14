@@ -63,6 +63,12 @@ pub(crate) fn request_total_bytes(
     bytes.saturating_add(crate::adapter::estimate_tool_schema_bytes(tools))
 }
 
+/// Estimated bytes of the original history one compaction may hold; the candidate is
+/// charged separately and never exceeds it, since compaction only shrinks content.
+const COMPACTION_HISTORY_MAX: usize = 128 << 20;
+/// Bytes of summaries and narration digests one compaction's facts pass may collect.
+const COMPACTION_FACTS_MAX: usize = 32 << 20;
+
 use super::AttemptState;
 use crate::agent::{AgentError, LlmResult};
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
@@ -82,16 +88,28 @@ impl CompactionFacts {
         history: &crate::session::HistoryCursor,
     ) -> Result<Self, crate::session::StoreError> {
         let mut facts = Self::default();
+        let mut charged = 0usize;
+        let mut charge = |bytes: usize| -> Result<(), crate::session::StoreError> {
+            charged = charged.saturating_add(bytes);
+            if charged > COMPACTION_FACTS_MAX {
+                return Err(crate::session::StoreError::Invalid(format!(
+                    "compaction facts exceed {COMPACTION_FACTS_MAX} bytes"
+                )));
+            }
+            Ok(())
+        };
         for (turn_index, turn) in history.iter().enumerate() {
             facts.checkpoint_summary.clone_from(&turn.summary);
             if turn.summary.is_empty() {
                 continue;
             }
+            charge(2 * turn.summary.len())?;
             facts.summaries.insert(turn.summary.clone());
             for ordinal in 0..turn.round_count {
                 let round = history.read_round(store, turn_index, ordinal)?;
                 if round.continuation.is_none() && round.assistant != turn.summary {
                     facts.narration_eligible |= !round.assistant.is_empty();
+                    charge(32)?;
                     facts
                         .assistant_text_digests
                         .insert(Self::digest(&round.assistant));
@@ -269,6 +287,18 @@ impl super::Turn<'_> {
         rounds: &[RoundRecord],
         remember: bool,
     ) -> Result<bool, AgentError> {
+        let original = super::request_budget::estimate_request_bytes(requests);
+        if original > COMPACTION_HISTORY_MAX {
+            return Err(self.dead(
+                store,
+                reserved,
+                "context-limit",
+                &format!(
+                    "request history (about {original} bytes) exceeds the {COMPACTION_HISTORY_MAX} byte compaction bound; no request sent"
+                ),
+                rounds,
+            ));
+        }
         let history = CompactionFacts::from_history(store, &reserved.history)
             .map_err(AgentError::from_store)?;
         let mut candidate = requests.clone();

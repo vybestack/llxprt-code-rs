@@ -1,5 +1,6 @@
 //! Version-scoped render publication and identity. Tools are supplied as complete
 //! serialized declarations, not a caller-invented size; management bypasses this path.
+use crate::request_source::{RequestSource, SliceSource};
 use serde::{Deserialize, Serialize};
 use serdes_ai::core::{ModelRequest, ModelRequestPart, ModelResponsePart};
 use sha2::{Digest, Sha256};
@@ -79,6 +80,14 @@ impl RenderPublication {
     ) -> Result<String, super::GatewayError> {
         request_hash(&self.contract_hash, requests, version)
     }
+    /// [`Self::request_hash`] over a fallible source, one request at a time.
+    pub fn request_hash_from(
+        &self,
+        requests: &mut dyn RequestSource,
+        version: u64,
+    ) -> Result<String, super::GatewayError> {
+        request_hash_from(&self.contract_hash, requests, version)
+    }
 }
 
 /// [`RenderPublication::request_hash`] for a contract known only by its hash, as the
@@ -88,49 +97,95 @@ pub fn request_hash(
     requests: &[ModelRequest],
     version: u64,
 ) -> Result<String, super::GatewayError> {
+    request_hash_from(contract_hash, &mut SliceSource::new(requests), version)
+}
+
+/// Writes exactly the JSON of `("context-request", contract_hash, version, requests)` to
+/// the hash, encoding the request array one element at a time.
+pub fn request_hash_from(
+    contract_hash: &str,
+    requests: &mut dyn RequestSource,
+    version: u64,
+) -> Result<String, super::GatewayError> {
     let mut hasher = Sha256::new();
-    serde_json::to_writer(
-        &mut HashWriter(&mut hasher),
-        &("context-request", contract_hash, version, requests),
-    )
-    .map_err(|_| super::GatewayError::Identity)?;
+    let mut out = HashWriter(&mut hasher);
+    let identity = |_| super::GatewayError::Identity;
+    std::io::Write::write_all(&mut out, b"[\"context-request\",").map_err(identity)?;
+    serde_json::to_writer(&mut out, contract_hash).map_err(|_| super::GatewayError::Identity)?;
+    std::io::Write::write_all(&mut out, b",").map_err(identity)?;
+    serde_json::to_writer(&mut out, &version).map_err(|_| super::GatewayError::Identity)?;
+    std::io::Write::write_all(&mut out, b",[").map_err(identity)?;
+    let mut first = true;
+    while let Some(request) = requests
+        .next_request()
+        .map_err(|error| super::GatewayError::Source(error.to_string()))?
+    {
+        if !first {
+            std::io::Write::write_all(&mut out, b",").map_err(identity)?;
+        }
+        first = false;
+        serde_json::to_writer(&mut out, request).map_err(|_| super::GatewayError::Identity)?;
+    }
+    std::io::Write::write_all(&mut out, b"]]").map_err(identity)?;
     Ok(format!("{:x}", hasher.finalize()))
 }
 /// Structural call/result legality at the actual send boundary. The typed kernel
 /// remains the region/lane legality authority; this checks provider pairing/order.
 pub fn legal_requests(requests: &[ModelRequest]) -> Result<(), super::GatewayError> {
-    let mut pending = std::collections::BTreeMap::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for part in requests.iter().flat_map(|r| &r.parts) {
-        match part {
-            ModelRequestPart::ModelResponse(response) => {
-                if !pending.is_empty() {
-                    return Err(super::GatewayError::Transition);
-                }
-                for piece in &response.parts {
-                    if let ModelResponsePart::ToolCall(call) = piece {
-                        let id = call
-                            .tool_call_id
-                            .as_deref()
-                            .ok_or(super::GatewayError::Identity)?;
-                        if id.is_empty() || !seen.insert(id) {
-                            return Err(super::GatewayError::Identity);
+    legal_requests_from(&mut SliceSource::new(requests))
+}
+
+/// Distinct tool-call identities one history may carry.
+pub const LEGAL_IDS_MAX: usize = 65_536;
+
+/// [`legal_requests`] over a fallible source. Pending calls and seen identities carry
+/// across record boundaries; the tables hold at most [`LEGAL_IDS_MAX`] identities of at
+/// most the existing identity and name lengths, so they stay under 32 MiB.
+pub fn legal_requests_from(source: &mut dyn RequestSource) -> Result<(), super::GatewayError> {
+    let mut pending: std::collections::BTreeMap<String, String> = Default::default();
+    let mut seen: std::collections::BTreeSet<String> = Default::default();
+    while let Some(request) = source
+        .next_request()
+        .map_err(|error| super::GatewayError::Source(error.to_string()))?
+    {
+        for part in &request.parts {
+            match part {
+                ModelRequestPart::ModelResponse(response) => {
+                    if !pending.is_empty() {
+                        return Err(super::GatewayError::Transition);
+                    }
+                    for piece in &response.parts {
+                        if let ModelResponsePart::ToolCall(call) = piece {
+                            let id = call
+                                .tool_call_id
+                                .as_deref()
+                                .ok_or(super::GatewayError::Identity)?;
+                            if id.is_empty() || seen.contains(id) {
+                                return Err(super::GatewayError::Identity);
+                            }
+                            if id.len() > crate::limits::MAX_TOOL_CALL_ID_BYTES
+                                || call.tool_name.len() > crate::limits::MAX_TOOL_NAME_BYTES
+                                || seen.len() >= LEGAL_IDS_MAX
+                            {
+                                return Err(super::GatewayError::Limit);
+                            }
+                            seen.insert(id.to_string());
+                            pending.insert(id.to_string(), call.tool_name.clone());
                         }
-                        pending.insert(id, call.tool_name.as_str());
                     }
                 }
-            }
-            ModelRequestPart::ToolReturn(result) => {
-                let id = result
-                    .tool_call_id
-                    .as_deref()
-                    .ok_or(super::GatewayError::Identity)?;
-                if pending.remove(id) != Some(result.tool_name.as_str()) {
-                    return Err(super::GatewayError::Transition);
+                ModelRequestPart::ToolReturn(result) => {
+                    let id = result
+                        .tool_call_id
+                        .as_deref()
+                        .ok_or(super::GatewayError::Identity)?;
+                    if pending.remove(id).as_deref() != Some(result.tool_name.as_str()) {
+                        return Err(super::GatewayError::Transition);
+                    }
                 }
+                _ if !pending.is_empty() => return Err(super::GatewayError::Transition),
+                _ => {}
             }
-            _ if !pending.is_empty() => return Err(super::GatewayError::Transition),
-            _ => {}
         }
     }
     if !pending.is_empty() {

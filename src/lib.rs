@@ -27,6 +27,7 @@ pub mod profile;
 pub mod provider_keys;
 pub mod reasoning;
 pub mod redact;
+pub mod request_source;
 mod safe_file;
 pub mod session;
 pub mod settings;

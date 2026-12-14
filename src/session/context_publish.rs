@@ -13,6 +13,7 @@ use crate::session::context_persist::{
     VAULT_MANIFEST_RELOAD_MAX, VAULT_SLOT_COUNT_MAX, VAULT_SLOT_RELOAD_MAX,
 };
 use crate::session::context_recover::write_artifact;
+use crate::session::prefix::{PrefixProof, PrefixWrite, StageTarget};
 use crate::session::{
     ensure_private_subdir,
     spine_disk::{self, SpineExtent},
@@ -28,7 +29,17 @@ pub(crate) fn persist_context(
     store: &SessionStore,
     state: &mut ContextState,
 ) -> Result<(), ContextPublishError> {
-    persist_context_with_limits(store, state, PublicationLimits::reader())
+    persist_context_with_prefix(store, state, None)
+}
+
+/// [`persist_context`] that also seals `write`'s records into the generation's prefix
+/// pack. The prefix state in `state` changes only after the generation is committed.
+pub(crate) fn persist_context_with_prefix(
+    store: &SessionStore,
+    state: &mut ContextState,
+    write: Option<&PrefixWrite<'_>>,
+) -> Result<(), ContextPublishError> {
+    persist_context_with_limits(store, state, PublicationLimits::reader(), write)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,14 +159,16 @@ pub(super) fn persist_context_with_limits_for_test(
             checkpoints: limits.checkpoints,
             kernel_chain: limits.kernel_chain,
         },
+        None,
     )
 }
 fn persist_context_with_limits(
     store: &SessionStore,
     state: &mut ContextState,
     limits: PublicationLimits,
+    write: Option<&PrefixWrite<'_>>,
 ) -> Result<(), ContextPublishError> {
-    let result = publish_generation(store, state, limits);
+    let result = publish_generation(store, state, limits, write);
     if let Err(error) = result {
         // A refused or failed publication never leaves its partial stage behind;
         // the committed generation is untouched either way.
@@ -175,6 +188,7 @@ fn publish_generation(
     store: &SessionStore,
     state: &mut ContextState,
     limits: PublicationLimits,
+    write: Option<&PrefixWrite<'_>>,
 ) -> Result<(), ContextPublishError> {
     let root =
         context_dir(store).map_err(|error| format!("open context directory failed: {error}"))?;
@@ -227,7 +241,18 @@ fn publish_generation(
         state.policy.events(),
         limits.events,
     )?;
-    stage_metadata(state, limits, &dir, &stage, generation, extent)?;
+    let staged_prefix = state.prefix.stage(
+        &StageTarget {
+            session: &store.dir,
+            dir: &dir,
+            stage: &stage,
+            committed: &committed,
+            generation,
+        },
+        write,
+    )?;
+    let proof = staged_prefix.proof;
+    stage_metadata(state, limits, &dir, &stage, (generation, extent, proof))?;
     if let Err(error) = commit_generation(&root, &context) {
         state.publication_unknown = true;
         return Err(ContextPublishError::DurabilityUnknown(error));
@@ -241,6 +266,8 @@ fn publish_generation(
         state.policy_log = Some(log);
     }
     state.policy.clear_pending_events();
+    state.prefix.install(staged_prefix);
+    state.prefix_committed.set(Some((generation, proof)));
     // The marks advance only after every artifact they describe is published,
     // so a failed publication never lets a later one skip what it left behind.
     state.spine_committed.set(Some((generation, extent)));
@@ -346,9 +373,9 @@ fn stage_metadata(
     limits: PublicationLimits,
     dir: &openat::Dir,
     stage: &Path,
-    generation: u64,
-    extent: SpineExtent,
+    committed_proofs: (u64, SpineExtent, PrefixProof),
 ) -> Result<(), ContextPublishError> {
+    let (generation, extent, prefix) = committed_proofs;
     let checkpoints = checkpoint_lines(state)?;
     check_artifact_limit("checkpoints", checkpoints.len(), limits.checkpoints)?;
     write_artifact(dir, stage, "checkpoints", checkpoints.as_bytes())?;
@@ -356,18 +383,6 @@ fn stage_metadata(
         .map_err(|error| format!("encode context epochs failed: {error}"))?;
     check_artifact_limit("epochs.json", epochs.len(), limits.epochs)?;
     write_artifact(dir, stage, "epochs.json", &epochs)?;
-    if state.request_prefix_encoding.borrow().is_none() {
-        *state.request_prefix_encoding.borrow_mut() = Some(
-            serde_json::to_vec(&state.request_prefixes)
-                .map_err(|error| format!("encode request prefixes failed: {error}"))?,
-        );
-    }
-    let prefixes = state.request_prefix_encoding.borrow();
-    let prefixes = prefixes
-        .as_deref()
-        .expect("request prefix encoding initialized");
-    check_artifact_limit("request-prefixes.json", prefixes.len(), limits.epochs)?;
-    write_artifact(dir, stage, "request-prefixes.json", prefixes)?;
     // The recorded kernel chain (132): the next sequence and head checksum the
     // session's executor reached, so a recovered process resumes the chain
     // instead of re-minting used sequence numbers.
@@ -380,7 +395,7 @@ fn stage_metadata(
     write_artifact(dir, stage, "kernel-chain", &kernel_chain)?;
     // The manifest is written INSIDE the staging generation and names it, so a
     // slot whose manifest is missing or unparsable is a torn publication (137).
-    let manifest = context_manifest_bytes(state, generation, Some(extent))?;
+    let manifest = context_manifest_bytes(state, generation, Some(extent), Some(prefix))?;
     check_artifact_limit("manifest.json", manifest.len(), limits.manifest)?;
     write_artifact(dir, stage, "manifest.json", &manifest)?;
     Ok(())
@@ -433,6 +448,17 @@ pub(super) fn link_committed(
     std::fs::hard_link(committed.join(name), stage.join(name)).is_ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER_FINAL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next publication on this thread fail after its final rename.
+#[cfg(test)]
+pub(crate) fn fail_after_final_rename_once() {
+    FAIL_AFTER_FINAL_RENAME.set(true);
+}
+
 /// Swaps the staged generation in: the committed slot moves aside to `.prev`,
 /// then ONE rename publishes the stage as the committed generation. The
 /// aside-move is reversible -- a crash before the final rename leaves the
@@ -454,8 +480,24 @@ fn commit_generation(root: &openat::Dir, context: &Path) -> Result<(), String> {
         peer.write_all(b"!").unwrap();
         peer.read_exact(&mut [0]).unwrap();
     }
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("LLXPRT_TEST_PREFIX_CRASH_SOCKET") {
+        if context
+            .parent()
+            .is_some_and(|session| session.join("prefix-crash-armed").exists())
+        {
+            use std::io::{Read as _, Write as _};
+            let mut peer = std::os::unix::net::UnixStream::connect(path).unwrap();
+            peer.write_all(b"!").unwrap();
+            peer.read_exact(&mut [0]).unwrap();
+        }
+    }
     std::fs::rename(context.join(CONTEXT_STAGE_DIR), &committed)
         .map_err(|error| format!("publish context generation failed: {error}"))?;
+    #[cfg(test)]
+    if FAIL_AFTER_FINAL_RENAME.replace(false) {
+        return Err("injected failure before the context directory sync".into());
+    }
     root.open_file(".")
         .and_then(|handle| handle.sync_all())
         .map_err(|error| format!("sync committed context directory failed: {error}"))?;
@@ -521,10 +563,12 @@ pub(super) fn context_manifest_bytes(
     state: &ContextState,
     generation: u64,
     spine: Option<SpineExtent>,
+    prefix: Option<PrefixProof>,
 ) -> Result<Vec<u8>, String> {
     let manifest = ContextManifest {
         format_version: super::STORE_VERSION,
         spine: spine.map(|extent| extent.sign(&state.spine_manifest_key, generation)),
+        prefix,
         generation,
         mode: state.store.mode().name(),
         quiesce: state.quiesce.as_deref(),
@@ -645,6 +689,7 @@ mod tests {
         let borrowed = ContextManifest {
             format_version: crate::session::STORE_VERSION,
             spine: None,
+            prefix: None,
             generation: 3,
             mode: "read-write",
             quiesce: None,
@@ -668,6 +713,7 @@ mod tests {
         let saturated = ContextManifest {
             format_version: crate::session::STORE_VERSION,
             spine: None,
+            prefix: None,
             generation: 4,
             mode: "read-write",
             quiesce: Some("quiesce_unwritable"),
