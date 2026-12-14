@@ -3,7 +3,9 @@ use crate::adapter::{
     assistant_request, openai_chat_model, system_request, tool_return_request, user_request,
 };
 use serdes_ai::core::{ModelRequest, ModelRequestPart};
-use serdes_ai::models::{telemetry::Collector, Model, ModelError};
+use serdes_ai::models::history::SharedHistory;
+use serdes_ai::models::Model as _;
+use std::io::{BufRead, Write};
 use std::{rc::Rc, time::Duration};
 
 type Seen = Rc<RefCell<Vec<(usize, usize, Vec<u8>)>>>;
@@ -30,53 +32,79 @@ impl ChatBackend for Wire {
     fn request<'a>(
         &'a self,
         requests: &'a [ModelRequest],
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            self.request_shared(&SharedHistory::copied_from(requests), tools)
+                .await
+        })
+    }
+
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
         _: &'a [crate::tools::ToolSpec],
     ) -> ModelFuture<'a> {
         Box::pin(async move {
             let first = self.seen.borrow().is_empty();
-            let bound = first && matches!(self.first, First::Bound);
-            let collector = Collector::with_wire_gate(move |_| {
-                Err(if bound {
-                    ModelError::RequestBound { limit: 9000 }
-                } else {
-                    ModelError::Configuration("captured before transport".into())
-                })
-            });
-            let model = openai_chat_model(
-                "fixture",
-                "fixture-key",
-                "http://127.0.0.1:9/v1",
-                Duration::from_secs(1),
-            );
-            let error = collector
-                .scope(model.request(requests, &Default::default(), &Default::default()))
-                .await
-                .unwrap_err();
-            self.seen.borrow_mut().push((
-                requests.as_ptr() as usize,
-                prompt_ptr(requests),
-                collector.snapshot().wire.unwrap().to_vec(),
-            ));
+            let body = capture_body(history);
+            self.seen
+                .borrow_mut()
+                .push((history.as_ptr() as usize, prompt_ptr(history), body));
             if first && matches!(self.first, First::Pending) {
                 return std::future::pending().await;
             }
             self.interrupted
                 .set(first && matches!(self.first, First::Interrupted));
-            match error {
-                ModelError::RequestBound { limit } => {
-                    Err(crate::adapter::BackendError::RequestBound { limit })
-                }
-                ModelError::Configuration(message) if message == "captured before transport" => {
-                    if self.interrupted.get() {
-                        Err("interrupted".into())
-                    } else {
-                        Ok(reply(vec![]))
-                    }
-                }
-                other => panic!("unexpected projection result: {other:?}"),
+            if first && matches!(self.first, First::Bound) {
+                Err(crate::adapter::BackendError::RequestBound { limit: 9000 })
+            } else if self.interrupted.get() {
+                Err("interrupted".into())
+            } else {
+                Ok(reply(vec![]))
             }
         })
     }
+}
+
+/// The exact request bytes the Chat provider streams for `history`, read by a loopback peer.
+/// The send runs on its own runtime so a paused host clock cannot expire its timeout.
+fn capture_body(history: &SharedHistory) -> Vec<u8> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let body = crate::test_loopback::dechunk_body(&mut reader).unwrap();
+            let reply = r#"{"id":"x","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            body
+        });
+        let client = scope.spawn(|| {
+            let model = openai_chat_model("fixture", "fixture-key", &base, Duration::from_secs(5));
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(model.request_shared(history, &Default::default(), &Default::default()))
+                .unwrap();
+        });
+        client.join().unwrap();
+        server.join().unwrap()
+    })
 }
 
 fn prompt_ptr(requests: &[ModelRequest]) -> usize {

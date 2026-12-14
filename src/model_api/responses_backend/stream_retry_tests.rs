@@ -4,27 +4,17 @@ use crate::agent::CodingAgent;
 use crate::session::{SessionId, SessionStore};
 use crate::test_loopback as loopback;
 use serde_json::{json, Value};
-use std::io::{BufRead, Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 
 fn read_request(stream: &mut loopback::Connection) -> Value {
-    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-    let mut length = None;
-    loop {
-        let mut line = String::new();
-        assert!(reader.read_line(&mut line).unwrap() > 0);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some((key, value)) = line.split_once(':') {
-            if key.eq_ignore_ascii_case("content-length") {
-                length = Some(value.trim().parse::<usize>().unwrap());
-            }
-        }
-    }
-    let mut bytes = vec![0; length.unwrap()];
-    reader.read_exact(&mut bytes).unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    let request = super::tests::read_codex_request(stream);
+    let start = request
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    serde_json::from_slice(&request[start..]).unwrap()
 }
 fn run(bodies: Vec<(String, usize)>, status: i32) -> (Value, Vec<Value>, Value, tempfile::TempDir) {
     let (result, requests, transcript, root) = run_detailed(bodies);

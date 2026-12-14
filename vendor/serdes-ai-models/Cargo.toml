@@ -131,6 +131,9 @@ path = "../serdes-ai-output"
 version = "0.2.6"
 path = "../serdes-ai-tools"
 
+[dependencies.sha2]
+version = "0.10"
+
 [dependencies.thiserror]
 version = "1.0"
 

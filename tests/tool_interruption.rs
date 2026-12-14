@@ -4,6 +4,9 @@ use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+#[allow(dead_code)]
+#[path = "../src/test_loopback.rs"]
+mod loopback;
 
 #[test]
 fn sigterm_retains_shell_evidence() {
@@ -281,6 +284,7 @@ fn reply(listener: &TcpListener, deadline: Instant, body: &str) {
         .unwrap();
     let mut reader = std::io::BufReader::new(&mut stream);
     let mut length = 0;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         assert!(reader.read_line(&mut line).unwrap() > 0);
@@ -290,9 +294,17 @@ fn reply(listener: &TcpListener, deadline: Instant, body: &str) {
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().unwrap();
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+            {
+                chunked = true;
             }
         }
     }
-    reader.read_exact(&mut vec![0; length]).unwrap();
+    if chunked {
+        loopback::dechunk_body(&mut reader).unwrap();
+    } else {
+        reader.read_exact(&mut vec![0; length]).unwrap();
+    }
     write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
 }

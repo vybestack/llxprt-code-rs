@@ -7,7 +7,7 @@ use crate::context_gateway::{
 impl Turn<'_> {
     pub(super) fn gateway_round(
         &self,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &SharedHistory,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         context: (&SessionStore, &ReservedRequest),

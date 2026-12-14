@@ -62,4 +62,19 @@ impl<B: ChatBackend> ChatBackend for RetryClock<B> {
             result
         })
     }
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a serdes_ai::models::history::SharedHistory,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            if self.paused.replace(false) {
+                tokio::time::resume();
+            }
+            let result = self.inner.request_shared(history, tools).await;
+            tokio::time::pause();
+            self.paused.set(true);
+            result
+        })
+    }
 }

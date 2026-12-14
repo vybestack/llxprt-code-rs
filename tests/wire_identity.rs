@@ -224,6 +224,7 @@ fn run_provider(provider: &'static str) {
     .unwrap();
 
     let server = loopback::spawn(listener, move |listener| {
+        listener.keep_framing.set(true);
         let mut requests = Vec::new();
         for index in 0..3 {
             let connection = listener.accept().unwrap().0;
@@ -279,18 +280,14 @@ fn run_provider(provider: &'static str) {
             .headers
             .get("transfer-encoding")
             .is_some_and(|value| value.eq_ignore_ascii_case("chunked"));
-        if framed {
-            assert!(
-                !request.headers.contains_key("content-length"),
-                "{provider}/{case}: chunked request must omit content-length"
-            );
-        } else {
-            assert_eq!(
-                request.headers["content-length"],
-                request.body.len().to_string(),
-                "{provider}/{case}"
-            );
-        }
+        assert!(
+            framed,
+            "{provider}/{case}: the body must be streamed chunked"
+        );
+        assert!(
+            !request.headers.contains_key("content-length"),
+            "{provider}/{case}: chunked request must omit content-length"
+        );
         let fixture = fixture_dir.join(case);
         let actual = portable_body(&request.body, &cwd);
         if bless {

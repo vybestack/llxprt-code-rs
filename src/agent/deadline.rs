@@ -52,11 +52,17 @@ impl Drop for Turn<'_> {
     }
 }
 
+/// Blocking workers for one turn: the request body producer and DNS resolution. A turn
+/// sends one request at a time, and a cancelled producer exits as soon as it wakes, so
+/// a small fixed pool is enough and bounds what an abandoned producer can hold.
+const BLOCKING_WORKERS: usize = 8;
+
 impl<'a> Turn<'a> {
     pub(super) fn new(agent: &'a CodingAgent) -> Result<Self, AgentError> {
         let started = Instant::now();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .max_blocking_threads(BLOCKING_WORKERS)
             .build()
             .map_err(|error| {
                 AgentError::new(
@@ -154,7 +160,7 @@ impl<'a> Turn<'a> {
 
     pub(super) fn round_once(
         &self,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &SharedHistory,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         basis: &request_budget::baseline::SendBasis,
@@ -164,7 +170,7 @@ impl<'a> Turn<'a> {
 
     pub(super) fn round_once_inner(
         &self,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &SharedHistory,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         collector: &serdes_ai::models::telemetry::Collector,
@@ -183,7 +189,7 @@ impl<'a> Turn<'a> {
                 if reattempt {
                     self.retry_attempts.set(self.retry_attempts.get() + 1);
                 }
-                let request = collector.scope(self.backend.request(requests, tools));
+                let request = collector.scope(self.backend.request_shared(requests, tools));
                 match self.deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline, request)
                         .await

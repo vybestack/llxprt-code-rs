@@ -233,6 +233,7 @@ fn production_codex_wire_bodies_match_fixtures_across_agent_restart() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
     let server = crate::test_loopback::spawn(listener, move |listener| {
+        listener.keep_framing.set(true);
         let mut requests = Vec::new();
         for index in 0..3 {
             let (mut connection, _) = listener.accept().expect("accept Codex request");
@@ -269,18 +270,11 @@ fn production_codex_wire_bodies_match_fixtures_across_agent_restart() {
             .headers
             .get("transfer-encoding")
             .is_some_and(|value| value.eq_ignore_ascii_case("chunked"));
-        if framed {
-            assert!(
-                !request.headers.contains_key("content-length"),
-                "codex/{case}: chunked request must omit content-length"
-            );
-        } else {
-            assert_eq!(
-                request.headers["content-length"],
-                request.body.len().to_string(),
-                "codex/{case}"
-            );
-        }
+        assert!(framed, "codex/{case}: the body must be streamed chunked");
+        assert!(
+            !request.headers.contains_key("content-length"),
+            "codex/{case}: chunked request must omit content-length"
+        );
     }
 
     assert_codex_request_history(&requests);

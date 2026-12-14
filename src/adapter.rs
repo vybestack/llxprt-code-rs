@@ -19,6 +19,7 @@ use serdes_ai::core::{
     messages::{FinishReason, ModelResponse, ModelResponsePart},
     ModelRequest,
 };
+use serdes_ai::models::history::SharedHistory;
 use serdes_ai::models::openai::OpenAIChatModel;
 use serdes_ai::models::Model as _;
 
@@ -174,6 +175,16 @@ pub trait ChatBackend {
         requests: &'a [ModelRequest],
         tools: &'a [crate::tools::ToolSpec],
     ) -> ModelFuture<'a>;
+
+    /// Send history the caller has handed over for the send. Providers that stream their
+    /// body write it from a lease on `history` without copying it; the default borrows it.
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> ModelFuture<'a> {
+        self.request(history, tools)
+    }
 
     /// Cumulative number of [`Self::request`] calls. Defaults to `0`; a mock can
     /// override this so replay-vs-network is asserted offline without an HTTP server.
@@ -381,7 +392,7 @@ impl ModelAdapter {
     /// Send a request and retain structured transport errors for host retry policy.
     pub async fn request_async(
         &self,
-        requests: &[ModelRequest],
+        history: &SharedHistory,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, BackendError> {
         let tool_defs = tools.iter().map(schema_for).collect::<Vec<_>>();
@@ -400,7 +411,7 @@ impl ModelAdapter {
                 .load(std::sync::atomic::Ordering::Relaxed));
         let resp = self
             .inner
-            .request(requests, &settings, &params.to_model_request_parameters())
+            .request_shared(history, &settings, &params.to_model_request_parameters())
             .await
             .map_err(BackendError::from_model)?;
         Ok(LlmResult::from_response(&resp, &[]))
@@ -442,8 +453,19 @@ impl ChatBackend for ModelAdapter {
         tools: &'a [crate::tools::ToolSpec],
     ) -> ModelFuture<'a> {
         Box::pin(async move {
+            self.request_shared(&SharedHistory::copied_from(requests), tools)
+                .await
+        })
+    }
+
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.request_async(requests, tools).await
+            self.request_async(history, tools).await
         })
     }
 

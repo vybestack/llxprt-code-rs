@@ -1,6 +1,7 @@
 //! Bind private continuation to the resolved route/model; never replay on a switch.
 use crate::adapter::{ChatBackend, ModelFuture};
 use serdes_ai::core::{ModelRequest, ModelRequestPart};
+use serdes_ai::models::history::SharedHistory;
 use sha2::{Digest, Sha256};
 
 pub(super) struct BoundBackend {
@@ -55,6 +56,18 @@ impl BoundBackend {
     }
 }
 
+fn has_binding(requests: &[ModelRequest]) -> bool {
+    requests.iter().flat_map(|r| &r.parts).any(|part| {
+        let ModelRequestPart::ModelResponse(response) = part else {
+            return false;
+        };
+        response
+            .vendor_details
+            .as_ref()
+            .is_some_and(|details| details.get("host_reasoning_binding").is_some())
+    })
+}
+
 impl ChatBackend for BoundBackend {
     fn supports_context_handles(&self) -> bool {
         true
@@ -93,16 +106,7 @@ impl ChatBackend for BoundBackend {
             // Most requests carry no host binding, so pass those through without
             // cloning the complete history. Bound continuations need a private wire
             // projection with the host-only marker removed.
-            let has_binding = requests.iter().flat_map(|r| &r.parts).any(|part| {
-                let ModelRequestPart::ModelResponse(response) = part else {
-                    return false;
-                };
-                response
-                    .vendor_details
-                    .as_ref()
-                    .is_some_and(|details| details.get("host_reasoning_binding").is_some())
-            });
-            let mut projected = has_binding.then(|| requests.to_vec());
+            let mut projected = has_binding(requests).then(|| requests.to_vec());
             if let Some(projected) = &mut projected {
                 for part in projected.iter_mut().flat_map(|r| &mut r.parts) {
                     if let ModelRequestPart::ModelResponse(response) = part {
@@ -124,6 +128,24 @@ impl ChatBackend for BoundBackend {
             }
             let requests = projected.as_deref().unwrap_or(requests);
             let mut result = self.inner.request(requests, tools).await?;
+            if let Some(state) = &mut result.continuation {
+                state.bind(&self.binding);
+            }
+            Ok(result)
+        })
+    }
+
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            // A bound continuation needs the private projection of `request`.
+            if has_binding(history) {
+                return self.request(history, tools).await;
+            }
+            let mut result = self.inner.request_shared(history, tools).await?;
             if let Some(state) = &mut result.continuation {
                 state.bind(&self.binding);
             }

@@ -57,7 +57,9 @@
 #![deny(unsafe_code)]
 
 pub mod error;
+pub mod history;
 pub mod telemetry;
+pub mod upload;
 
 // The turn runtime cannot observe server closes between model calls. Expire
 // idle sockets before common server limits: Gunicorn (2 s), or uvicorn,

@@ -3,8 +3,10 @@
 use super::stream::OpenAIStreamParser;
 use super::types::*;
 use crate::error::{ModelError, TransportDetail};
+use crate::history::SharedHistory;
 use crate::model::{Model, ModelRequestParameters, StreamedResponse, ToolChoice};
 use crate::profile::{openai_gpt4o_profile, ModelProfile};
+use crate::upload::{self, Upload};
 use async_trait::async_trait;
 use base64::Engine;
 use reqwest::Client;
@@ -564,8 +566,69 @@ impl Model for OpenAIChatModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
-        let body = self.build_request(messages, settings, params, false);
+        self.request_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
 
+    async fn request_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        let response = self.post_body(history, settings, params, false).await?;
+
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            // The bounded body stays out of the public diagnostic: it is carried as a
+            // typed, bounded prefix so the host can classify (429 throttle versus
+            // quota exhaustion versus 5xx) and render on its own scrubbed path.
+            let detail = crate::response::transport_detail(response).await?;
+            return Err(self.handle_error_response(status, detail));
+        }
+
+        self.parse_response(crate::response::json::<ChatCompletionResponse>(response).await?)
+    }
+
+    async fn request_stream(
+        &self,
+        messages: &[ModelRequest],
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        self.request_stream_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
+
+    async fn request_stream_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        let response = self.post_body(history, settings, params, true).await?;
+
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let detail = crate::response::transport_detail(response).await?;
+            return Err(self.handle_error_response(status, detail));
+        }
+
+        let parser = OpenAIStreamParser::new(crate::response::stream(response));
+
+        Ok(Box::pin(parser))
+    }
+}
+
+impl OpenAIChatModel {
+    /// POST the request body, written in one pass from a lease on `history`.
+    async fn post_body(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+        stream: bool,
+    ) -> Result<reqwest::Response, ModelError> {
         let timeout = settings.timeout.unwrap_or(self.default_timeout);
 
         // A credential-less (local OpenAI-compatible) endpoint resolves to the empty key;
@@ -586,69 +649,20 @@ impl Model for OpenAIChatModel {
             request = request.header("OpenAI-Project", project);
         }
 
-        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-        let bytes = crate::telemetry::wire_projection(bytes)?;
-        crate::telemetry::request_sent();
-        let response = request.body(bytes).send().await?;
+        let upload = {
+            let model = self.clone();
+            let history = history.lease();
+            let settings = settings.clone();
+            let params = params.clone();
+            Upload::start(move |writer| {
+                let body = model.build_request(&history, &settings, &params, stream);
+                writer.ready();
+                writer.json(&body)
+            })
+        };
+        let response = upload::post(request, upload).await?;
         crate::telemetry::headers();
-
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            // The bounded body stays out of the public diagnostic: it is carried as a
-            // typed, bounded prefix so the host can classify (429 throttle versus
-            // quota exhaustion versus 5xx) and render on its own scrubbed path.
-            let detail = crate::response::transport_detail(response).await?;
-            return Err(self.handle_error_response(status, detail));
-        }
-
-        self.parse_response(crate::response::json::<ChatCompletionResponse>(response).await?)
-    }
-
-    async fn request_stream(
-        &self,
-        messages: &[ModelRequest],
-        settings: &ModelSettings,
-        params: &ModelRequestParameters,
-    ) -> Result<StreamedResponse, ModelError> {
-        let body = self.build_request(messages, settings, params, true);
-
-        let timeout = settings.timeout.unwrap_or(self.default_timeout);
-
-        // Same credential-less rule as `request`: no key, no Authorization header.
-        let mut request = self
-            .client
-            .post(self.route())
-            .header("Content-Type", "application/json")
-            .timeout(timeout);
-        if !self.api_key.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.api_key));
-        }
-
-        if let Some(ref org) = self.organization {
-            request = request.header("OpenAI-Organization", org);
-        }
-        if let Some(ref project) = self.project {
-            request = request.header("OpenAI-Project", project);
-        }
-
-        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-        let bytes = crate::telemetry::wire_projection(bytes)?;
-        crate::telemetry::request_sent();
-        let response = request.body(bytes).send().await?;
-        crate::telemetry::headers();
-
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            // The bounded body stays out of the public diagnostic: it is carried as a
-            // typed, bounded prefix so the host can classify (429 throttle versus
-            // quota exhaustion versus 5xx) and render on its own scrubbed path.
-            let detail = crate::response::transport_detail(response).await?;
-            return Err(self.handle_error_response(status, detail));
-        }
-
-        let parser = OpenAIStreamParser::new(crate::response::stream(response));
-
-        Ok(Box::pin(parser))
+        Ok(response)
     }
 }
 

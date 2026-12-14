@@ -1,9 +1,12 @@
 //! Shared cancellable loopback support. Fixture lifetime follows the client, not machine speed.
 //!
 //! Request bodies arrive framed either by `Content-Length` or by HTTP/1.1
-//! chunked transfer coding. `dechunk_body` decodes both to the raw payload;
-//! it is the single reader for every loopback peer in this crate and its tests.
+//! chunked transfer coding. `dechunk_body` decodes the chunked form to the raw
+//! payload. A [`Connection`] hands fixtures that only care about the JSON body a
+//! `Content-Length` request, so they read it by length whatever the client sent;
+//! a peer that asserts the framing itself sets [`Listener::keep_framing`].
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
@@ -118,12 +121,104 @@ pub fn retry<T>(
     }
 }
 
+/// Rewrites chunked requests to `Content-Length` requests as they are read, so a fixture
+/// that parses `Content-Length` keeps working when the client streams its body.
+#[derive(Debug, Default)]
+struct RequestFraming {
+    keep: bool,
+    raw: Vec<u8>,
+    ready: VecDeque<u8>,
+    body_remaining: usize,
+}
+
+impl RequestFraming {
+    fn serve(&mut self, out: &mut [u8]) -> Option<usize> {
+        (!self.ready.is_empty()).then(|| self.ready.read(out).expect("memory read"))
+    }
+
+    /// At end of stream, hand over an unfinished header block unchanged.
+    fn flush_partial(&mut self) -> bool {
+        let pending = !self.raw.is_empty();
+        self.ready.extend(self.raw.drain(..));
+        pending
+    }
+
+    fn absorb(&mut self, data: &[u8]) -> io::Result<()> {
+        self.raw.extend_from_slice(data);
+        loop {
+            let take = self.body_remaining.min(self.raw.len());
+            self.ready.extend(self.raw.drain(..take));
+            self.body_remaining -= take;
+            let Some(end) = self.raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return Ok(());
+            };
+            if self.body_remaining > 0 {
+                return Ok(());
+            }
+            let head = String::from_utf8_lossy(&self.raw[..end]).into_owned();
+            let header = |name: &str| {
+                head.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+                })
+            };
+            let head_end = end + 4;
+            if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+                // A complete body ends with the zero chunk and an empty trailer. Decode
+                // only then, so a size line cut in half is not mistaken for bad framing.
+                if !self.raw[head_end..].ends_with(b"0\r\n\r\n") {
+                    return Ok(());
+                }
+                let mut cursor = io::Cursor::new(&self.raw[head_end..]);
+                let body = match dechunk_body(&mut cursor) {
+                    Ok(body) => body,
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                    Err(error) => return Err(error),
+                };
+                let mut rewritten: String = head
+                    .lines()
+                    .filter(|line| !line.to_ascii_lowercase().starts_with("transfer-encoding:"))
+                    .map(|line| format!("{line}\r\n"))
+                    .collect();
+                rewritten.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+                self.raw.drain(..head_end + cursor.position() as usize);
+                self.ready.extend(rewritten.into_bytes());
+                self.ready.extend(body);
+            } else {
+                self.body_remaining = header("content-length").map_or(Ok(0), |v| {
+                    v.parse()
+                        .map_err(|e: std::num::ParseIntError| malformed(&e.to_string()))
+                })?;
+                self.ready.extend(self.raw.drain(..head_end));
+            }
+        }
+    }
+}
+
+type Framing = std::sync::Arc<std::sync::Mutex<RequestFraming>>;
+
 #[derive(Debug)]
-pub struct Connection(TcpStream, std::sync::Arc<std::sync::Mutex<Receiver<()>>>);
+pub struct Connection(
+    TcpStream,
+    std::sync::Arc<std::sync::Mutex<Receiver<()>>>,
+    Framing,
+);
 
 impl Connection {
+    fn new(
+        stream: TcpStream,
+        stop: std::sync::Arc<std::sync::Mutex<Receiver<()>>>,
+        keep_framing: bool,
+    ) -> Self {
+        let framing = RequestFraming {
+            keep: keep_framing,
+            ..Default::default()
+        };
+        Self(stream, stop, Framing::new(std::sync::Mutex::new(framing)))
+    }
+
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self(self.0.try_clone()?, self.1.clone()))
+        Ok(Self(self.0.try_clone()?, self.1.clone(), self.2.clone()))
     }
 }
 
@@ -136,7 +231,24 @@ impl std::ops::Deref for Connection {
 
 impl Read for Connection {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        retry(&self.1.lock().unwrap(), || self.0.read(bytes))
+        if self.2.lock().unwrap().keep {
+            return retry(&self.1.lock().unwrap(), || self.0.read(bytes));
+        }
+        loop {
+            if let Some(n) = self.2.lock().unwrap().serve(bytes) {
+                return Ok(n);
+            }
+            let mut raw = [0u8; 8192];
+            let n = retry(&self.1.lock().unwrap(), || self.0.read(&mut raw))?;
+            let mut framing = self.2.lock().unwrap();
+            if n == 0 {
+                if !framing.flush_partial() {
+                    return Ok(0);
+                }
+            } else {
+                framing.absorb(&raw[..n])?;
+            }
+        }
     }
 }
 
@@ -156,7 +268,7 @@ fn exchange(
     stop: &std::sync::Arc<std::sync::Mutex<Receiver<()>>>,
 ) -> Result<Value, String> {
     stream.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let mut stream = Connection(stream, stop.clone());
+    let mut stream = Connection::new(stream, stop.clone(), false);
     let mut reader = io::BufReader::new(&mut stream);
     let mut length = None;
     let mut chunked = false;
@@ -299,6 +411,9 @@ pub struct Listener {
     socket: TcpListener,
     stop: std::sync::Arc<std::sync::Mutex<Receiver<()>>>,
     nonblocking: std::cell::Cell<bool>,
+    /// Set to deliver requests exactly as the client framed them, for peers that assert
+    /// the framing (or exchange bytes that are not HTTP).
+    pub keep_framing: std::cell::Cell<bool>,
 }
 impl Listener {
     pub fn set_nonblocking(&self, value: bool) -> io::Result<()> {
@@ -325,7 +440,10 @@ impl Listener {
         let accept = || {
             let (socket, address) = self.socket.accept()?;
             socket.set_nonblocking(true)?;
-            Ok((Connection(socket, self.stop.clone()), address))
+            Ok((
+                Connection::new(socket, self.stop.clone(), self.keep_framing.get()),
+                address,
+            ))
         };
         if self.nonblocking.get() {
             accept()
@@ -351,6 +469,7 @@ pub fn spawn<T: Send + 'static>(
         socket: listener,
         stop: std::sync::Arc::new(std::sync::Mutex::new(stopped)),
         nonblocking: std::cell::Cell::new(false),
+        keep_framing: std::cell::Cell::new(false),
     };
     Server {
         stop: Some(stop),
@@ -392,6 +511,7 @@ pub fn run_listener<T: Send>(
             socket: listener,
             stop: std::sync::Arc::new(std::sync::Mutex::new(stop)),
             nonblocking: std::cell::Cell::new(false),
+            keep_framing: std::cell::Cell::new(false),
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(listener, id))).map_err(
             |panic| {
@@ -409,6 +529,49 @@ pub fn run_listener<T: Send>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn normalized(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut framing = RequestFraming::default();
+        let mut out = Vec::new();
+        for chunk in chunks {
+            framing.absorb(chunk).unwrap();
+            let mut buffer = [0u8; 64];
+            while let Some(n) = framing.serve(&mut buffer) {
+                out.extend_from_slice(&buffer[..n]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn chunked_requests_are_read_by_length_however_the_bytes_arrive() {
+        let request = b"POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX-Key: v\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
+        let expected =
+            b"POST /v1 HTTP/1.1\r\nX-Key: v\r\ncontent-length: 11\r\n\r\nhello world".to_vec();
+        assert_eq!(normalized(&[request]), expected);
+        let bytes: Vec<&[u8]> = request.chunks(1).collect();
+        assert_eq!(normalized(&bytes), expected);
+    }
+
+    #[test]
+    fn fixed_length_requests_pass_through_and_pipelined_requests_stay_separate() {
+        let first = b"POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc";
+        let second = b"POST /b HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n\r\n";
+        let mut both = first.to_vec();
+        both.extend_from_slice(second);
+        let mut expected = first.to_vec();
+        expected.extend_from_slice(b"POST /b HTTP/1.1\r\ncontent-length: 1\r\n\r\nz");
+        assert_eq!(normalized(&[&both]), expected);
+    }
+
+    #[test]
+    fn malformed_chunking_is_an_error_not_a_short_body() {
+        let mut framing = RequestFraming::default();
+        let error = framing
+            .absorb(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n0\r\n\r\n")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn child_exit_cancels_accept_and_reports_missing_reply_with_cli_output() {
@@ -456,9 +619,10 @@ mod tests {
             let (stop, stopped) = mpsc::channel();
             let (ready, read) = mpsc::channel();
             let worker = std::thread::spawn(move || {
-                let mut reader = io::BufReader::new(Connection(
+                let mut reader = io::BufReader::new(Connection::new(
                     stream,
                     std::sync::Arc::new(std::sync::Mutex::new(stopped)),
+                    true,
                 ));
                 let mut prefix = [0; 7];
                 reader.read_exact(&mut prefix).unwrap();
@@ -541,6 +705,7 @@ mod tests {
         peer.write_all(b"partial").unwrap();
         let (ready, waiting) = mpsc::channel();
         let server = spawn(listener, move |listener| {
+            listener.keep_framing.set(true);
             let (socket, _) = listener.accept().unwrap();
             let mut reader = io::BufReader::new(socket.try_clone().unwrap());
             reader.read_exact(&mut [0; 7]).unwrap();
@@ -583,6 +748,7 @@ mod tests {
         let (cleaned, cleanup) = mpsc::channel();
         let failure = std::panic::catch_unwind(|| {
             let _server = spawn(listener, move |listener| {
+                listener.keep_framing.set(true);
                 let (socket, _) = listener.accept().unwrap();
                 let mut reader = io::BufReader::new(socket);
                 reader.read_exact(&mut [0; 14]).unwrap();

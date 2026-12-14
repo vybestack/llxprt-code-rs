@@ -1,5 +1,5 @@
-//! Request-local transport facts and transient exact send projection.
-use bytes::Bytes;
+//! Request-local transport facts and the digest of the serialized request body.
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -16,8 +16,30 @@ pub struct Observation {
     pub reasoning_tokens: Option<u64>,
     /// Provider-reported total tokens, when present on SSE completion.
     pub total_tokens: Option<u64>,
-    /// Exact serialized send projection; transient and never a diagnostic.
-    pub wire: Option<Bytes>,
+    /// Digest of the complete serialized request body; absent unless the producer
+    /// finished writing it.
+    pub request: Option<RequestDigest>,
+}
+
+/// SHA-256 and length of the JSON body bytes (not HTTP chunk framing). It records that
+/// the body was completely serialized, not that the peer received it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestDigest {
+    /// Body length in bytes.
+    pub bytes: u64,
+    /// SHA-256 of the body bytes.
+    pub sha256: [u8; 32],
+}
+
+impl RequestDigest {
+    /// Digest bytes that exist in full, such as a WebSocket text frame.
+    #[must_use]
+    pub fn of(body: &[u8]) -> Self {
+        Self {
+            bytes: body.len() as u64,
+            sha256: Sha256::digest(body).into(),
+        }
+    }
 }
 
 /// A per-request collector explicitly propagated to transport reader tasks.
@@ -25,10 +47,7 @@ pub struct Observation {
 pub struct Collector {
     started: Arc<Mutex<Option<Instant>>>,
     observation: Arc<Mutex<Observation>>,
-    wire_gate: Option<Arc<WireGate>>,
 }
-
-type WireGate = dyn Fn(&[u8]) -> Result<(), crate::ModelError> + Send + Sync;
 
 tokio::task_local! { static CURRENT: Collector; }
 
@@ -37,27 +56,25 @@ impl Default for Collector {
         Self {
             started: Arc::new(Mutex::new(None)),
             observation: Arc::new(Mutex::new(Observation::default())),
-            wire_gate: None,
         }
     }
 }
 
 impl Collector {
-    /// The host owns admission; the existing render/send path supplies exact bytes.
-    pub fn with_wire_gate(
-        gate: impl Fn(&[u8]) -> Result<(), crate::ModelError> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            wire_gate: Some(Arc::new(gate)),
-            ..Self::default()
-        }
-    }
-
     /// Scope collection to this future; dropping a cancelled future leaves facts readable.
     pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
         CURRENT.scope(self.clone(), future).await
     }
-    /// Read the collector without resetting it or copying the wire body.
+    /// Publish the digest of a completely serialized request body. The body producer
+    /// owns a collector handle explicitly because it runs outside the task scope.
+    pub fn record_request(&self, digest: RequestDigest) {
+        self.observation
+            .lock()
+            .expect("transport observation mutex")
+            .request = Some(digest);
+    }
+
+    /// Read the collector without resetting it.
     pub fn snapshot(&self) -> Observation {
         self.observation
             .lock()
@@ -65,7 +82,7 @@ impl Collector {
             .clone()
     }
 
-    /// Consume the current attempt's facts, releasing the collector's body handle.
+    /// Consume the current attempt's facts.
     pub fn take_observation(&self) -> Observation {
         std::mem::take(
             &mut *self
@@ -130,24 +147,9 @@ pub fn completed_usage(total: Option<u64>, reasoning: Option<u64>) {
     });
 }
 
-/// Retain the exact selected send projection before transport, not abstract history.
-/// A continuation can select a suffix; consumers must not count omitted history.
-pub fn wire_projection(bytes: Vec<u8>) -> Result<Bytes, crate::ModelError> {
-    let bytes = Bytes::from(bytes);
-    CURRENT
-        .try_with(|collector| {
-            collector
-                .observation
-                .lock()
-                .expect("transport observation mutex")
-                .wire = Some(bytes.clone());
-            match &collector.wire_gate {
-                Some(gate) => gate(&bytes),
-                None => Ok(()),
-            }
-        })
-        .unwrap_or(Ok(()))?;
-    Ok(bytes)
+/// Digest a request body that already exists in full, such as a WebSocket frame.
+pub fn observe_request(body: &[u8]) {
+    let _ = CURRENT.try_with(|collector| collector.record_request(RequestDigest::of(body)));
 }
 
 impl std::fmt::Debug for Observation {
@@ -158,7 +160,7 @@ impl std::fmt::Debug for Observation {
             .field("completed_ms", &self.completed_ms)
             .field("reasoning_tokens", &self.reasoning_tokens)
             .field("total_tokens", &self.total_tokens)
-            .field("wire_bytes", &self.wire.as_ref().map(Bytes::len))
+            .field("request", &self.request)
             .finish()
     }
 }

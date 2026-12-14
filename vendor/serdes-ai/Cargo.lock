@@ -1410,6 +1410,7 @@ dependencies = [
  "serdes-ai-core",
  "serdes-ai-output",
  "serdes-ai-tools",
+ "sha2",
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",

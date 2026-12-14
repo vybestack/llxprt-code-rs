@@ -11,6 +11,7 @@ use serdes_ai::core::messages::{
     ModelRequest, ModelRequestPart, ModelResponse, ModelResponsePart, TextPart, ToolCallPart,
     ToolReturnPart,
 };
+use serdes_ai::models::history::SharedHistory;
 use serdes_ai::models::{telemetry::Collector, Model};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -48,7 +49,7 @@ fn history() -> Vec<ModelRequest> {
 #[tokio::test]
 #[ignore = "release-only folded Codex transport memory benchmark"]
 async fn release_codex_http_body_memory() {
-    let history = history();
+    let history = SharedHistory::new(history());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
@@ -68,12 +69,23 @@ async fn release_codex_http_body_memory() {
             }
             line.clear();
         }
-        let len = length.unwrap();
+        assert!(length.is_none(), "the body is streamed without a length");
+        let mut len = 0u64;
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let size = u64::from_str_radix(line.trim(), 16).unwrap();
+            if size == 0 {
+                break;
+            }
+            assert_eq!(
+                std::io::copy(&mut (&mut reader).take(size + 2), &mut std::io::sink()).unwrap(),
+                size + 2
+            );
+            len += size;
+        }
+        reader.read_line(&mut line).unwrap();
         assert!(len > 1_300_000);
-        assert_eq!(
-            std::io::copy(&mut (&mut reader).take(len), &mut std::io::sink()).unwrap(),
-            len
-        );
         let event = concat!(
             "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"result\",",
             "\"object\":\"response\",\"created_at\":1,\"model\":\"codex-fixture\",",
@@ -90,12 +102,12 @@ async fn release_codex_http_body_memory() {
     let collector = Collector::default();
     let before = allocation_counters::snapshot();
     let response = collector
-        .scope(model.request(&history, &Default::default(), &Default::default()))
+        .scope(model.request_shared(&history, &Default::default(), &Default::default()))
         .await
         .unwrap();
     assert_eq!(response.vendor_id.as_deref(), Some("result"));
     let len = server.join().unwrap();
-    assert_eq!(collector.snapshot().wire.unwrap().len() as u64, len);
+    assert_eq!(collector.snapshot().request.unwrap().bytes, len);
     let after = allocation_counters::snapshot();
     let rss = memory_sample::sample().unwrap();
     println!("LAZY_CONTEXT_BENCH_Codex peak_rss_bytes={} heap_peak_live_bytes={} heap_allocated_bytes={} heap_freed_bytes={} heap_live_start_bytes={} heap_live_end_bytes={} wire_bytes={len}",

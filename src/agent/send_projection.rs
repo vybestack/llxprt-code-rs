@@ -1,22 +1,31 @@
 use crate::context_kernel::security::EnvironmentEnvelope;
 use serde_json::Value;
 use serdes_ai::core::{messages::ToolReturnContent, ModelRequest, ModelRequestPart};
+use serdes_ai::models::history::SharedHistory;
 use std::{borrow::Cow, mem};
 
+/// Quotes tool results for one send and owns the history while providers read it.
+///
+/// The host's vector moves into a [`SharedHistory`] so a streamed body can read it from a
+/// worker without a copy. Dropping the projection waits for every producer to release its
+/// lease, restores the quoted results and gives the vector back, so the history is never
+/// touched while a body is still being written.
 pub(super) struct SendProjection<'a> {
-    requests: &'a mut [ModelRequest],
+    target: &'a mut Vec<ModelRequest>,
+    history: Option<SharedHistory>,
     quoted: usize,
     originals: Vec<(usize, ToolReturnContent)>,
 }
 
 impl<'a> SendProjection<'a> {
-    pub(super) fn new(requests: &'a mut [ModelRequest]) -> Self {
+    pub(super) fn new(requests: &'a mut Vec<ModelRequest>) -> Self {
         let mut guard = Self {
-            requests,
+            target: requests,
+            history: None,
             quoted: 0,
             originals: Vec::new(),
         };
-        for content in results(guard.requests) {
+        for content in results(guard.target) {
             // Only completed swaps are counted, including if serialization unwinds.
             if let ToolReturnContent::Text { content: text } = content {
                 *content = quote_text(text);
@@ -29,18 +38,23 @@ impl<'a> SendProjection<'a> {
             }
             guard.quoted += 1;
         }
+        guard.history = Some(SharedHistory::new(mem::take(guard.target)));
         guard
     }
 
-    pub(super) fn requests(&self) -> &[ModelRequest] {
-        self.requests
+    pub(super) fn history(&self) -> &SharedHistory {
+        self.history.as_ref().expect("history is shared until drop")
     }
 }
 
 impl Drop for SendProjection<'_> {
     fn drop(&mut self) {
+        let mut requests = match self.history.take() {
+            Some(history) => history.into_vec(),
+            None => mem::take(self.target),
+        };
         let mut originals = self.originals.drain(..).peekable();
-        for (index, content) in results(self.requests).take(self.quoted).enumerate() {
+        for (index, content) in results(&mut requests).take(self.quoted).enumerate() {
             *content = if originals.peek().is_some_and(|(saved, _)| *saved == index) {
                 originals.next().unwrap().1
             } else {
@@ -53,6 +67,8 @@ impl Drop for SendProjection<'_> {
                 ToolReturnContent::text(mem::take(text))
             };
         }
+        drop(originals);
+        *self.target = requests;
     }
 }
 

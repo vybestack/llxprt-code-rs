@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serdes_ai::core::ModelRequest;
+use serdes_ai::models::history::SharedHistory;
 use serdes_ai::models::Model as _;
 use serdes_ai::ModelSettings;
 use serdes_ai_responses::client::OpenResponsesModel;
@@ -52,7 +53,7 @@ impl ResponsesBackend {
 
     async fn request_async(
         &self,
-        requests: &[ModelRequest],
+        history: &SharedHistory,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, BackendError> {
         let params = SerdeAiParams {
@@ -65,12 +66,12 @@ impl ResponsesBackend {
         let response = match &self.model {
             ResponsesModel::Codex(model) => {
                 model
-                    .request(requests, &settings, &request_parameters)
+                    .request_shared(history, &settings, &request_parameters)
                     .await
             }
             ResponsesModel::OpenAi(model) => {
                 model
-                    .request(requests, &settings, &request_parameters)
+                    .request_shared(history, &settings, &request_parameters)
                     .await
             }
         }
@@ -116,6 +117,17 @@ impl ChatBackend for ResponsesBackend {
         tools: &'a [crate::tools::ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
         Box::pin(async move {
+            self.request_shared(&SharedHistory::copied_from(requests), tools)
+                .await
+        })
+    }
+
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
             self.interrupted.set(None);
             self.calls.fetch_add(1, Ordering::SeqCst);
             // HTTP applies its own timeout through the body, retaining received
@@ -125,11 +137,11 @@ impl ChatBackend for ResponsesBackend {
                 _ => None,
             };
             match host_timer {
-                Some(limit) => tokio::time::timeout(limit, self.request_async(requests, tools))
+                Some(limit) => tokio::time::timeout(limit, self.request_async(history, tools))
                     .await
                     .map_err(|_| BackendError::from_model(serdes_ai::models::ModelError::Timeout))
                     .and_then(|result| result),
-                None => self.request_async(requests, tools).await,
+                None => self.request_async(history, tools).await,
             }
         })
     }

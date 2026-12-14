@@ -23,6 +23,7 @@ use crate::model::ModelConfig;
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 use serde_json::Value as JsonValue;
 use serdes_ai::core::ModelRequest;
+use serdes_ai::models::history::SharedHistory;
 
 mod deadline;
 mod gateway;

@@ -30,7 +30,7 @@ impl Turn<'_> {
 
     pub(super) fn observed_round(
         &self,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &SharedHistory,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         basis: &request_budget::baseline::SendBasis,
