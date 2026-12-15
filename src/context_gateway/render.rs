@@ -2,7 +2,9 @@
 //! serialized declarations, not a caller-invented size; management bypasses this path.
 use crate::request_source::{RequestSource, SliceSource};
 use serde::{Deserialize, Serialize};
-use serdes_ai::core::{ModelRequest, ModelRequestPart, ModelResponsePart};
+use serdes_ai::core::{
+    ModelRequest, ModelRequestPart, ModelResponse, ModelResponsePart, ToolReturnPart,
+};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,54 +144,74 @@ pub const LEGAL_IDS_MAX: usize = 65_536;
 /// across record boundaries; the tables hold at most [`LEGAL_IDS_MAX`] identities of at
 /// most the existing identity and name lengths, so they stay under 32 MiB.
 pub fn legal_requests_from(source: &mut dyn RequestSource) -> Result<(), super::GatewayError> {
-    let mut pending: std::collections::BTreeMap<String, String> = Default::default();
-    let mut seen: std::collections::BTreeSet<String> = Default::default();
+    let mut calls = CallLedger::default();
     while let Some(request) = source
         .next_request()
         .map_err(|error| super::GatewayError::Source(error.to_string()))?
     {
         for part in &request.parts {
             match part {
-                ModelRequestPart::ModelResponse(response) => {
-                    if !pending.is_empty() {
-                        return Err(super::GatewayError::Transition);
-                    }
-                    for piece in &response.parts {
-                        if let ModelResponsePart::ToolCall(call) = piece {
-                            let id = call
-                                .tool_call_id
-                                .as_deref()
-                                .ok_or(super::GatewayError::Identity)?;
-                            if id.is_empty() || seen.contains(id) {
-                                return Err(super::GatewayError::Identity);
-                            }
-                            if id.len() > crate::limits::MAX_TOOL_CALL_ID_BYTES
-                                || call.tool_name.len() > crate::limits::MAX_TOOL_NAME_BYTES
-                                || seen.len() >= LEGAL_IDS_MAX
-                            {
-                                return Err(super::GatewayError::Limit);
-                            }
-                            seen.insert(id.to_string());
-                            pending.insert(id.to_string(), call.tool_name.clone());
-                        }
-                    }
-                }
-                ModelRequestPart::ToolReturn(result) => {
-                    let id = result
-                        .tool_call_id
-                        .as_deref()
-                        .ok_or(super::GatewayError::Identity)?;
-                    if pending.remove(id).as_deref() != Some(result.tool_name.as_str()) {
-                        return Err(super::GatewayError::Transition);
-                    }
-                }
-                _ if !pending.is_empty() => return Err(super::GatewayError::Transition),
+                ModelRequestPart::ModelResponse(response) => calls.open(response)?,
+                ModelRequestPart::ToolReturn(result) => calls.close(result)?,
+                _ if !calls.pending.is_empty() => return Err(super::GatewayError::Transition),
                 _ => {}
             }
         }
     }
-    if !pending.is_empty() {
-        return Err(super::GatewayError::Transition);
+    if calls.pending.is_empty() {
+        Ok(())
+    } else {
+        Err(super::GatewayError::Transition)
     }
-    Ok(())
+}
+
+/// Tool calls awaiting results and every identity seen so far.
+#[derive(Default)]
+struct CallLedger {
+    pending: std::collections::BTreeMap<String, String>,
+    seen: std::collections::BTreeSet<String>,
+}
+
+impl CallLedger {
+    /// A model reply: no earlier call may still wait, and each new call needs a fresh
+    /// identity within the length and table limits.
+    fn open(&mut self, response: &ModelResponse) -> Result<(), super::GatewayError> {
+        if !self.pending.is_empty() {
+            return Err(super::GatewayError::Transition);
+        }
+        for piece in &response.parts {
+            let ModelResponsePart::ToolCall(call) = piece else {
+                continue;
+            };
+            let id = call
+                .tool_call_id
+                .as_deref()
+                .ok_or(super::GatewayError::Identity)?;
+            if id.is_empty() || self.seen.contains(id) {
+                return Err(super::GatewayError::Identity);
+            }
+            if id.len() > crate::limits::MAX_TOOL_CALL_ID_BYTES
+                || call.tool_name.len() > crate::limits::MAX_TOOL_NAME_BYTES
+                || self.seen.len() >= LEGAL_IDS_MAX
+            {
+                return Err(super::GatewayError::Limit);
+            }
+            self.seen.insert(id.to_string());
+            self.pending.insert(id.to_string(), call.tool_name.clone());
+        }
+        Ok(())
+    }
+
+    /// A tool result answers exactly one waiting call, by identity and tool name.
+    fn close(&mut self, result: &ToolReturnPart) -> Result<(), super::GatewayError> {
+        let id = result
+            .tool_call_id
+            .as_deref()
+            .ok_or(super::GatewayError::Identity)?;
+        if self.pending.remove(id).as_deref() == Some(result.tool_name.as_str()) {
+            Ok(())
+        } else {
+            Err(super::GatewayError::Transition)
+        }
+    }
 }

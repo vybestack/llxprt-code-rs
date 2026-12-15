@@ -23,7 +23,6 @@ use crate::model::ModelConfig;
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 use serde_json::Value as JsonValue;
 use serdes_ai::core::ModelRequest;
-use serdes_ai::models::history::SharedHistory;
 
 mod deadline;
 mod gateway;
@@ -154,6 +153,8 @@ pub struct CodingAgent {
 }
 
 mod emission;
+mod history;
+use history::{History, SendView};
 mod error;
 pub use error::AgentError;
 mod helpers;
@@ -171,7 +172,7 @@ struct TurnUsage {
 }
 
 struct AttemptState {
-    requests: Vec<serdes_ai::core::ModelRequest>,
+    requests: History,
     rounds: Vec<RoundRecord>,
     // Some is the unassembled provider reply. Taking it transfers ownership to requests;
     // None means the answered tool batch is already assembled (including refusals).
@@ -519,7 +520,7 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        mut requests: Vec<serdes_ai::core::ModelRequest>,
+        mut requests: History,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
         self.renew(store, reserved)?;
@@ -699,16 +700,16 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &History,
         tools: &[crate::tools::ToolSpec],
         rounds: &[RoundRecord],
     ) -> Result<(), AgentError> {
-        if round_budget_exceeded(requests, tools, self.context_limit) {
+        if requests.over_budget(tools, self.context_limit) {
             return Err(self.dead(
                 store,
                 reserved,
                 "context-limit",
-                &context_exceeded_message(requests, tools, self.context_limit),
+                &requests.exceeded_message(tools, self.context_limit),
                 rounds,
             ));
         }

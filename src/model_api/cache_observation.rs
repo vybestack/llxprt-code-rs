@@ -190,6 +190,21 @@ impl ChatBackend for ObservedBackend {
         self.inner.request_calls()
     }
 
+    fn streams_history(&self) -> bool {
+        self.inner.streams_history()
+    }
+
+    fn request_records<'a>(
+        &'a self,
+        feed: std::sync::Arc<dyn serdes_ai::models::history::RecordFeed>,
+        tools: &'a [ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
+            let result = self.inner.request_records(feed, tools).await?;
+            Ok(self.observe(result))
+        })
+    }
+
     fn cache_observation(&self) -> Option<Snapshot> {
         self.latest.borrow().clone().map(|call| Snapshot {
             call,

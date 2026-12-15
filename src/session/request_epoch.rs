@@ -128,7 +128,6 @@ impl SessionStore {
     }
 
     /// The prefix the parent sent, pinned for a new branch to extend by reference.
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
     pub(crate) fn resume_pinned_prefix(
         &self,
         reserved: &ReservedRequest,
@@ -158,7 +157,6 @@ impl SessionStore {
     }
 
     /// Pins the branch's saved prefix as it is now.
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
     pub(crate) fn pin_current_prefix(
         &self,
         branch: &str,
@@ -172,7 +170,7 @@ impl SessionStore {
     }
 
     /// Pins the exact head named by `branch`, `epoch` and `tail`.
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
+    #[cfg(test)]
     pub(crate) fn pin_prefix(
         &self,
         branch: &str,
@@ -264,7 +262,6 @@ impl SessionStore {
     /// returns the epoch with a pin on the new head. The branch's saved head must still
     /// be `base` (or the branch must have none when `base` is `None`); anything else is a
     /// prefix change that needs a checkpoint.
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
     pub(crate) fn append_request_prefix(
         &self,
         reserved: &ReservedRequest,

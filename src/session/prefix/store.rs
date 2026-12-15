@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::sync::Arc;
 
-use super::cursor::{PinnedPrefix, PrefixTail};
+use super::cursor::PinnedPrefix;
+#[cfg(test)]
+use super::cursor::PrefixTail;
 use super::frame::{
     read_record, stored_len, Digest, Scratch, FRAMES_PURPOSE, MANIFEST_PURPOSE, ZERO,
 };
@@ -97,7 +99,7 @@ impl PrefixStore {
     ///
     /// The epoch and tail must be the saved head's own: an older tail of the same branch
     /// and epoch does not satisfy it.
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
+    #[cfg(test)]
     pub(crate) fn pin(
         &self,
         branch: &str,

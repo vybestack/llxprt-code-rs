@@ -52,7 +52,7 @@ impl CodingAgent {
 impl super::Turn<'_> {
     pub(super) fn profiled_round(
         &self,
-        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        requests: &mut History,
         tools: &[crate::tools::ToolSpec],
         before: &'static str,
         after: &'static str,
@@ -65,7 +65,7 @@ impl super::Turn<'_> {
         let data = crate::memory_profile::EventData {
             round_index: Some(round_index as u64),
             call_index: Some(call_index as u64),
-            request_estimate_bytes: Some(estimate_request_bytes(requests) as u64),
+            request_estimate_bytes: Some(requests.shape().raw_estimate() as u64),
             tool_schema_estimate_bytes: Some(
                 crate::adapter::estimate_tool_schema_bytes(tools) as u64
             ),

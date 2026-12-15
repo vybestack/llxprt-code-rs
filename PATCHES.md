@@ -206,6 +206,24 @@ changing its transport. No transport behavior changes. The upstream revision and
 remain unchanged; the aggregate `SERDES-AI-0.2.6.patch` contains this delta and fixture
 updates. Cache usage interpretation and reporting live in the host provider layer.
 
+## Streaming request body, stage 5b: history read from a record source
+
+The models crate adds `RecordSource` (one forward pass over requests, lending one at a
+time) and `RecordFeed` (opens a fresh pass over the same pinned history), a
+`Model::request_records` method that refuses by default, and `ModelError::History` for a
+record that cannot be read while the body is written. The OpenAI Chat model writes its
+chunked body from a feed one request at a time through the stage 3 one-pass serializer,
+so the neutral history is not held during the send. The Codex HTTP client in the
+Responses crate does the same: `emit_request` converts one request into input items and
+the existing slice conversion now calls it, so both paths produce the same items. A
+verifying pass before any connection collects the instructions and runs the input checks
+that `WireInputs::new` makes for a slice. A record that fails to read ends the body
+without its terminating chunk and releases nothing derived from it or later records;
+each attempt opens a new pass, so a reissue regenerates the body from the same pinned
+view. Anthropic, OpenAI Responses and Codex WebSocket keep the resident-history path.
+The upstream revision and licenses are unchanged; the aggregate
+`SERDES-AI-0.2.6.patch` contains this delta.
+
 `llxprt-code-rs` depends on serdes-ai `=0.2.6` through the path dependency
 `vendor/serdes-ai` (`default-features = false, features = ["openai", "anthropic", "chatgpt-oauth"]`).
 The retained crates are based on the 0.2.6 release. The Responses client is based on the tested `serdes-ai-responses` subtree at Git commit `bd6aefc96f699276afb6384257b101039a663b5f`. The local transport patches below adapt those sources into one offline build.
@@ -258,7 +276,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `1feb27396273af903b99d876c0ad9b8fc179e0149b13904f751f2af1f53b4534`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `b0255b41dd924c369c0d3568ee5325fc14e14a20033fa9a5571098e4a463ad12`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:

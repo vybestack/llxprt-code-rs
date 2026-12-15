@@ -138,16 +138,25 @@ fn emit_inputs<E>(
     convert_error: impl Fn(ResponsesError) -> E,
     mut emit: impl FnMut(InputItem) -> Result<(), E>,
 ) -> Result<(), E> {
-    for part in messages
-        .iter()
-        .skip(skip)
-        .flat_map(|request| &request.parts)
-    {
+    for request in messages.iter().skip(skip) {
+        emit_request(request, &convert_error, &mut emit)?;
+    }
+    Ok(())
+}
+
+/// One request's input items, in order. A streamed history converts one request at a time
+/// through this, so the items are the ones [`history_to_wire`] produces.
+pub(crate) fn emit_request<E>(
+    request: &ModelRequest,
+    convert_error: &impl Fn(ResponsesError) -> E,
+    emit: &mut impl FnMut(InputItem) -> Result<(), E>,
+) -> Result<(), E> {
+    for part in &request.parts {
         match part {
             ModelRequestPart::SystemPrompt(_) => {}
             ModelRequestPart::UserPrompt(prompt) => emit(InputItem::Easy(EasyInputMessage {
                 role: InputRole::User,
-                content: Some(user_content_to_wire(&prompt.content).map_err(&convert_error)?),
+                content: Some(user_content_to_wire(&prompt.content).map_err(convert_error)?),
             }))?,
             ModelRequestPart::ToolReturn(tool_return) => {
                 emit(function_call_output_item(tool_return))?
@@ -168,7 +177,7 @@ fn emit_inputs<E>(
     Ok(())
 }
 
-fn validate_user_part(part: &UserContentPart) -> Result<(), ResponsesError> {
+pub(crate) fn validate_user_part(part: &UserContentPart) -> Result<(), ResponsesError> {
     match part {
         UserContentPart::Text { .. } | UserContentPart::Image { .. } => Ok(()),
         UserContentPart::Video { .. }

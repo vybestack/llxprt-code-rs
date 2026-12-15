@@ -132,7 +132,7 @@ fn recovery_store_with_prior(
     (cwd, store, reserved)
 }
 
-fn recovery_store(name: &str) -> (tempfile::TempDir, SessionStore, ReservedRequest) {
+pub(super) fn recovery_store(name: &str) -> (tempfile::TempDir, SessionStore, ReservedRequest) {
     recovery_store_with_prompt(name, "current prompt verbatim")
 }
 

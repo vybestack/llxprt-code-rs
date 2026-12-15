@@ -46,9 +46,15 @@ fn one_recovery_keeps_reducing_oldest_batches_until_the_complete_guard_fits() {
     let latest = requests[requests.len() - 4..].to_vec();
     let tools = crate::tools::tool_specs(false);
     assert!(request_total_bytes(&requests, &tools) > 60_000);
-    assert!(turn
-        .compact_provider_context(&store, &reserved, &mut requests, &[])
-        .unwrap());
+    assert!(
+        crate::agent::history::through_history(&mut requests, |h| turn.compact_provider_context(
+            &store,
+            &reserved,
+            h,
+            &[]
+        ))
+        .unwrap()
+    );
     assert!(request_total_bytes(&requests, &tools) <= 60_000);
     assert!(requests.ends_with(&latest));
     let json = serde_json::to_string(&requests).unwrap();
@@ -102,9 +108,9 @@ fn malformed_or_ambiguous_pairs_are_not_partially_elided() {
         append_batch(&mut requests, &argument_reply(1));
         let before = requests.clone();
         assert!(
-            !turn
-                .compact_provider_context(&store, &reserved, &mut requests, &[])
-                .unwrap(),
+            !crate::agent::history::through_history(&mut requests, |h| turn
+                .compact_provider_context(&store, &reserved, h, &[]))
+            .unwrap(),
             "{defect}"
         );
         assert_eq!(requests, before, "{defect}");

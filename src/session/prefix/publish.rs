@@ -98,8 +98,7 @@ impl PrefixStore {
                 &mut meta,
                 &mut dictionary,
                 &mut rows,
-                &mut sources,
-                &mut staged_new,
+                (&mut sources, &mut staged_new),
             )?;
         }
         retain_reachable(&meta, &mut rows)?;
@@ -108,55 +107,8 @@ impl PrefixStore {
                 "holds more distinct records than one generation may",
             ));
         }
-        let mut used: BTreeSet<u32> = rows.values().map(|row| row.pack).collect();
-        let total: u64 = used.iter().map(|number| sources[number].len).sum();
-        let mut staged_packs: BTreeMap<u32, Arc<PackFile>> = BTreeMap::new();
-        if used.len() > PACKS_MAX || total > PACK_BYTES_MAX {
-            let reachable: u64 = rows.values().map(|row| stored_len(row.json_len)).sum();
-            if reachable > PACK_BYTES_MAX {
-                return Err(invalid("reachable data exceeds the generation byte cap"));
-            }
-            let number = meta.next_pack;
-            meta.next_pack = number
-                .checked_add(1)
-                .ok_or_else(|| invalid("pack numbers exhausted"))?;
-            repack(&mut rows, &sources, target.dir, number)?;
-            for old in &staged_new {
-                remove_staged_pack(target.stage, *old)?;
-            }
-            used = BTreeSet::from([number]);
-            let len = std::fs::metadata(target.stage.join(pack_name(number)))
-                .map_err(|error| invalid(&format!("repacked pack is unreadable: {error}")))?
-                .len();
-            staged_packs.insert(
-                number,
-                Arc::new(PackFile::open(target.dir, number, len).map_err(|e| e.to_string())?),
-            );
-        } else {
-            for number in &used {
-                let pack = &sources[number];
-                if staged_new.contains(number) {
-                    staged_packs.insert(*number, Arc::clone(pack));
-                    continue;
-                }
-                let name = pack_name(*number);
-                if link_committed(target.committed, target.stage, &name, Some(pack.identity)) {
-                    staged_packs.insert(*number, Arc::clone(pack));
-                } else {
-                    copy_pack(&pack.file, pack.len, target.dir, &name)?;
-                    staged_packs.insert(
-                        *number,
-                        Arc::new(
-                            PackFile::open(target.dir, *number, pack.len)
-                                .map_err(|e| e.to_string())?,
-                        ),
-                    );
-                }
-            }
-            for old in staged_new.iter().filter(|number| !used.contains(number)) {
-                remove_staged_pack(target.stage, *old)?;
-            }
-        }
+        let (used, staged_packs) =
+            settle_packs(target, &mut meta, &mut rows, &sources, &staged_new)?;
         target
             .dir
             .open_file(".")
@@ -169,17 +121,7 @@ impl PrefixStore {
                 len: staged_packs[number].len,
             })
             .collect();
-        let handles: BTreeSet<[u8; 16]> = rows.values().map(|row| row.branch).collect();
-        dictionary.retain(|handle, _| handles.contains(handle));
-        let mut entries: Vec<BranchEntry> = dictionary
-            .iter()
-            .map(|(handle, id)| BranchEntry {
-                handle: hex(handle),
-                id: id.clone(),
-            })
-            .collect();
-        entries.sort_by(|left, right| left.handle.cmp(&right.handle));
-        meta.branches = entries;
+        meta.branches = branch_entries(&mut dictionary, &rows);
         let mut sorted: Vec<&Row> = rows.values().collect();
         sorted.sort_by_key(|row| row.digest);
         let index = encode_index(&sorted);
@@ -205,7 +147,6 @@ impl PrefixStore {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn seal(
         &self,
         target: &StageTarget<'_>,
@@ -213,81 +154,17 @@ impl PrefixStore {
         meta: &mut Meta,
         dictionary: &mut HashMap<[u8; 16], String>,
         rows: &mut HashMap<Digest, Row>,
-        sources: &mut HashMap<u32, Arc<PackFile>>,
-        staged_new: &mut BTreeSet<u32>,
+        packs: (&mut HashMap<u32, Arc<PackFile>>, &mut BTreeSet<u32>),
     ) -> Result<(), String> {
-        let handle = branch_handle(write.branch).0;
-        match dictionary.get(&handle) {
-            Some(existing) if existing != write.branch => {
-                return Err(invalid("branch handle conflicts with another branch"));
-            }
-            Some(_) => {}
-            None => {
-                dictionary.insert(handle, write.branch.to_string());
-            }
-        }
-        let mut previous = write.reuse.tail;
-        let mut index = write.reuse.count;
-        let mut array_len = write.reuse.array_len;
+        let (sources, staged_new) = packs;
+        let handle = register_branch(dictionary, write.branch)?;
+        let mut tip = write.reuse;
         if !write.records.is_empty() {
             let number = meta.next_pack;
             meta.next_pack = number
                 .checked_add(1)
                 .ok_or_else(|| invalid("pack numbers exhausted"))?;
-            let name = pack_name(number);
-            let file = open_regular_at(
-                target.dir,
-                &name,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-                0o600,
-            )
-            .map_err(|error| invalid(&format!("create pack failed: {error}")))?;
-            let mut out = BufWriter::with_capacity(FRAME_PAYLOAD + FRAME_OVERHEAD, file);
-            let mut writer = PayloadWriter::open(target.session, FRAMES_PURPOSE)
-                .map_err(|error| error.to_string())?;
-            let mut offset = 0u64;
-            for request in write.records {
-                if index >= PREFIX_RECORDS_MAX {
-                    return Err(invalid("holds more records than one branch and epoch may"));
-                }
-                let origin = Origin {
-                    session: &self.session,
-                    branch: write.branch,
-                    epoch: write.epoch,
-                    index,
-                    previous,
-                };
-                let sealed = seal_record(&mut writer, &mut out, &origin, request)
-                    .map_err(|error| error.to_string())?;
-                rows.insert(
-                    sealed.digest,
-                    Row {
-                        digest: sealed.digest,
-                        predecessor: previous,
-                        branch: handle,
-                        epoch: write.epoch,
-                        index,
-                        pack: number,
-                        offset,
-                        json_len: sealed.json_len,
-                    },
-                );
-                offset += sealed.stored;
-                previous = sealed.digest;
-                array_len += u64::from(sealed.json_len) + u64::from(index != 0);
-                index += 1;
-                if array_len > PREFIX_ARRAY_BYTES_MAX {
-                    return Err(invalid(
-                        "array exceeds the byte cap for one branch and epoch",
-                    ));
-                }
-            }
-            let file = out
-                .into_inner()
-                .map_err(|error| invalid(&format!("write pack failed: {error}")))?;
-            file.sync_all()
-                .map_err(|error| invalid(&format!("sync pack failed: {error}")))?;
-            drop(file);
+            let offset = self.write_pack(target, write, (number, handle), rows, &mut tip)?;
             let pack = PackFile::open(target.dir, number, offset).map_err(|e| e.to_string())?;
             sources.insert(number, Arc::new(pack));
             staged_new.insert(number);
@@ -296,13 +173,80 @@ impl PrefixStore {
             write.branch.to_string(),
             Head {
                 epoch: write.epoch,
-                records: index,
-                array_len,
-                tail: hex(&previous),
+                records: tip.count,
+                array_len: tip.array_len,
+                tail: hex(&tip.tail),
                 base: write.base.clone(),
             },
         );
         Ok(())
+    }
+
+    /// Writes the records of one write into a new pack, extending `tip` over them. Returns
+    /// the pack's length.
+    fn write_pack(
+        &self,
+        target: &StageTarget<'_>,
+        write: &PrefixWrite<'_>,
+        (number, handle): (u32, [u8; 16]),
+        rows: &mut HashMap<Digest, Row>,
+        tip: &mut Reuse,
+    ) -> Result<u64, String> {
+        let name = pack_name(number);
+        let file = open_regular_at(
+            target.dir,
+            &name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+        .map_err(|error| invalid(&format!("create pack failed: {error}")))?;
+        let mut out = BufWriter::with_capacity(FRAME_PAYLOAD + FRAME_OVERHEAD, file);
+        let mut writer = PayloadWriter::open(target.session, FRAMES_PURPOSE)
+            .map_err(|error| error.to_string())?;
+        let mut offset = 0u64;
+        for request in write.records {
+            if tip.count >= PREFIX_RECORDS_MAX {
+                return Err(invalid("holds more records than one branch and epoch may"));
+            }
+            let origin = Origin {
+                session: &self.session,
+                branch: write.branch,
+                epoch: write.epoch,
+                index: tip.count,
+                previous: tip.tail,
+            };
+            let sealed = seal_record(&mut writer, &mut out, &origin, request)
+                .map_err(|error| error.to_string())?;
+            rows.insert(
+                sealed.digest,
+                Row {
+                    digest: sealed.digest,
+                    predecessor: tip.tail,
+                    branch: handle,
+                    epoch: write.epoch,
+                    index: tip.count,
+                    pack: number,
+                    offset,
+                    json_len: sealed.json_len,
+                },
+            );
+            offset += sealed.stored;
+            tip.tail = sealed.digest;
+            tip.array_len += u64::from(sealed.json_len) + u64::from(tip.count != 0);
+            tip.count += 1;
+            if tip.array_len > PREFIX_ARRAY_BYTES_MAX {
+                return Err(invalid(
+                    "array exceeds the byte cap for one branch and epoch",
+                ));
+            }
+        }
+        let file = out
+            .into_inner()
+            .map_err(|error| invalid(&format!("write pack failed: {error}")))?;
+        file.sync_all()
+            .map_err(|error| invalid(&format!("sync pack failed: {error}")))?;
+        drop(file);
+        Ok(offset)
     }
 
     /// Makes a staged prefix the live one. Call only after the generation is committed.
@@ -315,6 +259,105 @@ impl PrefixStore {
 }
 
 /// Drops records no head reaches. A head's chain runs from its tail to the zero digest.
+/// Registers the branch's handle, refusing one that already names a different branch.
+fn register_branch(
+    dictionary: &mut HashMap<[u8; 16], String>,
+    branch: &str,
+) -> Result<[u8; 16], String> {
+    let handle = branch_handle(branch).0;
+    match dictionary.get(&handle) {
+        Some(existing) if existing != branch => {
+            Err(invalid("branch handle conflicts with another branch"))
+        }
+        Some(_) => Ok(handle),
+        None => {
+            dictionary.insert(handle, branch.to_string());
+            Ok(handle)
+        }
+    }
+}
+
+/// The dictionary entries of the branches that still have records, in handle order.
+fn branch_entries(
+    dictionary: &mut HashMap<[u8; 16], String>,
+    rows: &HashMap<Digest, Row>,
+) -> Vec<BranchEntry> {
+    let handles: BTreeSet<[u8; 16]> = rows.values().map(|row| row.branch).collect();
+    dictionary.retain(|handle, _| handles.contains(handle));
+    let mut entries: Vec<BranchEntry> = dictionary
+        .iter()
+        .map(|(handle, id)| BranchEntry {
+            handle: hex(handle),
+            id: id.clone(),
+        })
+        .collect();
+    entries.sort_by(|left, right| left.handle.cmp(&right.handle));
+    entries
+}
+
+/// The pack numbers a generation keeps and their open files.
+type SettledPacks = (BTreeSet<u32>, BTreeMap<u32, Arc<PackFile>>);
+
+/// Chooses the packs the generation keeps: the reachable ones, or one repacked pack when
+/// the reachable set outgrows its limits. Returns their numbers and open files.
+fn settle_packs(
+    target: &StageTarget<'_>,
+    meta: &mut Meta,
+    rows: &mut HashMap<Digest, Row>,
+    sources: &HashMap<u32, Arc<PackFile>>,
+    staged_new: &BTreeSet<u32>,
+) -> Result<SettledPacks, String> {
+    let mut used: BTreeSet<u32> = rows.values().map(|row| row.pack).collect();
+    let total: u64 = used.iter().map(|number| sources[number].len).sum();
+    let mut staged_packs: BTreeMap<u32, Arc<PackFile>> = BTreeMap::new();
+    if used.len() > PACKS_MAX || total > PACK_BYTES_MAX {
+        let reachable: u64 = rows.values().map(|row| stored_len(row.json_len)).sum();
+        if reachable > PACK_BYTES_MAX {
+            return Err(invalid("reachable data exceeds the generation byte cap"));
+        }
+        let number = meta.next_pack;
+        meta.next_pack = number
+            .checked_add(1)
+            .ok_or_else(|| invalid("pack numbers exhausted"))?;
+        repack(rows, sources, target.dir, number)?;
+        for old in staged_new {
+            remove_staged_pack(target.stage, *old)?;
+        }
+        used = BTreeSet::from([number]);
+        let len = std::fs::metadata(target.stage.join(pack_name(number)))
+            .map_err(|error| invalid(&format!("repacked pack is unreadable: {error}")))?
+            .len();
+        staged_packs.insert(
+            number,
+            Arc::new(PackFile::open(target.dir, number, len).map_err(|e| e.to_string())?),
+        );
+    } else {
+        for number in &used {
+            let pack = &sources[number];
+            if staged_new.contains(number) {
+                staged_packs.insert(*number, Arc::clone(pack));
+                continue;
+            }
+            let name = pack_name(*number);
+            if link_committed(target.committed, target.stage, &name, Some(pack.identity)) {
+                staged_packs.insert(*number, Arc::clone(pack));
+            } else {
+                copy_pack(&pack.file, pack.len, target.dir, &name)?;
+                staged_packs.insert(
+                    *number,
+                    Arc::new(
+                        PackFile::open(target.dir, *number, pack.len).map_err(|e| e.to_string())?,
+                    ),
+                );
+            }
+        }
+        for old in staged_new.iter().filter(|number| !used.contains(number)) {
+            remove_staged_pack(target.stage, *old)?;
+        }
+    }
+    Ok((used, staged_packs))
+}
+
 fn retain_reachable(meta: &Meta, rows: &mut HashMap<Digest, Row>) -> Result<(), String> {
     let mut seen: HashSet<Digest> = HashSet::with_capacity(rows.len());
     for head in meta.heads.values() {

@@ -22,7 +22,9 @@ mod meta;
 mod publish;
 mod store;
 
-pub(crate) use cursor::{PinnedPrefix, PrefixTail};
+pub(crate) use cursor::PinnedPrefix;
+#[cfg(test)]
+pub(crate) use cursor::PrefixTail;
 #[cfg(test)]
 pub(crate) use frame::RECORD_JSON_MAX;
 pub(crate) use meta::{Head, PrefixProof};

@@ -129,9 +129,16 @@ pub fn context_exceeded_message(
     tools: &[crate::tools::ToolSpec],
     context_limit: Option<u64>,
 ) -> String {
+    context_exceeded_total(
+        estimate_request_bytes(requests)
+            .saturating_add(crate::adapter::estimate_tool_schema_bytes(tools)),
+        context_limit,
+    )
+}
+
+/// [`context_exceeded_message`] for an estimate already computed.
+pub fn context_exceeded_total(total: usize, context_limit: Option<u64>) -> String {
     let budget = materialization_budget(context_limit);
-    let total = estimate_request_bytes(requests)
-        .saturating_add(crate::adapter::estimate_tool_schema_bytes(tools));
     match context_limit {
         Some(n) => format!(
             "the estimated complete outgoing request would be {total} bytes, over the configured context-limit of {n} tokens ({budget}-byte heuristic guard); no request is sent"

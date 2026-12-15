@@ -19,7 +19,6 @@ use crate::session::StoreError;
 
 /// The expected persisted record count and the digest of the last record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
 pub(crate) struct PrefixTail {
     pub count: u64,
     pub digest: Digest,
@@ -74,7 +73,6 @@ impl PinnedPrefix {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
     pub(crate) fn epoch(&self) -> u64 {
         self.inner.head.epoch
     }
@@ -84,18 +82,17 @@ impl PinnedPrefix {
         self.inner.rows.len()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.inner.rows.is_empty()
     }
 
     /// Length of the JSON array that encodes the records.
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
+    #[cfg(test)]
     pub(crate) fn array_len(&self) -> u64 {
         self.inner.head.array_len
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
     pub(crate) fn tail(&self) -> PrefixTail {
         PrefixTail {
             count: self.inner.rows.len() as u64,
@@ -217,7 +214,7 @@ impl PrefixCursor {
     }
 
     /// The next decoded request, `Ok(None)` at the verified end.
-    #[cfg_attr(not(test), allow(dead_code))] // read by the streaming send in the next change
+    #[cfg(test)]
     pub(crate) fn next_record(&mut self) -> Result<Option<&ModelRequest>, StoreError> {
         self.next_request()
     }

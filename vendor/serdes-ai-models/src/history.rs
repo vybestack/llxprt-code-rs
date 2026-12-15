@@ -75,6 +75,40 @@ impl SharedHistory {
     }
 }
 
+/// Why a record source could not produce the next request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceError(pub String);
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceError {}
+
+/// One forward pass over the requests of a send, lending one request at a time.
+///
+/// A source reads history from storage as it is asked, so a body can be written without
+/// the whole history in memory. After an error it yields nothing more.
+pub trait RecordSource: Send {
+    /// Move to the next request. `Ok(false)` is a verified end of input.
+    fn advance(&mut self) -> Result<bool, SourceError>;
+
+    /// The request the last successful [`advance`](Self::advance) reached.
+    ///
+    /// # Panics
+    /// When no request is current.
+    fn current(&self) -> &ModelRequest;
+}
+
+/// Opens an independent pass over the same pinned history each time it is asked, so a
+/// reissued request regenerates its body from the same view the first attempt used.
+pub trait RecordFeed: Send + Sync {
+    /// Start a pass at the first request.
+    fn open(&self) -> Result<Box<dyn RecordSource>, SourceError>;
+}
+
 impl Clone for HistoryLease {
     fn clone(&self) -> Self {
         *self.gate.leases.lock().expect("history gate mutex") += 1;

@@ -184,6 +184,25 @@ fn persist_context_with_limits(
     Ok(())
 }
 
+/// Clears a context stage left by an earlier failed publication.
+fn remove_stale_stage(stage: &std::path::Path) -> Result<(), ContextPublishError> {
+    match std::fs::symlink_metadata(stage) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            std::fs::remove_dir_all(stage)
+                .map_err(|error| format!("remove stale context stage failed: {error}"))?;
+        }
+        Ok(_) => std::fs::remove_file(stage)
+            .map_err(|error| format!("remove stale context stage failed: {error}"))?,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => return Err(format!("inspect stale context stage failed: {error}").into()),
+    }
+    Ok(())
+}
+
 fn publish_generation(
     store: &SessionStore,
     state: &mut ContextState,
@@ -194,20 +213,7 @@ fn publish_generation(
         context_dir(store).map_err(|error| format!("open context directory failed: {error}"))?;
     let context = store.session_dir.join("context");
     let stage = context.join(CONTEXT_STAGE_DIR);
-    match std::fs::symlink_metadata(&stage) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            std::fs::remove_dir_all(&stage)
-                .map_err(|error| format!("remove stale context stage failed: {error}"))?;
-        }
-        Ok(_) => std::fs::remove_file(&stage)
-            .map_err(|error| format!("remove stale context stage failed: {error}"))?,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) => {}
-        Err(error) => return Err(format!("inspect stale context stage failed: {error}").into()),
-    }
+    remove_stale_stage(&stage)?;
     let live_slots = state.store.vault_live_slots();
     if live_slots > limits.live_slots {
         return Err(ContextPublishError::SlotCountLimit {

@@ -109,6 +109,16 @@ fn quote_typed(content: &ToolReturnContent) -> ToolReturnContent {
     }
 }
 
+/// Quotes one request's tool results in place, as [`SendProjection`] does for a history.
+pub(super) fn quote_in_place(request: &mut ModelRequest) {
+    for content in results(std::slice::from_mut(request)) {
+        *content = match &mut *content {
+            ToolReturnContent::Text { content: text } => quote_text(text),
+            other => quote_typed(other),
+        };
+    }
+}
+
 pub(super) fn request_for_sizing(request: &ModelRequest) -> Cow<'_, ModelRequest> {
     if !request
         .parts

@@ -6,8 +6,9 @@
 //! another provider, model, tools or instructions, a rewritten prefix, a missing count,
 //! or a restart whose association the stored records cannot establish) the estimate is
 //! made from neutral content and tool schema sizes instead.
-use super::{calibration, estimate_one_request, estimate_request_bytes};
+use super::calibration;
 use crate::adapter::{assistant_request, LlmResult};
+use crate::agent::history::{SendView, Shape, Take};
 use crate::agent::{RoundFailure, Turn};
 use crate::context_gateway as gateway;
 use crate::session::{ReservedRequest, SessionStore};
@@ -69,13 +70,11 @@ fn reply_parts(request: &ModelRequest) -> Option<&[ModelResponsePart]> {
 }
 
 impl Baseline {
-    fn applies(&self, requests: &[ModelRequest], basis: &SendBasis) -> bool {
+    fn applies(&self, shape: &Shape, basis: &SendBasis) -> bool {
         self.branch_id == basis.branch_id
             && self.epoch == basis.epoch
             && self.contract_hash == basis.contract_hash
-            && requests
-                .get(self.sent_len)
-                .is_some_and(|request| reply_parts(request).is_some())
+            && shape.is_reply(self.sent_len)
     }
 }
 
@@ -110,13 +109,14 @@ impl Turn<'_> {
     /// Estimate and bound the input of `requests` (the quoted send projection).
     pub(in crate::agent) fn admission(
         &self,
-        requests: &[ModelRequest],
+        shape: &Shape,
         tools: &[crate::tools::ToolSpec],
         basis: &SendBasis,
     ) -> Admission {
-        let neutral_bytes = estimate_request_bytes(requests)
+        let neutral_bytes = shape
+            .quoted_estimate()
             .saturating_add(crate::adapter::estimate_tool_schema_bytes(tools));
-        let estimate = self.input_estimate(requests, neutral_bytes, basis);
+        let estimate = self.input_estimate(shape, neutral_bytes, basis);
         let margin = calibration::margin(basis.contract_hash, &self.calibration.borrow());
         Admission {
             neutral_bytes,
@@ -127,26 +127,21 @@ impl Turn<'_> {
 
     fn input_estimate(
         &self,
-        requests: &[ModelRequest],
+        shape: &Shape,
         neutral_bytes: usize,
         basis: &SendBasis,
     ) -> InputEstimate {
         let baseline = self.baseline.borrow();
-        let Some(baseline) = baseline.as_ref().filter(|b| b.applies(requests, basis)) else {
+        let Some(baseline) = baseline.as_ref().filter(|b| b.applies(shape, basis)) else {
             return InputEstimate {
                 tokens: tokens(neutral_bytes),
                 anchored: false,
             };
         };
-        let reply = &requests[baseline.sent_len];
         let output = baseline
             .output
-            .unwrap_or_else(|| tokens(estimate_one_request(reply)));
-        let added = requests[baseline.sent_len + 1..]
-            .iter()
-            .fold(0usize, |bytes, request| {
-                bytes.saturating_add(estimate_one_request(request))
-            });
+            .unwrap_or_else(|| tokens(shape.quoted_at(baseline.sent_len)));
+        let added = shape.bytes_after(baseline.sent_len);
         InputEstimate {
             tokens: baseline
                 .input
@@ -218,7 +213,7 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        requests: &[ModelRequest],
+        requests: &SendView<'_>,
         basis: &SendBasis,
     ) -> Result<(), RoundFailure> {
         if self.baseline_restored.replace(true) {
@@ -241,16 +236,15 @@ impl Turn<'_> {
         };
         let sent = inherited.requests;
         let model = |error: &dyn std::fmt::Display| RoundFailure::Model(error.to_string());
-        if call.contract_hash != basis.contract_hash
-            || !requests
-                .get(sent)
-                .is_some_and(|request| reply_parts(request).is_some())
-        {
+        if call.contract_hash != basis.contract_hash || !requests.shape().is_reply(sent) {
             return Ok(());
         }
-        let request_hash =
-            gateway::request_hash(&call.contract_hash, &requests[..sent], basis.epoch)
-                .map_err(|e| model(&e))?;
+        let request_hash = gateway::request_hash_from(
+            &call.contract_hash,
+            &mut Take::new(requests.source(), sent),
+            basis.epoch,
+        )
+        .map_err(|e| model(&e))?;
         if request_hash != call.request_hash {
             return Ok(());
         }
@@ -264,7 +258,10 @@ impl Turn<'_> {
         let Some(input) = call.input_tokens else {
             return Ok(());
         };
-        let output = if replays(&requests[sent], &reply).map_err(|e| model(&e))? {
+        let replayed = requests
+            .request_at(sent)
+            .map_err(RoundFailure::RetryStore)?;
+        let output = if replays(&replayed, &reply).map_err(|e| model(&e))? {
             call.output_tokens
         } else {
             None

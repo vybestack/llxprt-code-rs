@@ -4,7 +4,7 @@ use super::*;
 impl Turn<'_> {
     pub(super) fn retry_stream(
         &self,
-        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        history: &mut History,
         tools: &[crate::tools::ToolSpec],
         context: (&SessionStore, &ReservedRequest, usize),
     ) -> Result<LlmResult, RoundFailure> {
@@ -13,13 +13,41 @@ impl Turn<'_> {
             self.telemetry_attempt.set(0);
         }
         let trigger = self.checkpoint_pending.get();
+        if self.backend.streams_history() {
+            // Save first, then send from the saved prefix: nothing of the history stays
+            // in memory while the body is written, and every reissue reads the same pin.
+            let epoch = history
+                .seal(store, reserved, trigger)
+                .map_err(RoundFailure::RetryStore)?;
+            self.checkpoint_pending.set(None);
+            self.backend.set_context_epoch(epoch);
+            let feed = history.feed();
+            return self.send_attempts(&SendView::Saved(&feed), tools, context, (epoch, trigger));
+        }
+        let requests = history.requests().map_err(RoundFailure::RetryStore)?;
         let epoch = store
             .record_request_prefix(reserved, requests, trigger)
             .map_err(RoundFailure::RetryStore)?;
         self.checkpoint_pending.set(None);
         self.backend.set_context_epoch(epoch);
         let projection = super::send_projection::SendProjection::new(requests);
-        let requests = projection.history();
+        self.send_attempts(
+            &SendView::Resident(projection.history()),
+            tools,
+            context,
+            (epoch, trigger),
+        )
+    }
+
+    fn send_attempts(
+        &self,
+        requests: &SendView<'_>,
+        tools: &[crate::tools::ToolSpec],
+        context: (&SessionStore, &ReservedRequest, usize),
+        cut: (u64, Option<crate::context_policy::cache::CutTrigger>),
+    ) -> Result<LlmResult, RoundFailure> {
+        let (store, reserved, round) = context;
+        let (epoch, trigger) = cut;
         let mut retried_unsent = false;
         for retry in 0..=super::rate_limit::MAX_RETRIES {
             let result = self.gateway_round(requests, tools, retry > 0, (store, reserved), epoch);
@@ -102,7 +130,7 @@ impl Turn<'_> {
     fn can_retry_unsent(
         &self,
         round: usize,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &SendView<'_>,
         failure: &TransportFailure,
     ) -> bool {
         // The stateless production routes use single POSTs with redirects disabled.
@@ -112,10 +140,7 @@ impl Turn<'_> {
                 == crate::context_gateway::ProviderClass::StatelessAttested
             && round == 1
             && self.telemetry_attempt.get() == 1
-            && !requests
-                .iter()
-                .flat_map(|r| &r.parts)
-                .any(|part| matches!(part, serdes_ai::core::ModelRequestPart::ToolReturn(_)))
+            && !requests.shape().has_tool_returns()
     }
 }
 

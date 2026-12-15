@@ -10,18 +10,23 @@ mod lifecycle;
 mod sse;
 mod sse_json;
 
-use crate::convert::{history_to_wire, tool_choice_to_wire, tool_to_wire, WireInputs};
+use crate::convert::{
+    emit_request, history_to_wire, tool_choice_to_wire, tool_to_wire, validate_user_part,
+    WireInputs,
+};
+use crate::error::ResponsesError;
 use crate::error::{codes, WsErrorEnvelope};
 use crate::types::{
     CreateResponseRequest, ReasoningSettings, ResponseObject, ResponseStatus, StreamEvent,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
+use serde::ser::{Error as _, SerializeSeq as _};
 use serde::{Serialize, Serializer};
 use serdes_ai_core::messages::{ModelRequest, ModelRequestPart, ModelResponseStreamEvent};
 use serdes_ai_core::FinishReason;
 use serdes_ai_core::{ModelResponse, ModelSettings, RequestUsage};
-use serdes_ai_models::history::{HistoryLease, SharedHistory};
+use serdes_ai_models::history::{HistoryLease, RecordFeed, RecordSource, SharedHistory, SourceError};
 use serdes_ai_models::model::{Model, ModelRequestParameters, StreamedResponse};
 use serdes_ai_models::profile::{openai_gpt4o_profile, ModelProfile};
 use serdes_ai_models::ModelError;
@@ -716,6 +721,20 @@ impl Model for OpenResponsesModel {
         }
     }
 
+    async fn request_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        match self.inner.transport {
+            Transport::Http if self.inner.codex_http => {
+                self.run_codex_http_records(feed, settings, params).await
+            }
+            _ => Err(ModelError::not_supported("request records")),
+        }
+    }
+
     async fn request_stream(
         &self,
         messages: &[ModelRequest],
@@ -883,6 +902,7 @@ struct HttpTurn {
 enum HttpInput<'a> {
     Empty,
     Items(WireInputs<'a>),
+    Records(RecordInputs),
 }
 
 impl Serialize for HttpInput<'_> {
@@ -890,8 +910,63 @@ impl Serialize for HttpInput<'_> {
         match self {
             Self::Empty => serializer.serialize_str(""),
             Self::Items(items) => items.serialize(serializer),
+            Self::Records(records) => records.serialize(serializer),
         }
     }
+}
+
+/// Input items written from a record source one request at a time. The source is read as the
+/// body is written; a read failure ends the body and is kept for the caller to report.
+struct RecordInputs {
+    source: std::cell::RefCell<Box<dyn RecordSource>>,
+    failure: std::rc::Rc<std::cell::RefCell<Option<SourceError>>>,
+}
+
+impl Serialize for RecordInputs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut source = self.source.borrow_mut();
+        loop {
+            match source.advance() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    let message = error.to_string();
+                    *self.failure.borrow_mut() = Some(error);
+                    return Err(S::Error::custom(message));
+                }
+            }
+            emit_request(
+                source.current(),
+                &|error: ResponsesError| S::Error::custom(error),
+                &mut |item| seq.serialize_element(&item),
+            )?;
+        }
+        seq.end()
+    }
+}
+
+fn history_error(error: impl std::fmt::Display) -> ModelError {
+    ModelError::History(error.to_string())
+}
+
+/// One pass over the records before any connection: the instructions the request carries and
+/// the input checks `WireInputs::new` makes for a slice.
+fn records_preflight(feed: &dyn RecordFeed) -> Result<Option<String>, ModelError> {
+    let mut source = feed.open().map_err(history_error)?;
+    let mut system = Vec::new();
+    while source.advance().map_err(history_error)? {
+        let request = source.current();
+        system.extend(request.system_prompts().map(|part| part.content.clone()));
+        for prompt in request.user_prompts() {
+            if let serdes_ai_core::messages::UserContent::Parts(parts) = &prompt.content {
+                for part in parts {
+                    validate_user_part(part).map_err(client_error)?;
+                }
+            }
+        }
+    }
+    Ok((!system.is_empty()).then(|| system.join("\n\n")))
 }
 
 /// Validate `messages` and select the request for one HTTP attempt. Conversion happens
@@ -924,6 +999,43 @@ fn http_request<'a>(
     Ok(request)
 }
 
+/// The body of one codex HTTP attempt written from a feed. Each attempt opens a fresh pass over
+/// the same pinned view, so a reissue regenerates the body rather than replaying a stream.
+fn records_upload(
+    inner: &Arc<Inner>,
+    feed: Arc<dyn RecordFeed>,
+    instructions: Option<String>,
+    settings: &ModelSettings,
+    params: &ModelRequestParameters,
+    turn: HttpTurn,
+) -> Upload {
+    let inner = Arc::clone(inner);
+    let settings = settings.clone();
+    let params = params.clone();
+    Upload::start(move |writer| {
+        let source = feed.open().map_err(history_error)?;
+        let failure = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let inputs = HttpInput::Records(RecordInputs {
+            source: std::cell::RefCell::new(source),
+            failure: std::rc::Rc::clone(&failure),
+        });
+        let mut request = request_fields(
+            &inner,
+            &settings,
+            &params,
+            (instructions, inputs),
+            turn.previous_response_id,
+            true,
+        );
+        request.stream = Some(turn.stream);
+        writer.ready();
+        writer.json(&request).map_err(|error| match failure.take() {
+            Some(source) => history_error(source),
+            None => error,
+        })
+    })
+}
+
 /// Start writing the body for one HTTP attempt. Each attempt regenerates it from the history.
 fn http_upload(
     inner: &Arc<Inner>,
@@ -951,10 +1063,9 @@ impl OpenResponsesModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
-        let inner = &self.inner;
-        let _session = inner.session.lock().await;
+        let _session = self.inner.session.lock().await;
         let upload = http_upload(
-            inner,
+            &self.inner,
             history.lease(),
             settings,
             params,
@@ -964,6 +1075,41 @@ impl OpenResponsesModel {
                 stream: true,
             },
         );
+        self.finish_codex_http(upload, settings).await
+    }
+
+    /// The codex HTTP turn written from `feed`. The instructions and input checks are one pass
+    /// before any connection; the body then reads the records as it is written.
+    async fn run_codex_http_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        let _session = self.inner.session.lock().await;
+        let instructions = records_preflight(feed.as_ref())?;
+        let upload = records_upload(
+            &self.inner,
+            feed,
+            instructions,
+            settings,
+            params,
+            HttpTurn {
+                skip: 0,
+                previous_response_id: None,
+                stream: true,
+            },
+        );
+        self.finish_codex_http(upload, settings).await
+    }
+
+    /// Sends one codex HTTP body and folds its SSE reply into a complete response.
+    async fn finish_codex_http(
+        &self,
+        upload: Upload,
+        settings: &ModelSettings,
+    ) -> Result<ModelResponse, ModelError> {
+        let inner = &self.inner;
         let response = send_http_stream(inner, upload, settings.timeout).await?;
         if !response.status().is_success() {
             let detail = serdes_ai_models::error::TransportDetail::from_response(response).await?;

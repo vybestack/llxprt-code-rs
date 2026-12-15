@@ -69,7 +69,7 @@ const COMPACTION_HISTORY_MAX: usize = 128 << 20;
 /// Bytes of summaries and narration digests one compaction's facts pass may collect.
 const COMPACTION_FACTS_MAX: usize = 32 << 20;
 
-use super::AttemptState;
+use super::{AttemptState, History};
 use crate::agent::{AgentError, LlmResult};
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 
@@ -147,51 +147,77 @@ impl super::Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-    ) -> Result<Vec<serdes_ai::core::ModelRequest>, AgentError> {
+    ) -> Result<History, AgentError> {
         self.renew(store, reserved)?;
-        let mut requests = store
-            .resume_request_prefix(
-                reserved,
-                || self.materialize_requests(store, reserved),
-                |parent| {
-                    let mut tail = Vec::new();
-                    if parent.round_count > 0 {
-                        let turn_index = reserved.history.len() - 1;
-                        let round = reserved.history.read_round(
-                            store,
-                            turn_index,
-                            parent.round_count - 1,
-                        )?;
-                        tail.extend(crate::adapter::persisted_round_requests(&round));
-                    }
-                    tail.push(crate::adapter::user_request(&reserved.prompt));
-                    Ok(tail)
-                },
+        let tail = |parent: &crate::session::HistoryTurn| -> Result<
+            Vec<serdes_ai::core::ModelRequest>,
+            crate::session::StoreError,
+        > {
+            let mut tail = Vec::new();
+            if parent.round_count > 0 {
+                let turn_index = reserved.history.len() - 1;
+                let round =
+                    reserved
+                        .history
+                        .read_round(store, turn_index, parent.round_count - 1)?;
+                tail.extend(crate::adapter::persisted_round_requests(&round));
+            }
+            tail.push(crate::adapter::user_request(&reserved.prompt));
+            Ok(tail)
+        };
+        let mut history = if self.backend.streams_history() {
+            // The saved prefix stays on disk; only what follows it is built.
+            match store
+                .resume_pinned_prefix(reserved)
+                .map_err(AgentError::from_store)?
+            {
+                Some(base) => {
+                    let parent = reserved
+                        .history
+                        .last()
+                        .expect("a resumed prefix has a parent");
+                    History::saved(base, tail(parent).map_err(AgentError::from_store)?)
+                        .map_err(AgentError::from_store)?
+                }
+                None => History::resident(
+                    self.materialize_requests(store, reserved)
+                        .map_err(AgentError::from_store)?,
+                ),
+            }
+        } else {
+            History::resident(
+                store
+                    .resume_request_prefix(
+                        reserved,
+                        || self.materialize_requests(store, reserved),
+                        tail,
+                    )
+                    .map_err(AgentError::from_store)?,
             )
-            .map_err(AgentError::from_store)?;
+        };
         let tools = crate::tools::tool_specs(self.allow_shell);
         if self.checkpoint_requested
-            && self.compact_with(store, reserved, &mut requests, &[], false)?
+            && self.compact_history(store, reserved, &mut history, &[], false)?
         {
             self.checkpoint_pending.set(Some(
                 crate::context_policy::cache::CutTrigger::ExplicitRequest,
             ));
         }
-        if !crate::agent::round_budget_exceeded(&requests, &tools, self.context_limit) {
-            return Ok(requests);
+        if !history.over_budget(&tools, self.context_limit) {
+            return Ok(history);
         }
-        let original = request_total_bytes(&requests, &tools);
-        self.compact_provider_context(store, reserved, &mut requests, &[])?;
-        if crate::agent::round_budget_exceeded(&requests, &tools, self.context_limit) {
-            return Err(self.dead(
-                store,
-                reserved,
-                "context-limit",
-                &over_limit_message(original, &requests, &tools, self.context_limit),
-                &[],
-            ));
+        let original = history.shape().total_bytes(&tools);
+        self.compact_provider_context(store, reserved, &mut history, &[])?;
+        if history.over_budget(&tools, self.context_limit) {
+            let message = over_limit_message(
+                original,
+                history.requests().map_err(AgentError::from_store)?,
+                &tools,
+                self.context_limit,
+            );
+            return Err(self.dead(store, reserved, "context-limit", &message, &[]));
         }
-        Ok(requests)
+        Ok(history)
     }
 
     pub(super) fn provider_round_with_recovery(
@@ -271,10 +297,26 @@ impl super::Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        requests: &mut History,
         rounds: &[RoundRecord],
     ) -> Result<bool, AgentError> {
-        self.compact_with(store, reserved, requests, rounds, true)
+        self.compact_history(store, reserved, requests, rounds, true)
+    }
+
+    /// Compaction works on the requests as a vector, collected under the bounded adapter
+    /// limit, and leaves the history resident.
+    fn compact_history(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        history: &mut History,
+        rounds: &[RoundRecord],
+        remember: bool,
+    ) -> Result<bool, AgentError> {
+        let requests = history.requests().map_err(AgentError::from_store)?;
+        let changed = self.compact_with(store, reserved, requests, rounds, remember)?;
+        history.reindex();
+        Ok(changed)
     }
 
     /// `remember` records a committed narration clear for the rest of the turn;
@@ -400,23 +442,23 @@ impl super::Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        requests: &mut History,
         tools: &[crate::tools::ToolSpec],
         rounds: &[RoundRecord],
     ) -> Result<(), AgentError> {
-        if !crate::agent::round_budget_exceeded(requests, tools, self.context_limit) {
+        if !requests.over_budget(tools, self.context_limit) {
             return Ok(());
         }
-        let original = request_total_bytes(requests, tools);
+        let original = requests.shape().total_bytes(tools);
         self.compact_provider_context(store, reserved, requests, rounds)?;
-        if crate::agent::round_budget_exceeded(requests, tools, self.context_limit) {
-            return Err(self.dead(
-                store,
-                reserved,
-                "context-limit",
-                &over_limit_message(original, requests, tools, self.context_limit),
-                rounds,
-            ));
+        if requests.over_budget(tools, self.context_limit) {
+            let message = over_limit_message(
+                original,
+                requests.requests().map_err(AgentError::from_store)?,
+                tools,
+                self.context_limit,
+            );
+            return Err(self.dead(store, reserved, "context-limit", &message, rounds));
         }
         Ok(())
     }

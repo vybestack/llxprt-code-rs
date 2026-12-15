@@ -52,18 +52,20 @@ fn mandatory_history_rejection_calls_backend_exactly_once() {
     let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     timestamps(&mut requests, "2026-10-04T03:12:08.269228001Z");
     let before = requests.clone();
-    assert!(!turn
-        .compact_provider_context(&store, &reserved, &mut requests, &[])
-        .unwrap());
-    assert_eq!(requests, before, "unaffected creation metadata stays exact");
-    let error = turn
-        .first_completion(
+    assert!(
+        !crate::agent::history::through_history(&mut requests, |h| turn.compact_provider_context(
             &store,
             &reserved,
-            &mut requests,
-            &crate::tools::tool_specs(false),
-        )
-        .unwrap_err();
+            h,
+            &[]
+        ))
+        .unwrap()
+    );
+    assert_eq!(requests, before, "unaffected creation metadata stays exact");
+    let error = crate::agent::history::through_history(&mut requests, |h| {
+        turn.first_completion(&store, &reserved, h, &crate::tools::tool_specs(false))
+    })
+    .unwrap_err();
     assert_eq!(error.key, "context-limit");
     assert!(error.message.contains("not compacted or resent"));
     assert_eq!(agent.model_calls(), 1);
@@ -86,16 +88,28 @@ fn genuine_history_shrink_retains_unaffected_metadata_and_is_idempotent() {
     let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     timestamps(&mut requests, "2026-10-04T03:12:08.269228001Z");
     let before = requests.clone();
-    assert!(turn
-        .compact_provider_context(&store, &reserved, &mut requests, &[])
-        .unwrap());
+    assert!(
+        crate::agent::history::through_history(&mut requests, |h| turn.compact_provider_context(
+            &store,
+            &reserved,
+            h,
+            &[]
+        ))
+        .unwrap()
+    );
     assert_eq!(requests[0], before[0]);
     assert_eq!(requests[1], before[1]);
     assert_eq!(requests.last(), before.last());
     let reduced = requests.clone();
-    assert!(!turn
-        .compact_provider_context(&store, &reserved, &mut requests, &[])
-        .unwrap());
+    assert!(
+        !crate::agent::history::through_history(&mut requests, |h| turn.compact_provider_context(
+            &store,
+            &reserved,
+            h,
+            &[]
+        ))
+        .unwrap()
+    );
     assert_eq!(requests, reduced);
 }
 

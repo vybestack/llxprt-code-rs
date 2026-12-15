@@ -49,7 +49,7 @@ impl super::Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        requests: &mut History,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, AgentError> {
         let usage = TurnUsage {
@@ -105,7 +105,7 @@ impl super::Turn<'_> {
     /// One model call of the turn's opening, with the shared profiling and failure mapping.
     fn opening_round(
         &self,
-        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        requests: &mut History,
         tools: &[crate::tools::ToolSpec],
         usage: &TurnUsage,
         context: (&SessionStore, &ReservedRequest, usize),

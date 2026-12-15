@@ -21,7 +21,8 @@ impl BackendError {
             return Self::Transport(failure);
         }
         let message = match &error {
-            serdes_ai::models::ModelError::InvalidResponse(detail) => format!("{error}: {detail}"),
+            serdes_ai::models::ModelError::InvalidResponse(detail)
+            | serdes_ai::models::ModelError::History(detail) => format!("{error}: {detail}"),
             serdes_ai::models::ModelError::Api { message, code }
                 if code
                     .as_deref()

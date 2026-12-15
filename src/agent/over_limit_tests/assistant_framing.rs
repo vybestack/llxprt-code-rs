@@ -119,14 +119,26 @@ fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
     }
     requests.push(user_request("mandatory correction"));
     let latest = requests[requests.len() - 3..].to_vec();
-    assert!(turn
-        .compact_provider_context(&store, &reserved, &mut requests, &[])
-        .unwrap());
+    assert!(
+        crate::agent::history::through_history(&mut requests, |h| turn.compact_provider_context(
+            &store,
+            &reserved,
+            h,
+            &[]
+        ))
+        .unwrap()
+    );
     assert!(requests.ends_with(&latest));
     let json = serde_json::to_string(&requests).unwrap();
     assert!(!json.contains("old-reasoning"));
     assert!(json.contains("signature-latest-reasoning"));
-    assert!(!turn
-        .compact_provider_context(&store, &reserved, &mut requests, &[])
-        .unwrap());
+    assert!(
+        !crate::agent::history::through_history(&mut requests, |h| turn.compact_provider_context(
+            &store,
+            &reserved,
+            h,
+            &[]
+        ))
+        .unwrap()
+    );
 }

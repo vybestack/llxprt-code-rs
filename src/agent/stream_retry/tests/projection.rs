@@ -185,9 +185,14 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
         if recover {
             requests = recover_bound(&turn, &store, &reserved, requests, evidence);
         } else {
-            assert!(turn
-                .retry_stream(&mut requests, &[], (&store, &reserved, 1))
-                .is_ok());
+            assert!(
+                crate::agent::history::through_history(&mut requests, |h| turn.retry_stream(
+                    h,
+                    &[],
+                    (&store, &reserved, 1)
+                ))
+                .is_ok()
+            );
             assert_eq!(serde_json::to_vec(&requests).unwrap(), raw);
         }
         let records = store.committed_provider_turns().unwrap();
@@ -214,7 +219,7 @@ fn recover_bound(
     evidence: String,
 ) -> Vec<ModelRequest> {
     let mut attempt = AttemptState {
-        requests,
+        requests: crate::agent::history::History::resident(requests),
         rounds: vec![
             RoundRecord {
                 assistant: String::new(),
@@ -255,7 +260,12 @@ fn recover_bound(
         ("model_call_before", "model_call_after"),
     )
     .unwrap();
-    attempt.requests
+    std::mem::take(
+        attempt
+            .requests
+            .requests()
+            .expect("a resident history is readable"),
+    )
 }
 
 fn assert_base_fixture(
@@ -333,9 +343,14 @@ fn send_borrows_history_and_budget_scratch_is_request_local() {
     });
     let oracle = crate::context_kernel::security::quote_requests(&requests);
     assert_eq!(total, estimate_request_bytes(&oracle));
-    assert!(turn
-        .retry_stream(&mut requests, &[], (&store, &reserved, 1))
-        .is_ok());
+    assert!(
+        crate::agent::history::through_history(&mut requests, |h| turn.retry_stream(
+            h,
+            &[],
+            (&store, &reserved, 1)
+        ))
+        .is_ok()
+    );
     let seen = seen.borrow();
     assert_eq!(
         (
@@ -372,7 +387,9 @@ fn cancellation_and_pre_admission_refusal_restore_the_raw_prefix() {
         }
         let mut requests = requests("tool result");
         let raw = serde_json::to_vec(&requests).unwrap();
-        let result = turn.retry_stream(&mut requests, &[], (&store, &reserved, 1));
+        let result = crate::agent::history::through_history(&mut requests, |h| {
+            turn.retry_stream(h, &[], (&store, &reserved, 1))
+        });
         if cancel {
             assert!(matches!(result, Err(RoundFailure::TurnTime)));
             assert_eq!(seen.borrow().len(), 1);

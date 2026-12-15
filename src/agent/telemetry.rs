@@ -30,7 +30,7 @@ impl Turn<'_> {
 
     pub(super) fn observed_round(
         &self,
-        requests: &SharedHistory,
+        requests: &SendView<'_>,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         basis: &request_budget::baseline::SendBasis,
@@ -38,7 +38,7 @@ impl Turn<'_> {
         self.telemetry_attempt
             .set(self.telemetry_attempt.get().saturating_add(1));
         let started = std::time::Instant::now();
-        let admission = self.admission(requests, tools, basis);
+        let admission = self.admission(&requests.shape(), tools, basis);
         let collector = serdes_ai::models::telemetry::Collector::default();
         // The refusal precedes any provider body, so nothing is serialized or sent.
         let mut result = match self.admission_refusal(&admission) {

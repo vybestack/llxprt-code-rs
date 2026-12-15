@@ -57,6 +57,16 @@ impl RequestSource for SliceSource<'_> {
     }
 }
 
+impl<T: RequestSource + ?Sized> RequestSource for Box<T> {
+    fn advance(&mut self) -> Result<bool, StoreError> {
+        (**self).advance()
+    }
+
+    fn current(&self) -> &ModelRequest {
+        (**self).current()
+    }
+}
+
 /// Two sources in order: the saved prefix, then requests that are not saved yet.
 pub struct Chain<A, B> {
     first: A,

@@ -160,7 +160,7 @@ impl<'a> Turn<'a> {
 
     pub(super) fn round_once(
         &self,
-        requests: &SharedHistory,
+        requests: &SendView<'_>,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         basis: &request_budget::baseline::SendBasis,
@@ -170,7 +170,7 @@ impl<'a> Turn<'a> {
 
     pub(super) fn round_once_inner(
         &self,
-        requests: &SharedHistory,
+        requests: &SendView<'_>,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         collector: &serdes_ai::models::telemetry::Collector,
@@ -189,7 +189,18 @@ impl<'a> Turn<'a> {
                 if reattempt {
                     self.retry_attempts.set(self.retry_attempts.get() + 1);
                 }
-                let request = collector.scope(self.backend.request_shared(requests, tools));
+                let request = collector.scope(async {
+                    match requests {
+                        SendView::Resident(history) => {
+                            self.backend.request_shared(history, tools).await
+                        }
+                        SendView::Saved(feed) => {
+                            let feed: std::sync::Arc<dyn serdes_ai::models::history::RecordFeed> =
+                                (*feed).clone();
+                            self.backend.request_records(feed, tools).await
+                        }
+                    }
+                });
                 match self.deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline, request)
                         .await

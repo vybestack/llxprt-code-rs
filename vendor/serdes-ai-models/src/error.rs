@@ -309,6 +309,9 @@ pub enum ModelError {
     },
     /// Configuration error.
     Configuration(String),
+    /// The request history could not be read while the body was written. Bytes verified
+    /// before the failing record may have been sent; nothing derived from it was.
+    History(String),
     /// Network error.
     Network(String),
     /// Network-layer transport failure carrying structured, value-free facts: where it
@@ -357,6 +360,7 @@ impl std::fmt::Display for ModelError {
                 "Model context length exceeded ({max_tokens} tokens maximum, {requested_tokens} requested)"
             ),
             Self::Configuration(_) => f.write_str("Model configuration is invalid"),
+            Self::History(_) => f.write_str("Request history could not be read"),
             Self::Network(_) => f.write_str("Model network request failed"),
             Self::Transport(detail) => {
                 let class = detail.classify();

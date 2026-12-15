@@ -291,7 +291,12 @@ fn naming_failures_obey_existing_round_and_time_limits() {
     let config = agent.tools_config(false).unwrap();
     let requests = agent.materialize_requests(&store, &reserved).unwrap();
     let mut attempt = turn
-        .begin_attempt(&store, &reserved, requests, &tools)
+        .begin_attempt(
+            &store,
+            &reserved,
+            crate::agent::history::History::resident(requests),
+            &tools,
+        )
         .unwrap();
     turn.execute_tool_round(&store, &reserved, &config, &mut attempt)
         .unwrap();

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serdes_ai::core::ModelRequest;
-use serdes_ai::models::history::SharedHistory;
+use serdes_ai::models::history::{RecordFeed, SharedHistory};
 use serdes_ai::models::Model as _;
 use serdes_ai::ModelSettings;
 use serdes_ai_responses::client::OpenResponsesModel;
@@ -51,6 +51,34 @@ impl ResponsesBackend {
         self
     }
 
+    /// The streamed codex HTTP send: the history is read from `feed` as the body is written.
+    async fn request_records_async(
+        &self,
+        feed: std::sync::Arc<dyn RecordFeed>,
+        tools: &[crate::tools::ToolSpec],
+    ) -> Result<LlmResult, BackendError> {
+        let ResponsesModel::Codex(model) = &self.model else {
+            unreachable!("streams_history is only true for the Codex HTTP route")
+        };
+        let params = SerdeAiParams {
+            tools: std::sync::Arc::new(tools.iter().map(schema_for).collect()),
+        };
+        let request_parameters = params.to_model_request_parameters();
+        let mut settings = self.model_settings.clone();
+        settings.extra.get_or_insert_with(|| serde_json::json!({}))["context_epoch"] =
+            serde_json::json!(self.context_epoch.get());
+        let response = model
+            .request_records(feed, &settings, &request_parameters)
+            .await
+            .map_err(|error| {
+                if let serdes_ai::models::ModelError::StreamInterrupted { events } = &error {
+                    self.interrupted.set(Some(*events));
+                }
+                BackendError::from_model(error)
+            })?;
+        Ok(LlmResult::from_response(&response, &self.secrets))
+    }
+
     async fn request_async(
         &self,
         history: &SharedHistory,
@@ -96,6 +124,23 @@ impl ChatBackend for ResponsesBackend {
 
     fn set_context_epoch(&self, epoch: u64) {
         self.context_epoch.set(epoch);
+    }
+    fn streams_history(&self) -> bool {
+        match &self.model {
+            ResponsesModel::Codex(model) => model.uses_http(),
+            ResponsesModel::OpenAi(_) => false,
+        }
+    }
+    fn request_records<'a>(
+        &'a self,
+        feed: std::sync::Arc<dyn RecordFeed>,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
+            self.interrupted.set(None);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.request_records_async(feed, tools).await
+        })
     }
     fn streams_response(&self) -> bool {
         matches!(self.model, ResponsesModel::Codex(_))
