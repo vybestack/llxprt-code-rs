@@ -30,3 +30,24 @@ Revision: `c1653aea`, which includes stage 3 (`cf0e4b24`, HTTP bodies streamed a
 | 3 | 1,359,805, 1,368,450 | 6.25 MiB | 7.38 MiB | 7.38 MiB | 25.81 MiB |
 
 Reading: the peak live heap during the final call fell from 10.09 MiB to 7.38 MiB, 2.71 MiB lower, and the call now adds 1.13 MiB at its peak over the heap that was live when it started (3.75 MiB before). The 6.25 MiB already live at call start is the in-memory request history and session state, which this series leaves alone (stage 5). The upload staging bound is 128 KiB, so most of the remaining 1.13 MiB comes from elsewhere in the call. This run does not profile it. Heap figures agree across runs to within 60 bytes at call 1. Peak RSS ranged from 24.63 to 25.81 MiB, a spread of 1.18 MiB against 0.11 MiB in the buffered runs; this run does not explain the spread.
+
+## After streaming the history from the saved prefix (stage 5b)
+
+Revision: `129cfb54`. OpenAI Chat and Codex HTTP now write their chunked body from a record source that reads the saved format 12 prefix one record at a time. Same command and harness as above (release build, loopback OpenAI Chat, 80 history turns with 8 KiB tool output, one probe turn with two POSTs), run three times on an Apple Silicon Mac shared with unrelated work. The overall peak is the largest `heap_peak_live_bytes` of any phase.
+
+| Run | Body bytes (call 0, call 1) | Live heap at call 1 start | Peak live heap during call 1 | Overall peak live heap | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 1,359,805, 1,368,450 | 3.29 MiB | 4.37 MiB | 4.44 MiB | 19.56 MiB |
+| 2 | 1,359,805, 1,368,450 | 3.29 MiB | 4.37 MiB | 4.44 MiB | 19.31 MiB |
+| 3 | 1,359,805, 1,368,450 | 3.29 MiB | 4.37 MiB | 4.44 MiB | 19.19 MiB |
+
+Reading: the body bytes are identical to the buffered and stage 3 rows. Against the stage 3 row, the heap live when the final call starts fell from 6.25 MiB to 3.29 MiB and the peak during the call from 7.38 MiB to 4.37 MiB. The call adds 1.08 MiB at its peak over the heap that was live when it started (1.13 MiB in stage 3). Peak RSS fell from about 25 MiB to about 19 MiB.
+
+Two more shapes, one run each, same stage:
+
+| Cases (turns:KiB) | Body bytes (call 0, call 1) | Live heap at call 1 start | Peak live heap during call 1 | Overall peak live heap | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 7:64 | 928,648, 995,085 | 1.70 MiB | 3.19 MiB | 3.42 MiB | 17.84 MiB |
+| 160:8 | 2,715,747, 2,724,394 | 6.91 MiB | 8.96 MiB | 9.16 MiB | 27.22 MiB |
+
+These two shapes have no buffered or stage 3 row in this file, so they set the reference for later stages and are not compared here.
