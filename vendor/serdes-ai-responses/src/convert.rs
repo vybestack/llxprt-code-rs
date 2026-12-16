@@ -106,7 +106,11 @@ impl<'a> WireInputs<'a> {
         messages: &'a [ModelRequest],
         skip: usize,
     ) -> Result<(Option<String>, Self), ResponsesError> {
-        for part in messages.iter().skip(skip).flat_map(ModelRequest::user_prompts) {
+        for part in messages
+            .iter()
+            .skip(skip)
+            .flat_map(ModelRequest::user_prompts)
+        {
             if let UserContent::Parts(parts) = &part.content {
                 for part in parts {
                     validate_user_part(part)?;

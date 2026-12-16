@@ -65,11 +65,14 @@ async fn http_modes_stream_one_chunked_body_whose_digest_matches_the_wire() {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_chunked_request(&mut stream);
             stream
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .unwrap();
             request
         });
-        let model = OpenResponsesModel::new("fixture", format!("http://127.0.0.1:{port}/responses"));
+        let model =
+            OpenResponsesModel::new("fixture", format!("http://127.0.0.1:{port}/responses"));
         let model = if codex { model.codex_http() } else { model };
         let history = SharedHistory::new(large_history());
         let collector = Collector::default();

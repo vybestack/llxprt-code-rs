@@ -26,12 +26,14 @@ use serde::{Serialize, Serializer};
 use serdes_ai_core::messages::{ModelRequest, ModelRequestPart, ModelResponseStreamEvent};
 use serdes_ai_core::FinishReason;
 use serdes_ai_core::{ModelResponse, ModelSettings, RequestUsage};
-use serdes_ai_models::history::{HistoryLease, RecordFeed, RecordSource, SharedHistory, SourceError};
+use serdes_ai_models::history::{
+    HistoryLease, RecordFeed, RecordSource, SharedHistory, SourceError,
+};
 use serdes_ai_models::model::{Model, ModelRequestParameters, StreamedResponse};
 use serdes_ai_models::profile::{openai_gpt4o_profile, ModelProfile};
+use serdes_ai_models::upload::{self, Canceller, Upload};
 use serdes_ai_models::ModelError;
 use serdes_ai_streaming::websocket::{WebSocketConfig, WebSocketStream, WsStreamMessage};
-use serdes_ai_models::upload::{self, Canceller, Upload};
 use serdes_ai_tools::ToolDefinition;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
@@ -1491,18 +1493,23 @@ mod tests {
     fn sample_history() -> Vec<serdes_ai_core::messages::ModelRequest> {
         use serdes_ai_core::messages::ModelRequest;
         use serdes_ai_core::messages::{
-            BinaryImage, ImageContent, ImageMediaType, ModelRequestPart,
-            ModelResponse, ModelResponsePart, ThinkingPart, ToolCallPart, ToolReturnPart,
-            UserContent, UserContentPart,
+            BinaryImage, ImageContent, ImageMediaType, ModelRequestPart, ModelResponse,
+            ModelResponsePart, ThinkingPart, ToolCallPart, ToolReturnPart, UserContent,
+            UserContentPart,
         };
         let mut first = ModelRequest::new();
         first.add_system_prompt("be exact \u{1F980}");
         first.add_user_prompt("hello \"quoted\" \u{e9}\n<tag>");
         let mut parts = ModelRequest::new();
         parts.add_user_prompt(UserContent::Parts(vec![
-            UserContentPart::Text { text: "look".into() },
+            UserContentPart::Text {
+                text: "look".into(),
+            },
             UserContentPart::Image {
-                image: ImageContent::Binary(BinaryImage::new(vec![0, 1, 2, 250], ImageMediaType::Png)),
+                image: ImageContent::Binary(BinaryImage::new(
+                    vec![0, 1, 2, 250],
+                    ImageMediaType::Png,
+                )),
             },
         ]));
         let reply = ModelResponse::with_parts(vec![
@@ -1525,7 +1532,8 @@ mod tests {
         replay.add_part(ModelRequestPart::ModelResponse(Box::new(reply)));
         let mut results = ModelRequest::new();
         results.add_part(ModelRequestPart::ToolReturn(
-            ToolReturnPart::success("read_file", "contents \u{0}\u{1f}").with_tool_call_id("call_1"),
+            ToolReturnPart::success("read_file", "contents \u{0}\u{1f}")
+                .with_tool_call_id("call_1"),
         ));
         vec![first, parts, replay, results]
     }
@@ -1551,19 +1559,31 @@ mod tests {
             let model = if codex { model.codex_http() } else { model };
             let inner = &model.inner;
             // Every skip: full replay, a chained suffix, and nothing new.
-            for (skip, previous) in [(0, None), (2, Some("resp_1".to_string())), (history.len(), Some("resp_2".into()))] {
+            for (skip, previous) in [
+                (0, None),
+                (2, Some("resp_1".to_string())),
+                (history.len(), Some("resp_2".into())),
+            ] {
                 for stream in [false, true] {
                     let turn = HttpTurn {
                         skip,
                         previous_response_id: previous.clone(),
                         stream,
                     };
-                    let streamed =
-                        serde_json::to_vec(&http_request(inner, &history, &settings, &params, &turn).unwrap())
-                            .unwrap();
-                    let mut buffered =
-                        build_request(inner, &history, &settings, &params, skip, previous.clone(), true)
-                            .unwrap();
+                    let streamed = serde_json::to_vec(
+                        &http_request(inner, &history, &settings, &params, &turn).unwrap(),
+                    )
+                    .unwrap();
+                    let mut buffered = build_request(
+                        inner,
+                        &history,
+                        &settings,
+                        &params,
+                        skip,
+                        previous.clone(),
+                        true,
+                    )
+                    .unwrap();
                     buffered.stream = Some(stream);
                     assert_eq!(
                         String::from_utf8(streamed).unwrap(),

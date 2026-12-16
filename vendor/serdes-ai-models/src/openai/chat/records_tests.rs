@@ -63,11 +63,16 @@ fn history(records: usize) -> Vec<ModelRequest> {
         requests.push(user);
         let mut reply = ModelResponse::new();
         reply.parts.push(ModelResponsePart::ToolCall(
-            ToolCallPart::new("read_file", ToolCallArgs::json(serde_json::json!({"n": index})))
-                .with_tool_call_id(format!("call-{index}")),
+            ToolCallPart::new(
+                "read_file",
+                ToolCallArgs::json(serde_json::json!({"n": index})),
+            )
+            .with_tool_call_id(format!("call-{index}")),
         ));
         let mut asked = ModelRequest::new();
-        asked.parts.push(ModelRequestPart::ModelResponse(Box::new(reply)));
+        asked
+            .parts
+            .push(ModelRequestPart::ModelResponse(Box::new(reply)));
         requests.push(asked);
         let mut answered = ModelRequest::new();
         answered.parts.push(ModelRequestPart::ToolReturn(
@@ -146,8 +151,8 @@ async fn the_streamed_body_is_the_buffered_body_byte_for_byte() {
     let model = model(listener.local_addr().unwrap());
     let settings = ModelSettings::default();
     let params = ModelRequestParameters::default();
-    let expected = serde_json::to_vec(&model.build_request(&requests, &settings, &params, false))
-        .unwrap();
+    let expected =
+        serde_json::to_vec(&model.build_request(&requests, &settings, &params, false)).unwrap();
     assert!(expected.len() > 4 * crate::upload::CHUNK_BYTES);
     let peer = serve(listener, true);
     let feed = Arc::new(VecFeed {
@@ -155,7 +160,10 @@ async fn the_streamed_body_is_the_buffered_body_byte_for_byte() {
         fail_at: None,
         refuse: false,
     });
-    let reply = model.request_records(feed, &settings, &params).await.unwrap();
+    let reply = model
+        .request_records(feed, &settings, &params)
+        .await
+        .unwrap();
     assert_eq!(reply.parts.len(), 1);
     let peer = peer.join().unwrap();
     assert!(peer.terminated);
@@ -173,8 +181,8 @@ async fn an_unreadable_record_ends_the_body_unfinished_and_nothing_after_it_is_s
     let model = model(listener.local_addr().unwrap());
     let settings = ModelSettings::default();
     let params = ModelRequestParameters::default();
-    let expected = serde_json::to_vec(&model.build_request(&requests, &settings, &params, false))
-        .unwrap();
+    let expected =
+        serde_json::to_vec(&model.build_request(&requests, &settings, &params, false)).unwrap();
     let peer = serve(listener, true);
     let feed = Arc::new(VecFeed {
         requests,
@@ -192,12 +200,18 @@ async fn an_unreadable_record_ends_the_body_unfinished_and_nothing_after_it_is_s
     let peer = peer.join().unwrap();
     assert!(!peer.terminated, "the terminating chunk was released");
     assert!(peer.body.len() < expected.len());
-    assert!(expected.starts_with(&peer.body), "sent bytes are a verified prefix");
+    assert!(
+        expected.starts_with(&peer.body),
+        "sent bytes are a verified prefix"
+    );
     let seen = String::from_utf8_lossy(&peer.body);
     for marker in markers {
         assert!(!seen.contains(marker), "{marker} was sent");
     }
-    assert!(!peer.body.is_empty(), "verified earlier bytes were already on the wire");
+    assert!(
+        !peer.body.is_empty(),
+        "verified earlier bytes were already on the wire"
+    );
 }
 
 #[tokio::test]
@@ -211,7 +225,11 @@ async fn a_feed_that_cannot_open_sends_nothing() {
         refuse: true,
     });
     let error = model
-        .request_records(feed, &ModelSettings::default(), &ModelRequestParameters::default())
+        .request_records(
+            feed,
+            &ModelSettings::default(),
+            &ModelRequestParameters::default(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, ModelError::History(_)), "{error:?}");

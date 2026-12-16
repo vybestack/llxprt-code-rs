@@ -61,11 +61,7 @@ impl SharedHistory {
     pub fn into_vec(self) -> Vec<ModelRequest> {
         let mut leases = self.gate.leases.lock().expect("history gate mutex");
         while *leases > 0 {
-            leases = self
-                .gate
-                .released
-                .wait(leases)
-                .expect("history gate mutex");
+            leases = self.gate.released.wait(leases).expect("history gate mutex");
         }
         drop(leases);
         match Arc::try_unwrap(self.requests) {

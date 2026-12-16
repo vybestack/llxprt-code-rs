@@ -59,9 +59,10 @@ async fn codex_http_reports_307_and_308_without_following_them() {
             )
             .unwrap();
         });
-        let model = OpenResponsesModel::new("fixture", format!("http://127.0.0.1:{port}/responses"))
-            .codex_http()
-            .bearer("secret-token");
+        let model =
+            OpenResponsesModel::new("fixture", format!("http://127.0.0.1:{port}/responses"))
+                .codex_http()
+                .bearer("secret-token");
 
         let error = model
             .request(

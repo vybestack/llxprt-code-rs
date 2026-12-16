@@ -232,9 +232,9 @@ impl Stream for BodyStream {
         }
         match state.phase {
             Phase::Finished => Poll::Ready(None),
-            Phase::Failed(_) => Poll::Ready(Some(Err(io::Error::other(
-                "request body producer failed",
-            )))),
+            Phase::Failed(_) => {
+                Poll::Ready(Some(Err(io::Error::other("request body producer failed"))))
+            }
             Phase::Cancelled => Poll::Ready(Some(Err(cancelled()))),
             Phase::Preparing | Phase::Streaming => Poll::Pending,
         }
@@ -558,7 +558,9 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let upload = Upload::start(|_| Err(ModelError::Configuration("unsupported part".into())));
         let error = post(client().post(&url), upload).await.unwrap_err();
-        assert!(matches!(error, ModelError::Configuration(message) if message == "unsupported part"));
+        assert!(
+            matches!(error, ModelError::Configuration(message) if message == "unsupported part")
+        );
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -590,7 +592,9 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(matches!(error, ModelError::InvalidResponse(message) if message == "history changed"));
+        assert!(
+            matches!(error, ModelError::InvalidResponse(message) if message == "history changed")
+        );
         assert!(collector.snapshot().request.is_none());
         finished.send(()).unwrap();
         server.join().unwrap();

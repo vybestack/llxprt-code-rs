@@ -14912,10 +14912,10 @@ index 62774e7..d64c2fe 100644
          Self::new("llama-3.1-70b-versatile", api_key)
 diff --git a/vendor/serdes-ai-models/src/history.rs b/vendor/serdes-ai-models/src/history.rs
 new file mode 100644
-index 0000000..aed1df9
+index 0000000..f804d55
 --- /dev/null
 +++ b/vendor/serdes-ai-models/src/history.rs
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,182 @@
 +//! Request history owned for one send and shared with a body producer without cloning.
 +//!
 +//! A streamed request body is written by a worker that outlives the future that started
@@ -14979,11 +14979,7 @@ index 0000000..aed1df9
 +    pub fn into_vec(self) -> Vec<ModelRequest> {
 +        let mut leases = self.gate.leases.lock().expect("history gate mutex");
 +        while *leases > 0 {
-+            leases = self
-+                .gate
-+                .released
-+                .wait(leases)
-+                .expect("history gate mutex");
++            leases = self.gate.released.wait(leases).expect("history gate mutex");
 +        }
 +        drop(leases);
 +        match Arc::try_unwrap(self.requests) {
@@ -17241,10 +17237,10 @@ index 9471b5b..5014059 100644
  }
 diff --git a/vendor/serdes-ai-models/src/openai/chat/records_tests.rs b/vendor/serdes-ai-models/src/openai/chat/records_tests.rs
 new file mode 100644
-index 0000000..fa0ee8d
+index 0000000..bfd12e1
 --- /dev/null
 +++ b/vendor/serdes-ai-models/src/openai/chat/records_tests.rs
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,240 @@
 +//! The Chat body written from a record feed is the buffered body, byte for byte, and a
 +//! record that cannot be read stops the body without releasing anything derived from it.
 +use super::*;
@@ -17310,11 +17306,16 @@ index 0000000..fa0ee8d
 +        requests.push(user);
 +        let mut reply = ModelResponse::new();
 +        reply.parts.push(ModelResponsePart::ToolCall(
-+            ToolCallPart::new("read_file", ToolCallArgs::json(serde_json::json!({"n": index})))
-+                .with_tool_call_id(format!("call-{index}")),
++            ToolCallPart::new(
++                "read_file",
++                ToolCallArgs::json(serde_json::json!({"n": index})),
++            )
++            .with_tool_call_id(format!("call-{index}")),
 +        ));
 +        let mut asked = ModelRequest::new();
-+        asked.parts.push(ModelRequestPart::ModelResponse(Box::new(reply)));
++        asked
++            .parts
++            .push(ModelRequestPart::ModelResponse(Box::new(reply)));
 +        requests.push(asked);
 +        let mut answered = ModelRequest::new();
 +        answered.parts.push(ModelRequestPart::ToolReturn(
@@ -17393,8 +17394,8 @@ index 0000000..fa0ee8d
 +    let model = model(listener.local_addr().unwrap());
 +    let settings = ModelSettings::default();
 +    let params = ModelRequestParameters::default();
-+    let expected = serde_json::to_vec(&model.build_request(&requests, &settings, &params, false))
-+        .unwrap();
++    let expected =
++        serde_json::to_vec(&model.build_request(&requests, &settings, &params, false)).unwrap();
 +    assert!(expected.len() > 4 * crate::upload::CHUNK_BYTES);
 +    let peer = serve(listener, true);
 +    let feed = Arc::new(VecFeed {
@@ -17402,7 +17403,10 @@ index 0000000..fa0ee8d
 +        fail_at: None,
 +        refuse: false,
 +    });
-+    let reply = model.request_records(feed, &settings, &params).await.unwrap();
++    let reply = model
++        .request_records(feed, &settings, &params)
++        .await
++        .unwrap();
 +    assert_eq!(reply.parts.len(), 1);
 +    let peer = peer.join().unwrap();
 +    assert!(peer.terminated);
@@ -17420,8 +17424,8 @@ index 0000000..fa0ee8d
 +    let model = model(listener.local_addr().unwrap());
 +    let settings = ModelSettings::default();
 +    let params = ModelRequestParameters::default();
-+    let expected = serde_json::to_vec(&model.build_request(&requests, &settings, &params, false))
-+        .unwrap();
++    let expected =
++        serde_json::to_vec(&model.build_request(&requests, &settings, &params, false)).unwrap();
 +    let peer = serve(listener, true);
 +    let feed = Arc::new(VecFeed {
 +        requests,
@@ -17439,12 +17443,18 @@ index 0000000..fa0ee8d
 +    let peer = peer.join().unwrap();
 +    assert!(!peer.terminated, "the terminating chunk was released");
 +    assert!(peer.body.len() < expected.len());
-+    assert!(expected.starts_with(&peer.body), "sent bytes are a verified prefix");
++    assert!(
++        expected.starts_with(&peer.body),
++        "sent bytes are a verified prefix"
++    );
 +    let seen = String::from_utf8_lossy(&peer.body);
 +    for marker in markers {
 +        assert!(!seen.contains(marker), "{marker} was sent");
 +    }
-+    assert!(!peer.body.is_empty(), "verified earlier bytes were already on the wire");
++    assert!(
++        !peer.body.is_empty(),
++        "verified earlier bytes were already on the wire"
++    );
 +}
 +
 +#[tokio::test]
@@ -17458,7 +17468,11 @@ index 0000000..fa0ee8d
 +        refuse: true,
 +    });
 +    let error = model
-+        .request_records(feed, &ModelSettings::default(), &ModelRequestParameters::default())
++        .request_records(
++            feed,
++            &ModelSettings::default(),
++            &ModelRequestParameters::default(),
++        )
 +        .await
 +        .unwrap_err();
 +    assert!(matches!(error, ModelError::History(_)), "{error:?}");
@@ -19897,10 +19911,10 @@ index 0000000..ea04afb
 +}
 diff --git a/vendor/serdes-ai-models/src/upload.rs b/vendor/serdes-ai-models/src/upload.rs
 new file mode 100644
-index 0000000..d3dd39e
+index 0000000..35ee4ad
 --- /dev/null
 +++ b/vendor/serdes-ai-models/src/upload.rs
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,660 @@
 +//! One-pass streamed request bodies.
 +//!
 +//! A body plan runs on a blocking worker and writes compact JSON into a [`BodyWriter`].
@@ -20135,9 +20149,9 @@ index 0000000..d3dd39e
 +        }
 +        match state.phase {
 +            Phase::Finished => Poll::Ready(None),
-+            Phase::Failed(_) => Poll::Ready(Some(Err(io::Error::other(
-+                "request body producer failed",
-+            )))),
++            Phase::Failed(_) => {
++                Poll::Ready(Some(Err(io::Error::other("request body producer failed"))))
++            }
 +            Phase::Cancelled => Poll::Ready(Some(Err(cancelled()))),
 +            Phase::Preparing | Phase::Streaming => Poll::Pending,
 +        }
@@ -20461,7 +20475,9 @@ index 0000000..d3dd39e
 +        let url = format!("http://{}/", listener.local_addr().unwrap());
 +        let upload = Upload::start(|_| Err(ModelError::Configuration("unsupported part".into())));
 +        let error = post(client().post(&url), upload).await.unwrap_err();
-+        assert!(matches!(error, ModelError::Configuration(message) if message == "unsupported part"));
++        assert!(
++            matches!(error, ModelError::Configuration(message) if message == "unsupported part")
++        );
 +        assert_eq!(
 +            listener.accept().unwrap_err().kind(),
 +            io::ErrorKind::WouldBlock
@@ -20493,7 +20509,9 @@ index 0000000..d3dd39e
 +            })
 +            .await
 +            .unwrap_err();
-+        assert!(matches!(error, ModelError::InvalidResponse(message) if message == "history changed"));
++        assert!(
++            matches!(error, ModelError::InvalidResponse(message) if message == "history changed")
++        );
 +        assert!(collector.snapshot().request.is_none());
 +        finished.send(()).unwrap();
 +        server.join().unwrap();
@@ -29678,10 +29696,10 @@ index 0000000..45d03c3
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/client/mod.rs b/vendor/serdes-ai-responses/src/client/mod.rs
-index f90cc22..56782ee 100644
+index f90cc22..1f58f6d 100644
 --- a/vendor/serdes-ai-responses/src/client/mod.rs
 +++ b/vendor/serdes-ai-responses/src/client/mod.rs
-@@ -6,27 +6,64 @@
+@@ -6,20 +6,32 @@
  //! sends the new input items.
  
  mod assembler;
@@ -29708,14 +29726,16 @@ index f90cc22..56782ee 100644
  use serdes_ai_core::FinishReason;
 -use serdes_ai_core::ModelFailureKind;
  use serdes_ai_core::{ModelResponse, ModelSettings, RequestUsage};
-+use serdes_ai_models::history::{HistoryLease, RecordFeed, RecordSource, SharedHistory, SourceError};
++use serdes_ai_models::history::{
++    HistoryLease, RecordFeed, RecordSource, SharedHistory, SourceError,
++};
  use serdes_ai_models::model::{Model, ModelRequestParameters, StreamedResponse};
  use serdes_ai_models::profile::{openai_gpt4o_profile, ModelProfile};
++use serdes_ai_models::upload::{self, Canceller, Upload};
  use serdes_ai_models::ModelError;
  use serdes_ai_streaming::websocket::{WebSocketConfig, WebSocketStream, WsStreamMessage};
-+use serdes_ai_models::upload::{self, Canceller, Upload};
  use serdes_ai_tools::ToolDefinition;
- use std::sync::Arc;
+@@ -27,6 +39,33 @@ use std::sync::Arc;
  use tokio::sync::{mpsc, Mutex};
  use tokio_stream::wrappers::ReceiverStream;
  
@@ -29749,7 +29769,7 @@ index f90cc22..56782ee 100644
  /// Transport used to reach the endpoint.
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
  pub enum Transport {
-@@ -88,8 +125,10 @@ struct Inner {
+@@ -88,8 +127,10 @@ struct Inner {
      model_name: String,
      endpoint: String,
      transport: Transport,
@@ -29760,7 +29780,7 @@ index f90cc22..56782ee 100644
      http: reqwest::Client,
      profile: ModelProfile,
      session: Mutex<Session>,
-@@ -168,9 +207,14 @@ impl OpenResponsesModel {
+@@ -168,9 +209,14 @@ impl OpenResponsesModel {
                  model_name,
                  endpoint,
                  transport,
@@ -29776,7 +29796,7 @@ index f90cc22..56782ee 100644
                  profile: openai_gpt4o_profile(),
                  session: Mutex::new(Session {
                      socket: None,
-@@ -181,6 +225,12 @@ impl OpenResponsesModel {
+@@ -181,6 +227,12 @@ impl OpenResponsesModel {
          }
      }
  
@@ -29789,7 +29809,7 @@ index f90cc22..56782ee 100644
      /// Override the transport inferred from the URL scheme.
      ///
      /// Builder methods must be called before the model is shared (used to
-@@ -193,6 +243,19 @@ impl OpenResponsesModel {
+@@ -193,6 +245,19 @@ impl OpenResponsesModel {
          self
      }
  
@@ -29809,7 +29829,7 @@ index f90cc22..56782ee 100644
      /// Authenticate with a bearer token (HTTP `Authorization` header, or the
      /// same header on the websocket handshake).
      #[must_use]
-@@ -214,6 +277,15 @@ impl OpenResponsesModel {
+@@ -214,6 +279,15 @@ impl OpenResponsesModel {
          self
      }
  
@@ -29825,7 +29845,7 @@ index f90cc22..56782ee 100644
      /// Configure reasoning (effort/summary) for every turn.
      #[must_use]
      pub fn with_reasoning(mut self, reasoning: ReasoningSettings) -> Self {
-@@ -288,6 +360,7 @@ async fn run_ws_turn(
+@@ -288,6 +362,7 @@ async fn run_ws_turn(
      let mut last_cause: Option<String> = None;
  
      for _attempt in 0..MAX_ATTEMPTS {
@@ -29833,7 +29853,7 @@ index f90cc22..56782ee 100644
          // Reconnect if needed. A fresh socket means a fresh server-side
          // session, so continuation state from the old socket is void.
          if session.socket.is_none() {
-@@ -314,10 +387,12 @@ async fn run_ws_turn(
+@@ -314,10 +389,12 @@ async fn run_ws_turn(
              kind: "response.create",
              response: &request,
          };
@@ -29848,7 +29868,7 @@ index f90cc22..56782ee 100644
              Ok(()) => None,
              Err(e) => Some(if streamed_any {
                  AttemptOutcome::Failed(ModelError::Connection(e.to_string()))
-@@ -333,6 +408,14 @@ async fn run_ws_turn(
+@@ -333,6 +410,14 @@ async fn run_ws_turn(
  
          match outcome.expect("outcome set") {
              AttemptOutcome::Finished(response, _reason) => {
@@ -29863,7 +29883,7 @@ index f90cc22..56782ee 100644
                  session.previous_response_id = Some(response.id.clone());
                  session.sent_requests = messages.len();
                  return Ok(*response);
-@@ -346,7 +429,12 @@ async fn run_ws_turn(
+@@ -346,7 +431,12 @@ async fn run_ws_turn(
                  session.socket = None;
                  continue;
              }
@@ -29877,7 +29897,7 @@ index f90cc22..56782ee 100644
          }
      }
  
-@@ -366,6 +454,7 @@ async fn read_ws_events(
+@@ -366,6 +456,7 @@ async fn read_ws_events(
      sink: &mut dyn EventSink,
      streamed_any: &mut bool,
  ) -> AttemptOutcome {
@@ -29885,7 +29905,7 @@ index f90cc22..56782ee 100644
      loop {
          let message = match socket.next_message().await {
              Some(Ok(message)) => message,
-@@ -393,7 +482,12 @@ async fn read_ws_events(
+@@ -393,7 +484,12 @@ async fn read_ws_events(
              }
          };
          let text = match message {
@@ -29899,7 +29919,7 @@ index f90cc22..56782ee 100644
              WsStreamMessage::Close => {
                  if !*streamed_any {
                      tracing::warn!("close frame before any event; reconnecting");
-@@ -429,6 +523,11 @@ async fn read_ws_events(
+@@ -429,6 +525,11 @@ async fn read_ws_events(
              },
          };
  
@@ -29911,7 +29931,7 @@ index f90cc22..56782ee 100644
          // Capture the terminal response object before translation consumes
          // the event; the terminal model event must be the last one sent.
          let mut terminal: Option<(ResponseObject, FinishReason)> = None;
-@@ -445,7 +544,11 @@ async fn read_ws_events(
+@@ -445,7 +546,11 @@ async fn read_ws_events(
              _ => {}
          }
  
@@ -29924,7 +29944,7 @@ index f90cc22..56782ee 100644
              match translated {
                  Ok(event) => {
                      if sink.send(event).await.is_err() {
-@@ -472,7 +575,33 @@ fn build_request(
+@@ -472,7 +577,33 @@ fn build_request(
      previous_response_id: Option<String>,
      store: bool,
  ) -> Result<CreateResponseRequest, ModelError> {
@@ -29958,7 +29978,7 @@ index f90cc22..56782ee 100644
      let tools: Option<Vec<_>> = if params.tools.is_empty() {
          None
      } else {
-@@ -484,19 +613,35 @@ fn build_request(
+@@ -484,19 +615,35 @@ fn build_request(
                  .collect(),
          )
      };
@@ -30001,7 +30021,7 @@ index f90cc22..56782ee 100644
          stream: None,
          background: None,
          store: Some(store),
-@@ -506,41 +651,29 @@ fn build_request(
+@@ -506,41 +653,29 @@ fn build_request(
          metadata: None,
          user: None,
          truncation: None,
@@ -30055,7 +30075,7 @@ index f90cc22..56782ee 100644
      }
  }
  
-@@ -559,19 +692,46 @@ impl Model for OpenResponsesModel {
+@@ -559,19 +694,46 @@ impl Model for OpenResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -30104,7 +30124,7 @@ index f90cc22..56782ee 100644
          }
      }
  
-@@ -580,33 +740,51 @@ impl Model for OpenResponsesModel {
+@@ -580,33 +742,51 @@ impl Model for OpenResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -30164,7 +30184,7 @@ index f90cc22..56782ee 100644
      }
  
      fn profile(&self) -> &ModelProfile {
-@@ -620,7 +798,7 @@ fn response_from_events(
+@@ -620,7 +800,7 @@ fn response_from_events(
      model_name: &str,
      response_id: &str,
  ) -> ModelResponse {
@@ -30173,7 +30193,7 @@ index f90cc22..56782ee 100644
  
      let mut parts: Vec<serdes_ai_core::messages::ModelResponsePart> = Vec::new();
      let mut finish_reason = None;
-@@ -654,8 +832,8 @@ fn response_from_events(
+@@ -654,8 +834,8 @@ fn response_from_events(
                      request_tokens: complete.input_tokens,
                      response_tokens: complete.output_tokens,
                      total_tokens: match (complete.input_tokens, complete.output_tokens) {
@@ -30184,7 +30204,7 @@ index f90cc22..56782ee 100644
                      },
                      cache_creation_tokens: complete.cache_creation_tokens,
                      cache_read_tokens: complete.cache_read_tokens,
-@@ -665,6 +843,40 @@ fn response_from_events(
+@@ -665,6 +845,40 @@ fn response_from_events(
          }
      }
  
@@ -30225,7 +30245,7 @@ index f90cc22..56782ee 100644
      ModelResponse {
          parts,
          model_name: Some(model_name.to_string()),
-@@ -677,15 +889,271 @@ fn response_from_events(
+@@ -677,15 +891,271 @@ fn response_from_events(
      }
  }
  
@@ -30499,7 +30519,7 @@ index f90cc22..56782ee 100644
          let mut session = inner.session.lock().await;
  
          for _attempt in 0..MAX_ATTEMPTS {
-@@ -696,23 +1164,36 @@ impl OpenResponsesModel {
+@@ -696,23 +1166,36 @@ impl OpenResponsesModel {
                  0
              };
              let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
@@ -30547,7 +30567,7 @@ index f90cc22..56782ee 100644
                      .ok()
                      .map(|envelope| envelope.error.code)
                      .unwrap_or_default();
-@@ -721,13 +1202,16 @@ impl OpenResponsesModel {
+@@ -721,13 +1204,16 @@ impl OpenResponsesModel {
                      session.sent_requests = 0;
                      continue;
                  }
@@ -30569,7 +30589,7 @@ index f90cc22..56782ee 100644
              session.previous_response_id = Some(object.id.clone());
              session.sent_requests = messages.len();
              return Ok(ModelResponse {
-@@ -744,7 +1228,9 @@ impl OpenResponsesModel {
+@@ -744,7 +1230,9 @@ impl OpenResponsesModel {
                      response_tokens: usage.output_tokens,
                      total_tokens: usage.total_tokens,
                      cache_creation_tokens: None,
@@ -30580,7 +30600,7 @@ index f90cc22..56782ee 100644
                      details: None,
                  }),
                  vendor_id: Some(object.id),
-@@ -759,22 +1245,44 @@ impl OpenResponsesModel {
+@@ -759,22 +1247,44 @@ impl OpenResponsesModel {
      }
  }
  
@@ -30633,7 +30653,7 @@ index f90cc22..56782ee 100644
      let mut session = inner.session.lock().await;
  
      let response = loop {
-@@ -785,23 +1293,25 @@ async fn run_http_stream(
+@@ -785,23 +1295,25 @@ async fn run_http_stream(
              0
          };
          let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
@@ -30673,7 +30693,7 @@ index f90cc22..56782ee 100644
              .ok()
              .map(|envelope| envelope.error.code)
              .unwrap_or_default();
-@@ -810,32 +1320,113 @@ async fn run_http_stream(
+@@ -810,32 +1322,113 @@ async fn run_http_stream(
              session.sent_requests = 0;
              continue;
          }
@@ -30752,7 +30772,9 @@ index f90cc22..56782ee 100644
 +                return Err(ModelError::InvalidResponse(
 +                    "responses SSE: frame after DONE".to_string(),
 +                ));
-+            }
+             }
+-            let event: StreamEvent = serde_json::from_str(payload)
+-                .map_err(|e| ModelError::InvalidResponse(e.to_string()))?;
 +            let event = match frame {
 +                sse::Frame::Control => continue,
 +                sse::Frame::Done if terminal_id.is_some() => {
@@ -30770,9 +30792,7 @@ index f90cc22..56782ee 100644
 +                return Err(ModelError::InvalidResponse(
 +                    "responses SSE: semantic event after terminal event".to_string(),
 +                ));
-             }
--            let event: StreamEvent = serde_json::from_str(payload)
--                .map_err(|e| ModelError::InvalidResponse(e.to_string()))?;
++            }
 +            let adopted = lifecycle.validate(&event)?;
              if let StreamEvent::ResponseCompleted { response, .. }
              | StreamEvent::ResponseIncomplete { response, .. } = &event
@@ -30802,7 +30822,7 @@ index f90cc22..56782ee 100644
                  match translated {
                      Ok(event) => {
                          tx.send(Ok(event))
-@@ -846,14 +1437,178 @@ async fn run_http_stream(
+@@ -846,14 +1439,196 @@ async fn run_http_stream(
                          // Error delivered as a stream item; returning Ok
                          // avoids the task re-sending it.
                          let _ = tx.send(Err(error)).await;
@@ -30864,18 +30884,23 @@ index f90cc22..56782ee 100644
 +    fn sample_history() -> Vec<serdes_ai_core::messages::ModelRequest> {
 +        use serdes_ai_core::messages::ModelRequest;
 +        use serdes_ai_core::messages::{
-+            BinaryImage, ImageContent, ImageMediaType, ModelRequestPart,
-+            ModelResponse, ModelResponsePart, ThinkingPart, ToolCallPart, ToolReturnPart,
-+            UserContent, UserContentPart,
++            BinaryImage, ImageContent, ImageMediaType, ModelRequestPart, ModelResponse,
++            ModelResponsePart, ThinkingPart, ToolCallPart, ToolReturnPart, UserContent,
++            UserContentPart,
 +        };
 +        let mut first = ModelRequest::new();
 +        first.add_system_prompt("be exact \u{1F980}");
 +        first.add_user_prompt("hello \"quoted\" \u{e9}\n<tag>");
 +        let mut parts = ModelRequest::new();
 +        parts.add_user_prompt(UserContent::Parts(vec![
-+            UserContentPart::Text { text: "look".into() },
++            UserContentPart::Text {
++                text: "look".into(),
++            },
 +            UserContentPart::Image {
-+                image: ImageContent::Binary(BinaryImage::new(vec![0, 1, 2, 250], ImageMediaType::Png)),
++                image: ImageContent::Binary(BinaryImage::new(
++                    vec![0, 1, 2, 250],
++                    ImageMediaType::Png,
++                )),
 +            },
 +        ]));
 +        let reply = ModelResponse::with_parts(vec![
@@ -30898,7 +30923,8 @@ index f90cc22..56782ee 100644
 +        replay.add_part(ModelRequestPart::ModelResponse(Box::new(reply)));
 +        let mut results = ModelRequest::new();
 +        results.add_part(ModelRequestPart::ToolReturn(
-+            ToolReturnPart::success("read_file", "contents \u{0}\u{1f}").with_tool_call_id("call_1"),
++            ToolReturnPart::success("read_file", "contents \u{0}\u{1f}")
++                .with_tool_call_id("call_1"),
 +        ));
 +        vec![first, parts, replay, results]
 +    }
@@ -30924,19 +30950,31 @@ index f90cc22..56782ee 100644
 +            let model = if codex { model.codex_http() } else { model };
 +            let inner = &model.inner;
 +            // Every skip: full replay, a chained suffix, and nothing new.
-+            for (skip, previous) in [(0, None), (2, Some("resp_1".to_string())), (history.len(), Some("resp_2".into()))] {
++            for (skip, previous) in [
++                (0, None),
++                (2, Some("resp_1".to_string())),
++                (history.len(), Some("resp_2".into())),
++            ] {
 +                for stream in [false, true] {
 +                    let turn = HttpTurn {
 +                        skip,
 +                        previous_response_id: previous.clone(),
 +                        stream,
 +                    };
-+                    let streamed =
-+                        serde_json::to_vec(&http_request(inner, &history, &settings, &params, &turn).unwrap())
-+                            .unwrap();
-+                    let mut buffered =
-+                        build_request(inner, &history, &settings, &params, skip, previous.clone(), true)
-+                            .unwrap();
++                    let streamed = serde_json::to_vec(
++                        &http_request(inner, &history, &settings, &params, &turn).unwrap(),
++                    )
++                    .unwrap();
++                    let mut buffered = build_request(
++                        inner,
++                        &history,
++                        &settings,
++                        &params,
++                        skip,
++                        previous.clone(),
++                        true,
++                    )
++                    .unwrap();
 +                    buffered.stream = Some(stream);
 +                    assert_eq!(
 +                        String::from_utf8(streamed).unwrap(),
@@ -31952,7 +31990,7 @@ index 0000000..dc32043
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/convert.rs b/vendor/serdes-ai-responses/src/convert.rs
-index 6b4a9c5..2946e7b 100644
+index 6b4a9c5..e9763a2 100644
 --- a/vendor/serdes-ai-responses/src/convert.rs
 +++ b/vendor/serdes-ai-responses/src/convert.rs
 @@ -4,6 +4,7 @@ use crate::error::ResponsesError;
@@ -31963,7 +32001,7 @@ index 6b4a9c5..2946e7b 100644
  use serdes_ai_core::messages::{
      BuiltinToolReturnPart, ImageContent, ModelRequest, ModelRequestPart, ModelResponse,
      ModelResponsePart, SystemPromptPart, TextPart, ThinkingPart, ToolCallArgs, ToolCallPart,
-@@ -74,48 +75,121 @@ pub fn history_to_wire(
+@@ -74,48 +75,125 @@ pub fn history_to_wire(
      messages: &[ModelRequest],
      skip: usize,
  ) -> Result<(Option<String>, Vec<InputItem>), ResponsesError> {
@@ -32022,7 +32060,11 @@ index 6b4a9c5..2946e7b 100644
 +        messages: &'a [ModelRequest],
 +        skip: usize,
 +    ) -> Result<(Option<String>, Self), ResponsesError> {
-+        for part in messages.iter().skip(skip).flat_map(ModelRequest::user_prompts) {
++        for part in messages
++            .iter()
++            .skip(skip)
++            .flat_map(ModelRequest::user_prompts)
++        {
 +            if let UserContent::Parts(parts) = &part.content {
 +                for part in parts {
 +                    validate_user_part(part)?;
@@ -32119,7 +32161,7 @@ index 6b4a9c5..2946e7b 100644
  }
  
  fn user_content_to_wire(content: &UserContent) -> Result<InputMessageContent, ResponsesError> {
-@@ -142,20 +216,7 @@ fn user_content_to_wire(content: &UserContent) -> Result<InputMessageContent, Re
+@@ -142,20 +220,7 @@ fn user_content_to_wire(content: &UserContent) -> Result<InputMessageContent, Re
                              detail: None,
                          });
                      }
@@ -32141,7 +32183,7 @@ index 6b4a9c5..2946e7b 100644
                  }
              }
              Ok(InputMessageContent::Parts(converted))
-@@ -188,48 +249,65 @@ fn builtin_tool_return_item(tool_return: &BuiltinToolReturnPart) -> InputItem {
+@@ -188,48 +253,65 @@ fn builtin_tool_return_item(tool_return: &BuiltinToolReturnPart) -> InputItem {
      })
  }
  
@@ -32247,7 +32289,7 @@ index 6b4a9c5..2946e7b 100644
  }
  
  /// Map completed output items back onto serdesAI response parts (used by the
-@@ -239,7 +317,9 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
+@@ -239,7 +321,9 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
      output
          .iter()
          .map(|item| match item {
@@ -32258,7 +32300,7 @@ index 6b4a9c5..2946e7b 100644
                  let text = content
                      .iter()
                      .map(|part| match part {
-@@ -248,9 +328,22 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
+@@ -248,9 +332,22 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
                      })
                      .collect::<Vec<_>>()
                      .join("");
@@ -32283,7 +32325,7 @@ index 6b4a9c5..2946e7b 100644
                  let text = summary
                      .iter()
                      .map(|part| part.text.as_str())
-@@ -259,7 +352,19 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
+@@ -259,7 +356,19 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
                          "
  ",
                      );
@@ -32304,7 +32346,7 @@ index 6b4a9c5..2946e7b 100644
              }
              OutputItem::FunctionCall {
                  name,
-@@ -268,7 +373,7 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
+@@ -268,7 +377,7 @@ pub fn parts_from_output(output: &[OutputItem]) -> Vec<ModelResponsePart> {
                  ..
              } => ModelResponsePart::ToolCall(ToolCallPart {
                  tool_name: name.clone(),
@@ -32313,7 +32355,7 @@ index 6b4a9c5..2946e7b 100644
                  tool_call_id: Some(call_id.clone()),
                  id: None,
                  provider_details: None,
-@@ -399,7 +504,7 @@ pub fn input_to_history(
+@@ -399,7 +508,7 @@ pub fn input_to_history(
                  flush_tool_returns(&mut history, &mut pending);
                  push_message_role(&mut history, role, content.as_ref())?;
              }
@@ -32322,7 +32364,7 @@ index 6b4a9c5..2946e7b 100644
                  flush_assistant(&mut history, &mut pending);
                  flush_tool_returns(&mut history, &mut pending);
                  push_message_role(&mut history, role, content.as_ref())?;
-@@ -606,6 +711,7 @@ pub fn output_items_from_response(response: &ModelResponse) -> Vec<OutputItem> {
+@@ -606,6 +715,7 @@ pub fn output_items_from_response(response: &ModelResponse) -> Vec<OutputItem> {
          .iter()
          .filter_map(|part| match part {
              ModelResponsePart::Text(text) => Some(OutputItem::Message {
@@ -32330,7 +32372,7 @@ index 6b4a9c5..2946e7b 100644
                  id: new_id("msg_"),
                  role: "assistant".to_string(),
                  status: OutputItemStatus::Completed,
-@@ -618,6 +724,7 @@ pub fn output_items_from_response(response: &ModelResponse) -> Vec<OutputItem> {
+@@ -618,6 +728,7 @@ pub fn output_items_from_response(response: &ModelResponse) -> Vec<OutputItem> {
                  id: new_id("rs_"),
                  summary: vec![SummaryTextItem::new(thinking.content.clone())],
                  encrypted_content: None,
@@ -36148,10 +36190,10 @@ index 0000000..f24cce5
 +}
 diff --git a/vendor/serdes-ai-responses/tests/codex_redirect.rs b/vendor/serdes-ai-responses/tests/codex_redirect.rs
 new file mode 100644
-index 0000000..ee3ba90
+index 0000000..1cf4a05
 --- /dev/null
 +++ b/vendor/serdes-ai-responses/tests/codex_redirect.rs
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,89 @@
 +//! The production Codex client must report a redirect as a typed status error and never
 +//! follow it: the bearer token and request body belong to the configured endpoint only.
 +use serdes_ai_core::messages::ModelRequest;
@@ -36213,9 +36255,10 @@ index 0000000..ee3ba90
 +            )
 +            .unwrap();
 +        });
-+        let model = OpenResponsesModel::new("fixture", format!("http://127.0.0.1:{port}/responses"))
-+            .codex_http()
-+            .bearer("secret-token");
++        let model =
++            OpenResponsesModel::new("fixture", format!("http://127.0.0.1:{port}/responses"))
++                .codex_http()
++                .bearer("secret-token");
 +
 +        let error = model
 +            .request(
@@ -36516,10 +36559,10 @@ index c7ba268..0000000
 -}
 diff --git a/vendor/serdes-ai-responses/tests/streamed_request.rs b/vendor/serdes-ai-responses/tests/streamed_request.rs
 new file mode 100644
-index 0000000..2b9e488
+index 0000000..4807b23
 --- /dev/null
 +++ b/vendor/serdes-ai-responses/tests/streamed_request.rs
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,101 @@
 +//! Every HTTP mode sends its body once, chunked, with no `Content-Length`, and publishes
 +//! the digest of exactly the bytes the peer received.
 +use serdes_ai_core::messages::ModelRequest;
@@ -36587,11 +36630,14 @@ index 0000000..2b9e488
 +            let (mut stream, _) = listener.accept().unwrap();
 +            let request = read_chunked_request(&mut stream);
 +            stream
-+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
++                .write_all(
++                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                )
 +                .unwrap();
 +            request
 +        });
-+        let model = OpenResponsesModel::new("fixture", format!("http://127.0.0.1:{port}/responses"));
++        let model =
++            OpenResponsesModel::new("fixture", format!("http://127.0.0.1:{port}/responses"));
 +        let model = if codex { model.codex_http() } else { model };
 +        let history = SharedHistory::new(large_history());
 +        let collector = Collector::default();
