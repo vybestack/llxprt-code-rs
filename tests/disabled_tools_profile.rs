@@ -6,10 +6,14 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::process::Command;
+#[allow(dead_code)]
+#[path = "../src/test_loopback.rs"]
+mod loopback;
 
 fn read_body(stream: &mut std::net::TcpStream) -> Value {
     let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
     let mut length = None;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
@@ -19,11 +23,20 @@ fn read_body(stream: &mut std::net::TcpStream) -> Value {
         if let Some((key, value)) = line.split_once(':') {
             if key.eq_ignore_ascii_case("content-length") {
                 length = Some(value.trim().parse::<usize>().unwrap());
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+            {
+                chunked = true;
             }
         }
     }
-    let mut bytes = vec![0; length.unwrap()];
-    reader.read_exact(&mut bytes).unwrap();
+    let bytes = if chunked {
+        loopback::dechunk_body(&mut reader).unwrap()
+    } else {
+        let mut bytes = vec![0; length.unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        bytes
+    };
     serde_json::from_slice(&bytes).unwrap()
 }
 

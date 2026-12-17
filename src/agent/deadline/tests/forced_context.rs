@@ -1,8 +1,9 @@
-//! Forced summary recovery uses the original paused clock and cancellation owner.
+//! A provider context verdict on the forced summary is returned on the original paused
+//! clock; there is no second attempt.
 use super::*;
 
 #[test]
-fn forced_context_recovery_never_restarts_the_turn_clock() {
+fn forced_context_verdict_is_returned_without_a_second_attempt() {
     let read = |id: &str| ToolCall {
         id: id.into(),
         name: "read_file".into(),
@@ -18,7 +19,6 @@ fn forced_context_recovery_never_restarts_the_turn_clock() {
                 delay: Duration::from_secs(1),
                 result: Err("context length exceeded".into()),
             },
-            reply(6, "natural final summary", vec![]),
         ],
         Some(10),
     );
@@ -27,7 +27,10 @@ fn forced_context_recovery_never_restarts_the_turn_clock() {
         "evidence line\n".repeat(1000),
     )
     .unwrap();
-    fixture.assert_timeout(6, 3);
+    let error = fixture.run().unwrap_err();
+    assert_eq!(error.key, "context-limit");
+    assert_eq!(fixture.agent.model_calls(), 5);
+    assert_eq!(fixture.active.get(), 0);
     let state = fixture.store.snapshot().unwrap();
     for ordinal in 0..state.branches[0].round_count {
         let round = fixture

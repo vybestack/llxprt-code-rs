@@ -3,8 +3,10 @@
 use super::stream::OpenAIStreamParser;
 use super::types::*;
 use crate::error::{ModelError, TransportDetail};
+use crate::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
 use crate::model::{Model, ModelRequestParameters, StreamedResponse, ToolChoice};
 use crate::profile::{openai_gpt4o_profile, ModelProfile};
+use crate::upload::{self, Upload};
 use async_trait::async_trait;
 use base64::Engine;
 use reqwest::Client;
@@ -18,7 +20,10 @@ use serdes_ai_core::{
     RequestUsage,
 };
 use serdes_ai_tools::ToolDefinition;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Build the chat-completions URL from a base URL. Only `chat/completions` is
@@ -357,7 +362,17 @@ impl OpenAIChatModel {
             model: self,
             requests: messages,
         };
+        self.build_request_with(messages, settings, params, stream)
+    }
 
+    /// Build the request body around any serializable message list.
+    fn build_request_with<M>(
+        &self,
+        messages: M,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+        stream: bool,
+    ) -> ChatCompletionRequest<M> {
         let tools = if params.tools.is_empty() {
             None
         } else {
@@ -544,6 +559,40 @@ impl Serialize for ChatMessages<'_> {
     }
 }
 
+/// The message list written from a [`RecordSource`] one request at a time.
+///
+/// Each request is converted and written before the next is read, so the history is never
+/// resident. A source failure ends serialization: the body is left unfinished and the
+/// failure is kept for the caller to report as itself.
+struct ChatRecordMessages<'a> {
+    model: &'a OpenAIChatModel,
+    source: RefCell<Box<dyn RecordSource>>,
+    failure: Rc<RefCell<Option<SourceError>>>,
+}
+
+impl Serialize for ChatRecordMessages<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut source = self.source.borrow_mut();
+        loop {
+            match source.advance() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    let message = error.to_string();
+                    *self.failure.borrow_mut() = Some(error);
+                    return Err(S::Error::custom(message));
+                }
+            }
+            for part in &source.current().parts {
+                seq.serialize_element(&self.model.convert_part(part))?;
+            }
+        }
+        seq.end()
+    }
+}
+
 #[async_trait]
 impl Model for OpenAIChatModel {
     fn name(&self) -> &str {
@@ -564,8 +613,80 @@ impl Model for OpenAIChatModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
-        let body = self.build_request(messages, settings, params, false);
+        self.request_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
 
+    async fn request_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        let response = self.post_body(history, settings, params, false).await?;
+
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            // The bounded body stays out of the public diagnostic: it is carried as a
+            // typed, bounded prefix so the host can classify (429 throttle versus
+            // quota exhaustion versus 5xx) and render on its own scrubbed path.
+            let detail = crate::response::transport_detail(response).await?;
+            return Err(self.handle_error_response(status, detail));
+        }
+
+        self.parse_response(crate::response::json::<ChatCompletionResponse>(response).await?)
+    }
+
+    async fn request_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        let response = self.post_records(feed, settings, params, false).await?;
+
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let detail = crate::response::transport_detail(response).await?;
+            return Err(self.handle_error_response(status, detail));
+        }
+
+        self.parse_response(crate::response::json::<ChatCompletionResponse>(response).await?)
+    }
+
+    async fn request_stream(
+        &self,
+        messages: &[ModelRequest],
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        self.request_stream_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
+
+    async fn request_stream_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        let response = self.post_body(history, settings, params, true).await?;
+
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let detail = crate::response::transport_detail(response).await?;
+            return Err(self.handle_error_response(status, detail));
+        }
+
+        let parser = OpenAIStreamParser::new(crate::response::stream(response));
+
+        Ok(Box::pin(parser))
+    }
+}
+
+impl OpenAIChatModel {
+    /// The POST with its headers; the body is attached by the caller.
+    fn http_request(&self, settings: &ModelSettings) -> reqwest::RequestBuilder {
         let timeout = settings.timeout.unwrap_or(self.default_timeout);
 
         // A credential-less (local OpenAI-compatible) endpoint resolves to the empty key;
@@ -585,72 +706,77 @@ impl Model for OpenAIChatModel {
         if let Some(ref project) = self.project {
             request = request.header("OpenAI-Project", project);
         }
-
-        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-        let bytes = crate::telemetry::wire_projection(bytes)?;
-        crate::telemetry::request_sent();
-        let response = request.body(bytes).send().await?;
-        crate::telemetry::headers();
-
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            // The bounded body stays out of the public diagnostic: it is carried as a
-            // typed, bounded prefix so the host can classify (429 throttle versus
-            // quota exhaustion versus 5xx) and render on its own scrubbed path.
-            let detail = crate::response::transport_detail(response).await?;
-            return Err(self.handle_error_response(status, detail));
-        }
-
-        self.parse_response(crate::response::json::<ChatCompletionResponse>(response).await?)
+        request
     }
 
-    async fn request_stream(
+    /// POST the request body, written in one pass from a lease on `history`.
+    async fn post_body(
         &self,
-        messages: &[ModelRequest],
+        history: &SharedHistory,
         settings: &ModelSettings,
         params: &ModelRequestParameters,
-    ) -> Result<StreamedResponse, ModelError> {
-        let body = self.build_request(messages, settings, params, true);
-
-        let timeout = settings.timeout.unwrap_or(self.default_timeout);
-
-        // Same credential-less rule as `request`: no key, no Authorization header.
-        let mut request = self
-            .client
-            .post(self.route())
-            .header("Content-Type", "application/json")
-            .timeout(timeout);
-        if !self.api_key.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.api_key));
-        }
-
-        if let Some(ref org) = self.organization {
-            request = request.header("OpenAI-Organization", org);
-        }
-        if let Some(ref project) = self.project {
-            request = request.header("OpenAI-Project", project);
-        }
-
-        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-        let bytes = crate::telemetry::wire_projection(bytes)?;
-        crate::telemetry::request_sent();
-        let response = request.body(bytes).send().await?;
+        stream: bool,
+    ) -> Result<reqwest::Response, ModelError> {
+        let request = self.http_request(settings);
+        let upload = {
+            let model = self.clone();
+            let history = history.lease();
+            let settings = settings.clone();
+            let params = params.clone();
+            Upload::start(move |writer| {
+                let body = model.build_request(&history, &settings, &params, stream);
+                writer.ready();
+                writer.json(&body)
+            })
+        };
+        let response = upload::post(request, upload).await?;
         crate::telemetry::headers();
+        Ok(response)
+    }
 
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            // The bounded body stays out of the public diagnostic: it is carried as a
-            // typed, bounded prefix so the host can classify (429 throttle versus
-            // quota exhaustion versus 5xx) and render on its own scrubbed path.
-            let detail = crate::response::transport_detail(response).await?;
-            return Err(self.handle_error_response(status, detail));
-        }
-
-        let parser = OpenAIStreamParser::new(crate::response::stream(response));
-
-        Ok(Box::pin(parser))
+    /// POST a body written one record at a time from a fresh pass over `feed`.
+    ///
+    /// A pass that cannot be opened is refused before any connection exists. A record that
+    /// cannot be read while the body is written ends the body unfinished: no byte derived
+    /// from that record or a later one is sent and the failure is reported as itself.
+    async fn post_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+        stream: bool,
+    ) -> Result<reqwest::Response, ModelError> {
+        let request = self.http_request(settings);
+        let upload = {
+            let model = self.clone();
+            let settings = settings.clone();
+            let params = params.clone();
+            Upload::start(move |writer| {
+                let source = feed
+                    .open()
+                    .map_err(|error| ModelError::History(error.to_string()))?;
+                let failure = Rc::new(RefCell::new(None));
+                let messages = ChatRecordMessages {
+                    model: &model,
+                    source: RefCell::new(source),
+                    failure: Rc::clone(&failure),
+                };
+                let body = model.build_request_with(messages, &settings, &params, stream);
+                writer.ready();
+                writer.json(&body).map_err(|error| match failure.take() {
+                    Some(source) => ModelError::History(source.to_string()),
+                    None => error,
+                })
+            })
+        };
+        let response = upload::post(request, upload).await?;
+        crate::telemetry::headers();
+        Ok(response)
     }
 }
+
+#[cfg(test)]
+mod records_tests;
 
 #[cfg(test)]
 mod tests {

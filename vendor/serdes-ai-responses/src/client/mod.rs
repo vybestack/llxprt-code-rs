@@ -10,19 +10,28 @@ mod lifecycle;
 mod sse;
 mod sse_json;
 
-use crate::convert::{history_to_wire, tool_choice_to_wire, tool_to_wire, CodexInputs};
+use crate::convert::{
+    emit_request, history_to_wire, tool_choice_to_wire, tool_to_wire, validate_user_part,
+    WireInputs,
+};
+use crate::error::ResponsesError;
 use crate::error::{codes, WsErrorEnvelope};
 use crate::types::{
     CreateResponseRequest, ReasoningSettings, ResponseObject, ResponseStatus, StreamEvent,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
-use serde::Serialize;
+use serde::ser::{Error as _, SerializeSeq as _};
+use serde::{Serialize, Serializer};
 use serdes_ai_core::messages::{ModelRequest, ModelRequestPart, ModelResponseStreamEvent};
 use serdes_ai_core::FinishReason;
 use serdes_ai_core::{ModelResponse, ModelSettings, RequestUsage};
+use serdes_ai_models::history::{
+    HistoryLease, RecordFeed, RecordSource, SharedHistory, SourceError,
+};
 use serdes_ai_models::model::{Model, ModelRequestParameters, StreamedResponse};
 use serdes_ai_models::profile::{openai_gpt4o_profile, ModelProfile};
+use serdes_ai_models::upload::{self, Canceller, Upload};
 use serdes_ai_models::ModelError;
 use serdes_ai_streaming::websocket::{WebSocketConfig, WebSocketStream, WsStreamMessage};
 use serdes_ai_tools::ToolDefinition;
@@ -30,11 +39,30 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
 
+/// The request body producer a spawned HTTP task is currently feeding. The task owns the
+/// upload, but an aborted task is only dropped when its runtime next polls it, so the
+/// guard that aborts it also cancels the producer directly.
+#[derive(Clone, Default)]
+struct CancelSlot(Arc<std::sync::Mutex<Option<Canceller>>>);
+
+impl CancelSlot {
+    fn set(&self, canceller: Canceller) {
+        *self.0.lock().expect("cancel slot mutex") = Some(canceller);
+    }
+
+    fn cancel(&self) {
+        if let Some(canceller) = self.0.lock().expect("cancel slot mutex").take() {
+            canceller.cancel();
+        }
+    }
+}
+
 /// Dropping a request or its stream must cancel the one owning HTTP task.
-struct AbortOnDrop(tokio::task::AbortHandle);
+struct AbortOnDrop(tokio::task::AbortHandle, CancelSlot);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+        self.1.cancel();
     }
 }
 
@@ -186,6 +214,7 @@ impl OpenResponsesModel {
                 reasoning: None,
                 prompt_cache_key: None,
                 http: serdes_ai_models::model_http_client_builder()
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .expect("model HTTP client construction must succeed"),
                 profile: openai_gpt4o_profile(),
@@ -360,12 +389,12 @@ async fn run_ws_turn(
             kind: "response.create",
             response: &request,
         };
-        tracing::debug!(frame = %serde_json::to_string(&frame).unwrap_or_default(), "sending response.create");
+        // One serialization: the digest covers the exact text that is sent.
+        let text = serde_json::to_string(&frame).map_err(ModelError::Serialization)?;
+        serdes_ai_models::telemetry::observe_request(text.as_bytes());
 
         let socket = session.socket.as_mut().expect("socket ensured above");
-        let bytes = serde_json::to_vec(&frame).map_err(ModelError::Serialization)?;
-        serdes_ai_models::telemetry::wire_projection(bytes)?;
-        let mut outcome = match socket.send_json(&frame).await {
+        let mut outcome = match socket.send_text(text).await {
             Ok(()) => None,
             Err(e) => Some(if streamed_any {
                 AttemptOutcome::Failed(ModelError::Connection(e.to_string()))
@@ -666,11 +695,21 @@ impl Model for OpenResponsesModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
+        self.request_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
+
+    async fn request_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
         match self.inner.transport {
             Transport::WebSocket => {
                 let mut sink = CollectSink(Vec::new());
                 let response =
-                    run_ws_turn(&self.inner, messages, settings, params, &mut sink).await?;
+                    run_ws_turn(&self.inner, history, settings, params, &mut sink).await?;
                 Ok(response_from_events(
                     sink.0,
                     &self.inner.model_name,
@@ -678,9 +717,23 @@ impl Model for OpenResponsesModel {
                 ))
             }
             Transport::Http if self.inner.codex_http => {
-                self.run_codex_http_turn(messages, settings, params).await
+                self.run_codex_http_turn(history, settings, params).await
             }
-            Transport::Http => self.run_http_turn(messages, settings, params).await,
+            Transport::Http => self.run_http_turn(history, settings, params).await,
+        }
+    }
+
+    async fn request_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        match self.inner.transport {
+            Transport::Http if self.inner.codex_http => {
+                self.run_codex_http_records(feed, settings, params).await
+            }
+            _ => Err(ModelError::not_supported("request records")),
         }
     }
 
@@ -690,23 +743,37 @@ impl Model for OpenResponsesModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<StreamedResponse, ModelError> {
+        self.request_stream_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
+
+    async fn request_stream_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
         let (tx, rx) = mpsc::channel::<Result<ModelResponseStreamEvent, ModelError>>(64);
         let inner = Arc::clone(&self.inner);
-        let messages: Vec<ModelRequest> = messages.to_vec();
+        let history = history.lease();
         let settings = settings.clone();
         let params = params.clone();
+        let upload = CancelSlot::default();
+        let task_upload = upload.clone();
 
         let task = tokio::spawn(async move {
             let result = match inner.transport {
                 Transport::WebSocket => {
                     let mut sink = ChannelSink(&tx);
-                    run_ws_turn(&inner, &messages, &settings, &params, &mut sink)
+                    run_ws_turn(&inner, &history, &settings, &params, &mut sink)
                         .await
                         .map(|_| ())
                 }
-                Transport::Http => run_http_stream(&inner, &messages, &settings, &params, &tx)
-                    .await
-                    .map(|_| ()),
+                Transport::Http => {
+                    run_http_stream(&inner, &history, &settings, &params, &tx, &task_upload)
+                        .await
+                        .map(|_| ())
+                }
             };
             if let Err(error) = result {
                 // A failure after events escaped still reaches the caller as
@@ -715,7 +782,7 @@ impl Model for OpenResponsesModel {
             }
         });
 
-        let abort = AbortOnDrop(task.abort_handle());
+        let abort = AbortOnDrop(task.abort_handle(), upload);
         Ok(Box::pin(ReceiverStream::new(rx).map(move |item| {
             let _ = &abort;
             item
@@ -824,41 +891,241 @@ fn response_from_events(
     }
 }
 
+/// What differs between the HTTP bodies this client sends.
+struct HttpTurn {
+    /// Requests already delivered on the session; ignored by the full-replay codex contract.
+    skip: usize,
+    previous_response_id: Option<String>,
+    stream: bool,
+}
+
+/// The input of an HTTP body: the codex contract always sends a list, the chained
+/// contract sends an empty string when nothing is new.
+enum HttpInput<'a> {
+    Empty,
+    Items(WireInputs<'a>),
+    Records(RecordInputs),
+}
+
+impl Serialize for HttpInput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Empty => serializer.serialize_str(""),
+            Self::Items(items) => items.serialize(serializer),
+            Self::Records(records) => records.serialize(serializer),
+        }
+    }
+}
+
+/// Input items written from a record source one request at a time. The source is read as the
+/// body is written; a read failure ends the body and is kept for the caller to report.
+struct RecordInputs {
+    source: std::cell::RefCell<Box<dyn RecordSource>>,
+    failure: std::rc::Rc<std::cell::RefCell<Option<SourceError>>>,
+}
+
+impl Serialize for RecordInputs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut source = self.source.borrow_mut();
+        loop {
+            match source.advance() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    let message = error.to_string();
+                    *self.failure.borrow_mut() = Some(error);
+                    return Err(S::Error::custom(message));
+                }
+            }
+            emit_request(
+                source.current(),
+                &|error: ResponsesError| S::Error::custom(error),
+                &mut |item| seq.serialize_element(&item),
+            )?;
+        }
+        seq.end()
+    }
+}
+
+fn history_error(error: impl std::fmt::Display) -> ModelError {
+    ModelError::History(error.to_string())
+}
+
+/// One pass over the records before any connection: the instructions the request carries and
+/// the input checks `WireInputs::new` makes for a slice.
+fn records_preflight(feed: &dyn RecordFeed) -> Result<Option<String>, ModelError> {
+    let mut source = feed.open().map_err(history_error)?;
+    let mut system = Vec::new();
+    while source.advance().map_err(history_error)? {
+        let request = source.current();
+        system.extend(request.system_prompts().map(|part| part.content.clone()));
+        for prompt in request.user_prompts() {
+            if let serdes_ai_core::messages::UserContent::Parts(parts) = &prompt.content {
+                for part in parts {
+                    validate_user_part(part).map_err(client_error)?;
+                }
+            }
+        }
+    }
+    Ok((!system.is_empty()).then(|| system.join("\n\n")))
+}
+
+/// Validate `messages` and select the request for one HTTP attempt. Conversion happens
+/// while the body is written, one item at a time.
+fn http_request<'a>(
+    inner: &Inner,
+    messages: &'a [ModelRequest],
+    settings: &ModelSettings,
+    params: &ModelRequestParameters,
+    turn: &HttpTurn,
+) -> Result<CreateResponseRequest<HttpInput<'a>>, ModelError> {
+    // The codex contract replays the full input: nothing is stored, so no turn can be
+    // skipped as already-sent.
+    let skip = if inner.codex_http { 0 } else { turn.skip };
+    let (instructions, inputs) = WireInputs::new(messages, skip).map_err(client_error)?;
+    let input = if inputs.is_empty() && !inner.codex_http {
+        HttpInput::Empty
+    } else {
+        HttpInput::Items(inputs)
+    };
+    let mut request = request_fields(
+        inner,
+        settings,
+        params,
+        (instructions, input),
+        turn.previous_response_id.clone(),
+        true,
+    );
+    request.stream = Some(turn.stream);
+    Ok(request)
+}
+
+/// The body of one codex HTTP attempt written from a feed. Each attempt opens a fresh pass over
+/// the same pinned view, so a reissue regenerates the body rather than replaying a stream.
+fn records_upload(
+    inner: &Arc<Inner>,
+    feed: Arc<dyn RecordFeed>,
+    instructions: Option<String>,
+    settings: &ModelSettings,
+    params: &ModelRequestParameters,
+    turn: HttpTurn,
+) -> Upload {
+    let inner = Arc::clone(inner);
+    let settings = settings.clone();
+    let params = params.clone();
+    Upload::start(move |writer| {
+        let source = feed.open().map_err(history_error)?;
+        let failure = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let inputs = HttpInput::Records(RecordInputs {
+            source: std::cell::RefCell::new(source),
+            failure: std::rc::Rc::clone(&failure),
+        });
+        let mut request = request_fields(
+            &inner,
+            &settings,
+            &params,
+            (instructions, inputs),
+            turn.previous_response_id,
+            true,
+        );
+        request.stream = Some(turn.stream);
+        writer.ready();
+        writer.json(&request).map_err(|error| match failure.take() {
+            Some(source) => history_error(source),
+            None => error,
+        })
+    })
+}
+
+/// Start writing the body for one HTTP attempt. Each attempt regenerates it from the history.
+fn http_upload(
+    inner: &Arc<Inner>,
+    history: HistoryLease,
+    settings: &ModelSettings,
+    params: &ModelRequestParameters,
+    turn: HttpTurn,
+) -> Upload {
+    let inner = Arc::clone(inner);
+    let settings = settings.clone();
+    let params = params.clone();
+    Upload::start(move |writer| {
+        let request = http_request(&inner, &history, &settings, &params, &turn)?;
+        writer.ready();
+        writer.json(&request)
+    })
+}
+
 impl OpenResponsesModel {
-    /// One codex HTTP turn: the SSE request runs on a task, its events are
-    /// drained and folded into a complete response.
+    /// One codex HTTP turn: the request is sent from a streamed body, then the SSE reader
+    /// runs on a task, its events are drained and folded into a complete response.
     async fn run_codex_http_turn(
         &self,
-        messages: &[ModelRequest],
+        history: &SharedHistory,
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
-        let inputs = CodexInputs::new(messages).map_err(client_error)?;
-        let mut request = request_fields(&self.inner, settings, params, inputs, None, false);
-        request.stream = Some(true);
-        let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-        let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
-        let timeout = settings.timeout;
+        let _session = self.inner.session.lock().await;
+        let upload = http_upload(
+            &self.inner,
+            history.lease(),
+            settings,
+            params,
+            HttpTurn {
+                skip: 0,
+                previous_response_id: None,
+                stream: true,
+            },
+        );
+        self.finish_codex_http(upload, settings).await
+    }
+
+    /// The codex HTTP turn written from `feed`. The instructions and input checks are one pass
+    /// before any connection; the body then reads the records as it is written.
+    async fn run_codex_http_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        let _session = self.inner.session.lock().await;
+        let instructions = records_preflight(feed.as_ref())?;
+        let upload = records_upload(
+            &self.inner,
+            feed,
+            instructions,
+            settings,
+            params,
+            HttpTurn {
+                skip: 0,
+                previous_response_id: None,
+                stream: true,
+            },
+        );
+        self.finish_codex_http(upload, settings).await
+    }
+
+    /// Sends one codex HTTP body and folds its SSE reply into a complete response.
+    async fn finish_codex_http(
+        &self,
+        upload: Upload,
+        settings: &ModelSettings,
+    ) -> Result<ModelResponse, ModelError> {
+        let inner = &self.inner;
+        let response = send_http_stream(inner, upload, settings.timeout).await?;
+        if !response.status().is_success() {
+            let detail = serdes_ai_models::error::TransportDetail::from_response(response).await?;
+            return Err(ModelError::Transport(detail));
+        }
         let (tx, mut rx) = mpsc::channel::<Result<ModelResponseStreamEvent, ModelError>>(64);
-        let inner = Arc::clone(&self.inner);
         let collector = serdes_ai_models::telemetry::current();
         let task = tokio::spawn(async move {
-            let future = async {
-                let _session = inner.session.lock().await;
-                let response = send_http_stream(&inner, bytes.into(), timeout).await?;
-                if !response.status().is_success() {
-                    let detail =
-                        serdes_ai_models::error::TransportDetail::from_response(response).await?;
-                    return Err(ModelError::Transport(detail));
-                }
-                read_http_stream(response, &tx).await
-            };
             match collector {
-                Some(collector) => collector.scope(future).await,
-                None => future.await,
+                Some(collector) => collector.scope(read_http_stream(response, &tx)).await,
+                None => read_http_stream(response, &tx).await,
             }
         });
-        let _abort = AbortOnDrop(task.abort_handle());
+        let _abort = AbortOnDrop(task.abort_handle(), CancelSlot::default());
         let mut events = Vec::new();
         while let Some(item) = rx.recv().await {
             match item {
@@ -866,7 +1133,7 @@ impl OpenResponsesModel {
                 Err(error) => return Err(retain_sse_evidence(error, events.len())),
             }
         }
-        // `run_http_stream` fails the stream on any wire error; the join
+        // `read_http_stream` fails the stream on any wire error; the join
         // result must propagate that error, not just the JoinError.
         let terminal_id = task
             .await
@@ -883,11 +1150,12 @@ impl OpenResponsesModel {
     /// mode; the codex contract uses [`Self::run_codex_http_turn`]).
     async fn run_http_turn(
         &self,
-        messages: &[ModelRequest],
+        history: &SharedHistory,
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
         let inner = &self.inner;
+        let messages: &[ModelRequest] = history;
         let mut session = inner.session.lock().await;
 
         for _attempt in 0..MAX_ATTEMPTS {
@@ -898,25 +1166,29 @@ impl OpenResponsesModel {
                 0
             };
             let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
-            let mut request =
-                build_request(inner, messages, settings, params, skip, previous, true)?;
-            request.stream = Some(false);
+            let upload = http_upload(
+                inner,
+                history.lease(),
+                settings,
+                params,
+                HttpTurn {
+                    skip,
+                    previous_response_id: previous,
+                    stream: false,
+                },
+            );
 
-            let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-            let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
             let mut http = inner
                 .http
                 .post(&inner.endpoint)
-                .header("Content-Type", "application/json")
-                .body(bytes);
+                .header("Content-Type", "application/json");
             for (name, value) in &inner.headers {
                 http = http.header(name, value);
             }
             if let Some(timeout) = settings.timeout {
                 http = http.timeout(timeout);
             }
-            serdes_ai_models::telemetry::request_sent();
-            let response = http.send().await.map_err(ModelError::from)?;
+            let response = upload::post(http, upload).await?;
 
             if !response.status().is_success() {
                 serdes_ai_models::telemetry::headers();
@@ -1005,12 +1277,14 @@ fn retain_sse_evidence(error: ModelError, events: usize) -> ModelError {
 /// events may already have escaped. A typed preterminal transport interruption
 /// lets the host reissue only the folded request, whose partial reply never escaped.
 async fn run_http_stream(
-    inner: &Inner,
-    messages: &[ModelRequest],
+    inner: &Arc<Inner>,
+    history: &HistoryLease,
     settings: &ModelSettings,
     params: &ModelRequestParameters,
     tx: &mpsc::Sender<Result<ModelResponseStreamEvent, ModelError>>,
+    upload_slot: &CancelSlot,
 ) -> Result<Option<String>, ModelError> {
+    let messages: &[ModelRequest] = history;
     let mut session = inner.session.lock().await;
 
     let response = loop {
@@ -1021,12 +1295,19 @@ async fn run_http_stream(
             0
         };
         let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
-        let mut request = build_request(inner, messages, settings, params, skip, previous, true)?;
-        request.stream = Some(true);
-
-        let bytes = serde_json::to_vec(&request).map_err(ModelError::Serialization)?;
-        let bytes = serdes_ai_models::telemetry::wire_projection(bytes)?;
-        let response = send_http_stream(inner, bytes.into(), settings.timeout).await?;
+        let upload = http_upload(
+            inner,
+            history.clone(),
+            settings,
+            params,
+            HttpTurn {
+                skip,
+                previous_response_id: previous,
+                stream: true,
+            },
+        );
+        upload_slot.set(upload.canceller());
+        let response = send_http_stream(inner, upload, settings.timeout).await?;
         if response.status().is_success() {
             break response;
         }
@@ -1056,22 +1337,20 @@ async fn run_http_stream(
 
 async fn send_http_stream(
     inner: &Inner,
-    body: reqwest::Body,
+    upload: Upload,
     timeout: Option<std::time::Duration>,
 ) -> Result<reqwest::Response, ModelError> {
     let mut http = inner
         .http
         .post(&inner.endpoint)
-        .header("Content-Type", "application/json")
-        .body(body);
+        .header("Content-Type", "application/json");
     for (name, value) in &inner.headers {
         http = http.header(name, value);
     }
     if let Some(timeout) = timeout {
         http = http.timeout(timeout);
     }
-    serdes_ai_models::telemetry::request_sent();
-    let response = http.send().await.map_err(ModelError::from)?;
+    let response = upload::post(http, upload).await?;
     serdes_ai_models::telemetry::headers();
     Ok(response)
 }
@@ -1211,6 +1490,111 @@ mod tests {
             .try_for_each(|byte| decoder.byte(byte).map(|_| ()))
             .is_err());
     }
+    fn sample_history() -> Vec<serdes_ai_core::messages::ModelRequest> {
+        use serdes_ai_core::messages::ModelRequest;
+        use serdes_ai_core::messages::{
+            BinaryImage, ImageContent, ImageMediaType, ModelRequestPart, ModelResponse,
+            ModelResponsePart, ThinkingPart, ToolCallPart, ToolReturnPart, UserContent,
+            UserContentPart,
+        };
+        let mut first = ModelRequest::new();
+        first.add_system_prompt("be exact \u{1F980}");
+        first.add_user_prompt("hello \"quoted\" \u{e9}\n<tag>");
+        let mut parts = ModelRequest::new();
+        parts.add_user_prompt(UserContent::Parts(vec![
+            UserContentPart::Text {
+                text: "look".into(),
+            },
+            UserContentPart::Image {
+                image: ImageContent::Binary(BinaryImage::new(
+                    vec![0, 1, 2, 250],
+                    ImageMediaType::Png,
+                )),
+            },
+        ]));
+        let reply = ModelResponse::with_parts(vec![
+            ModelResponsePart::Thinking(
+                ThinkingPart::new("plan")
+                    .with_id("rs_1")
+                    .with_provider_details(
+                        serde_json::json!({"encrypted_content":"abc","summary":[{"type":"summary_text","text":"s"}]})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
+            ),
+            ModelResponsePart::text("answer"),
+            ModelResponsePart::ToolCall(
+                ToolCallPart::new("read_file", "{\"path\": \"a b\" }").with_tool_call_id("call_1"),
+            ),
+        ]);
+        let mut replay = ModelRequest::new();
+        replay.add_part(ModelRequestPart::ModelResponse(Box::new(reply)));
+        let mut results = ModelRequest::new();
+        results.add_part(ModelRequestPart::ToolReturn(
+            ToolReturnPart::success("read_file", "contents \u{0}\u{1f}")
+                .with_tool_call_id("call_1"),
+        ));
+        vec![first, parts, replay, results]
+    }
+
+    #[test]
+    fn streamed_http_requests_serialize_exactly_as_the_buffered_requests() {
+        use super::*;
+        let history = sample_history();
+        let settings = ModelSettings {
+            temperature: Some(0.25),
+            max_tokens: Some(512),
+            extra: Some(serde_json::json!({"context_epoch": 3})),
+            ..Default::default()
+        };
+        let params = ModelRequestParameters::default();
+        for codex in [false, true] {
+            let model = OpenResponsesModel::new("fixture", "http://localhost")
+                .with_prompt_cache_key(Some("session".into()))
+                .with_reasoning(ReasoningSettings {
+                    effort: Some("high".into()),
+                    summary: Some(serde_json::json!("auto")),
+                });
+            let model = if codex { model.codex_http() } else { model };
+            let inner = &model.inner;
+            // Every skip: full replay, a chained suffix, and nothing new.
+            for (skip, previous) in [
+                (0, None),
+                (2, Some("resp_1".to_string())),
+                (history.len(), Some("resp_2".into())),
+            ] {
+                for stream in [false, true] {
+                    let turn = HttpTurn {
+                        skip,
+                        previous_response_id: previous.clone(),
+                        stream,
+                    };
+                    let streamed = serde_json::to_vec(
+                        &http_request(inner, &history, &settings, &params, &turn).unwrap(),
+                    )
+                    .unwrap();
+                    let mut buffered = build_request(
+                        inner,
+                        &history,
+                        &settings,
+                        &params,
+                        skip,
+                        previous.clone(),
+                        true,
+                    )
+                    .unwrap();
+                    buffered.stream = Some(stream);
+                    assert_eq!(
+                        String::from_utf8(streamed).unwrap(),
+                        serde_json::to_string(&buffered).unwrap(),
+                        "codex={codex} skip={skip} stream={stream}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn epoch_cache_key_changes_only_at_checkpoint_and_disabled_stays_absent() {
         use super::*;

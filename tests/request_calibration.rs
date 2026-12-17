@@ -3,7 +3,6 @@
 mod loopback;
 use loopback::Connection as TcpStream;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -78,14 +77,37 @@ fn reply(provider: &str, input: u64) -> Value {
                 "prompt_tokens_details":{"cached_tokens":50},"completion_tokens_details":{"reasoning_tokens":2}}})
     }
 }
-fn bound(output: &Output) -> Value {
+fn telemetry(output: &Output) -> Value {
     let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(output.status.success(), "{envelope}");
     assert!(output.stderr.is_empty());
-    envelope["telemetry"]["rounds"][0]["request_bound"].clone()
+    envelope["telemetry"].clone()
 }
+fn first_call(output: &Output) -> Value {
+    telemetry(output)["rounds"][0].clone()
+}
+fn estimate(call: &Value) -> u64 {
+    call["request_token_estimate"].as_u64().unwrap()
+}
+fn neutral(call: &Value) -> u64 {
+    call["request_estimate_bytes"].as_u64().unwrap().div_ceil(3)
+}
+fn tool_reply(input: u64, output: u64) -> Value {
+    json!({"id":"chat","object":"chat.completion","created":1,"model":"fixture",
+        "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
+            "content":null,"tool_calls":[{"id":"read","type":"function",
+                "function":{"name":"read_file","arguments":"{\"path\":\"input\"}"}}]}}],
+        "usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":input+output}})
+}
+fn switch_model(root: &Path, model: &str) {
+    let path = root.join("profiles/calibrate.json");
+    let mut profile: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    profile["model"] = json!(model);
+    std::fs::write(path, profile.to_string()).unwrap();
+}
+
 #[test]
-fn exact_wire_usage_and_restart_margin_are_bound_to_route_model() {
+fn usage_baselines_survive_restart_and_reset_on_provider_switch() {
     for provider in ["openai", "anthropic"] {
         let work = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -97,55 +119,41 @@ fn exact_wire_usage_and_restart_margin_are_bound_to_route_model() {
             None,
         );
         let server = loopback::spawn(listener, move |listener| {
-            let mut wires = vec![];
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let wire = request(&mut stream);
-                wires.push(wire);
+                request(&mut stream);
                 send(&mut stream, &reply(provider, 10000));
             }
-            wires
         });
-        let first = bound(&run(work.path(), "first multilingual 中文"));
-        let second = bound(&run(work.path(), "second code fn main() {}"));
-        let address: Value = serde_json::from_slice(
-            &std::fs::read(work.path().join("profiles/calibrate.json")).unwrap(),
-        )
-        .unwrap();
-        let mut switched = address;
-        switched["model"] = json!("other-fixture");
-        std::fs::write(
-            work.path().join("profiles/calibrate.json"),
-            switched.to_string(),
-        )
-        .unwrap();
-        let third = bound(&run(work.path(), "third schema {}"));
-        let wires = server.join().unwrap();
-        for (b, wire) in [&first, &second, &third].into_iter().zip(wires) {
-            assert_eq!(b["wire_digest"], format!("{:x}", Sha256::digest(&wire)));
-            assert_eq!(b["wire_bytes"], wire.len() as u64);
-            assert_eq!(b["contract"]["tokenizer"], Value::Null);
-            assert_eq!(b["capability"], "tokenizer_unavailable_byte_heuristic");
-            assert_eq!(b["terms"]["output_reserve"], 100);
-            assert_eq!(
-                b["observed_input"],
-                if provider == "anthropic" {
-                    10080
-                } else {
-                    10000
-                }
-            );
+        let first = first_call(&run(work.path(), "first multilingual 中文"));
+        let second = first_call(&run(work.path(), "second code fn main() {}"));
+        switch_model(work.path(), "other-fixture");
+        let third_output = run(work.path(), "third schema {}");
+        let third = first_call(&third_output);
+        server.join().unwrap();
+        // Anthropic normalizes input by adding cache reads (50) and creation (30).
+        let observed = if provider == "anthropic" {
+            10080
+        } else {
+            10000
+        };
+        for call in [&first, &second, &third] {
+            assert!(call["request_bound"].is_null(), "{call}");
+            assert_eq!(call["input_tokens"], observed);
+            assert_eq!(call["reported_input_tokens"], 10000);
+            assert_eq!(call["output_tokens"], 5);
         }
-        assert!(first["margin"].is_null());
-        let residual =
-            first["observed_input"].as_u64().unwrap() - first["estimated_input"].as_u64().unwrap();
-        assert_eq!(second["margin"], residual);
-        assert_eq!(
-            second["bounded_input"],
-            second["estimated_input"].as_u64().unwrap() + residual
+        assert_eq!(estimate(&first), neutral(&first));
+        assert!(estimate(&first) < 10000, "{first}");
+        // After restart the baseline is the provider's count for the last request plus
+        // its reply, plus a small estimate for the new prompt.
+        assert!(
+            (observed + 5..observed + 5 + 1500).contains(&estimate(&second)),
+            "{second}"
         );
-        assert!(third["margin"].is_null());
-        assert_ne!(third["contract"], second["contract"]);
+        // A different model is a different input projection: nothing is borrowed.
+        assert_eq!(estimate(&third), neutral(&third));
+        assert!(estimate(&third) < 10000, "{third}");
         let state = llxprt_code_rs::session::SessionStore::read_transcript_at(
             &llxprt_code_rs::session::SessionId::parse("calibration").unwrap(),
             work.path(),
@@ -153,8 +161,39 @@ fn exact_wire_usage_and_restart_margin_are_bound_to_route_model() {
         .unwrap();
         let persisted =
             serde_json::to_value(state.branches[1].telemetry.as_ref().unwrap()).unwrap();
-        assert_eq!(persisted["rounds"][0]["request_bound"], second);
+        assert_eq!(persisted["rounds"][0], second);
     }
+}
+
+#[test]
+fn openai_chat_tool_follow_up_extends_the_reported_usage() {
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("input"), "small").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    profile(
+        work.path(),
+        listener.local_addr().unwrap(),
+        "fixture",
+        "openai",
+        None,
+    );
+    let server = loopback::spawn(listener, move |listener| {
+        let (mut stream, _) = listener.accept().unwrap();
+        request(&mut stream);
+        send(&mut stream, &tool_reply(20000, 50));
+        let (mut stream, _) = listener.accept().unwrap();
+        request(&mut stream);
+        send(&mut stream, &reply("openai", 20100));
+    });
+    let value = telemetry(&run(work.path(), "read input"));
+    server.join().unwrap();
+    let (opening, follow_up) = (&value["rounds"][0], &value["rounds"][1]);
+    assert_eq!(opening["reported_input_tokens"], 20000);
+    assert!(estimate(opening) < 20000, "{opening}");
+    assert!(
+        (20050..20050 + 2000).contains(&estimate(follow_up)),
+        "the follow-up must add the tool result to the reported count and reply: {follow_up}"
+    );
 }
 
 #[test]
@@ -170,8 +209,8 @@ fn calibrated_admission_refuses_before_send_after_restart() {
 
         listener
     });
-    let first = bound(&run(work.path(), "first"));
-    assert!(first["margin"].is_null());
+    let first = first_call(&run(work.path(), "first"));
+    assert!(first.get("calibration_miss_tokens").is_none());
     let listener = server.join().unwrap();
     listener.set_nonblocking(true).unwrap();
     let refused = run(work.path(), "second unchanged mandatory prompt");
@@ -189,13 +228,15 @@ fn calibrated_admission_refuses_before_send_after_restart() {
         listener.accept().is_err(),
         "calibrated refusal must not touch send"
     );
-    let measured = &envelope["telemetry"]["rounds"][0]["request_bound"];
-    assert!(measured["bounded_input"].as_u64().unwrap() > 30000);
-    assert!(measured["observed_input"].is_null());
+    let measured = &envelope["telemetry"]["rounds"][0];
+    assert!(estimate(measured) > 30000, "{measured}");
+    assert!(measured["request_bound"].is_null());
+    assert!(measured["reported_input_tokens"].is_null());
+    assert_ne!(measured["outcome"], "completed");
 }
 
 #[test]
-fn observed_margin_failure_is_typed_not_silently_accepted() {
+fn completed_calibration_miss_is_visible_and_widens_margin_after_restart() {
     let work = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     profile(
@@ -206,26 +247,60 @@ fn observed_margin_failure_is_typed_not_silently_accepted() {
         None,
     );
     let server = loopback::spawn(listener, move |listener| {
-        for input in [10000, 50000] {
+        for input in [100_000, 400_000, 120_000, 900_000, 800_000] {
             let (mut stream, _) = listener.accept().unwrap();
             request(&mut stream);
             send(&mut stream, &reply("openai", input));
         }
+        listener
     });
-    bound(&run(work.path(), "train"));
-    let output = run(work.path(), "held out");
-    server.join().unwrap();
+    let train = first_call(&run(work.path(), "train"));
+    assert!(train.get("calibration_miss_tokens").is_none());
+    let trained = 100_000 - estimate(&train);
+    let output = run(work.path(), "private miss prompt 中文");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(6));
-    assert_eq!(value["status"], "error");
-    assert!(value.to_string().contains("request-calibration"));
-    let measured = &value["telemetry"]["rounds"][0]["request_bound"];
-    assert_eq!(measured["observed_input"], 50000);
-    assert!(measured["bounded_input"].as_u64().unwrap() < 50000);
+    assert!(output.status.success(), "{value}");
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["summary"], "done");
+    let call = &value["telemetry"]["rounds"][0];
+    assert_eq!(call["outcome"], "completed");
+    assert!(!call.to_string().contains("private miss prompt"));
+    assert!(call["request_bound"].is_null());
+    // The completed reply stays successful; the miss is the observed count above the
+    // estimate plus the margin learned from the training call.
+    assert_eq!(
+        call["calibration_miss_tokens"],
+        400_000 - estimate(call) - trained
+    );
+    let state = llxprt_code_rs::session::SessionStore::read_transcript_at(
+        &llxprt_code_rs::session::SessionId::parse("calibration").unwrap(),
+        work.path(),
+    )
+    .unwrap();
+    let persisted = serde_json::to_value(state.branches[1].telemetry.as_ref().unwrap()).unwrap();
+    assert_eq!(persisted["rounds"][0], *call);
+    let widened = 400_000 - estimate(call);
+    assert!(widened > trained);
+    // A smaller residual does not shrink the margin.
+    let smaller = first_call(&run(work.path(), "after a smaller observation"));
+    assert!(smaller.get("calibration_miss_tokens").is_none());
+    // The next call after restart reveals the margin it was bound with.
+    let probe = first_call(&run(work.path(), "after restart"));
+    assert_eq!(
+        probe["calibration_miss_tokens"],
+        900_000 - estimate(&probe) - widened
+    );
+    // Another model has a different contract and learns its own margin from scratch.
+    switch_model(work.path(), "other-fixture");
+    let other = first_call(&run(work.path(), "other model"));
+    assert!(other.get("calibration_miss_tokens").is_none(), "{other}");
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err());
 }
 
 #[test]
-fn missing_tokenizer_keeps_recognized_overflow_one_shot_and_new_prompt() {
+fn server_context_rejection_is_returned_without_compaction_or_replay() {
     let work = tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("input"), "small").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -249,36 +324,25 @@ fn missing_tokenizer_keeps_recognized_overflow_one_shot_and_new_prompt() {
         request(&mut stream);
         send(&mut stream, &reply("openai", 100));
         let (mut stream, _) = listener.accept().unwrap();
-        let before = request(&mut stream);
+        request(&mut stream);
         let error = json!({"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}).to_string();
         write!(stream,"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",error.len()).unwrap();
         drop(stream);
-        let (mut stream, _) = listener.accept().unwrap();
-        let after = request(&mut stream);
-        assert!(after.len() < before.len());
-        for bytes in [before, after] {
-            let value: Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(value["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| m["role"] == "user" && m["content"] == "NEW mandatory 中文 unchanged"));
-        }
-        send(&mut stream, &reply("openai", 100));
-
         listener
     });
-    bound(&run(work.path(), "initial read input"));
+    first_call(&run(work.path(), "initial read input"));
     let output = run(work.path(), "NEW mandatory 中文 unchanged");
     let listener = server.join().unwrap();
     listener.set_nonblocking(true).unwrap();
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(output.status.success(), "{value}");
-    assert_eq!(value["telemetry"]["model_calls"], 2);
-    assert!(value["telemetry"]["rounds"][0]["request_bound"]["observed_input"].is_null());
-    assert_eq!(
-        value["telemetry"]["rounds"][1]["request_bound"]["capability"],
-        "tokenizer_unavailable_byte_heuristic"
+    assert_eq!(value["status"], "error", "{value}");
+    assert_eq!(value["error"]["code"], "context-limit");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("provider context-limit"), "{message}");
+    assert!(message.contains("not compacted or resent"), "{message}");
+    assert_eq!(value["telemetry"]["model_calls"], 1);
+    assert!(
+        listener.accept().is_err(),
+        "a server context rejection must not be replayed"
     );
-    assert!(listener.accept().is_err());
 }

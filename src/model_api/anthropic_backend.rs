@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serdes_ai::core::ModelRequest;
+use serdes_ai::models::history::SharedHistory;
 use serdes_ai::models::Model as _;
 use serdes_ai::ModelSettings;
 
@@ -35,7 +36,7 @@ impl AnthropicBackend {
 
     async fn request_async(
         &self,
-        requests: &[ModelRequest],
+        history: &SharedHistory,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, BackendError> {
         let params = SerdeAiParams {
@@ -45,8 +46,8 @@ impl AnthropicBackend {
         let started = std::time::Instant::now();
         let response = self
             .model
-            .request(
-                requests,
+            .request_shared(
+                history,
                 &self.model_settings,
                 &params.to_model_request_parameters(),
             )
@@ -74,8 +75,19 @@ impl ChatBackend for AnthropicBackend {
         tools: &'a [crate::tools::ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
         Box::pin(async move {
+            self.request_shared(&SharedHistory::copied_from(requests), tools)
+                .await
+        })
+    }
+
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.request_async(requests, tools).await
+            self.request_async(history, tools).await
         })
     }
 

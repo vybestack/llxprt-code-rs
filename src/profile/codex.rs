@@ -66,7 +66,7 @@ fn parse_endpoint(
     name: &str,
     settings: &mut EphemeralSettings,
 ) -> Result<(), String> {
-    let endpoint = required_string(map, "base-url", name)?;
+    let endpoint = optional_string(map, "base-url", name)?.unwrap_or(CODEX_PROFILE_ENDPOINT);
     if endpoint != CODEX_PROFILE_ENDPOINT {
         return Err(format!(
             "profile {name:?}: Codex 'base-url' must use the fixed production endpoint"
@@ -89,24 +89,32 @@ fn parse_common(
     }
     settings.context_limit = Some(context_limit);
 
-    let max_turns = required_i64(map, "maxTurnsPerPrompt", name)?;
-    if max_turns != -1 && max_turns < 1 {
-        return Err(format!(
-            "profile {name:?}: 'maxTurnsPerPrompt' must be -1 (unlimited) or a positive integer"
-        ));
+    if let Some(value) = map.get("maxTurnsPerPrompt") {
+        let max_turns = value
+            .as_i64()
+            .ok_or_else(|| format!("profile {name:?}: 'maxTurnsPerPrompt' must be an integer"))?;
+        if max_turns != -1 && max_turns < 1 {
+            return Err(format!(
+                "profile {name:?}: 'maxTurnsPerPrompt' must be -1 (unlimited) or a positive integer"
+            ));
+        }
+        settings.max_turns_per_prompt = Some(max_turns);
     }
-    settings.max_turns_per_prompt = Some(max_turns);
     settings.max_tool_calls_per_prompt = match map.get("maxToolCallsPerPrompt") {
         Some(value) => MaxToolCalls::parse(value, name)?,
         None => MaxToolCalls::Unset,
     };
-    let loop_detection = required_bool(map, "loopDetectionEnabled", name)?;
-    if loop_detection {
-        return Err(format!(
-            "profile {name:?}: Codex loop detection is not supported by this runtime"
-        ));
+    if let Some(value) = map.get("loopDetectionEnabled") {
+        let loop_detection = value
+            .as_bool()
+            .ok_or_else(|| format!("profile {name:?}: 'loopDetectionEnabled' must be a boolean"))?;
+        if loop_detection {
+            return Err(format!(
+                "profile {name:?}: Codex loop detection is not supported by this runtime"
+            ));
+        }
+        settings.loop_detection_enabled = Some(false);
     }
-    settings.loop_detection_enabled = Some(false);
 
     require_exact_string(map, "emojifilter", "auto", name)?;
     settings.disabled_tools = parse_disabled_tools(map, name)?;
@@ -115,7 +123,17 @@ fn parse_common(
 }
 
 fn parse_reasoning(map: &Map<String, Value>, name: &str) -> Result<Option<String>, String> {
-    let enabled = required_bool(map, "reasoning.enabled", name)?;
+    let Some(enabled) = map.get("reasoning.enabled") else {
+        if map.contains_key("reasoning.effort") || map.contains_key("reasoning.summary") {
+            return Err(format!(
+                "profile {name:?}: reasoning effort or summary requires 'reasoning.enabled'"
+            ));
+        }
+        return Ok(None);
+    };
+    let enabled = enabled
+        .as_bool()
+        .ok_or_else(|| format!("profile {name:?}: 'reasoning.enabled' must be a boolean"))?;
     if !enabled {
         if map.contains_key("reasoning.effort") || map.contains_key("reasoning.summary") {
             return Err(format!(
@@ -347,25 +365,11 @@ fn optional_string<'a>(
         .transpose()
 }
 
-fn required_bool(map: &Map<String, Value>, key: &str, name: &str) -> Result<bool, String> {
-    map.get(key)
-        .ok_or_else(|| format!("profile {name:?}: missing required setting '{key}'"))?
-        .as_bool()
-        .ok_or_else(|| format!("profile {name:?}: '{key}' must be a boolean"))
-}
-
 fn required_u64(map: &Map<String, Value>, key: &str, name: &str) -> Result<u64, String> {
     map.get(key)
         .ok_or_else(|| format!("profile {name:?}: missing required setting '{key}'"))?
         .as_u64()
         .ok_or_else(|| format!("profile {name:?}: '{key}' must be a non-negative integer"))
-}
-
-fn required_i64(map: &Map<String, Value>, key: &str, name: &str) -> Result<i64, String> {
-    map.get(key)
-        .ok_or_else(|| format!("profile {name:?}: missing required setting '{key}'"))?
-        .as_i64()
-        .ok_or_else(|| format!("profile {name:?}: '{key}' must be an integer"))
 }
 
 fn require_exact_bool(
@@ -374,7 +378,12 @@ fn require_exact_bool(
     expected: bool,
     name: &str,
 ) -> Result<(), String> {
-    let value = required_bool(map, key, name)?;
+    let Some(value) = map.get(key) else {
+        return Ok(());
+    };
+    let value = value
+        .as_bool()
+        .ok_or_else(|| format!("profile {name:?}: '{key}' must be a boolean"))?;
     if value == expected {
         Ok(())
     } else {
@@ -388,7 +397,9 @@ fn require_exact_string(
     expected: &str,
     name: &str,
 ) -> Result<(), String> {
-    let value = required_string(map, key, name)?;
+    let Some(value) = optional_string(map, key, name)? else {
+        return Ok(());
+    };
     if value == expected {
         Ok(())
     } else {

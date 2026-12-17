@@ -202,9 +202,11 @@ fn correction_obeys_request_budget_and_original_turn_deadline() {
     let store =
         SessionStore::load_at(&SessionId::parse("retry-budget").unwrap(), cwd.path()).unwrap();
     let reserved = store.start_request(None, None, "P", cwd.path()).unwrap();
-    let Err(RoundFailure::ToolCallRefusal(message)) =
-        turn.round(&mut Vec::new(), &[], (&store, &reserved, 1))
-    else {
+    let Err(RoundFailure::ToolCallRefusal(message)) = turn.round(
+        &mut crate::agent::history::History::resident(Vec::new()),
+        &[],
+        (&store, &reserved, 1),
+    ) else {
         panic!("correction ignored the request budget");
     };
     assert!(message.contains("request budget"));
@@ -251,7 +253,11 @@ fn correction_obeys_request_budget_and_original_turn_deadline() {
     let original_deadline = turn.deadline;
     let _entered = runtime.enter();
     assert!(matches!(
-        turn.round(&mut Vec::new(), &[], (&store, &reserved, 1)),
+        turn.round(
+            &mut crate::agent::history::History::resident(Vec::new()),
+            &[],
+            (&store, &reserved, 1)
+        ),
         Err(RoundFailure::TurnTime)
     ));
     assert_eq!(agent.model_calls(), 2, "the corrective request was polled");

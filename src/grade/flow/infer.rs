@@ -27,6 +27,16 @@ pub(super) fn infer_expr(
                 LocalKind::Unknown
             }
         }
+        // Unwrapping a fallible crypto constructor such as `new_from_slice` keeps its value.
+        syn::Expr::Try(attempt) => infer_expr(&attempt.expr, locals, crypto),
+        syn::Expr::MethodCall(call)
+            if matches!(
+                call.method.to_string().as_str(),
+                "unwrap" | "expect" | "map_err"
+            ) =>
+        {
+            infer_expr(&call.receiver, locals, crypto)
+        }
         syn::Expr::Reference(reference) => infer_expr(&reference.expr, locals, crypto),
         syn::Expr::Group(group) => infer_expr(&group.expr, locals, crypto),
         syn::Expr::Paren(paren) => infer_expr(&paren.expr, locals, crypto),

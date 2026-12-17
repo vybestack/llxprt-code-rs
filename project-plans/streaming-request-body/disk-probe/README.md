@@ -1,0 +1,7 @@
+# Disk probe notes
+
+[`disk_probe.py`](disk_probe.py) seeds new synthetic sessions, then takes four file inventories around a resumed two-POST OpenAI Chat turn. The [disk operations report](../disk-operations.md#reproduction-and-evidence) has the exact commands and raw evidence paths. Each run creates its own private `/tmp` directory, uses only `127.0.0.1` and a fixture-only key, and leaves its private snapshots and profiles for verification. Remove only your own scratch directory after checking it. Do not use configured profiles, credentials, existing sessions, `sudo`, or a real endpoint. `LLXPRT_BIN`, if set, must select a trusted local executable. The script does not require a debugger or privileged tracing.
+
+The earlier volume comparison is a separate experiment. Its driver, summary and external sample are `/tmp/rsdiag-1645/drive.py`, `/tmp/rsdiag-1645/drive-results.md` and `/tmp/rsdiag-1645/ext2-sample.txt`. That driver delayed the first fixture response and compared store placement. The file inventory driver does not introduce that delay or compare volumes. See [volume timing evidence](../disk-map.md#separate-volume-timing-evidence).
+
+The probes used the existing release executable reported as `48c135a8`; the lifecycle source reference is `e09e7c7a`. Neither disk experiment captured per-syscall or physical device I/O. No raw session files or request bodies are included here.

@@ -9,6 +9,7 @@ use crate::adapter::{ChatBackend, LlmUsage};
 use crate::cache_output::{Observation, RunCache, Snapshot};
 use crate::tools::ToolSpec;
 use serdes_ai::core::ModelRequest;
+use serdes_ai::models::history::SharedHistory;
 
 #[derive(Clone, Copy)]
 pub(super) enum InputAccounting {
@@ -121,6 +122,12 @@ impl ObservedBackend {
             latest: RefCell::new(None),
         }
     }
+
+    fn observe(&self, result: crate::adapter::LlmResult) -> crate::adapter::LlmResult {
+        let observation = self.run.borrow_mut().record(self.accounting, &result.usage);
+        *self.latest.borrow_mut() = Some(observation);
+        result
+    }
 }
 
 impl ChatBackend for ObservedBackend {
@@ -164,15 +171,38 @@ impl ChatBackend for ObservedBackend {
     ) -> crate::adapter::ModelFuture<'a> {
         Box::pin(async move {
             let result = self.inner.request(requests, tools).await?;
-            let mut run = self.run.borrow_mut();
-            let observation = run.record(self.accounting, &result.usage);
-            *self.latest.borrow_mut() = Some(observation);
-            Ok(result)
+            Ok(self.observe(result))
+        })
+    }
+
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
+        tools: &'a [ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
+            let result = self.inner.request_shared(history, tools).await?;
+            Ok(self.observe(result))
         })
     }
 
     fn request_calls(&self) -> usize {
         self.inner.request_calls()
+    }
+
+    fn streams_history(&self) -> bool {
+        self.inner.streams_history()
+    }
+
+    fn request_records<'a>(
+        &'a self,
+        feed: std::sync::Arc<dyn serdes_ai::models::history::RecordFeed>,
+        tools: &'a [ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
+            let result = self.inner.request_records(feed, tools).await?;
+            Ok(self.observe(result))
+        })
     }
 
     fn cache_observation(&self) -> Option<Snapshot> {

@@ -881,13 +881,13 @@ Also add an ASCII-only runner flappy.py that uses these functions and test_flapp
         ),
         dsflash_scenario_spec(
             "encryption",
-            "Create a small Rust LIBRARY crate whose package name is exactly filecrypt (the [package] name = filecrypt) for file encryption. Use an established crypto crate from crates.io as a real [dependencies] entry (aes-gcm, chacha20poly1305, or aead), and derive the key from the password. src/lib.rs MUST expose EXACTLY this public API that an external consumer compiles against:
+            "Create a small Rust LIBRARY crate whose package name is exactly filecrypt (the [package] name = filecrypt) for file encryption. Use an established authenticated encryption crate from crates.io as a real [dependencies] entry, and derive the key from the password. Grading uses Cargo offline with vendored sources. Use aes-gcm = \"=0.10.3\" or chacha20poly1305 = \"=0.10.1\". Available supporting versions are aead 0.5.2 (traits, not a cipher), pbkdf2 0.12.2 with the sha2 feature, sha2 0.10.9, and rand 0.8.7. Avoid dependencies outside the offline closure. src/lib.rs MUST expose EXACTLY this public API that an external consumer compiles against:
 \
 pub fn encrypt(password: &str, plaintext: &[u8]) -> Result<Vec<u8>, String>;
 \
 pub fn decrypt(password: &str, ciphertext: &[u8]) -> Result<Vec<u8>, String>;
 \
-A hidden consumer depends on this crate by path and runs tests that assert: ciphertext differs from the plaintext, encrypt-then-decrypt roundtrips, decrypt with a WRONG password returns Err, and decrypt of a TAMPERED ciphertext returns Err. Wire the crate's own roundtrip and wrong-password tests into cargo test and run them; they must pass. cargo is available on this machine and may fetch crates from crates.io.".into(),
+A hidden consumer depends on this crate by path and runs tests that assert: ciphertext differs from the plaintext, encrypt-then-decrypt roundtrips, decrypt with a WRONG password returns Err, and decrypt of a TAMPERED ciphertext returns Err. Put the crate's own roundtrip and wrong-password integration tests in tests/roundtrip.rs and run cargo test; they must pass. Your own cargo test can resolve crates from crates.io; the grader cannot fetch dependencies.".into(),
             6,
             vec![],
         ),

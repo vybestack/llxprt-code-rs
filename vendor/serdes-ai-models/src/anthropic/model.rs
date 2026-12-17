@@ -3,8 +3,10 @@
 use super::stream::AnthropicStreamParser;
 use super::types::*;
 use crate::error::ModelError;
+use crate::history::SharedHistory;
 use crate::model::{Model, ModelRequestParameters, StreamedResponse, ToolChoice};
 use crate::profile::{anthropic_claude_profile, ModelProfile};
+use crate::upload::{self, Upload};
 use async_trait::async_trait;
 use base64::Engine;
 use reqwest::Client;
@@ -751,8 +753,67 @@ impl Model for AnthropicModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
-        let body = self.build_request(messages, settings, params, false);
+        self.request_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
 
+    async fn request_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        let response = self.post_body(history, settings, params, false).await?;
+
+        if !response.status().is_success() {
+            let detail = crate::response::transport_detail(response).await?;
+            return Err(crate::response::status_transport_error(detail));
+        }
+
+        let resp: MessagesResponse = crate::response::json(response).await?;
+
+        self.parse_response(resp)
+    }
+
+    async fn request_stream(
+        &self,
+        messages: &[ModelRequest],
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        self.request_stream_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
+
+    async fn request_stream_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        let response = self.post_body(history, settings, params, true).await?;
+
+        if !response.status().is_success() {
+            let detail = crate::response::transport_detail(response).await?;
+            return Err(crate::response::status_transport_error(detail));
+        }
+
+        let byte_stream = crate::response::stream(response);
+        let parser = AnthropicStreamParser::new(byte_stream);
+
+        Ok(Box::pin(parser))
+    }
+}
+
+impl AnthropicModel {
+    /// POST the request body, written in one pass from a lease on `history`.
+    async fn post_body(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+        stream: bool,
+    ) -> Result<reqwest::Response, ModelError> {
         let timeout = settings.timeout.unwrap_or(self.default_timeout);
 
         let mut request = self
@@ -773,63 +834,20 @@ impl Model for AnthropicModel {
             request = request.header("anthropic-beta", "prompt-caching-2024-07-31");
         }
 
-        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-        let bytes = crate::telemetry::wire_projection(bytes)?;
-        crate::telemetry::request_sent();
-        let response = request.body(bytes).send().await?;
+        let upload = {
+            let model = self.clone();
+            let history = history.lease();
+            let settings = settings.clone();
+            let params = params.clone();
+            Upload::start(move |writer| {
+                let body = model.build_request(&history, &settings, &params, stream);
+                writer.ready();
+                writer.json(&body)
+            })
+        };
+        let response = upload::post(request, upload).await?;
         crate::telemetry::headers();
-
-        if !response.status().is_success() {
-            let detail = crate::response::transport_detail(response).await?;
-            return Err(crate::response::status_transport_error(detail));
-        }
-
-        let resp: MessagesResponse = crate::response::json(response).await?;
-
-        self.parse_response(resp)
-    }
-
-    async fn request_stream(
-        &self,
-        messages: &[ModelRequest],
-        settings: &ModelSettings,
-        params: &ModelRequestParameters,
-    ) -> Result<StreamedResponse, ModelError> {
-        let body = self.build_request(messages, settings, params, true);
-
-        let timeout = settings.timeout.unwrap_or(self.default_timeout);
-
-        let mut request = self
-            .client
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", &self.api_version)
-            .header("Content-Type", "application/json")
-            .timeout(timeout);
-
-        if self.enable_thinking {
-            request = request.header("anthropic-beta", "interleaved-thinking-2025-05-14");
-        }
-
-        if self.enable_caching {
-            request = request.header("anthropic-beta", "prompt-caching-2024-07-31");
-        }
-
-        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-        let bytes = crate::telemetry::wire_projection(bytes)?;
-        crate::telemetry::request_sent();
-        let response = request.body(bytes).send().await?;
-        crate::telemetry::headers();
-
-        if !response.status().is_success() {
-            let detail = crate::response::transport_detail(response).await?;
-            return Err(crate::response::status_transport_error(detail));
-        }
-
-        let byte_stream = crate::response::stream(response);
-        let parser = AnthropicStreamParser::new(byte_stream);
-
-        Ok(Box::pin(parser))
+        Ok(response)
     }
 }
 

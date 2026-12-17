@@ -269,17 +269,23 @@ impl TransportFailure {
         }
     }
 
-    /// Whether this failure authorizes automatic replay. A transient class alone
-    /// is not evidence that a sent request produced no output. Connect failures
-    /// precede acceptance; explicit retryable statuses report a refusal. Head/body
-    /// loss and ambiguous timeouts stay terminal. Responses stream interruptions
-    /// use their separate, durably recorded retry path.
+    /// A typed refusal of the initial connection, not an error while sending
+    /// or receiving. Only routes with redirects disabled may use this evidence.
+    pub(crate) fn connection_refused_before_send(&self) -> bool {
+        use serdes_ai::models::error::cause::TerminalCause;
+        self.kind == TransportKind::Connectivity
+            && self.origin == "connect"
+            && self.status.is_none()
+            && self.observation.cause == Some(TerminalCause::ConnectionRefused)
+    }
+
+    /// The existing HTTP-status reissue policy. Connectivity failures without an
+    /// HTTP status require separate proof and are never authorized here.
     pub fn permits_replay(&self) -> bool {
         self.kind.is_retryable()
-            && ((self.origin == "connect" && self.status.is_none())
-                || (self.origin == "status"
-                    && matches!(self.status, Some(408 | 429 | 500..=599))
-                    && (self.kind != TransportKind::RateLimit || self.status == Some(429))))
+            && self.origin == "status"
+            && matches!(self.status, Some(408 | 429 | 500..=599))
+            && (self.kind != TransportKind::RateLimit || self.status == Some(429))
     }
 
     /// The stable `error.code` component for this failure: the model code plus the
@@ -515,7 +521,7 @@ mod tests {
             assert!(!status_failure(status, "", None).permits_replay());
         }
         assert!(!status_failure(429, "insufficient_quota", None).permits_replay());
-        assert!(bare_failure(TransportKind::Connectivity, "connect").permits_replay());
+        assert!(!bare_failure(TransportKind::Connectivity, "connect").permits_replay());
         for origin in ["timeout", "request", "body", "decode", "unknown"] {
             let mut failure = bare_failure(TransportKind::Connectivity, origin);
             failure.body_prefix = Some("retryable status 429; no output produced".into());

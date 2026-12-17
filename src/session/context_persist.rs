@@ -124,10 +124,11 @@ pub(crate) struct ContextState {
     /// of this generation's own line instead of truncating them away
     /// (issue 102 restart).
     pub(crate) recovered_checkpoints: Option<Vec<u8>>,
-    pub(crate) request_prefixes: super::request_epoch::RequestPrefixes,
-    /// Key for digests of sealed request-prefix segments kept in plaintext
-    /// metadata, derived from the vault key; never persisted.
-    pub(crate) prefix_digest_key: [u8; 32],
+    /// The saved request prefixes: heads, the record index and open pack handles.
+    pub(crate) prefix: super::prefix::PrefixStore,
+    /// The prefix proof the installed generation carries, kept so a manifest rewrite for
+    /// that generation signs the same index and heads.
+    pub(super) prefix_committed: Cell<Option<(u64, super::prefix::PrefixProof)>>,
     /// What this process last committed for the two large artifacts, so an
     /// unchanged one is linked from the committed generation instead of being
     /// re-encoded. In memory only; a recovered state starts empty.
@@ -138,7 +139,6 @@ pub(crate) struct ContextState {
     pub(super) checkpoint_prefix: CheckpointPrefix,
     pub(super) policy_log: Option<super::policy_disk::PolicyLog>,
     pub(super) publication_unknown: bool,
-    pub(crate) request_prefix_encoding: std::cell::RefCell<Option<Vec<u8>>>,
     /// Live vault slots present in the last committed generation, empty after recovery.
     pub(crate) published_vault_slots: std::cell::RefCell<std::collections::HashSet<String>>,
     pub(crate) published_vault_identities:
@@ -175,6 +175,8 @@ pub(crate) struct ContextManifest<'a> {
     pub(super) format_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) spine: Option<super::spine_disk::SpineProof>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) prefix: Option<super::prefix::PrefixProof>,
     /// The generation this publication commits (issue 137): one more than the
     /// generation the process recovered, so a reopened store can tell its own
     /// generations apart and a torn slot fails validation.
@@ -200,6 +202,8 @@ pub(crate) struct ContextManifest<'a> {
 pub(crate) struct PersistedManifest {
     pub(super) format_version: u32,
     pub(super) spine: Option<super::spine_disk::SpineProof>,
+    #[serde(default)]
+    pub(super) prefix: Option<super::prefix::PrefixProof>,
     /// Generation the previous process committed.
     pub(crate) generation: u64,
     pub(crate) mode: String,
@@ -232,6 +236,7 @@ pub(super) use checkpoint::{parse as parse_checkpoints, CheckpointPrefix};
 #[cfg(test)]
 pub(crate) fn new_context_state(key: crate::context_store::vault::VaultKey) -> ContextState {
     context_state(
+        "test-session",
         key.as_slice(),
         crate::context_store::store::ContextStore::open(&key),
     )
@@ -250,14 +255,18 @@ pub(super) fn existing_context_state(store: &SessionStore) -> Result<ContextStat
             })
         }),
     );
-    Ok(context_state(&root, vault))
+    Ok(context_state(&store.session_id, &root, vault))
 }
 
-fn context_state(root: &[u8], store: crate::context_store::store::ContextStore) -> ContextState {
-    let prefix_digest_key =
-        super::keyed_digest::derive_key(root, b"llxprt request-prefix segment digest v1");
+fn context_state(
+    session_id: &str,
+    root: &[u8],
+    store: crate::context_store::store::ContextStore,
+) -> ContextState {
+    let root_array: [u8; 32] = root.try_into().expect("session root secret is 32 bytes");
     ContextState {
-        prefix_digest_key,
+        prefix: super::prefix::PrefixStore::new(session_id, &root_array),
+        prefix_committed: Cell::new(None),
         store,
         generation: 0,
         filters: crate::context_ingress::filter::FilterRegistry::new(),
@@ -272,7 +281,6 @@ fn context_state(root: &[u8], store: crate::context_store::store::ContextStore) 
             crate::context_kernel::events::GENESIS_CHECKSUM,
         ),
         recovered_checkpoints: None,
-        request_prefixes: Default::default(),
         published: std::cell::Cell::new(None),
         spine_disk: None,
         spine_manifest_key: super::spine_disk::manifest_key(root),
@@ -283,7 +291,6 @@ fn context_state(root: &[u8], store: crate::context_store::store::ContextStore) 
         )),
         policy_log: None,
         publication_unknown: false,
-        request_prefix_encoding: std::cell::RefCell::new(None),
         published_vault_slots: std::cell::RefCell::new(std::collections::HashSet::new()),
         published_vault_identities: std::cell::RefCell::new(std::collections::HashMap::new()),
     }
@@ -1022,6 +1029,7 @@ pub(crate) fn record_quiesce_fallback(store: &SessionStore, state: &ContextState
     let manifest = ContextManifest {
         format_version: super::STORE_VERSION,
         spine: None,
+        prefix: None,
         generation: state.generation,
         mode: state.store.mode().name(),
         quiesce: state.quiesce.as_deref(),
@@ -1072,8 +1080,15 @@ pub(crate) fn record_quiesce_manifest(store: &SessionStore, state: &ContextState
     let Some((generation, extent)) = state.spine_committed.get() else {
         return;
     };
-    let Ok(bytes) = super::context_publish::context_manifest_bytes(state, generation, Some(extent))
-    else {
+    let Some((_, prefix)) = state.prefix_committed.get() else {
+        return;
+    };
+    let Ok(bytes) = super::context_publish::context_manifest_bytes(
+        state,
+        generation,
+        Some(extent),
+        Some(prefix),
+    ) else {
         return;
     };
     let Ok(dir) = context_dir(store) else {

@@ -153,6 +153,8 @@ pub struct CodingAgent {
 }
 
 mod emission;
+mod history;
+use history::{History, SendView};
 mod error;
 pub use error::AgentError;
 mod helpers;
@@ -170,7 +172,7 @@ struct TurnUsage {
 }
 
 struct AttemptState {
-    requests: Vec<serdes_ai::core::ModelRequest>,
+    requests: History,
     rounds: Vec<RoundRecord>,
     // Some is the unassembled provider reply. Taking it transfers ownership to requests;
     // None means the answered tool batch is already assembled (including refusals).
@@ -518,7 +520,7 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        mut requests: Vec<serdes_ai::core::ModelRequest>,
+        mut requests: History,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
         self.renew(store, reserved)?;
@@ -698,16 +700,16 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &History,
         tools: &[crate::tools::ToolSpec],
         rounds: &[RoundRecord],
     ) -> Result<(), AgentError> {
-        if round_budget_exceeded(requests, tools, self.context_limit) {
+        if requests.over_budget(tools, self.context_limit) {
             return Err(self.dead(
                 store,
                 reserved,
                 "context-limit",
-                &context_exceeded_message(requests, tools, self.context_limit),
+                &requests.exceeded_message(tools, self.context_limit),
                 rounds,
             ));
         }
@@ -894,7 +896,6 @@ enum ToolCallFailure {
 }
 
 enum RoundFailure {
-    Calibration(request_budget::calibration::CalibrationError),
     RequestBound {
         limit: u64,
     },
@@ -918,9 +919,10 @@ enum RoundFailure {
 }
 
 impl RoundFailure {
+    /// Only the local pre-send refusal is recoverable by compaction. A provider's own
+    /// context verdict arrives after admission and is returned as it is.
     fn context_limit_message(&self) -> Option<String> {
         match self {
-            Self::Model(message) if is_context_limit_error(message) => Some(message.clone()),
             Self::RequestBound { limit } => {
                 Some(format!("calibrated request exceeds context limit {limit}"))
             }
@@ -931,6 +933,9 @@ impl RoundFailure {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod baseline_tests;
 
 #[cfg(test)]
 mod naming_projection_tests;

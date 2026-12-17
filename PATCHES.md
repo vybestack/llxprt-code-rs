@@ -8,13 +8,58 @@ before common server keep-alive limits prevents stale reuse while allowing
 back-to-back requests to share a connection. Redirect, proxy and request timeout
 settings are unchanged. No request is retried by this change.
 
-## Shared provider request bytes
+## Codex HTTP refuses redirects
 
-The JSON HTTP transports hand the finished buffer to Reqwest as `Bytes` and
-share its backing storage with the exact-byte collector. The admission gate
-still reads the final slice before send, including refused attempts. Collector
-snapshots share the same bytes, and the host takes and releases its handle when
-measuring the attempt. WebSocket framing is unchanged.
+The default `OpenResponsesModel` HTTP client now uses `redirect::Policy::none()`, like the
+Chat, Anthropic and OpenAI Responses clients. A 307 or 308 reaches the caller as a typed
+status error, so the bearer token and request body are never replayed to a redirect target.
+Streamed request bodies cannot be cloned for a redirect, so this precedes the streamed send.
+The shared pool idle timeout and every other client setting are unchanged. A direct loopback
+test (`tests/codex_redirect.rs`) checks that 307 and 308 are reported and not followed.
+
+## Streamed request bodies
+
+Chat, Anthropic Messages, OpenAI Responses, generic Responses HTTP and Codex HTTP write
+each request body once, as compact JSON, into an HTTP/1.1 `Transfer-Encoding: chunked`
+upload with no `Content-Length` and no counting pass. `serdes_ai_models::upload` runs the
+provider's body plan on a bounded blocking worker. A writer cuts the bytes into chunks of
+at most 32 KiB and hands them to a queue of two, which reqwest drains as an unknown-length
+body. A full queue blocks the writer, so application staging is at most 128 KiB per
+attempt. The plan validates its input and reports `ready` before the send; a rejected
+request, such as an unsupported Responses part, is returned as that typed error without
+opening a connection.
+
+The writer hashes the bytes as it writes them. `telemetry::Observation::request` carries
+the SHA-256 and length of the JSON bytes, not the chunk framing, and is published only
+after the producer has written the whole body. A cancelled or failed producer publishes
+nothing. The previous retained copy of the buffered body and the admission callback that
+read it (`Collector::with_wire_gate`, `wire_projection`, `Observation::wire`) are removed;
+the host checks the context limit before any body exists.
+
+`serdes_ai_models::history::SharedHistory` moves the host's request vector into an owning
+handle for the send, with no copy. Providers hand the worker a `HistoryLease`; the host
+takes the vector back with `into_vec`, which waits until every lease is released, so the
+history is not reused while a body is still being written. `Model::request_shared` and
+`Model::request_stream_shared` take that handle; the borrowed `request` and
+`request_stream` copy their input into one for callers that cannot give it up. The public
+Responses stream no longer deep-copies history and builds no owned input list: it leases
+the shared history and converts items while writing.
+
+Each retry or reissue builds a new body from the history. Dropping a request or stream
+cancels its upload without blocking: the queue closes, the writer wakes and the worker
+exits. An early HTTP status cancels the producer and keeps the status. A producer failure
+is returned as its own typed error and is never reported as a connection failure. The
+retained Responses tests read `Content-Length` or chunked requests; wire identity is
+checked against the buffered serializers.
+
+## Codex WebSocket single serialization
+
+A `response.create` frame is serialized once into an owned string. The telemetry digest
+(`telemetry::observe_request`) covers those exact UTF-8 bytes and the same string moves to
+`send_text`. The debug-level copy of the frame and the second serialization inside
+`send_json` are removed. Continuation suffixes, reconnects and stale-continuation replay are
+unchanged, and each resend serializes its own frame. WebSocket sends one complete text
+message; there is no fragmentation.
 
 ## Incremental OpenAI Chat messages
 
@@ -161,6 +206,24 @@ changing its transport. No transport behavior changes. The upstream revision and
 remain unchanged; the aggregate `SERDES-AI-0.2.6.patch` contains this delta and fixture
 updates. Cache usage interpretation and reporting live in the host provider layer.
 
+## Streaming request body, stage 5b: history read from a record source
+
+The models crate adds `RecordSource` (one forward pass over requests, lending one at a
+time) and `RecordFeed` (opens a fresh pass over the same pinned history), a
+`Model::request_records` method that refuses by default, and `ModelError::History` for a
+record that cannot be read while the body is written. The OpenAI Chat model writes its
+chunked body from a feed one request at a time through the stage 3 one-pass serializer,
+so the neutral history is not held during the send. The Codex HTTP client in the
+Responses crate does the same: `emit_request` converts one request into input items and
+the existing slice conversion now calls it, so both paths produce the same items. A
+verifying pass before any connection collects the instructions and runs the input checks
+that `WireInputs::new` makes for a slice. A record that fails to read ends the body
+without its terminating chunk and releases nothing derived from it or later records;
+each attempt opens a new pass, so a reissue regenerates the body from the same pinned
+view. Anthropic, OpenAI Responses and Codex WebSocket keep the resident-history path.
+The upstream revision and licenses are unchanged; the aggregate
+`SERDES-AI-0.2.6.patch` contains this delta.
+
 `llxprt-code-rs` depends on serdes-ai `=0.2.6` through the path dependency
 `vendor/serdes-ai` (`default-features = false, features = ["openai", "anthropic", "chatgpt-oauth"]`).
 The retained crates are based on the 0.2.6 release. The Responses client is based on the tested `serdes-ai-responses` subtree at Git commit `bd6aefc96f699276afb6384257b101039a663b5f`. The local transport patches below adapt those sources into one offline build.
@@ -213,7 +276,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `812fc97ff0d18dba6cdefa58003056e279f8b4bdb70bc702ebeb3b987eea897e`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `904425f277130a85fa774917f2af032e2b87e339dc5b506653ad1e366f7ef295`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:
@@ -691,13 +754,8 @@ preserves `unexpected-eof`; a controlled three-tool implementation executes edit
 Python tests, independently inspected/rerun. These do not establish the cause of historical
 Z.ai failures or prove a live-provider implementation mission completes.
 
-## Issue 171: exact request-bound wire handoff
+## Issue 171: exact request-bound wire handoff (superseded)
 
-The existing request-local transport collector now accepts a host-owned admission callback
-on the actual serialized send bytes. Chat, Messages, OpenAI Responses and Codex HTTP/frame
-paths call it before sending, without changing conversion, continuation selection or retry
-ownership. HTTP sends the exact same byte vector measured by the callback, with JSON content
-type retained. The transient collector payload is omitted from Debug and never persisted;
-the host retains only SHA-256, sizes, contract identity and bound terms. A typed RequestBound
-refusal is not a transport failure and is not eligible for transport retry. No tokenizer
-crate/data, registry dependency, license or cache-observation subsystem is added.
+The host-owned admission callback on the serialized send bytes is removed. The context
+limit is checked from provider-reported tokens and neutral estimates before any body is
+written; see "Streamed request bodies".

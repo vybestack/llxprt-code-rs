@@ -99,6 +99,10 @@ pub enum GatewayError {
     Indeterminate,
     #[error("provider class does not support unattended operation")]
     Unsupported,
+    #[error("request history could not be read: {0}")]
+    Source(String),
+    #[error("request history exceeds a tool identity limit")]
+    Limit,
 }
 /// Intentionally neither Clone nor serializable. Only the live writer receives it.
 pub struct SendPermit {

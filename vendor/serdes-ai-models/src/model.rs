@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::error::ModelError;
+use crate::history::{RecordFeed, SharedHistory};
 use crate::profile::ModelProfile;
 
 /// Parameters for a model request.
@@ -136,6 +137,42 @@ pub trait Model: Send + Sync {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<StreamedResponse, ModelError>;
+
+    /// Make a request from history the caller has handed over for the send.
+    ///
+    /// Models that stream their request body write it from a lease on `history` instead
+    /// of a copy. The default borrows the history for models that do not.
+    async fn request_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        self.request(history, settings, params).await
+    }
+
+    /// Streaming counterpart of [`Model::request_shared`].
+    async fn request_stream_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        self.request_stream(history, settings, params).await
+    }
+
+    /// Make a request whose history is read from `feed` while the body is written.
+    ///
+    /// Models that can serialize their body from a record at a time implement this; the
+    /// others refuse it, and the host sends them a resident [`SharedHistory`] instead.
+    async fn request_records(
+        &self,
+        _feed: Arc<dyn RecordFeed>,
+        _settings: &ModelSettings,
+        _params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        Err(ModelError::not_supported("request records"))
+    }
 
     /// Get the model profile (capabilities, schema transforms).
     fn profile(&self) -> &ModelProfile;

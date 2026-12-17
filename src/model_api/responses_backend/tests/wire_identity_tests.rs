@@ -70,6 +70,10 @@ fn response_items(index: usize, tool_call: bool) -> (Value, Value) {
 }
 
 fn response_stream(index: usize) -> String {
+    response_stream_with_usage(index, None)
+}
+
+fn response_stream_with_usage(index: usize, usage: Option<Value>) -> String {
     let tool_call = index == 0;
     let (reasoning, second_item) = response_items(index, tool_call);
 
@@ -87,17 +91,21 @@ fn response_stream(index: usize) -> String {
         "response":created
     })];
     push_output_events(&mut events, index, tool_call, [&reasoning, &second_item]);
+    let mut completed = json!({
+        "id":format!("wire-response-{index}"),
+        "object":"response",
+        "created_at":1,
+        "status":"completed",
+        "model":"gpt-6-astra",
+        "output":[]
+    });
+    if let Some(usage) = usage {
+        completed["usage"] = usage;
+    }
     events.push(json!({
         "type":"response.completed",
         "sequence_number":events.len(),
-        "response":{
-            "id":format!("wire-response-{index}"),
-            "object":"response",
-            "created_at":1,
-            "status":"completed",
-            "model":"gpt-6-astra",
-            "output":[]
-        }
+        "response":completed
     }));
     events
         .iter()
@@ -225,6 +233,7 @@ fn production_codex_wire_bodies_match_fixtures_across_agent_restart() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
     let server = crate::test_loopback::spawn(listener, move |listener| {
+        listener.keep_framing.set(true);
         let mut requests = Vec::new();
         for index in 0..3 {
             let (mut connection, _) = listener.accept().expect("accept Codex request");
@@ -257,10 +266,14 @@ fn production_codex_wire_bodies_match_fixtures_across_agent_restart() {
             request.headers["content-type"], "application/json",
             "codex/{case}"
         );
-        assert_eq!(
-            request.headers["content-length"],
-            request.body.len().to_string(),
-            "codex/{case}"
+        let framed = request
+            .headers
+            .get("transfer-encoding")
+            .is_some_and(|value| value.eq_ignore_ascii_case("chunked"));
+        assert!(framed, "codex/{case}: the body must be streamed chunked");
+        assert!(
+            !request.headers.contains_key("content-length"),
+            "codex/{case}: chunked request must omit content-length"
         );
     }
 
@@ -391,4 +404,70 @@ fn assert_codex_request_history(requests: &[CapturedRequest]) {
         .iter()
         .any(|item| item["type"] == "function_call_output" && item["call_id"] == "wire-call-0");
     assert!(replayed_output);
+}
+
+fn reported(input: u64, output: u64) -> Value {
+    json!({"input_tokens":input,"output_tokens":output,"total_tokens":input + output,
+        "input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}})
+}
+
+#[test]
+fn codex_tool_follow_up_and_restart_extend_reported_usage() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("input.txt"), "stable evidence\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let server = crate::test_loopback::spawn(listener, move |listener| {
+        for (index, usage) in [(0, (20_000, 50)), (1, (20_300, 9)), (2, (20_400, 5))] {
+            let (mut connection, _) = listener.accept().expect("accept Codex request");
+            read_codex_request(&mut connection);
+            let body = response_stream_with_usage(index, Some(reported(usage.0, usage.1)));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            connection
+                .write_all(response.as_bytes())
+                .expect("write Codex SSE response");
+        }
+    });
+    let session_id = SessionId::parse("codex-baseline").unwrap();
+    let store = SessionStore::load_at(&session_id, root.path()).unwrap();
+    let turn = |prompt: &str, tools: Option<usize>| {
+        let reserved = store
+            .start_request(None, None, prompt, root.path())
+            .unwrap();
+        let backend = super::super::ResponsesBackend::new(
+            codex_wire_fixture_model(port),
+            serdes_ai::ModelSettings {
+                timeout: Some(std::time::Duration::from_secs(10)),
+                ..Default::default()
+            },
+        );
+        CodingAgent::with_backend(Box::new(backend), root.path().to_owned(), false)
+            .with_max_tool_calls(tools)
+            .run(&store, &reserved)
+            .unwrap()
+            .telemetry
+            .unwrap()
+            .rounds
+    };
+    let first = turn(
+        "Read input.txt with read_file and report its contents.",
+        Some(1),
+    );
+    let second = turn("Continue and summarize the earlier result.", None);
+    server.join().expect("Codex fixture server");
+    assert!(first[0].request_token_estimate < 20_000);
+    assert_eq!(first[1].reported_input_tokens, Some(20_300));
+    // The tool follow-up adds its result to the first reply's reported count.
+    assert!(
+        (20_050..22_050).contains(&first[1].request_token_estimate),
+        "{first:?}"
+    );
+    // A new process resumes from the last reply's reported count.
+    assert!(
+        (20_309..22_309).contains(&second[0].request_token_estimate),
+        "{second:?}"
+    );
 }

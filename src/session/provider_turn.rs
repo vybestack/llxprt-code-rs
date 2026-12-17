@@ -314,6 +314,7 @@ fn recovered_calls(old: Vec<gateway::TurnRecord>) -> Result<Recovery, StoreError
     Ok(Recovery { rounds, replies })
 }
 
+mod bound_calls;
 pub(super) mod ledger;
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-//! F2 registered native tools with a real HTTP explicit-context verdict below guard.
+//! A real HTTP provider context verdict on the forced summary, below the local guard,
+//! is returned on its own attempt: the admitted request is not compacted or resent.
 //! Test-only public backend uses the existing Responses HTTP/typed error mapping;
 //! no credentials, profile switches, or production transport changes.
 #[path = "../src/test_loopback.rs"]
@@ -59,8 +60,8 @@ impl ChatBackend for Backend {
     }
 }
 
-fn response(index: usize, reject_twice: bool) -> (u16, Value) {
-    if index == 5 || (index == 6 && reject_twice) {
+fn response(index: usize) -> (u16, Value) {
+    if index == 5 {
         return (
             400,
             json!({"error":{"code":"context_length_exceeded","message":"maximum context length"}}),
@@ -85,8 +86,8 @@ fn response(index: usize, reject_twice: bool) -> (u16, Value) {
     )
 }
 
-fn server(listener: loopback::Listener, captured: Arc<Mutex<Vec<Value>>>, reject_twice: bool) {
-    for index in 1..=6 {
+fn server(listener: &loopback::Listener, captured: Arc<Mutex<Vec<Value>>>) {
+    for index in 1..=5 {
         let (mut socket, _) = listener.accept().unwrap();
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
@@ -111,7 +112,7 @@ fn server(listener: loopback::Listener, captured: Arc<Mutex<Vec<Value>>>, reject
             .lock()
             .unwrap()
             .push(serde_json::from_slice(&body).unwrap());
-        let (status, body) = response(index, reject_twice);
+        let (status, body) = response(index);
         let body = if status == 200 {
             let mut events = String::new();
             for (output_index, item) in body["output"].as_array().unwrap().iter().enumerate() {
@@ -144,7 +145,8 @@ fn server(listener: loopback::Listener, captured: Arc<Mutex<Vec<Value>>>, reject
     }
 }
 
-fn run(reject_twice: bool) {
+#[test]
+fn explicit_summary_rejection_below_guard_is_returned_without_a_second_attempt() {
     let work = tempfile::tempdir().unwrap();
     std::fs::write(
         work.path().join("evidence.txt"),
@@ -161,7 +163,8 @@ fn run(reject_twice: bool) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let recorded = captured.clone();
     let thread = loopback::spawn(listener, move |listener| {
-        server(listener, recorded, reject_twice)
+        server(&listener, recorded);
+        listener
     });
     let agent = CodingAgent::with_backend(
         Box::new(Backend {
@@ -172,90 +175,29 @@ fn run(reject_twice: bool) {
         false,
     );
     let result = agent.run(&store, &reserved);
-    assert_eq!(agent.model_calls(), 6, "run result: {result:?}");
-    if reject_twice {
-        let error = result.unwrap_err();
-        assert_eq!(error.key, "context-limit");
-        assert!(error.message.contains("retry after compaction"));
-    } else {
-        let result = result.unwrap();
-        assert_eq!(result.summary, "Natural final summary");
-        assert_eq!(result.tool_count, 3);
-        assert!(!result.replayed);
-    }
-    thread.join().unwrap();
+    let listener = thread.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "the rejected request must not be compacted and sent again"
+    );
+    assert_eq!(agent.model_calls(), 5, "run result: {result:?}");
+    let error = result.unwrap_err();
+    assert_eq!(error.key, "context-limit");
+    assert!(error.message.contains("not compacted or resent"));
     let captured = captured.lock().unwrap();
-    assert_eq!(captured.len(), 6);
-    let old = &captured[4];
-    let new = &captured[5];
-    let before = old.to_string().len();
-    let after = new.to_string().len();
-    println!("forced provider loopback wire bytes: {before} -> {after}");
-    assert!(before < 900000);
-    assert!(after < before - 20000);
-    let old = old["input"].as_array().unwrap();
-    let new = new["input"].as_array().unwrap();
-    assert_eq!(old.len(), new.len());
-    assert_eq!(old.last(), new.last());
-    assert!(new
-        .last()
-        .unwrap()
-        .to_string()
-        .contains("final plain-text summary"));
-    for (a, b) in old.iter().zip(new) {
-        if a["type"] != "function_call_output" || a["call_id"] == "r3" {
-            assert_eq!(a, b);
-        }
-    }
-    let results: Vec<_> = new
-        .iter()
-        .filter(|m| m["type"] == "function_call_output")
-        .collect();
-    assert_eq!(results.len(), 3);
-    for (index, result) in results.iter().enumerate() {
-        assert_eq!(result["call_id"], format!("r{}", index + 1));
-    }
-    assert!(results[0]["output"]
-        .as_str()
-        .unwrap()
-        .contains("CTXDIGEST v1"));
-    assert!(results[1]["output"]
-        .as_str()
-        .unwrap()
-        .contains("CTXDIGEST v1"));
-    assert!(results[2]["output"]
-        .as_str()
-        .unwrap()
-        .contains("evidence line"));
+    assert_eq!(captured.len(), 5);
+    assert!(captured[4].to_string().len() < 900000);
     let state = store.snapshot().unwrap();
     assert_eq!(
         state.branches[0].lifecycle,
-        if reject_twice {
-            llxprt_code_rs::session::Lifecycle::Failed
-        } else {
-            llxprt_code_rs::session::Lifecycle::Completed
-        }
+        llxprt_code_rs::session::Lifecycle::Failed
     );
-    assert!(store
-        .read_archived_round(&state.branches[0].branch_id, 0)
-        .unwrap()
-        .calls[0]
-        .result
-        .contains("CTXDIGEST v1"));
+    // The admitted reads stay exactly as the provider saw them in the archived rounds.
     assert!((0..state.branches[0].round_count).all(|ordinal| store
         .read_archived_round(&state.branches[0].branch_id, ordinal)
         .unwrap()
         .calls
         .iter()
         .all(|c| c.result_live.is_empty())));
-}
-
-#[test]
-fn explicit_summary_rejection_below_guard_recovers_registered_results_once() {
-    run(false);
-}
-
-#[test]
-fn second_explicit_summary_rejection_never_sends_a_seventh_call() {
-    run(true);
 }

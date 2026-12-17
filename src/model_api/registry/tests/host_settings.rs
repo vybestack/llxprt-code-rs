@@ -63,37 +63,15 @@ fn capture_request_then_stall(
     listener: loopback::Listener,
     tx: std::sync::mpsc::Sender<serde_json::Value>,
 ) {
-    use std::io::Read as _;
     let (mut stream, _) = listener.accept().unwrap();
-    let mut bytes = Vec::new();
-    let mut buf = [0_u8; 4096];
-    loop {
-        let n = stream.read(&mut buf).unwrap();
-        assert!(n > 0);
-        bytes.extend_from_slice(&buf[..n]);
-        if let Some(start) = bytes
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|n| n + 4)
-        {
-            let headers = String::from_utf8_lossy(&bytes[..start]).to_lowercase();
-            let len: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            if bytes.len() >= start + len {
-                tx.send(
-                    serde_json::from_slice::<serde_json::Value>(&bytes[start..start + len])
-                        .unwrap(),
-                )
-                .unwrap();
-                break;
-            }
-        }
-    }
+    let request = crate::model_api::responses_backend::tests::read_codex_request(&mut stream);
+    let start = request
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    tx.send(serde_json::from_slice::<serde_json::Value>(&request[start..]).unwrap())
+        .unwrap();
     // Hold the connection open, but neither emit headers nor an SSE event.
     std::thread::sleep(std::time::Duration::from_secs(2));
 }

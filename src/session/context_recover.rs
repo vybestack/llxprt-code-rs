@@ -56,7 +56,7 @@ pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState
     if let Some((outcome, saturated)) = recover_manifest_artifacts(&dir, &manifest, &mut state)? {
         state.policy.restore_terminal_outcome(outcome, saturated);
     }
-    super::request_epoch::validate(&state)?;
+    recover_prefix(store, &dir, &manifest, &mut state)?;
     Ok(state)
 }
 
@@ -171,10 +171,37 @@ fn recover_durable_policy_artifacts(
         .policy
         .restore_history(Vec::new(), cache, logical_time)
         .map_err(|error| error.to_string())?;
-    let bytes = crate::safe_file::read_artifact(dir, "request-prefixes.json", EPOCH_RELOAD_MAX)
-        .map_err(|error| format!("context request prefixes unreadable: {error}"))?;
-    state.request_prefixes = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("context request prefixes corrupt: {error}"))?;
+    Ok(())
+}
+
+/// Opens the request prefixes the generation's proof commits to: the proof and index are
+/// checked, every pack is opened and every reachable record is authenticated once. A
+/// failure fails recovery; it never resets the prefix or selects another generation.
+fn recover_prefix(
+    store: &SessionStore,
+    dir: &openat::Dir,
+    manifest: &PersistedManifest,
+    state: &mut ContextState,
+) -> Result<(), String> {
+    let proof = manifest
+        .prefix
+        .ok_or("context request prefix proof is missing")?;
+    let root = super::nonce_reservation::existing_root(&store.dir).map_err(|e| e.to_string())?;
+    let epochs = state.policy.epoch_cache();
+    let known = |epoch: u64| epochs.records().iter().any(|record| record.epoch == epoch);
+    let prefix = super::prefix::PrefixStore::recover(
+        &store.session_id,
+        &root,
+        dir,
+        manifest.generation,
+        &proof,
+        &known,
+    )
+    .map_err(|error| error.to_string())?;
+    state.prefix = prefix;
+    state
+        .prefix_committed
+        .set(Some((manifest.generation, proof)));
     Ok(())
 }
 

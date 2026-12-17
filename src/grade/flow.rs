@@ -1,6 +1,7 @@
 use super::reach::collect_reach;
 use super::*;
 mod direction;
+mod header;
 mod infer;
 mod methods;
 
@@ -18,6 +19,8 @@ enum Flow {
     Untainted,
     /// A collection constructor or literal proven to contain no values yet.
     Empty,
+    Header(usize),
+    Prefix(usize),
     /// Data derived from a crypto type but not from the authenticated operation itself,
     /// such as a generated nonce packaged beside ciphertext.
     Crypto,
@@ -43,7 +46,7 @@ fn flow_proves_success(f: &Flow) -> bool {
         Flow::Struct(fields) => {
             !fields.is_empty() && fields.iter().all(|(_, v)| flow_proves_success(v))
         }
-        Flow::Untainted | Flow::Empty | Flow::Crypto | Flow::Failure => false,
+        _ => false,
     }
 }
 
@@ -148,6 +151,7 @@ struct ScanS<'a, 'b> {
     memo: &'a mut HashMap<String, bool>,
     in_progress: &'a mut HashSet<String>,
     bound: &'b mut usize,
+    header_constants: HashMap<String, (String, usize)>,
 }
 
 /// Whether the receiver expression provably resolves to an allowed crypto type (created by a
@@ -229,6 +233,10 @@ fn fn_return_tainted(s: &mut ScanS, name: &str) -> bool {
     let mut locals: HashMap<String, LocalKind> = HashMap::new();
     let mut flow: HashMap<String, Flow> = HashMap::new();
     let mut all_returns_tainted = true;
+    let constants = std::mem::replace(
+        &mut s.header_constants,
+        header::constants(s.ev.fn_file(name)),
+    );
     let tail = match s.ev.fn_item(name) {
         Some(f) => scan_block(
             s,
@@ -239,6 +247,7 @@ fn fn_return_tainted(s: &mut ScanS, name: &str) -> bool {
         ),
         None => Flow::Untainted,
     };
+    s.header_constants = constants;
     let tainted = flow_proves_success(&tail) && all_returns_tainted;
     s.in_progress.remove(name);
     s.memo.insert(name.to_string(), tainted);
@@ -260,7 +269,12 @@ fn scan_expr(
     }
     *scan.bound -= 1;
     match expr {
-        syn::Expr::Path(path) => scan_path(path, flow),
+        syn::Expr::Path(path) => match scan_path(path, flow) {
+            Flow::Untainted if matches!(scan.dir, OpDir::Encrypt) => {
+                header::scalar(path, locals, &scan.header_constants)
+            }
+            provenance => provenance,
+        },
         syn::Expr::Call(call) => scan_call(scan, call, locals, flow, returns_tainted),
         syn::Expr::MethodCall(call) => scan_method_call(scan, call, locals, flow, returns_tainted),
         syn::Expr::Block(block) => {
@@ -353,7 +367,7 @@ fn is_empty_collection_call(call: &syn::ExprCall) -> bool {
     let syn::Expr::Path(path) = &*call.func else {
         return false;
     };
-    if path.qself.is_some() || !call.args.is_empty() || path.path.segments.len() < 2 {
+    if path.qself.is_some() || path.path.segments.len() < 2 {
         return false;
     }
     let mut segments = path.path.segments.iter().rev();
@@ -363,7 +377,11 @@ fn is_empty_collection_call(call: &syn::ExprCall) -> bool {
     let Some(collection) = segments.next() else {
         return false;
     };
+    if method.ident == "with_capacity" && collection.ident == "Vec" && call.args.len() == 1 {
+        return true;
+    }
     method.ident == "new"
+        && call.args.is_empty()
         && matches!(
             collection.ident.to_string().as_str(),
             "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"
@@ -397,20 +415,9 @@ fn scan_method_call(
     if !INJECT_METHODS.contains(&name.as_str()) {
         return preserved;
     }
-    let updated = combine_injected_flow(receiver, injected);
+    let updated = header::combine_injected_flow(receiver, injected, &name);
     set_receiver_flow(&call.receiver, flow, updated);
     Flow::Untainted
-}
-
-fn combine_injected_flow(receiver: Flow, injected: Flow) -> Flow {
-    match (receiver, injected) {
-        (Flow::Empty, Flow::Crypto) | (Flow::Crypto, Flow::Crypto) => Flow::Crypto,
-        (Flow::Empty, Flow::Tainted)
-        | (Flow::Crypto, Flow::Tainted)
-        | (Flow::Tainted, Flow::Crypto)
-        | (Flow::Tainted, Flow::Tainted) => Flow::Tainted,
-        _ => Flow::Untainted,
-    }
 }
 
 fn set_receiver_flow(receiver: &syn::Expr, flow: &mut HashMap<String, Flow>, updated: Flow) {
@@ -629,6 +636,11 @@ fn scan_repeat(
 ) -> Flow {
     let value = scan_expr(scan, &repeat.expr, locals, flow, returns_tainted);
     let length = scan_expr(scan, &repeat.len, locals, flow, returns_tainted);
+    if matches!(scan.dir, OpDir::Encrypt) {
+        if let Some(bytes) = header::byte_array(repeat, locals, &scan.header_constants) {
+            return Flow::Header(bytes);
+        }
+    }
     if value == Flow::Tainted || length == Flow::Tainted {
         Flow::Tainted
     } else {
@@ -862,6 +874,7 @@ pub(super) fn exported_op_flows_to_return(name: &str, dir: OpDir, ev: &CrateEvid
         memo: &mut memo,
         in_progress: &mut in_progress,
         bound: &mut bound,
+        header_constants: HashMap::new(),
     };
     fn_return_tainted(&mut s, name)
 }

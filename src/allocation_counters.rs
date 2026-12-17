@@ -9,6 +9,9 @@ static ALLOCATED: AtomicU64 = AtomicU64::new(0);
 static FREED: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static PEAK_LIVE: AtomicU64 = AtomicU64::new(0);
+/// Peak live bytes since the last [`restart_interval_peak`], so one model call's
+/// peak can be read without losing the process-wide peak.
+static INTERVAL_PEAK_LIVE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct CountingAllocator;
 
@@ -18,6 +21,7 @@ pub(crate) struct Snapshot {
     pub freed: u64,
     pub live: u64,
     pub peak_live: u64,
+    pub interval_peak_live: u64,
 }
 
 pub(crate) fn snapshot() -> Snapshot {
@@ -26,7 +30,13 @@ pub(crate) fn snapshot() -> Snapshot {
         freed: FREED.load(Ordering::Relaxed),
         live: LIVE.load(Ordering::Relaxed),
         peak_live: PEAK_LIVE.load(Ordering::Relaxed),
+        interval_peak_live: INTERVAL_PEAK_LIVE.load(Ordering::Relaxed),
     }
+}
+
+/// Start a new interval at the current live size.
+pub(crate) fn restart_interval_peak() {
+    INTERVAL_PEAK_LIVE.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -58,6 +68,7 @@ fn note_alloc(size: usize) {
     ALLOCATED.fetch_add(size, Ordering::Relaxed);
     let live = LIVE.fetch_add(size, Ordering::Relaxed).saturating_add(size);
     PEAK_LIVE.fetch_max(live, Ordering::Relaxed);
+    INTERVAL_PEAK_LIVE.fetch_max(live, Ordering::Relaxed);
 }
 
 fn note_free(size: usize) {

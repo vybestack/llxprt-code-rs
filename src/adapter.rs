@@ -19,6 +19,7 @@ use serdes_ai::core::{
     messages::{FinishReason, ModelResponse, ModelResponsePart},
     ModelRequest,
 };
+use serdes_ai::models::history::{RecordFeed, SharedHistory};
 use serdes_ai::models::openai::OpenAIChatModel;
 use serdes_ai::models::Model as _;
 
@@ -174,6 +175,32 @@ pub trait ChatBackend {
         requests: &'a [ModelRequest],
         tools: &'a [crate::tools::ToolSpec],
     ) -> ModelFuture<'a>;
+
+    /// Send history the caller has handed over for the send. Providers that stream their
+    /// body write it from a lease on `history` without copying it; the default borrows it.
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> ModelFuture<'a> {
+        self.request(history, tools)
+    }
+
+    /// Whether this route writes its body from a [`RecordFeed`] one request at a time, so
+    /// its history can stay on disk while it is sent.
+    fn streams_history(&self) -> bool {
+        false
+    }
+
+    /// Send history read from `feed` while the body is written. Only routes that report
+    /// [`Self::streams_history`] accept it.
+    fn request_records<'a>(
+        &'a self,
+        _feed: std::sync::Arc<dyn RecordFeed>,
+        _tools: &'a [crate::tools::ToolSpec],
+    ) -> ModelFuture<'a> {
+        Box::pin(async { Err("this route does not read its history from a feed".into()) })
+    }
 
     /// Cumulative number of [`Self::request`] calls. Defaults to `0`; a mock can
     /// override this so replay-vs-network is asserted offline without an HTTP server.
@@ -379,11 +406,13 @@ pub fn openai_chat_model(
 
 impl ModelAdapter {
     /// Send a request and retain structured transport errors for host retry policy.
-    pub async fn request_async(
+    fn call_inputs(
         &self,
-        requests: &[ModelRequest],
         tools: &[crate::tools::ToolSpec],
-    ) -> Result<LlmResult, BackendError> {
+    ) -> (
+        serdes_ai::core::ModelSettings,
+        serdes_ai::models::ModelRequestParameters,
+    ) {
         let tool_defs = tools.iter().map(schema_for).collect::<Vec<_>>();
         let params = SerdeAiParams {
             tools: std::sync::Arc::new(tool_defs),
@@ -398,9 +427,33 @@ impl ModelAdapter {
             serde_json::json!(self
                 .context_epoch
                 .load(std::sync::atomic::Ordering::Relaxed));
+        (settings, params.to_model_request_parameters())
+    }
+
+    pub async fn request_async(
+        &self,
+        history: &SharedHistory,
+        tools: &[crate::tools::ToolSpec],
+    ) -> Result<LlmResult, BackendError> {
+        let (settings, params) = self.call_inputs(tools);
         let resp = self
             .inner
-            .request(requests, &settings, &params.to_model_request_parameters())
+            .request_shared(history, &settings, &params)
+            .await
+            .map_err(BackendError::from_model)?;
+        Ok(LlmResult::from_response(&resp, &[]))
+    }
+
+    /// [`Self::request_async`] with the history read from `feed` as the body is written.
+    pub async fn request_records_async(
+        &self,
+        feed: std::sync::Arc<dyn RecordFeed>,
+        tools: &[crate::tools::ToolSpec],
+    ) -> Result<LlmResult, BackendError> {
+        let (settings, params) = self.call_inputs(tools);
+        let resp = self
+            .inner
+            .request_records(feed, &settings, &params)
             .await
             .map_err(BackendError::from_model)?;
         Ok(LlmResult::from_response(&resp, &[]))
@@ -415,7 +468,21 @@ impl ChatBackend for ModelAdapter {
         self.max_output_tokens
     }
     fn provider_class(&self) -> crate::context_gateway::ProviderClass {
-        crate::context_gateway::ProviderClass::StatelessAttested
+        use crate::context_gateway::ProviderClass;
+        // Loose Chat settings can ask a compatible endpoint to retain or continue state.
+        if self.model_params.as_ref().is_some_and(|params| {
+            let extra = &params.forwarded;
+            extra
+                .get("store")
+                .is_some_and(|v| v.as_bool() != Some(false) && !v.is_null())
+                || ["conversation", "previous_response_id"]
+                    .iter()
+                    .any(|key| extra.get(*key).is_some_and(|v| !v.is_null()))
+        }) {
+            ProviderClass::AtMostOneAttempt
+        } else {
+            ProviderClass::StatelessAttested
+        }
     }
 
     fn set_context_epoch(&self, epoch: u64) {
@@ -428,8 +495,34 @@ impl ChatBackend for ModelAdapter {
         tools: &'a [crate::tools::ToolSpec],
     ) -> ModelFuture<'a> {
         Box::pin(async move {
+            self.request_shared(&SharedHistory::copied_from(requests), tools)
+                .await
+        })
+    }
+
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.request_async(requests, tools).await
+            self.request_async(history, tools).await
+        })
+    }
+
+    fn streams_history(&self) -> bool {
+        true
+    }
+
+    fn request_records<'a>(
+        &'a self,
+        feed: std::sync::Arc<dyn RecordFeed>,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.request_records_async(feed, tools).await
         })
     }
 

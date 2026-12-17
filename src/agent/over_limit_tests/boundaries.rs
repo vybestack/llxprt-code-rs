@@ -49,9 +49,11 @@ fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
     let tools = crate::tools::tool_specs(false);
     let original = request_total_bytes(&requests, &tools);
     let rounds = vec![old, latest];
-    assert!(turn
-        .compact_provider_context(&store, &reserved, &mut requests, &rounds)
-        .unwrap());
+    assert!(
+        crate::agent::history::through_history(&mut requests, |h| turn
+            .compact_provider_context(&store, &reserved, h, &rounds))
+        .unwrap()
+    );
     let after = request_total_bytes(&requests, &tools);
     println!("controlled source request bytes: before={original} after={after}");
     assert!(after < original - 10_000);
@@ -71,9 +73,11 @@ fn measured_request_shrinks_once_preserving_latest_multibyte_and_pairing() {
     assert!(json.contains("mandatory correction notice"));
     assert!(json.contains("current prompt verbatim"));
     assert!(json.contains("CTXDIGEST v1"));
-    assert!(!turn
-        .compact_provider_context(&store, &reserved, &mut requests, &rounds)
-        .unwrap());
+    assert!(
+        !crate::agent::history::through_history(&mut requests, |h| turn
+            .compact_provider_context(&store, &reserved, h, &rounds))
+        .unwrap()
+    );
     assert_eq!(request_total_bytes(&requests, &tools), after);
 }
 
@@ -94,15 +98,16 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
     let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     append_live(&mut requests, &round);
     let before = request_total_bytes(&requests, &crate::tools::tool_specs(false));
-    let error = turn
-        .recover_request_budget(
+    let error = crate::agent::history::through_history(&mut requests, |h| {
+        turn.recover_request_budget(
             &store,
             &reserved,
-            &mut requests,
+            h,
             &crate::tools::tool_specs(false),
             std::slice::from_ref(&round),
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert_eq!(error.key, "context-limit");
     assert!(error.message.contains(&format!("still {before} bytes")));
     assert_eq!(agent.model_calls(), 0);
@@ -220,9 +225,15 @@ fn marginal_narration_savings_do_not_buy_a_checkpoint() {
     let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     let before = serde_json::to_vec(&requests).unwrap();
     let turn = Turn::new(&agent).unwrap();
-    assert!(!turn
-        .compact_provider_context(&store, &reserved, &mut requests, &[])
-        .unwrap());
+    assert!(
+        !crate::agent::history::through_history(&mut requests, |h| turn.compact_provider_context(
+            &store,
+            &reserved,
+            h,
+            &[]
+        ))
+        .unwrap()
+    );
     assert_eq!(serde_json::to_vec(&requests).unwrap(), before);
     assert!(turn.checkpoint_pending.get().is_none());
 }

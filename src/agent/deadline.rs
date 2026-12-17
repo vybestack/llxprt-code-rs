@@ -21,7 +21,12 @@ pub(super) struct Turn<'a> {
     /// A committed compaction in this turn already cleared eligible narration,
     /// so later compactions do not count narration as a change.
     pub(super) narration_cleared: std::cell::Cell<bool>,
-    pub(super) calibration: std::cell::RefCell<Vec<crate::telemetry::bounds::RequestBound>>,
+    pub(super) calibration: std::cell::RefCell<Vec<request_budget::calibration::Observation>>,
+    /// The last accepted reply later requests extend, if one is provably matched.
+    pub(super) baseline: std::cell::RefCell<Option<request_budget::baseline::Baseline>>,
+    /// The resumed branch's reply has been looked up once for this turn.
+    pub(super) baseline_restored: std::cell::Cell<bool>,
+    pub(super) latest_usage: std::cell::Cell<request_budget::baseline::ReportedUsage>,
     pub(super) observations: std::cell::RefCell<crate::telemetry::Telemetry>,
     pub(super) telemetry_round: std::cell::Cell<usize>,
     pub(super) telemetry_attempt: std::cell::Cell<u64>,
@@ -47,11 +52,17 @@ impl Drop for Turn<'_> {
     }
 }
 
+/// Blocking workers for one turn: the request body producer and DNS resolution. A turn
+/// sends one request at a time, and a cancelled producer exits as soon as it wakes, so
+/// a small fixed pool is enough and bounds what an abandoned producer can hold.
+const BLOCKING_WORKERS: usize = 8;
+
 impl<'a> Turn<'a> {
     pub(super) fn new(agent: &'a CodingAgent) -> Result<Self, AgentError> {
         let started = Instant::now();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .max_blocking_threads(BLOCKING_WORKERS)
             .build()
             .map_err(|error| {
                 AgentError::new(
@@ -81,6 +92,9 @@ impl<'a> Turn<'a> {
             checkpoint_pending: Default::default(),
             narration_cleared: Default::default(),
             calibration: Default::default(),
+            baseline: Default::default(),
+            baseline_restored: Default::default(),
+            latest_usage: Default::default(),
             observations: Default::default(),
             telemetry_round: std::cell::Cell::new(1),
             telemetry_attempt: std::cell::Cell::new(0),
@@ -146,16 +160,17 @@ impl<'a> Turn<'a> {
 
     pub(super) fn round_once(
         &self,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &SendView<'_>,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
+        basis: &request_budget::baseline::SendBasis,
     ) -> Result<LlmResult, RoundFailure> {
-        self.observed_round(requests, tools, reattempt)
+        self.observed_round(requests, tools, reattempt, basis)
     }
 
     pub(super) fn round_once_inner(
         &self,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &SendView<'_>,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         collector: &serdes_ai::models::telemetry::Collector,
@@ -174,7 +189,18 @@ impl<'a> Turn<'a> {
                 if reattempt {
                     self.retry_attempts.set(self.retry_attempts.get() + 1);
                 }
-                let request = collector.scope(self.backend.request(requests, tools));
+                let request = collector.scope(async {
+                    match requests {
+                        SendView::Resident(history) => {
+                            self.backend.request_shared(history, tools).await
+                        }
+                        SendView::Saved(feed) => {
+                            let feed: std::sync::Arc<dyn serdes_ai::models::history::RecordFeed> =
+                                (*feed).clone();
+                            self.backend.request_records(feed, tools).await
+                        }
+                    }
+                });
                 match self.deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline, request)
                         .await
