@@ -85,7 +85,7 @@ impl RenderPublication {
     /// [`Self::request_hash`] over a fallible source, one request at a time.
     pub fn request_hash_from(
         &self,
-        requests: &mut dyn RequestSource,
+        requests: &mut (impl RequestSource + ?Sized),
         version: u64,
     ) -> Result<String, super::GatewayError> {
         request_hash_from(&self.contract_hash, requests, version)
@@ -106,7 +106,7 @@ pub fn request_hash(
 /// the hash, encoding the request array one element at a time.
 pub fn request_hash_from(
     contract_hash: &str,
-    requests: &mut dyn RequestSource,
+    requests: &mut (impl RequestSource + ?Sized),
     version: u64,
 ) -> Result<String, super::GatewayError> {
     let mut hasher = Sha256::new();
@@ -143,7 +143,9 @@ pub const LEGAL_IDS_MAX: usize = 65_536;
 /// [`legal_requests`] over a fallible source. Pending calls and seen identities carry
 /// across record boundaries; the tables hold at most [`LEGAL_IDS_MAX`] identities of at
 /// most the existing identity and name lengths, so they stay under 32 MiB.
-pub fn legal_requests_from(source: &mut dyn RequestSource) -> Result<(), super::GatewayError> {
+pub fn legal_requests_from(
+    source: &mut (impl RequestSource + ?Sized),
+) -> Result<(), super::GatewayError> {
     let mut calls = CallLedger::default();
     while let Some(request) = source
         .next_request()

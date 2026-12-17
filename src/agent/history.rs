@@ -315,6 +315,8 @@ impl QuotedSource {
 }
 
 impl RequestSource for QuotedSource {
+    type Error = StoreError;
+
     fn advance(&mut self) -> Result<bool, StoreError> {
         self.current = None;
         let saved = match self.disk.as_mut() {
@@ -390,12 +392,15 @@ impl<S: RequestSource> Take<S> {
 }
 
 impl<S: RequestSource> RequestSource for Take<S> {
-    fn advance(&mut self) -> Result<bool, StoreError> {
+    type Error = S::Error;
+
+    fn advance(&mut self) -> Result<bool, Self::Error> {
         if self.left == 0 {
             return Ok(false);
         }
+        let advanced = self.inner.advance()?;
         self.left -= 1;
-        self.inner.advance()
+        Ok(advanced)
     }
 
     fn current(&self) -> &ModelRequest {
@@ -426,9 +431,9 @@ impl SendView<'_> {
 
     /// A fresh pass over the quoted requests. A saved prefix is read and authenticated as
     /// the pass advances.
-    pub(super) fn source(&self) -> Box<dyn RequestSource + '_> {
+    pub(super) fn source(&self) -> Box<dyn RequestSource<Error = StoreError> + '_> {
         match self {
-            Self::Resident(history) => Box::new(SliceSource::new(history)),
+            Self::Resident(history) => Box::new(SliceSource::with_error(history)),
             Self::Saved(feed) => Box::new(feed.source()),
         }
     }
@@ -494,6 +499,14 @@ mod tests {
         let each = bytes.len() / 4;
         bytes[each * 2 + 75] ^= 0x40;
         std::fs::write(&pack, bytes).unwrap();
+        // Failure on the last requested record must not turn into a verified end.
+        let mut limited = Take::new(feed.source(), 3);
+        assert!(limited.advance().unwrap());
+        assert!(limited.advance().unwrap());
+        for _ in 0..2 {
+            assert!(matches!(limited.advance(), Err(StoreError::Corrupt(_))));
+        }
+
         let mut source = feed.open().unwrap();
         let mut released = 0;
         let failure = loop {

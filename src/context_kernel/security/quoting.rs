@@ -55,7 +55,7 @@ pub fn legal_quotes(requests: &[ModelRequest]) -> Result<(), super::SecurityErro
 
 /// [`legal_quotes`] over a fallible source, one request at a time.
 pub fn legal_quotes_from(
-    source: &mut dyn crate::request_source::RequestSource,
+    source: &mut (impl crate::request_source::RequestSource + ?Sized),
 ) -> Result<(), super::SecurityError> {
     while let Some(request) = source
         .next_request()

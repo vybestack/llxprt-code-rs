@@ -221,6 +221,8 @@ impl PrefixCursor {
 }
 
 impl RequestSource for PrefixCursor {
+    type Error = StoreError;
+
     fn advance(&mut self) -> Result<bool, StoreError> {
         if !self.read_next()? {
             return Ok(false);

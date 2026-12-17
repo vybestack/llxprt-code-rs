@@ -6,13 +6,16 @@
 //! cannot keep a borrowed record across steps.
 
 use serdes_ai::core::ModelRequest;
-
-use crate::session::StoreError;
+use std::convert::Infallible;
+use std::marker::PhantomData;
 
 pub trait RequestSource {
+    /// Forward the reader's own error until the consumer translates it.
+    type Error: std::error::Error;
+
     /// Move to the next request. `Ok(false)` is a verified end of input. After an error
     /// the source stays failed and never yields another record.
-    fn advance(&mut self) -> Result<bool, StoreError>;
+    fn advance(&mut self) -> Result<bool, Self::Error>;
 
     /// The request the last successful [`advance`](Self::advance) reached.
     ///
@@ -21,7 +24,7 @@ pub trait RequestSource {
     fn current(&self) -> &ModelRequest;
 
     /// The next request, `Ok(None)` at a verified end of input.
-    fn next_request(&mut self) -> Result<Option<&ModelRequest>, StoreError> {
+    fn next_request(&mut self) -> Result<Option<&ModelRequest>, Self::Error> {
         if self.advance()? {
             Ok(Some(self.current()))
         } else {
@@ -31,20 +34,35 @@ pub trait RequestSource {
 }
 
 /// An in-memory slice as a source.
-pub struct SliceSource<'a> {
+pub struct SliceSource<'a, E = Infallible> {
     requests: &'a [ModelRequest],
     next: usize,
+    error: PhantomData<fn() -> E>,
 }
 
 impl<'a> SliceSource<'a> {
     #[must_use]
     pub fn new(requests: &'a [ModelRequest]) -> Self {
-        Self { requests, next: 0 }
+        Self::with_error(requests)
     }
 }
 
-impl RequestSource for SliceSource<'_> {
-    fn advance(&mut self) -> Result<bool, StoreError> {
+impl<'a, E> SliceSource<'a, E> {
+    /// A slice never fails, but can share the error type of a fallible source.
+    #[must_use]
+    pub fn with_error(requests: &'a [ModelRequest]) -> Self {
+        Self {
+            requests,
+            next: 0,
+            error: PhantomData,
+        }
+    }
+}
+
+impl<E: std::error::Error> RequestSource for SliceSource<'_, E> {
+    type Error = E;
+
+    fn advance(&mut self) -> Result<bool, Self::Error> {
         if self.next >= self.requests.len() {
             return Ok(false);
         }
@@ -58,7 +76,9 @@ impl RequestSource for SliceSource<'_> {
 }
 
 impl<T: RequestSource + ?Sized> RequestSource for Box<T> {
-    fn advance(&mut self) -> Result<bool, StoreError> {
+    type Error = T::Error;
+
+    fn advance(&mut self) -> Result<bool, Self::Error> {
         (**self).advance()
     }
 
@@ -74,7 +94,7 @@ pub struct Chain<A, B> {
     in_second: bool,
 }
 
-impl<A: RequestSource, B: RequestSource> Chain<A, B> {
+impl<A: RequestSource, B: RequestSource<Error = A::Error>> Chain<A, B> {
     #[must_use]
     pub fn new(first: A, second: B) -> Self {
         Self {
@@ -85,8 +105,10 @@ impl<A: RequestSource, B: RequestSource> Chain<A, B> {
     }
 }
 
-impl<A: RequestSource, B: RequestSource> RequestSource for Chain<A, B> {
-    fn advance(&mut self) -> Result<bool, StoreError> {
+impl<A: RequestSource, B: RequestSource<Error = A::Error>> RequestSource for Chain<A, B> {
+    type Error = A::Error;
+
+    fn advance(&mut self) -> Result<bool, Self::Error> {
         if !self.in_second {
             if self.first.advance()? {
                 return Ok(true);
@@ -101,6 +123,37 @@ impl<A: RequestSource, B: RequestSource> RequestSource for Chain<A, B> {
             self.second.current()
         } else {
             self.first.current()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    struct Truncated;
+
+    impl RequestSource for Truncated {
+        type Error = Error;
+
+        fn advance(&mut self) -> Result<bool, Self::Error> {
+            Err(ErrorKind::UnexpectedEof.into())
+        }
+
+        fn current(&self) -> &ModelRequest {
+            panic!("a failed source has no current request")
+        }
+    }
+
+    #[test]
+    fn a_boxed_chain_preserves_the_source_error_and_never_reads_past_it() {
+        let tail = [ModelRequest::new()];
+        let mut source: Box<dyn RequestSource<Error = Error>> =
+            Box::new(Chain::new(Truncated, SliceSource::with_error(&tail)));
+        for _ in 0..2 {
+            let error = source.next_request().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
         }
     }
 }

@@ -74,7 +74,9 @@ impl Fixture {
 }
 
 fn user(text: &str) -> ModelRequest {
-    crate::adapter::user_request(text)
+    let mut request = ModelRequest::new();
+    request.add_user_prompt(text);
+    request
 }
 
 fn requests(count: usize) -> Vec<ModelRequest> {
