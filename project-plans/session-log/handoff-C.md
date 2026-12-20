@@ -6,11 +6,26 @@ Stage C remains open on `feat/session-log`. No push or fixture regeneration. The
 
 * `4296eb57`: `cargo build --offline --locked -j4 --all-targets` exited 0 with warnings (`c3-build`). The resulting executables passed issue215_single_turn_compaction 21/21, but context_recovery was 18/19. `torn_publication_never_yields_a_mixed_generation` at tests/context_recovery.rs:284 returned `incomplete append at Offset(143337)` on the read-only transcript. The damaged evidence tip case passed.
 * `2f066dc0` changes, before storage edits: agent::over_limit_tests 29/29 (`c3-unit`). The Cargo parent was stopped after linking to free the slot. Its `EXIT=143` precedes the still-running test executable's final two passes and `test result: ok. 29 passed`. This was not a successful Cargo exit.
-* `dfc2ef2f`: context_recovery 19/19 and issue215_single_turn_compaction 21/21 (`c3-gate`). The latter includes both the latest-result refusal and the observed-results shrink at the original guard. Phase2 has 30 passes including all four former failures; oversized_search_output_is_bounded_before_retention still running at this checkpoint. The new executables from this same Cargo invocation also passed prompt_cache_overflow 20/20, telemetry 26/26 and session_format_guard 2/2 when invoked directly (`c3-dfc-it`).
+### Final code results
+
+`dfc2ef2f` is the last code change. `d3a62e1c` and this final update change only this handoff. The six integration targets ran together at `dfc2ef2f` with `cargo test --offline --locked -j4 --no-fail-fast` and one `--test` per target, `-- --test-threads=4` (`c3-gate`, exit 0). At `d3a62e1c`, `cargo build --offline --locked -j4 --all-targets` passed with warnings (`c3-build-dfc`). The two unit filters ran directly on that build's `target/debug/deps/llxprt_code_rs-cc3ead3a5f818c7c` (`c3-final-unit`, both exits 0).
+
+| Target or filter | Passed | Failed |
+| --- | ---: | ---: |
+| agent::over_limit_tests | 29 | 0 |
+| prompt_cache_overflow | 20 | 0 |
+| phase2 | 31 | 0 |
+| context_recovery | 19 | 0 |
+| telemetry | 26 | 0 |
+| issue215_single_turn_compaction | 21 | 0 |
+| session_format_guard | 2 | 0 |
+| session_log::tests::recovery | 5 | 0 |
+
+No remaining failures or unfinished cases in these targets. The oversized search, both issue215 regressions and the long assistant turn completed. Counts include the loopback helpers. No full Stage C suite or lint result for this code.
 
 ## Changes and test disposition
 
-`2f066dc0` keeps a strictly smaller but oversized candidate for the terminal diagnostic, without promoting it or sending again. `dfc2ef2f` uses u128 for log token sums so two valid u64 reports cannot block tool or terminal persistence. The cache aggregate still reports invalid totals on overflow. Workspace mismatch takes precedence over a second reservation on a pinned store. Transcript inspection bounds its view at a checked partial frame under lock. Verify remains strict. Writer repair reports actual header and block reads separately from probes, authentication and replay, without counting them twice. The reviewed version 14 pin is the left value from `c3-left`, including session_log and the still-disconnected session sources.
+`2f066dc0` keeps a strictly smaller but oversized candidate for the terminal diagnostic, without promoting it or sending again. `dfc2ef2f` uses u128 for log token sums so two valid u64 reports cannot block tool or terminal persistence. The cache aggregate still reports invalid totals on overflow. Workspace mismatch takes precedence over a second reservation on a pinned store. Transcript inspection bounds its view at a checked partial frame under lock. Verify remains strict. Writer repair reports actual header and block reads separately from probes, authentication and replay, without counting them twice. `persisted_layout_changes_require_a_store_version_bump` uses the version 14 left value from `c3-left`, `efdf5eff98ec65fab9b9b5c0bbcd5bfc650cd4ef820e69eb047b2ccf1a84d9b1`, including session_log and the still-disconnected session sources.
 
 No test lost an assertion. These are the fixture and contract changes, relative to the second session:
 
@@ -20,7 +35,7 @@ No test lost an assertion. These are the fixture and contract changes, relative 
 
 ## Next steps
 
-Finish the pending checks above, then run the complete Stage C gate on one revision before considering D. Keep the earlier audit list for non-gate ports, reducer negatives, management and eval, format 13 refusal, coverage and performance. Do not bless wire fixtures.
+Run the complete Stage C gate from implementation.md on one revision before considering D. Start with unchanged wire identity, Codex restart, cache and compaction checks, then verify the read-only and failure paths across generations. Keep the earlier audit list for non-gate ports, reducer negatives, management and eval, format 13 refusal, coverage and performance. Do not bless wire fixtures.
 
 ---
 
