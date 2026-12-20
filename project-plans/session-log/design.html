@@ -202,7 +202,7 @@
   <tr><td>9</td><td>Exit</td><td></td><td></td><td>lock released by the OS</td></tr>
 </table>
 
-<p>Each sync marks a point we must not lose: the request was about to be sent, the reply and the tools it asked for, the tool result, the end of the turn. A turn with <i>n</i> tool rounds does about 2 + 2<i>n</i> syncs. Today the same fixture does 237. Nothing else is written while waiting on the model.</p>
+<p>Each sync marks a point we must not lose: the request was about to be sent, the reply and the tools it asked for, the tool result, the end of the turn. A turn with <i>n</i> single-tool rounds does 2 + 3<i>n</i> syncs. Today the same fixture does 237. Nothing else is written while waiting on the model.</p>
 
 <p>Memory held during a turn: the header, the Head, the list of record offsets in the current conversation, and one record at a time while streaming. Abandoned retries and older turns that the conversation does not include are never read.</p>
 
@@ -280,7 +280,7 @@
   <tr><td>Files per session</td><td>Never more than 2 session files, including across 3 compressions.</td></tr>
   <tr><td>Abandoned retries, 0 to 640</td><td>Same request bytes; per-turn time, reads, syncs and memory do not grow with the number of abandoned retries.</td></tr>
   <tr><td>Disk size</td><td>File size is the content plus about 52 bytes per record.</td></tr>
-  <tr><td>Syncs per turn</td><td>2 plus 2 per tool round.</td></tr>
+  <tr><td>Syncs per turn</td><td>2 plus 3 per single-tool round.</td></tr>
   <tr><td>Crash at every append</td><td>Kill the process at each record boundary and mid-record; the next open reports the expected state, never runs a tool twice, never loses a synced record.</td></tr>
   <tr><td>Tampering</td><td>Changing, moving, removing or swapping any record is detected when it is read and by <code>verify</code>.</td></tr>
   <tr><td>Second CLI</td><td>Gets "session busy" while the first runs, and opens normally after the first exits or is killed.</td></tr>
