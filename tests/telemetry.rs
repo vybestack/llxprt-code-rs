@@ -265,13 +265,17 @@ fn telemetry_file_is_create_only_and_cannot_target_the_session_store() {
         work.path(),
     )
     .unwrap();
+    // Format 14 stores generation files directly under the sessions root.
+    let metrics = store.session_dir().with_file_name("metrics.jsonl");
+    drop(store);
     let output = command(work.path())
         .arg("--telemetry-output")
-        .arg(store.session_dir().join("metrics.jsonl"))
+        .arg(&metrics)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(3));
-    assert!(!store.session_dir().join("metrics.jsonl").exists());
+    assert_eq!(envelope(&output)["error"]["code"], "telemetry-output");
+    assert!(!metrics.exists());
 }
 
 #[test]

@@ -15,8 +15,11 @@ impl Turn<'_> {
             // A consumed/truncated tool reply (including its preamble) lives in requests,
             // and must receive a final follow-up over the actual admitted results.
             debug_assert!(current.calls.is_empty());
-            if !current.text.trim().is_empty() {
+            let counts_as_round = current.has_round_content();
+            if counts_as_round {
                 self.check_round_limit(store, reserved, &attempt.rounds)?;
+            }
+            if !current.text.trim().is_empty() {
                 if let Some((_, message)) = malformed_tool_call::classify(
                     &current.text,
                     current.calls.len(),
@@ -48,7 +51,7 @@ impl Turn<'_> {
                     .take()
                     .unwrap_or_else(|| assistant_request(&current)),
             );
-            if current.continuation.is_some() || !current.thinking.is_empty() {
+            if counts_as_round {
                 attempt.rounds.push(RoundRecord {
                     thinking: current.thinking,
                     continuation: current.continuation,

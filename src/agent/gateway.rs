@@ -110,8 +110,9 @@ impl Turn<'_> {
         };
         // The caller still classifies these refusals, but none may become
         // an admitted reply or authorize tool starts.
+        // A blank summary trigger belongs in the sealed history but costs no round.
         if is_output_truncation(&reply)
-            || self.telemetry_round.get() > self.max_rounds
+            || (self.telemetry_round.get() > self.max_rounds && reply.has_round_content())
             || malformed_tool_call::classify(&reply.text, reply.calls.len(), self.allow_shell)
                 .is_some()
         {
