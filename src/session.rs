@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read as _};
 /// The one supported on-disk session format (including context artifacts).
 /// Bump on any incompatible persisted-layout change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 12;
+pub const STORE_VERSION: u32 = 13;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -41,8 +41,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) mod context_persist;
 pub(crate) mod context_publish;
 pub(crate) mod context_recover;
+mod directory;
 mod history;
+mod journal;
+mod lifecycle;
 mod management_gateway;
+mod pages;
 mod provider_context;
 pub(crate) mod provider_turn;
 pub use management_gateway::SessionManagementGateway;
@@ -121,6 +125,7 @@ impl HistoryCursor {
         &self,
         session: &SessionId,
         config_root: &Path,
+        journal: &str,
         turn_index: usize,
         ordinal: usize,
     ) -> Result<RoundRecord, StoreError> {
@@ -135,6 +140,7 @@ impl HistoryCursor {
         SessionStore::read_archived_round_at(
             session,
             config_root,
+            journal,
             &turn.branch_id,
             ordinal,
             turn.round_count,
@@ -201,6 +207,16 @@ pub struct ReservedRequest {
     pub history: HistoryCursor,
     /// The unique owner token of this reservation.
     pub owner: String,
+}
+
+/// One journal's transcript state, read without creating or repairing any file.
+#[derive(Debug, Clone)]
+pub struct JournalTranscript {
+    pub state: SessionState,
+    pub journal_id: String,
+    pub generation: u64,
+    /// The selected journal's directory, which holds its cancellation records.
+    pub dir: PathBuf,
 }
 
 /// Session id: a validated, bounded identifier (a single safe path component), so
@@ -274,6 +290,12 @@ impl std::fmt::Debug for StoreError {
 
 impl std::error::Error for StoreError {}
 
+impl From<crate::request_source::InvalidPortableHistory> for StoreError {
+    fn from(error: crate::request_source::InvalidPortableHistory) -> Self {
+        StoreError::Corrupt(error.to_string())
+    }
+}
+
 mod paths;
 pub use paths::is_safe_component;
 
@@ -290,18 +312,15 @@ pub struct SessionStore {
     pub session_id: String,
     pub(crate) dir: openat::Dir,
     file: std::fs::File,
-    lock: Mutex<()>,
+    /// Serializes this handle's locked operations and owns its unused nonce ranges.
+    lock: Mutex<nonce_reservation::Reserved>,
     cache: Mutex<Option<snapshot::LoadedStore>>,
     operation_metrics: Mutex<StoreMetrics>,
     observations: Mutex<telemetry::Observations>,
     pub(crate) context: Mutex<Option<context_persist::ContextState>>,
-    /// Provider-turn records replayed from the ledger, with the ledger position
-    /// they reflect. Used only under the session lock and brought up to date
-    /// from that position before every use.
-    provider_turns: Mutex<(
-        provider_turn::ledger::ReplayCursor,
-        Vec<crate::context_gateway::TurnRecord>,
-    )>,
+    /// The active journal this handle was opened on. Publication of a newer journal
+    /// fences every later locked operation on this handle with [`StoreError::Stale`].
+    journal: journal::Journal,
 }
 
 fn now_secs() -> u64 {
@@ -444,23 +463,44 @@ impl SessionStore {
         // lock file or changes any mode.
         snapshot::refuse_other_format(&config, &session.id)?;
         let sessions = ensure_private_subdir(&config, "code-rs-sessions")?;
-        let dir_cap = ensure_private_subdir(&sessions, &session.id)?;
-        let file = open_regular_at(&dir_cap, ".lock", libc::O_RDWR | libc::O_CREAT, 0o600)
+        let root = ensure_private_subdir(&sessions, &session.id)?;
+        let file = open_regular_at(&root, ".lock", libc::O_RDWR | libc::O_CREAT, 0o600)
             .map_err(|_| StoreError::Lock("lock could not be opened safely".into()))?;
         use std::os::fd::AsRawFd as _;
         fchmod(file.as_raw_fd(), 0o600)?;
-        Ok(SessionStore {
-            session_dir: config_path.join("code-rs-sessions").join(&session.id),
-            session_id: session.id.clone(),
-            dir: dir_cap,
+        // The locator names the only journal a normal open may read. Publication installs
+        // and syncs the child before it renames the locator, so an unlocked read sees one
+        // complete head. Opening never waits for a busy session: every locked operation
+        // re-checks the head through `Journal::check` and refuses a stale handle.
+        let head = journal::current(&root, &session.id)?;
+        let dir = head.directory(&root)?;
+        let path = config_path.join("code-rs-sessions").join(&session.id);
+        Ok(Self::from_journal(
+            journal::Journal::new(root, path, head),
+            dir,
             file,
-            lock: Mutex::new(()),
+            session.id.clone(),
+        ))
+    }
+
+    fn from_journal(
+        journal: journal::Journal,
+        dir: openat::Dir,
+        file: std::fs::File,
+        session_id: String,
+    ) -> Self {
+        SessionStore {
+            session_dir: journal.head.path(&journal.path),
+            session_id,
+            dir,
+            file,
+            lock: Mutex::default(),
             cache: Mutex::new(None),
             operation_metrics: Mutex::new(StoreMetrics::default()),
             observations: Mutex::new(telemetry::Observations::default()),
             context: Mutex::new(None),
-            provider_turns: Mutex::new(Default::default()),
-        })
+            journal,
+        }
     }
 
     /// Read current-format transcript state without creating or repairing any file.
@@ -468,7 +508,17 @@ impl SessionStore {
         session: &SessionId,
         config_root: &Path,
     ) -> Result<SessionState, StoreError> {
-        snapshot::read_transcript(session, config_root)
+        snapshot::selected_transcript(session, config_root, None).map(|read| read.state)
+    }
+
+    /// Read one journal's transcript without creating or repairing any file. `None`
+    /// selects the active journal; an older journal must be named explicitly.
+    pub fn read_journal_transcript_at(
+        session: &SessionId,
+        config_root: &Path,
+        journal: Option<&str>,
+    ) -> Result<JournalTranscript, StoreError> {
+        snapshot::selected_transcript(session, config_root, journal)
     }
 
     /// Open (or create) the store for a session.
@@ -508,19 +558,29 @@ impl SessionStore {
         let cache = self.cache.lock().ok()?;
         cache
             .as_ref()
-            .and_then(|loaded| u64::try_from(loaded.state.branches.len()).ok())
+            .and_then(|loaded| u64::try_from(loaded.sidecar_frontier.root.count).ok())
     }
 
-    /// The configuration-root-derived path retained when this store was opened.
+    /// The directory of the journal this handle was opened on.
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
+    }
+
+    /// The configuration-root-derived session directory that holds every journal.
+    pub fn session_root(&self) -> &Path {
+        &self.journal.path
     }
 
     /// Require a retained workspace capability to match the identity pinned by this session.
     pub fn verify_workspace_identity(&self, identity: (u64, u64)) -> Result<(), StoreError> {
         self.locked(|| {
-            let state = self.read_snapshot()?;
-            if state.cwd.is_none() || (state.cwd_dev, state.cwd_ino) != identity {
+            let pinned = self.with_loaded(|l| {
+                Ok(l.state
+                    .cwd
+                    .as_ref()
+                    .map(|_| (l.state.cwd_dev, l.state.cwd_ino)))
+            })?;
+            if pinned != Some(identity) {
                 return Err(StoreError::Invalid(
                     "session workspace identity changed".to_string(),
                 ));
@@ -532,6 +592,17 @@ impl SessionStore {
     /// Hold the exclusive lock for a bounded critical section. `f` must not call another locked
     /// method.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError> {
+        self.locked_unfenced(|| {
+            self.journal.check(&self.session_id)?;
+            f()
+        })
+    }
+
+    /// Lock without the journal fence: only explicit reads of a sealed journal use this.
+    fn locked_unfenced<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let (result, operation) = crate::telemetry::store_io::capture(|| {
             self.locked_with_timeout(SESSION_LOCK_TIMEOUT, f)
         });
@@ -552,7 +623,7 @@ impl SessionStore {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(StoreError::LockTimeout)?;
-        let _thread_guard = loop {
+        let mut thread_guard = loop {
             match self.lock.try_lock() {
                 Ok(guard) => break guard,
                 Err(TryLockError::Poisoned(_)) => {
@@ -561,29 +632,35 @@ impl SessionStore {
                 Err(TryLockError::WouldBlock) => wait_for_lock(deadline)?,
             }
         };
-        loop {
-            match FileExt::try_lock_exclusive(&self.file) {
-                Ok(()) => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    wait_for_lock(deadline)?;
-                }
-                Err(_) => return Err(StoreError::Lock("lock operation failed".into())),
-            }
-        }
-        let _file_guard = SessionFileLock(&self.file);
-        f()
+        let _file_guard = lock_file(&self.file, deadline)?;
+        nonce_reservation::lend(&mut thread_guard, f)
     }
 
-    /// Read and validate the current state under the exclusive file lock. The per-handle
-    /// cursor consumes only frames committed since the preceding operation.
+    #[cfg(test)]
     fn read(&self) -> Result<SessionState, StoreError> {
-        self.with_read(|state| Ok(state.clone()))
+        self.with_loaded(|l| l.materialize(&self.dir).map(|(state, _)| state))
     }
 
-    fn with_read<T>(
+    fn with_branch<T>(
         &self,
+        reserved: &ReservedRequest,
         f: impl FnOnce(&SessionState) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.with_loaded(|loaded| {
+            let mut state = loaded.state.clone();
+            let row = loaded
+                .sidecar_frontier
+                .root
+                .get(&self.dir, &reserved.branch_id)?
+                .ok_or(StoreError::Stale)?;
+            state.branches.push(row.branch);
+            f(&state)
+        })
+    }
+
+    fn with_loaded<T>(
+        &self,
+        f: impl FnOnce(&snapshot::LoadedStore) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let mut cache = self
             .cache
@@ -601,7 +678,7 @@ impl SessionStore {
             .expect("store observations mutex")
             .repaired_tail |= loaded.repaired_tail;
         self.add_profile_metrics(input, 0);
-        f(&loaded.state)
+        f(loaded)
     }
 
     fn append_event(&self, event: log::Event) -> Result<(), StoreError> {
@@ -619,153 +696,6 @@ impl SessionStore {
         *cache = Some(loaded);
         self.add_profile_metrics(0, appended);
         Ok(())
-    }
-
-    /// Persist retry metadata before sleeping or reissuing; never model input.
-    pub fn record_stream_retry(
-        &self,
-        reserved: &ReservedRequest,
-        record: StreamRetryRecord,
-    ) -> Result<(), StoreError> {
-        self.locked(|| {
-            let state = self.read()?;
-            let branch = self.live_branch(&state, reserved)?;
-            self.append_event(log::Event::StreamRetry {
-                branch_id: branch.branch_id.clone(),
-                owner: reserved.owner.clone(),
-                record,
-            })
-        })
-    }
-
-    /// Renew the lease of a live reservation by appending one bounded transaction.
-    pub fn renew_lease(&self, reserved: &ReservedRequest) -> Result<(), StoreError> {
-        self.locked(|| {
-            let state = self.read()?;
-            let branch = self.live_branch(&state, reserved)?;
-            let expiry = now_secs().saturating_add(crate::limits::TIMEOUT_LEASE_SECONDS);
-            self.append_event(log::Event::LeaseRenewed {
-                branch_id: branch.branch_id.clone(),
-                owner: reserved.owner.clone(),
-                lease_expiry: expiry,
-            })
-        })
-    }
-
-    /// Append the suffix of a partial transcript and renew its lease atomically.
-    /// Persisted rounds must be an exact prefix of `rounds`; divergence is invalid.
-    pub fn checkpoint(
-        &self,
-        reserved: &ReservedRequest,
-        rounds: &[RoundRecord],
-    ) -> Result<(), StoreError> {
-        self.locked(|| {
-            let state = self.read()?;
-            let branch = self.live_branch(&state, reserved)?;
-            let suffix = rounds.get(branch.round_count..).ok_or_else(|| {
-                StoreError::Invalid("persisted rounds are not a prefix of supplied rounds".into())
-            })?;
-            replay::validate_tool_id_suffix(&self.dir, branch, suffix)?;
-            let rounds = self.context_exchange(rounds)?;
-            let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
-            self.append_event(log::Event::Checkpoint {
-                branch_id: branch.branch_id.clone(),
-                owner: reserved.owner.clone(),
-                rounds: rounds[persisted..].to_vec(),
-                lease_expiry: now_secs().saturating_add(crate::limits::TIMEOUT_LEASE_SECONDS),
-            })
-        })
-    }
-
-    /// Append only the final transcript suffix and complete the branch atomically.
-    /// Persisted rounds must be an exact prefix of `rounds`; divergence is invalid.
-    /// An idempotent retry of an already-completed branch requires the same recorded owner.
-    pub fn finalize(
-        &self,
-        reserved: &ReservedRequest,
-        summary: &str,
-        rounds: &[RoundRecord],
-    ) -> Result<(), StoreError> {
-        self.locked(|| {
-            let state = self.read()?;
-            let branch = self.branch_for_terminal(&state, reserved)?;
-            if branch.lifecycle == Lifecycle::Completed {
-                if branch.owner != reserved.owner {
-                    return Err(StoreError::Stale);
-                }
-                if branch.summary == summary
-                    && self.archived_rounds_equal(&branch.branch_id, rounds)?
-                {
-                    return Ok(());
-                }
-                return Err(StoreError::Invalid(
-                    "completed retry diverges from persisted branch".into(),
-                ));
-            }
-            if branch.lifecycle == Lifecycle::Failed {
-                return Err(StoreError::Invalid(
-                    "cannot complete a failed branch".into(),
-                ));
-            }
-            let suffix = rounds.get(branch.round_count..).ok_or_else(|| {
-                StoreError::Invalid("persisted rounds are not a prefix of supplied rounds".into())
-            })?;
-            replay::validate_tool_id_suffix(&self.dir, branch, suffix)?;
-            let rounds = self.context_exchange(rounds)?;
-            let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
-            // The context artifacts are durable before BranchCompleted is
-            // appended: the event is what makes completion observable to a
-            // later process, so it must not be able to fire for state the
-            // context store never accepted (106).
-            context_persist::finalize_context(self)?;
-            self.append_event(log::Event::BranchCompleted {
-                branch_id: branch.branch_id.clone(),
-                owner: reserved.owner.clone(),
-                rounds: rounds[persisted..].to_vec(),
-                summary: summary.to_string(),
-            })
-        })
-    }
-
-    /// Append the uncheckpointed transcript suffix and fail the branch atomically.
-    /// Persisted rounds must be an exact prefix of `rounds`; divergence is invalid.
-    /// An idempotent retry of an already-failed branch requires the same recorded owner.
-    pub fn fail(
-        &self,
-        reserved: &ReservedRequest,
-        error: &str,
-        rounds: &[RoundRecord],
-    ) -> Result<(), StoreError> {
-        self.locked(|| {
-            let state = self.read()?;
-            let branch = self.branch_for_terminal(&state, reserved)?;
-            if branch.lifecycle == Lifecycle::Failed {
-                if branch.owner != reserved.owner {
-                    return Err(StoreError::Stale);
-                }
-                if branch.error == error && self.archived_rounds_equal(&branch.branch_id, rounds)? {
-                    return Ok(());
-                }
-                return Err(StoreError::Invalid(
-                    "failure retry diverges from persisted branch".into(),
-                ));
-            }
-            if branch.lifecycle == Lifecycle::Completed {
-                return Err(StoreError::Invalid("cannot fail a completed branch".into()));
-            }
-            let suffix = rounds.get(branch.round_count..).ok_or_else(|| {
-                StoreError::Invalid("persisted rounds are not a prefix of supplied rounds".into())
-            })?;
-            replay::validate_tool_id_suffix(&self.dir, branch, suffix)?;
-            let rounds = self.context_exchange(rounds)?;
-            let persisted = self.archived_round_prefix(&branch.branch_id, &rounds)?;
-            self.append_event(log::Event::BranchFailed {
-                branch_id: branch.branch_id.clone(),
-                owner: reserved.owner.clone(),
-                rounds: rounds[persisted..].to_vec(),
-                error: error.to_string(),
-            })
-        })
     }
 
     /// Digests bulk tool results and persists the phase-2 context artifacts,
@@ -813,7 +743,7 @@ impl SessionStore {
         // The CLI publishes this policy before reserving the first turn.
         self.locked(|| {
             if !snapshot::has_manifest(&self.dir)? {
-                self.with_read(|_| Ok(()))?;
+                self.with_loaded(|_| Ok(()))?;
             }
             Ok(())
         })
@@ -920,7 +850,7 @@ impl SessionStore {
         })
     }
 
-    /// Snapshot the current validated state (used by the CLI for cwd checks).
+    /// Explicitly materialize all branches. Normal workspace and lease checks use scoped reads.
     pub fn snapshot(&self) -> Result<SessionState, StoreError> {
         self.locked(|| self.read_snapshot())
     }
@@ -928,7 +858,25 @@ impl SessionStore {
     fn read_snapshot(&self) -> Result<SessionState, StoreError> {
         match snapshot::unpublished_state(&self.dir, &self.session_id)? {
             Some(state) => Ok(state),
-            None => self.read(),
+            None => self.with_loaded(|loaded| {
+                let (state, frontier) = loaded.materialize(&self.dir)?;
+                log::round_archive::BranchInspection::new(&self.dir, false)
+                    .verify_snapshot(&frontier.branches)?;
+                Ok(state)
+            }),
+        }
+    }
+}
+
+fn lock_file(file: &std::fs::File, deadline: Instant) -> Result<SessionFileLock<'_>, StoreError> {
+    loop {
+        match FileExt::try_lock_exclusive(file) {
+            Ok(()) => return Ok(SessionFileLock(file)),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                wait_for_lock(deadline)?;
+            }
+            Err(_) => return Err(StoreError::Lock("lock operation failed".into())),
         }
     }
 }
@@ -948,6 +896,15 @@ impl Drop for SessionFileLock<'_> {
     fn drop(&mut self) {
         let _ = FileExt::unlock(self.0);
     }
+}
+
+/// The active journal directory under a session directory, for best-effort reporting
+/// after a run. Selection authenticates the locator; nothing is created or repaired.
+pub(crate) fn active_journal_dir(session_root: &Path) -> Option<PathBuf> {
+    let root = openat::Dir::open(session_root).ok()?;
+    let session = session_root.file_name()?.to_str()?;
+    let (head, _) = journal::select(&root, session, None).ok()?;
+    Some(head.path(session_root))
 }
 
 /// Convenience: open a store for a session (used by the CLI).

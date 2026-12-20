@@ -53,6 +53,10 @@ fn current_tool_history_compacts_at_the_owning_request_source() {
     assert!(last.contains("CTXDIGEST v1"));
     assert!(last.contains("current prompt verbatim"));
     assert!(last.contains("evidence line"));
+    let active = SessionStore::load(&SessionId::parse("effective-current").unwrap()).unwrap();
+    assert_ne!(active.journal_id(), store.journal_id());
+    assert_eq!(active.generation(), 1);
+    let store = active;
     let state = store.snapshot().unwrap();
     let branch = &state.branches[0];
     assert_eq!(branch.lifecycle, crate::session::Lifecycle::Completed);

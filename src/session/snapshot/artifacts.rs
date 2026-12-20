@@ -83,7 +83,10 @@ pub(super) fn write_snapshot(
 }
 
 pub(super) fn publish_manifest(dir: &openat::Dir, manifest: &Manifest) -> Result<(), StoreError> {
-    let bytes = serde_json::to_vec(manifest)
+    let mut signed = manifest.clone();
+    signed.authentication = None;
+    signed.authentication = Some(pages::authenticate(dir, b"journal manifest v1", &signed)?);
+    let bytes = serde_json::to_vec(&signed)
         .map_err(|error| StoreError::Corrupt(format!("serialize manifest: {error}")))?;
     write_temp_rename(dir, MANIFEST_TEMP, MANIFEST, &bytes)
 }
@@ -172,13 +175,20 @@ struct StateProbe {
 
 /// The storage format of a session whose manifest is not this build's, or `None` when the
 /// manifest is current. Only the fields that identify the format are read.
+/// The largest snapshot format 12 could write. Reading an older session's format must
+/// not fail on this build's tighter snapshot limit and report corruption instead.
+const FOREIGN_SNAPSHOT_MAX: usize = crate::session::MAX_SESSION_BYTES
+    + 4096
+    + 4 * 1024 * 1024
+    + crate::session::MAX_TOOL_ENTRIES * (6 * crate::limits::MAX_TOOL_CALL_ID_BYTES + 3);
+
 fn foreign_format(dir: &openat::Dir, bytes: &[u8]) -> Result<Option<u32>, StoreError> {
     let probe: FormatProbe = serde_json::from_slice(bytes)
         .map_err(|_| StoreError::Corrupt("session manifest is invalid".into()))?;
     if probe.format_version == STORE_VERSION {
         return Ok(None);
     }
-    let snapshot = read_artifact(dir, &probe.current.snapshot, MAX_SNAPSHOT_BYTES)?;
+    let snapshot = read_artifact(dir, &probe.current.snapshot, FOREIGN_SNAPSHOT_MAX)?;
     let state: SnapshotProbe = serde_json::from_slice(&snapshot)
         .map_err(|_| StoreError::Corrupt("session snapshot is invalid".into()))?;
     Ok(Some(state.state.version))
@@ -211,7 +221,7 @@ pub(super) fn read_manifest(dir: &openat::Dir) -> Result<Option<Manifest>, Store
         None => return Ok(None),
     };
     require_current_format(dir, &bytes)?;
-    let manifest: Manifest = serde_json::from_slice(&bytes)
+    let mut manifest: Manifest = serde_json::from_slice(&bytes)
         .map_err(|_| StoreError::Corrupt("session manifest is invalid".into()))?;
     // Validate every untrusted artifact name before selection: an invalid current
     // or retained name is not recoverable corruption in an otherwise safe set.
@@ -224,6 +234,13 @@ pub(super) fn read_manifest(dir: &openat::Dir) -> Result<Option<Manifest>, Store
                 ));
             }
         }
+    }
+    let tag = manifest.authentication.take().ok_or_else(pages::corrupt)?;
+    if !keyed_digest::constant_time_eq(
+        &tag,
+        &pages::authenticate(dir, b"journal manifest v1", &manifest)?,
+    ) {
+        return Err(pages::corrupt());
     }
     Ok(Some(manifest))
 }
@@ -426,6 +443,7 @@ pub(super) fn remap_frontier(
         .map(|branch| (branch.branch, branch))
         .collect();
     let mut frontier = crate::session::records::SidecarFrontier {
+        root: previous.root.clone(),
         ledger: previous.ledger.clone(),
         branches: Vec::with_capacity(state.branches.len()),
     };

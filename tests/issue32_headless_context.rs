@@ -38,8 +38,39 @@ fn large_shell_transcripts_compact_and_final_report_survives() {
     assert!(after < before - 250_000, "wire bytes: {before} -> {after}");
     let returns = fixture::tool_returns(&requests[3]);
     assert_eq!(returns.len(), 3);
+    // The cut publishes a portable seed, so replayed calls carry IDs derived from
+    // their journal coordinates rather than the provider's original wire IDs.
+    let calls: Vec<&str> = requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["tool_calls"].as_array())
+        .flatten()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    let paired: Vec<&str> = returns
+        .iter()
+        .map(|r| r["tool_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        calls, paired,
+        "each result pairs with its call, in call order"
+    );
+    assert_eq!(
+        paired
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        paired.len()
+    );
+    for id in &paired {
+        let hex = id.strip_prefix("call_").unwrap();
+        assert!(
+            hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{id}"
+        );
+    }
     for (i, result) in returns.iter().enumerate() {
-        assert_eq!(result["tool_call_id"], format!("test-{}", i + 1));
         let text = result["content"].as_str().unwrap();
         if i < 2 {
             assert!(text.contains("CTXDIGEST v1"));

@@ -592,6 +592,7 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     // Over-cap: MAX_BRANCHES + 1 is rejected with the early "too many branches" cap.
     let over = {
         let valid_again = SessionState {
+            first_turn: 1,
             provider_epoch: 0,
             tool_entry_count: 0,
             round_count_total: valid.round_count_total,

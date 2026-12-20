@@ -116,17 +116,19 @@ fn session_lock_timeout_does_not_execute_or_mutate_and_later_recovers() {
         .truncate(false)
         .open(&lock_path)
         .unwrap();
+    let dir = openat::Dir::open(root.path()).unwrap();
+    let head = journal::current(&dir, "lock-test").unwrap();
     let store = SessionStore {
+        journal: journal::Journal::new(dir, root.path().to_owned(), head),
         session_dir: root.path().to_path_buf(),
         session_id: "lock-test".to_string(),
         dir: openat::Dir::open(root.path()).unwrap(),
         file: contender,
-        lock: Mutex::new(()),
+        lock: Mutex::default(),
         cache: Mutex::new(None),
         operation_metrics: Mutex::new(StoreMetrics::default()),
         observations: Mutex::new(telemetry::Observations::default()),
         context: Mutex::new(None),
-        provider_turns: Mutex::new(Default::default()),
     };
     let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -182,12 +184,7 @@ fn generation_overflow_fails_before_selecting_a_slot() {
     let dir = openat::Dir::open(root.path()).unwrap();
     let state = SessionState::empty("generation-overflow");
     snapshot::test_initial_manifest(&dir, &state).unwrap();
-    let path = root.path().join("session.manifest.json");
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    value["generation"] = serde_json::json!(u64::MAX);
-    std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
-
+    snapshot::test_max_generation(&dir).unwrap();
     let error = snapshot::test_initial_manifest(&dir, &state).unwrap_err();
     assert!(matches!(error, StoreError::Corrupt(_)));
     assert!(error.to_string().contains("generation overflow"));
@@ -242,6 +239,46 @@ fn tool_call_record_debug_omits_live_payload_in_embedded_round() {
         assert!(debug.contains("result_live_len"));
         assert!(debug.contains("CTXDIGEST v1"));
     }
+}
+
+#[test]
+fn two_handles_on_one_session_seal_journal_objects_under_distinct_nonces() {
+    fn round(id: &str) -> RoundRecord {
+        RoundRecord {
+            thinking: String::new(),
+            continuation: None,
+            assistant: id.into(),
+            calls: vec![ToolCallRecord {
+                id: id.into(),
+                name: "read_file".into(),
+                args: r#"{"path":"x"}"#.into(),
+                ok: true,
+                refused: false,
+                result: "contents".into(),
+                result_live: "contents".into(),
+            }],
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let session = SessionId::fresh();
+    let a = SessionStore::load_at(&session, root.path()).unwrap();
+    let b = SessionStore::load_at(&session, root.path()).unwrap();
+    let reserved = a.start_request(None, None, "P", root.path()).unwrap();
+    let mut rounds = Vec::new();
+    // Alternate handles so each one seals objects between the other's reservations.
+    for (n, store) in [&a, &b].into_iter().cycle().take(16).enumerate() {
+        rounds.push(round(&format!("call-{n}")));
+        store.checkpoint(&reserved, &rounds).unwrap();
+    }
+    let mut nonces = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(a.session_dir.join("journal-pages")).unwrap() {
+        let path = entry.unwrap().path();
+        let nonce = std::fs::read(&path).unwrap()[..payload_crypto::NONCE_LEN].to_vec();
+        if let Some(other) = nonces.insert(nonce, path.clone()) {
+            panic!("{} and {} share a nonce", other.display(), path.display());
+        }
+    }
+    assert!(nonces.len() > 10, "{} journal objects", nonces.len());
 }
 
 mod publish_links;

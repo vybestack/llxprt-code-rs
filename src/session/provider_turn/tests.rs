@@ -387,28 +387,50 @@ fn commands_cannot_target_a_previous_owners_intent() {
     assert_eq!(turns[0].status, Status::Intent);
 }
 
+fn marker_files(store: &SessionStore, marker: &[u8]) -> Vec<std::ffi::OsString> {
+    let encoded = String::from_utf8(serde_json::to_vec(marker).unwrap()).unwrap();
+    std::fs::read_dir(store.session_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .filter(|entry| {
+            let name = entry.file_name();
+            let bytes = ledger::tests::decoded_log_bytes(&store.dir, &name.to_string_lossy())
+                .unwrap_or_else(|| std::fs::read(entry.path()).unwrap());
+            // A frame's JSON can be surrounded by binary headers and digests.
+            bytes.windows(marker.len()).any(|window| window == marker)
+                || bytes.windows(encoded.len()).any(|window| {
+                    window == encoded.as_bytes()
+                        && serde_json::from_slice::<Vec<u8>>(window).unwrap() == marker
+                })
+        })
+        .map(|entry| entry.file_name())
+        .collect()
+}
+
+/// The page extent and path of the reply staged by a branch's first provider turn.
+fn first_stage(store: &SessionStore, branch_id: &str) -> (pages::Id, std::path::PathBuf) {
+    let extent = store
+        .locked(|| {
+            store.with_loaded(|l| {
+                Ok(
+                    index::at(&store.dir, &l.sidecar_frontier.root.provider, branch_id, 0)?
+                        .stage
+                        .unwrap()
+                        .1,
+                )
+            })
+        })
+        .unwrap();
+    let path = store
+        .session_dir
+        .join("journal-pages")
+        .join(pages::name(&extent));
+    (extent, path)
+}
+
 #[test]
 fn cleared_staged_reply_is_absent_after_recovery_sets_rotate() {
-    fn marker_files(store: &SessionStore, marker: &[u8]) -> Vec<std::ffi::OsString> {
-        let encoded = String::from_utf8(serde_json::to_vec(marker).unwrap()).unwrap();
-        std::fs::read_dir(store.session_dir())
-            .unwrap()
-            .map(|entry| entry.unwrap())
-            .filter(|entry| {
-                let name = entry.file_name();
-                let bytes = ledger::tests::decoded_log_bytes(&store.dir, &name.to_string_lossy())
-                    .unwrap_or_else(|| std::fs::read(entry.path()).unwrap());
-                // A frame's JSON can be surrounded by binary headers and digests.
-                bytes.windows(marker.len()).any(|window| window == marker)
-                    || bytes.windows(encoded.len()).any(|window| {
-                        window == encoded.as_bytes()
-                            && serde_json::from_slice::<Vec<u8>>(window).unwrap() == marker
-                    })
-            })
-            .map(|entry| entry.file_name())
-            .collect()
-    }
-
     let mut leaks = Vec::new();
     for recover in [false, true] {
         let (root, store, reserved) = fixture();
@@ -427,6 +449,11 @@ fn cleared_staged_reply_is_absent_after_recovery_sets_rotate() {
                 },
             )
             .unwrap();
+        let (extent, path) = first_stage(&store, &reserved.branch_id);
+        assert_eq!(
+            pages::open_bytes(&store.dir, &extent, 4096).unwrap(),
+            marker.as_bytes()
+        );
         let store = if recover {
             let (fresh, new) = reclaim(&root, &store);
             assert!(fresh.recover_provider_turns(&new).is_err());
@@ -449,12 +476,13 @@ fn cleared_staged_reply_is_absent_after_recovery_sets_rotate() {
         let expected = serde_json::to_vec(&turns).unwrap();
         let snapshot = store.snapshot().unwrap();
         store.replace_snapshot(&snapshot).unwrap();
-        assert!(!marker_files(&store, marker.as_bytes()).is_empty());
+        assert!(path.is_file());
         store.replace_snapshot(&snapshot).unwrap();
         assert_eq!(
             serde_json::to_vec(&reopen(&root, &store).committed_provider_turns().unwrap()).unwrap(),
             expected
         );
+        assert!(!path.exists());
         leaks.extend(
             marker_files(&store, marker.as_bytes())
                 .into_iter()
@@ -465,4 +493,138 @@ fn cleared_staged_reply_is_absent_after_recovery_sets_rotate() {
         leaks.is_empty(),
         "cleared staged reply remains on disk (reclaim, file): {leaks:?}"
     );
+}
+
+#[test]
+fn inactive_stage_is_not_opened_by_intent_calibration_or_rotation() {
+    use std::os::unix::fs::FileExt;
+    let (root, store, first) = fixture();
+    let id = store
+        .provider_intent(&first, intent(&first, TurnKind::Conversation))
+        .unwrap()
+        .consume()
+        .identity;
+    let path = store.session_dir().join("provider-turn-ledger.log");
+    let offset = path.metadata().unwrap().len();
+    store
+        .admit_provider_response(&first, &id, vec![42; 4096], vec![])
+        .unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all_at(&[0x77; 16], offset + 180).unwrap();
+    let fresh =
+        SessionStore::load_at(&SessionId::parse(&store.session_id).unwrap(), root.path()).unwrap();
+    let second = fresh
+        .start_request(None, None, "different", root.path())
+        .unwrap();
+    let permit = fresh
+        .provider_intent(&second, intent(&second, TurnKind::Conversation))
+        .unwrap();
+    assert!(permit.intent().identity.ends_with(":2"));
+    assert!(fresh.calibration_pairs().unwrap().is_empty());
+    for _ in 0..128 {
+        fresh.renew_lease(&second).unwrap();
+    }
+    fresh.admit_send(&second, permit).unwrap();
+    assert!(matches!(
+        fresh.committed_provider_turns(),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn cross_branch_observations_do_not_fetch_damaged_reply_but_baseline_does() {
+    let (root, store, first) = fixture();
+    let other = store
+        .start_request(None, None, "sibling", root.path())
+        .unwrap();
+    for (r, n) in [(&first, 1), (&other, 2)] {
+        let id = store
+            .provider_intent(r, intent(r, TurnKind::Conversation))
+            .unwrap()
+            .consume()
+            .identity;
+        store
+            .admit_provider_response(r, &id, vec![n; 2048], vec![])
+            .unwrap();
+        let telemetry = crate::telemetry::Telemetry {
+            rounds: vec![crate::telemetry::ModelCall {
+                round: 1,
+                attempt: 1,
+                outcome: "completed".into(),
+                request_token_estimate: 42,
+                input_tokens: Some(u64::from(n) * 100),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store.record_telemetry(r, &telemetry).unwrap();
+    }
+    let fresh = reopen(&root, &store);
+    let (_, path) = first_stage(&store, &first.branch_id);
+    assert_eq!(
+        store
+            .last_admitted_call(&first.branch_id)
+            .unwrap()
+            .unwrap()
+            .reply,
+        vec![1; 2048]
+    );
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[100] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    for handle in [&fresh, &store] {
+        let observations = handle.calibration_pairs().unwrap();
+        assert_eq!(
+            observations
+                .iter()
+                .map(|r| r.observed_input)
+                .collect::<Vec<_>>(),
+            [100, 200]
+        );
+        assert_eq!(
+            handle
+                .last_admitted_call(&other.branch_id)
+                .unwrap()
+                .unwrap()
+                .reply,
+            vec![2; 2048]
+        );
+        assert!(matches!(
+            handle.last_admitted_call(&first.branch_id),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+}
+
+#[test]
+fn selected_round_changed_after_reservation_refuses_intent() {
+    let (root, store, first) = fixture();
+    store
+        .finalize(
+            &first,
+            "answer",
+            &[RoundRecord {
+                thinking: String::new(),
+                continuation: None,
+                assistant: "answer".into(),
+                calls: vec![],
+            }],
+        )
+        .unwrap();
+    let second = store
+        .start_request(None, None, "next", root.path())
+        .unwrap();
+    let path = std::fs::read_dir(store.session_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "dat"))
+        .unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[80] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    assert!(matches!(
+        store.provider_intent(&second, intent(&second, TurnKind::Conversation)),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(store.committed_provider_turns().unwrap().is_empty());
 }

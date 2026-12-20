@@ -69,7 +69,7 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
     assert!(json.contains("current prompt verbatim"));
     assert!(json.contains("long-23"));
     assert!(json.contains("latest evidence bytes"));
-    assert_eq!(store.snapshot().unwrap().branches[0].round_count, 25);
+    assert_eq!(store.generation(), 0);
     let last = last.clone();
     drop(captured);
     drop(store);
@@ -78,6 +78,8 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
         &cwd.path().join("config"),
     )
     .unwrap();
+    assert!(reopened.generation() > 1);
+    assert_eq!(reopened.snapshot().unwrap().branches[0].round_count, 25);
     let next = reopened
         .start_request(None, None, "next turn", cwd.path())
         .unwrap();

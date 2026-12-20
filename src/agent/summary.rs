@@ -72,7 +72,11 @@ impl Turn<'_> {
             tools,
             &attempt.rounds,
         )?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         let forced = self.run_final_round(store, reserved, tools, attempt)?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         self.validate_forced_summary(store, reserved, &mut attempt.ids, &attempt.rounds, &forced)?;
         attempt.usage.assistant_bytes = attempt
             .usage
@@ -103,6 +107,8 @@ impl Turn<'_> {
             attempt,
             ("forced_summary_before", "forced_summary_after"),
         )?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         self.renew(store, reserved)?;
         Ok(reply)
     }

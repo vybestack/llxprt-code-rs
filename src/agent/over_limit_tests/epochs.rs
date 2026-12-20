@@ -4,15 +4,7 @@ use crate::context_policy::cache::CutTrigger;
 use serdes_ai::core::ModelRequest;
 
 fn epochs(store: &SessionStore) -> crate::context_policy::cache::EpochCache {
-    store
-        .context
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .policy
-        .epoch_cache()
-        .clone()
+    store.epoch_cache().unwrap()
 }
 
 #[test]
@@ -156,15 +148,23 @@ fn actual_pressure_cut_is_one_invalidation_then_only_appends_across_turns() {
     let agent = CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().into(), false)
         .with_context_limit(Some(16_000));
     agent.run(&store, &reserved).unwrap();
-    let before = epochs(&store);
-    assert_eq!(before.records().len(), 2);
-    assert_eq!(before.records()[0].invalidations, 0);
-    assert_eq!(before.records()[1].invalidations, 1);
+    // The cut publishes a child journal; the source keeps only its uncut epoch.
+    let source = epochs(&store);
+    assert_eq!(source.records().len(), 1);
+    assert_eq!(source.records()[0].invalidations, 0);
+    let child = SessionStore::load(&SessionId::parse("epoch-live-cut").unwrap()).unwrap();
+    assert_eq!(child.generation(), 1);
+    assert_ne!(child.journal_id(), store.journal_id());
+    let child_id = child.journal_id().to_owned();
+    let before = epochs(&child);
+    assert_eq!(before.records().len(), 1);
+    assert_eq!(before.records()[0].invalidations, 1);
     assert_eq!(
-        before.records()[1].trigger,
+        before.records()[0].trigger,
         Some(CutTrigger::BudgetPressure)
     );
-    assert!(before.records()[1].bytes_reclaimed > 0);
+    assert!(before.records()[0].bytes_reclaimed > 0);
+    drop(child);
     let last: Vec<ModelRequest> = backend.requests.lock().unwrap().last().unwrap().clone();
     assert!(serde_json::to_string(&last)
         .unwrap()
@@ -183,13 +183,14 @@ fn actual_pressure_cut_is_one_invalidation_then_only_appends_across_turns() {
         sent[0].starts_with(&last),
         "checkpoint head must be restored, not reconstructed"
     );
+    assert_eq!(reopened.journal_id(), child_id);
     let after = epochs(&reopened);
-    assert_eq!(after.records().len(), 2);
+    assert_eq!(after.records().len(), 1);
     assert_eq!(
-        before.records()[1].head_digest,
-        after.records()[1].head_digest
+        before.records()[0].head_digest,
+        after.records()[0].head_digest
     );
-    assert_eq!(after.records()[1].invalidations, 1);
+    assert_eq!(after.records()[0].invalidations, 1);
 }
 
 #[test]

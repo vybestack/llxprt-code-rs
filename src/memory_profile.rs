@@ -1,7 +1,7 @@
-//! Opt-in phase-sampled process RSS profiling.
+//! Opt-in phase-sampled process RSS and Rust allocation profiling.
 //!
 //! The profile covers only this agent process. It intentionally excludes descendants and
-//! records resident mappings rather than allocator ownership.
+//! reports resident mappings separately from requested allocator bytes.
 
 mod sample;
 use crate::jsonl_sink as sink;
@@ -63,6 +63,12 @@ struct Event<'a> {
     rss_bytes: u64,
     peak_rss_bytes: u64,
     new_peak: bool,
+    // Successful operations since the previous sample. A reallocation counts
+    // once here; byte deltas include both its old and new layout.
+    heap_alloc_count: u64,
+    heap_free_count: u64,
+    heap_realloc_count: u64,
+    heap_phase_peak_live_bytes: u64,
     heap_allocated_bytes: u64,
     heap_freed_bytes: u64,
     heap_live_bytes: u64,
@@ -199,15 +205,13 @@ impl Profiler {
     ) -> Result<(), ProfilingError> {
         let mut state = self.lock_state("write")?;
         let allocations = crate::allocation_counters::snapshot();
+        let heap_phase_peak_live_bytes = crate::allocation_counters::end_phase(allocations.live);
         if phase == "model_call_before" {
             crate::allocation_counters::restart_interval_peak();
         }
-        let heap_allocated_bytes = allocations
-            .allocated
-            .saturating_sub(state.last_allocations.allocated);
-        let heap_freed_bytes = allocations
-            .freed
-            .saturating_sub(state.last_allocations.freed);
+        let previous = state.last_allocations;
+        let heap_allocated_bytes = allocations.allocated.saturating_sub(previous.allocated);
+        let heap_freed_bytes = allocations.freed.saturating_sub(previous.freed);
         state.last_allocations = allocations;
         let new_peak = state
             .observed_peak
@@ -236,6 +240,10 @@ impl Profiler {
             rss_bytes: sample.rss_bytes,
             peak_rss_bytes: sample.peak_rss_bytes,
             new_peak,
+            heap_alloc_count: allocations.allocs.saturating_sub(previous.allocs),
+            heap_free_count: allocations.frees.saturating_sub(previous.frees),
+            heap_realloc_count: allocations.reallocs.saturating_sub(previous.reallocs),
+            heap_phase_peak_live_bytes,
             heap_allocated_bytes,
             heap_freed_bytes,
             heap_live_bytes: allocations.live,

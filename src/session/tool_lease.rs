@@ -29,10 +29,12 @@ impl SessionStore {
         self.renew_lease(reserved)?;
         std::thread::scope(|scope| {
             let (stop, stopped) = mpsc::channel::<()>();
-            let heartbeat = scope.spawn(move || loop {
-                match stopped.recv_timeout(interval) {
-                    Err(RecvTimeoutError::Timeout) => self.renew_lease(reserved)?,
-                    Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            let heartbeat = scope.spawn(move || -> Result<(), StoreError> {
+                loop {
+                    match stopped.recv_timeout(interval) {
+                        Err(RecvTimeoutError::Timeout) => self.renew_lease(reserved)?,
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                    }
                 }
             });
             let result = tool();

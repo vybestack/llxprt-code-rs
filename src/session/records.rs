@@ -155,6 +155,7 @@ pub struct BranchRecord {
 /// The versioned persistent payload stored inside each state slot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
+    pub first_turn: u32,
     /// Durable universal gateway protocol, replayed with the session transaction log.
     pub provider_epoch: u64,
     /// Running number of tool entries across every branch.
@@ -194,6 +195,7 @@ impl SessionState {
     pub(crate) fn empty(session_id: &str) -> SessionState {
         SessionState {
             version: STORE_VERSION,
+            first_turn: 1,
             provider_epoch: 0,
             tool_entry_count: 0,
             round_count_total: 0,
@@ -254,6 +256,7 @@ pub(crate) struct BranchFrontier {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SidecarFrontier {
+    pub(super) root: super::directory::Root,
     pub ledger: LedgerFrontier,
     pub branches: Vec<BranchFrontier>,
 }
@@ -261,6 +264,7 @@ pub(crate) struct SidecarFrontier {
 impl SidecarFrontier {
     pub(crate) fn empty(state: &SessionState) -> Self {
         Self {
+            root: Default::default(),
             ledger: LedgerFrontier::default(),
             branches: state
                 .branches
@@ -400,7 +404,7 @@ pub(crate) struct RoundIndexEntry {
 
 impl RoundIndexPage {
     pub(crate) const FORMAT_VERSION: u32 = 1;
-    pub(crate) const MAX_ENTRIES: usize = 128;
+    pub(crate) const MAX_ENTRIES: usize = 40;
 }
 
 impl<Entries: AsRef<[RoundIndexEntry]>> RoundIndexPage<Entries> {

@@ -25,6 +25,17 @@ pub const MAX_TOOL_CALL_ID_BYTES: usize = 256;
 /// Maximum UTF-8 byte length of one provider-supplied tool name.
 pub const MAX_TOOL_NAME_BYTES: usize = 64;
 
+/// Distinct tool-call identities one history may carry.
+pub const LEGAL_IDS_MAX: usize = 65_536;
+
+/// Names are nonempty ASCII protocol identifiers, not commands, paths, or invocation frames.
+pub(crate) fn is_safe_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 /// Safety margin subtracted from the session lease when validating a request timeout.
 pub const TIMEOUT_LEASE_MARGIN_SECONDS: u64 = 60;
 

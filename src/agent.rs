@@ -29,9 +29,11 @@ mod gateway;
 mod provider_recovery;
 mod provider_validation;
 mod rate_limit;
+mod rollover;
 mod send_projection;
 mod stream_retry;
 mod telemetry;
+mod turn_caps;
 use deadline::Turn;
 mod finish;
 mod in_flight;
@@ -449,6 +451,8 @@ impl CodingAgent {
                 turn.observations.borrow_mut().materialized_history_bytes =
                     estimate_history_bytes(&reserved.history) as u64;
                 let mut result = turn.run_reserved(store, reserved);
+                let active = turn.active(store, reserved);
+                let (store, reserved) = active.pair();
                 let telemetry = turn.snapshot_observations(store);
                 if let Err(error) = store.record_telemetry(reserved, &telemetry) {
                     result = Err(AgentError::from_store(error));
@@ -491,6 +495,8 @@ impl Turn<'_> {
             .map_err(AgentError::from_store)?;
         let mission = self.mission_command(store, reserved)?.map(str::to_owned);
         let requests = self.preflight_recovery(store, reserved)?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         self.profile(
             "requests_materialized",
             crate::memory_profile::EventData {
@@ -507,12 +513,18 @@ impl Turn<'_> {
             .tools_config(self.allow_shell)
             .map_err(|error| self.dead(store, reserved, "workspace", &error, &[]))?;
         let mut attempt = self.resume_or_begin(store, reserved, requests, &tools)?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         if let Some(command) = mission {
             return self.run_one_command(store, reserved, &command, &config, attempt);
         }
         self.run_tool_rounds(store, reserved, &tools, &config, &mut attempt)?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         self.check_time_limit(store, reserved, &attempt.rounds)?;
         let summary = self.resolve_summary(store, reserved, &tools, &mut attempt)?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         self.complete_attempt(store, reserved, summary, attempt)
     }
 
@@ -528,6 +540,8 @@ impl Turn<'_> {
         // A first completion cut by the output cap is re-issued once here, before any
         // round exists: the truncated bytes never join the request list or the transcript.
         let current = self.first_completion(store, reserved, &mut requests, tools)?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         self.renew(store, reserved)?;
         self.check_finish(store, reserved, &current, &[])?;
         let usage = TurnUsage {
@@ -561,6 +575,8 @@ impl Turn<'_> {
             .as_ref()
             .is_some_and(|reply| !reply.calls.is_empty())
         {
+            let active = self.active(store, reserved);
+            let (store, reserved) = active.pair();
             if self.execute_tool_round(store, reserved, config, attempt)? {
                 // The budget truncated this round; no more exploration. The
                 // loop exit resolves the forced summary from here.
@@ -672,6 +688,8 @@ impl Turn<'_> {
             tools,
             &attempt.rounds,
         )?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         self.renew(store, reserved)?;
         let current = self.provider_round_with_recovery(
             store,
@@ -680,6 +698,8 @@ impl Turn<'_> {
             attempt,
             ("model_call_before", "model_call_after"),
         )?;
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         self.renew(store, reserved)?;
         attempt.usage.assistant_bytes = attempt
             .usage
@@ -694,61 +714,6 @@ impl Turn<'_> {
         self.emit_response(store, reserved, &attempt.rounds, &current)?;
         attempt.current = Some(current);
         Ok(())
-    }
-
-    fn check_request_budget(
-        &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-        requests: &History,
-        tools: &[crate::tools::ToolSpec],
-        rounds: &[RoundRecord],
-    ) -> Result<(), AgentError> {
-        if requests.over_budget(tools, self.context_limit) {
-            return Err(self.dead(
-                store,
-                reserved,
-                "context-limit",
-                &requests.exceeded_message(tools, self.context_limit),
-                rounds,
-            ));
-        }
-        Ok(())
-    }
-    fn check_round_limit(
-        &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-        rounds: &[RoundRecord],
-    ) -> Result<(), AgentError> {
-        if rounds.len() + 1 > self.max_rounds {
-            return Err(self.dead_coded(
-                store,
-                reserved,
-                crate::envelope::Code::Turn,
-                "turn-budget",
-                &round_limit_message(self.max_rounds),
-                rounds,
-            ));
-        }
-        Ok(())
-    }
-
-    fn enforce_usage(
-        &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-        rounds: &[RoundRecord],
-        usage: &TurnUsage,
-    ) -> Result<(), AgentError> {
-        self.enforce_turn_caps(
-            usage.assistant_bytes,
-            usage.args_bytes,
-            usage.output_bytes,
-            store,
-            reserved,
-            rounds,
-        )
     }
 
     fn complete_attempt(
@@ -808,76 +773,6 @@ impl Turn<'_> {
             .renew_lease(reserved)
             .map_err(AgentError::from_store)?;
         self.profile_store(store, "session_written", 0, None)
-    }
-
-    fn check_finish(
-        &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-        result: &LlmResult,
-        rounds: &[RoundRecord],
-    ) -> Result<(), AgentError> {
-        match finish_check(result) {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.dead(store, reserved, "finish-reason", &e, rounds)),
-        }
-    }
-
-    /// Enforce the aggregate per-turn caps for the whole attempt so far: combined assistant
-    /// text (including a forced final summary), raw tool-call arguments, and tool-output
-    /// bytes. Checked before every checkpoint and before every model call, and the forced
-    /// response is folded into the assistant total and re-asserted before the finalize, so
-    /// the cumulative sizes across every round (ordinary and final) all count, not just one
-    /// oversized individual round. An over-cap attempt is a typed terminal failure. The
-    /// round cap is enforced separately at the top of the loop, before any side effect of
-    /// the next round runs.
-    fn enforce_turn_caps(
-        &self,
-        assistant_bytes: usize,
-        args_bytes: usize,
-        output_bytes: usize,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-        rounds: &[RoundRecord],
-    ) -> Result<(), AgentError> {
-        if assistant_bytes > MAX_TURN_ASSISTANT_BYTES {
-            return Err(self.dead_coded(
-                store,
-                reserved,
-                crate::envelope::Code::Turn,
-                "turn-budget",
-                &format!(
-                    "turn assistant content would exceed the {MAX_TURN_ASSISTANT_BYTES} byte cap",
-                ),
-                rounds,
-            ));
-        }
-        if args_bytes > MAX_TURN_ARGS_BYTES {
-            return Err(self.dead_coded(
-                store,
-                reserved,
-                crate::envelope::Code::Turn,
-                "turn-budget",
-                &format!(
-                    "turn tool-call arguments would exceed the {MAX_TURN_ARGS_BYTES} byte cap",
-                ),
-                rounds,
-            ));
-        }
-        if output_bytes > self.output_caps.turn {
-            return Err(self.dead_coded(
-                store,
-                reserved,
-                crate::envelope::Code::Turn,
-                "turn-budget",
-                &format!(
-                    "turn tool output would exceed the {} byte cap",
-                    self.output_caps.turn
-                ),
-                rounds,
-            ));
-        }
-        Ok(())
     }
 }
 

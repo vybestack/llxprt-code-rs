@@ -131,7 +131,9 @@ fn issue215_single_turn_observed_results_shrink_at_original_guard() {
         .filter(|m| m["role"] == "tool")
         .collect();
     assert_eq!(returns.len(), 3);
-    let ids: Vec<_> = requests[3]["messages"]
+    // The cut publishes a portable seed, so replayed calls carry IDs derived from
+    // their journal coordinates rather than the provider's original wire IDs.
+    let calls: Vec<&str> = requests[3]["messages"]
         .as_array()
         .unwrap()
         .iter()
@@ -139,9 +141,29 @@ fn issue215_single_turn_observed_results_shrink_at_original_guard() {
         .flatten()
         .map(|c| c["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["read-1", "read-2", "read-3"]);
+    let paired: Vec<&str> = returns
+        .iter()
+        .map(|r| r["tool_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        calls, paired,
+        "each result pairs with its call, in call order"
+    );
+    assert_eq!(
+        paired
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        paired.len()
+    );
+    for id in &paired {
+        let hex = id.strip_prefix("call_").unwrap();
+        assert!(
+            hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{id}"
+        );
+    }
     for (index, result) in returns.iter().enumerate() {
-        assert_eq!(result["tool_call_id"], format!("read-{}", index + 1));
         let text = result["content"].as_str().unwrap();
         if index < 2 {
             assert!(text.contains("CTXDIGEST v1"));

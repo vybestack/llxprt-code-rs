@@ -291,50 +291,70 @@ fn retain(root: &Path) {
 }
 
 #[test]
-fn changed_model_refuses_private_history_before_any_transport_request() {
+fn fitting_switch_projects_only_public_history() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("profiles")).unwrap();
+    std::fs::write(root.path().join("input.txt"), "evidence-東京").unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-
     let addr = listener.local_addr().unwrap();
-    let profile = root.path().join("profiles/fixture.json");
-    let config = |model| {
-        json!({"provider":"openai","model":model,"ephemeralSettings":{"base-url":format!("http://{addr}/v1"),"auth-key":"key"}}).to_string()
-    };
-    std::fs::write(&profile, config("first-model")).unwrap();
+    let routes = [
+        ("openai", "first"),
+        ("openai", "second"),
+        ("openai-responses", "third"),
+        ("anthropic", "fourth"),
+        ("openai", "first"),
+    ];
     let server = loopback::spawn(listener, move |listener| {
-        let mut socket = accept(&listener);
-        let _ = body(&mut socket);
-        let response = reply("openai", 1).to_string();
-        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
-        // Return the still-listening socket to check that restart sent nothing.
-        listener
+        let mut bodies = Vec::new();
+        for (provider, _) in [routes[0]].into_iter().chain(routes) {
+            let mut socket = accept(&listener);
+            bodies.push(body(&mut socket));
+            let index = if bodies.len() == 1 { 0 } else { 1 };
+            let response = reply(provider, index).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+        bodies
     });
-    let output = cli(root.path())
-        .args(["--profile", "fixture", "--session", "switch", "-p", "first"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let listener = server.join().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    std::fs::write(profile, config("second-model")).unwrap();
-    let output = cli(root.path())
-        .args([
-            "--profile",
-            "fixture",
-            "--session",
-            "switch",
-            "-p",
-            "second",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(5));
-    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(envelope["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("route/model mismatch"));
-    assert!(output.stderr.is_empty());
-    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    for (provider, model) in routes {
+        std::fs::write(root.path().join("profiles/fixture.json"), json!({"provider":provider,"model":model,"ephemeralSettings":{"base-url":format!("http://{addr}/v1"),"auth-key":"key"}}).to_string()).unwrap();
+        let output = cli(root.path())
+            .args(["--profile", "fixture", "--session", "switch", "--cwd"])
+            .arg(root.path())
+            .args(["-p", model])
+            .output()
+            .unwrap();
+        eprintln!(
+            "{provider}/{model} {} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(output.status.success());
+        let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(terminal["session_id"], "switch");
+        assert_eq!(terminal["status"], "ok");
+        assert_eq!(terminal["summary"], "done");
+        assert_eq!(terminal["retry_attempts"], 0);
+    }
+    let bodies = server.join().unwrap();
+    assert_prior("openai", &bodies[1], 0);
+    for (index, body) in bodies[2..].iter().enumerate() {
+        let text = body.to_string();
+        assert!(text.contains("evidence-東京") && text.contains("quoted_data"));
+        assert!(
+            !text.contains("readable-") && !text.contains("private-") && !text.contains("call-0")
+        );
+        let (call, result) = match index {
+            1 => (&body["input"][1]["call_id"], &body["input"][2]["call_id"]),
+            2 => (
+                &body["messages"][1]["content"][0]["id"],
+                &body["messages"][2]["content"][0]["tool_use_id"],
+            ),
+            _ => (
+                &body["messages"][2]["tool_calls"][0]["id"],
+                &body["messages"][3]["tool_call_id"],
+            ),
+        };
+        assert!(call.is_string(), "{body}");
+        assert_eq!(call, result);
+    }
 }

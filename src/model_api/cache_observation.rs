@@ -131,6 +131,16 @@ impl ObservedBackend {
 }
 
 impl ChatBackend for ObservedBackend {
+    fn replay_target(&self) -> Option<crate::request_source::ReplayTarget> {
+        self.inner.replay_target()
+    }
+    fn set_continuation_scope(&self, scope: &str) {
+        self.inner.set_continuation_scope(scope);
+    }
+    fn needs_resident_frame(&self) -> bool {
+        self.inner.needs_resident_frame()
+    }
+
     fn supports_context_handles(&self) -> bool {
         self.inner.supports_context_handles()
     }

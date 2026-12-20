@@ -137,5 +137,267 @@ pub(super) fn request_for_sizing(request: &ModelRequest) -> Cow<'_, ModelRequest
     Cow::Owned(projected)
 }
 
+use crate::request_source::{BatchKey, Projection, ReplayTarget, RequestSource};
+use crate::session::StoreError;
+use serdes_ai::core::{ModelResponse, ModelResponsePart};
+use std::sync::Arc;
+
+const CONTRACT: &str = "host_render_contract";
+
+/// The final public answer is reconstructed from the parent round on resume.
+/// It can delimit continuity but cannot itself authorize private replay.
+pub(super) fn tag_parent(
+    tail: &mut [ModelRequest],
+    store: &crate::session::SessionStore,
+    reserved: &crate::session::ReservedRequest,
+) -> Result<(), StoreError> {
+    let Some(parent) = reserved.history.last() else {
+        return Ok(());
+    };
+    let Some(ModelRequestPart::ModelResponse(response)) =
+        tail.first_mut().and_then(|r| r.parts.first_mut())
+    else {
+        return Ok(());
+    };
+    if response.vendor_details.is_none()
+        && response
+            .parts
+            .iter()
+            .all(|part| matches!(part, ModelResponsePart::Text(_)))
+    {
+        if let Some(call) = store.last_admitted_call(&parent.branch_id)? {
+            response.vendor_details = Some(serde_json::json!({(CONTRACT):call.contract_hash}));
+        }
+    }
+    Ok(())
+}
+
+const BINDING: &str = "host_reasoning_binding";
+
+fn bound(response: &ModelResponse) -> Option<&str> {
+    response.vendor_details.as_ref()?.get(BINDING)?.as_str()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Origin {
+    target: ReplayTarget,
+    branch: String,
+    turn: u32,
+}
+
+const COORDINATES: &str = "host_batch";
+
+impl Origin {
+    pub(super) fn new(target: ReplayTarget, reserved: &crate::session::ReservedRequest) -> Self {
+        Self {
+            target,
+            branch: reserved.branch_id.clone(),
+            turn: reserved.turn,
+        }
+    }
+
+    /// A tool-only reply need not have a reasoning continuation. Keep its
+    /// origin with the sealed batch, never in a provider-visible field.
+    pub(super) fn tag_batch(&self, request: &mut ModelRequest, ordinal: usize) {
+        for part in &mut request.parts {
+            if let ModelRequestPart::ModelResponse(response) = part {
+                if response.vendor_details.is_none()
+                    && response.parts.iter().all(|part| match part {
+                        ModelResponsePart::Text(text) => text.provider_details.is_none(),
+                        ModelResponsePart::ToolCall(call) => call.provider_details.is_none(),
+                        _ => false,
+                    })
+                {
+                    response.vendor_details =
+                        Some(serde_json::json!({(BINDING):self.target.binding()}));
+                }
+                if let Some(Value::Object(details)) = &mut response.vendor_details {
+                    let raw: Vec<_> = response
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, part)| match part {
+                            ModelResponsePart::ToolCall(call)
+                                if matches!(
+                                    call.args,
+                                    serdes_ai::core::messages::ToolCallArgs::String(_)
+                                ) =>
+                            {
+                                Some(index)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    details.insert(
+                        COORDINATES.into(),
+                        serde_json::json!([self.branch, self.turn, ordinal, raw]),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Untagged serdes tool arguments decode both string variants as JSON. Only
+/// authenticated raw slots may be converted back to raw text.
+fn coordinates(response: &mut ModelResponse) -> Result<Option<(String, u64, u64)>, StoreError> {
+    use serdes_ai::core::messages::ToolCallArgs;
+    let Some(value) = response
+        .vendor_details
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|d| d.remove(COORDINATES))
+    else {
+        return Ok(None);
+    };
+    let invalid = || StoreError::Corrupt("invalid tool batch metadata".into());
+    let (branch, turn, batch, raw): (String, u64, u64, Vec<usize>) =
+        serde_json::from_value(value).map_err(|_| invalid())?;
+    for index in raw {
+        let Some(ModelResponsePart::ToolCall(call)) = response.parts.get_mut(index) else {
+            return Err(invalid());
+        };
+        match &mut call.args {
+            ToolCallArgs::Json(Value::String(text)) => {
+                call.args = ToolCallArgs::String(mem::take(text))
+            }
+            ToolCallArgs::String(_) => {}
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(Some((branch, turn, batch)))
+}
+
+/// The saved prefix stores whole records. Determine the uninterrupted suffix
+/// once, so returning to a previous model cannot revive an older continuation.
+pub(super) struct Plan {
+    target: ReplayTarget,
+    journal: String,
+    first: u64,
+}
+
+impl Plan {
+    pub(super) fn scan(
+        source: &mut dyn RequestSource<Error = StoreError>,
+        target: ReplayTarget,
+        journal: &str,
+        contract: &str,
+    ) -> Result<Arc<Self>, StoreError> {
+        let mut first = 0;
+        let mut batch = 0;
+        while let Some(request) = source.next_request()? {
+            for part in &request.parts {
+                if let ModelRequestPart::ModelResponse(response) = part {
+                    batch += 1;
+                    let plain_contract = response
+                        .vendor_details
+                        .as_ref()
+                        .and_then(|d| d.get(CONTRACT))
+                        .and_then(Value::as_str);
+                    if bound(response) != Some(target.binding()) && plain_contract != Some(contract)
+                    {
+                        first = batch;
+                    }
+                }
+            }
+        }
+        Ok(Arc::new(Self {
+            target,
+            journal: journal.to_owned(),
+            first,
+        }))
+    }
+
+    pub(super) fn pass(self: &Arc<Self>) -> Pass {
+        Pass {
+            plan: Arc::clone(self),
+            ids: Projection::new(self.target.clone()),
+            batch: 0,
+            turn: 0,
+        }
+    }
+}
+
+pub(super) struct Pass {
+    plan: Arc<Plan>,
+    ids: Projection,
+    batch: u64,
+    turn: u64,
+}
+
+impl Pass {
+    pub(super) fn apply(&mut self, request: &mut ModelRequest) -> Result<(), StoreError> {
+        for part in &mut request.parts {
+            match part {
+                ModelRequestPart::ModelResponse(response) => {
+                    let origin = coordinates(response)?;
+                    let compatible = self.batch >= self.plan.first
+                        && bound(response) == Some(self.plan.target.binding());
+                    if compatible {
+                        if let Some(Value::Object(details)) = &mut response.vendor_details {
+                            details.remove(BINDING);
+                        }
+                    } else {
+                        public_only(response)?;
+                    }
+                    // Public-only records without origin tags (including a seed)
+                    // use their pinned stream position and never authorize replay.
+                    let (branch, turn, batch) = origin.as_ref().map_or(
+                        ("prefix", self.turn, self.batch),
+                        |(branch, turn, batch)| (branch.as_str(), *turn, *batch),
+                    );
+                    let key = BatchKey {
+                        journal: &self.plan.journal,
+                        branch,
+                        turn,
+                        batch,
+                    };
+                    self.ids.calls(key, response, compatible)?;
+                    self.batch += 1;
+                }
+                ModelRequestPart::ToolReturn(result) => self.ids.returned(result)?,
+                ModelRequestPart::UserPrompt(_) => {
+                    self.finish()?;
+                    self.turn += 1;
+                }
+                _ => self.finish()?,
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(&self) -> Result<(), StoreError> {
+        Ok(self.ids.finish()?)
+    }
+}
+
+pub(super) fn public_only(response: &mut ModelResponse) -> Result<(), StoreError> {
+    response.vendor_details = None;
+    response.vendor_id = None;
+    response.model_name = None;
+    response.usage = None;
+    response
+        .parts
+        .retain(|part| !matches!(part, ModelResponsePart::Thinking(_)));
+    for part in &mut response.parts {
+        match part {
+            ModelResponsePart::Text(text) => {
+                text.id = None;
+                text.provider_details = None;
+            }
+            ModelResponsePart::ToolCall(call) => {
+                call.id = None;
+                call.provider_details = None;
+            }
+            _ => {
+                return Err(StoreError::Corrupt(
+                    "unsupported portable assistant part".into(),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

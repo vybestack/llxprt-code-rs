@@ -10,7 +10,6 @@ import tempfile
 import threading
 import time
 
-DEFAULT_EXE = "/tmp/llxprt-release-target/release/llxprt-code-rs"
 
 
 def inventory(root):
@@ -43,13 +42,20 @@ def run(binary, work, config, session, prompt, memprofile, env, turn=None):
 
 
 def main():
-    binary = pathlib.Path(os.environ.get("LLXPRT_BIN", DEFAULT_EXE)).expanduser().resolve()
+    # Both locations are explicit. System temporary directories can be cleared while
+    # a run is in progress, which loses evidence.
+    if "LLXPRT_BIN" not in os.environ or "LLXPRT_PROBE_ROOT" not in os.environ:
+        raise SystemExit("set LLXPRT_BIN to a trusted release executable and LLXPRT_PROBE_ROOT to a private scratch directory")
+    binary = pathlib.Path(os.environ["LLXPRT_BIN"]).expanduser().resolve()
+    probe_root = pathlib.Path(os.environ["LLXPRT_PROBE_ROOT"]).expanduser().resolve()
+    if not probe_root.is_dir():
+        raise SystemExit(f"LLXPRT_PROBE_ROOT is not a directory: {probe_root}")
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise SystemExit(f"release binary missing or not executable: {binary}")
     history_turns = int(os.environ.get("DISK_PROBE_SEED_TURNS", "1"))
     if not 1 <= history_turns <= 8:
         raise SystemExit("DISK_PROBE_SEED_TURNS must be between 1 and 8")
-    scratch = pathlib.Path(tempfile.mkdtemp(prefix="llxprt-disk-", dir="/tmp"))
+    scratch = pathlib.Path(tempfile.mkdtemp(prefix="llxprt-disk-", dir=probe_root))
     os.chmod(scratch, 0o700)
     work = scratch / "workspace"
     config = scratch / "config"

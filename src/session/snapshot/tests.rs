@@ -101,8 +101,11 @@ fn oversize_current_segment_recovers_retained_previous_set() {
         .unwrap();
 
     let recovered = load_state(&dir, "fallback").unwrap();
-    assert_eq!(recovered.state.branches.len(), 1);
-    assert_eq!(recovered.state.branches[0].prompt, "committed");
+    assert_eq!(recovered.materialize(&dir).unwrap().0.branches.len(), 1);
+    assert_eq!(
+        recovered.materialize(&dir).unwrap().0.branches[0].prompt,
+        "committed"
+    );
 }
 
 #[test]
@@ -128,33 +131,15 @@ fn compaction_error_is_returned_after_committed_append() {
     assert!(matches!(result, Err(StoreError::CommittedMaintenance(_))));
     std::fs::remove_dir(root.path().join("snapshot-1-1.json")).unwrap();
     let reopened = load_state(&dir, "compact-error").unwrap();
-    assert_eq!(reopened.state.branches.len(), 1);
+    assert_eq!(reopened.materialize(&dir).unwrap().0.branches.len(), 1);
 }
 
 #[test]
 fn reclaim_event_replaces_prompt_and_digest() {
     let root = tempfile::tempdir().unwrap();
     let dir = open(root.path());
-    let mut state = SessionState::empty("reclaim-prompt");
-    replay::apply_batch(
-        &mut state,
-        &log::EventBatch {
-            txn_id: "setup".into(),
-            events: vec![reservation_event("old prompt")],
-        },
-    )
-    .unwrap();
-    let manifest = initial_manifest(
-        &dir,
-        &state,
-        &crate::session::records::SidecarFrontier::empty(&state),
-        0,
-        [0; 16],
-        None,
-    )
-    .unwrap();
-    let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
-
+    let loaded = load_state(&dir, "reclaim-prompt").unwrap();
+    let mut loaded = append(&dir, loaded, vec![reservation_event("old prompt")]).unwrap();
     loaded = append(
         &dir,
         loaded,
@@ -168,7 +153,7 @@ fn reclaim_event_replaces_prompt_and_digest() {
     )
     .unwrap();
 
-    let branch = &loaded.state.branches[0];
+    let branch = &loaded.materialize(&dir).unwrap().0.branches[0];
     assert_eq!(branch.prompt, "different prompt");
     assert_eq!(
         branch.digest,
@@ -195,7 +180,7 @@ fn replaced_snapshot_retains_a_loadable_previous_set() {
     let mut loaded = load_set(&dir, &manifest, &manifest.current, true).unwrap();
     loaded = append(&dir, loaded, vec![reservation_event("retained")]).unwrap();
 
-    let loaded = replace_materialized(&dir, &loaded.state).unwrap();
+    let loaded = replace_materialized(&dir, &loaded.materialize(&dir).unwrap().0).unwrap();
     std::fs::write(
         root.path().join(&loaded.manifest.current.snapshot),
         b"corrupt current snapshot",
@@ -203,8 +188,11 @@ fn replaced_snapshot_retains_a_loadable_previous_set() {
     .unwrap();
 
     let recovered = load_state(&dir, "replace-fallback").unwrap();
-    assert_eq!(recovered.state.branches.len(), 1);
-    assert_eq!(recovered.state.branches[0].prompt, "retained");
+    assert_eq!(recovered.materialize(&dir).unwrap().0.branches.len(), 1);
+    assert_eq!(
+        recovered.materialize(&dir).unwrap().0.branches[0].prompt,
+        "retained"
+    );
 }
 
 #[test]
@@ -237,7 +225,7 @@ fn failed_catch_up_does_not_partially_mutate_cached_state() {
         catch_up(&dir, &mut cached),
         Err(StoreError::Corrupt(_))
     ));
-    assert!(cached.state.branches.is_empty());
+    assert!(cached.materialize(&dir).unwrap().0.branches.is_empty());
     std::fs::OpenOptions::new()
         .write(true)
         .open(segment)
@@ -245,8 +233,11 @@ fn failed_catch_up_does_not_partially_mutate_cached_state() {
         .set_len(committed_len)
         .unwrap();
     catch_up(&dir, &mut cached).unwrap();
-    assert_eq!(cached.state.branches.len(), 1);
-    assert_eq!(cached.state.branches[0].prompt, "once");
+    assert_eq!(cached.materialize(&dir).unwrap().0.branches.len(), 1);
+    assert_eq!(
+        cached.materialize(&dir).unwrap().0.branches[0].prompt,
+        "once"
+    );
 }
 
 #[test]
@@ -355,19 +346,15 @@ fn uncommitted_provider_ledger_tail_is_removed_during_recovery() {
     let (dir, loaded) = loaded_reserved_session(root.path());
     let event = indexed_provider_intent_event();
     let sequence = loaded.cursor.seq + 1;
-    let (stored_events, reference) = bind_provider_ledger_reference(
+    let reference = bind_provider_ledger_reference(
         &dir,
         &loaded.sidecar_frontier.ledger,
         loaded.state.provider_epoch,
         sequence,
         loaded.cursor.digest,
-        &[event],
+        &event,
     )
     .unwrap();
-    assert!(matches!(
-        stored_events.first(),
-        Some(log::Event::IndexedProvider { .. })
-    ));
     let reference = reference.unwrap();
     assert_eq!(
         provider_turn::ledger::replay(&dir, |_| Ok(())).unwrap(),
@@ -398,16 +385,9 @@ fn committed_provider_reference_recovers_before_manifest_publication() {
     let (dir, loaded) = loaded_reserved_session(root.path());
     let event = indexed_provider_intent_event();
     let sequence = loaded.cursor.seq + 1;
-    let (stored_events, reference) = bind_provider_ledger_reference(
-        &dir,
-        &loaded.sidecar_frontier.ledger,
-        loaded.state.provider_epoch,
-        sequence,
-        loaded.cursor.digest,
-        &[event],
-    )
-    .unwrap();
-    let frame = log::encode_frame(sequence, loaded.cursor.digest, &stored_events).unwrap();
+    let mut loaded = loaded;
+    let (frame, _, reference) =
+        transaction::prepare(&dir, &mut loaded, &[event], sequence).unwrap();
     log::append_frame(
         &dir,
         &loaded.manifest.current.segment,
@@ -587,7 +567,12 @@ fn artifact_inventory(path: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
         .unwrap()
         .map(|entry| {
             let entry = entry.unwrap();
-            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            let bytes = if entry.file_type().unwrap().is_dir() {
+                pages::encode(&artifact_inventory(&entry.path())).unwrap()
+            } else {
+                std::fs::read(entry.path()).unwrap()
+            };
+            (entry.file_name(), bytes)
         })
         .collect();
     artifacts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -796,3 +781,23 @@ mod sidecar_recovery;
 mod round_recovery;
 
 mod ledger_rotation;
+
+#[test]
+fn transcript_audits_committed_unpublished_intent_without_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, store, dir) = recovery_fixture(root.path());
+    let mut loaded = load_state(&dir, &session.id).unwrap();
+    let seq = loaded.cursor.seq + 1;
+    let (frame, _, _) =
+        transaction::prepare(&dir, &mut loaded, &[indexed_provider_intent_event()], seq).unwrap();
+    log::append_frame(
+        &dir,
+        &loaded.manifest.current.segment,
+        loaded.cursor.offset,
+        &frame,
+    )
+    .unwrap();
+    let before = artifact_inventory(store.session_dir());
+    read_transcript(&session, root.path()).unwrap();
+    assert_eq!(before, artifact_inventory(store.session_dir()));
+}

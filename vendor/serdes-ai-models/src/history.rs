@@ -142,6 +142,40 @@ impl Drop for HistoryLease {
     }
 }
 
+struct ResidentPass {
+    history: HistoryLease,
+    next: usize,
+}
+
+impl RecordSource for ResidentPass {
+    fn advance(&mut self) -> Result<bool, SourceError> {
+        if self.next == self.history.len() {
+            return Ok(false);
+        }
+        self.next += 1;
+        Ok(true)
+    }
+
+    fn current(&self) -> &ModelRequest {
+        &self.history[self.next - 1]
+    }
+}
+
+impl RecordFeed for HistoryLease {
+    fn open(&self) -> Result<Box<dyn RecordSource>, SourceError> {
+        Ok(Box::new(ResidentPass {
+            history: self.clone(),
+            next: 0,
+        }))
+    }
+}
+
+impl From<SourceError> for crate::ModelError {
+    fn from(error: SourceError) -> Self {
+        Self::History(error.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

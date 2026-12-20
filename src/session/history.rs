@@ -251,6 +251,7 @@ impl SessionStore {
     pub(crate) fn read_archived_round_at(
         session: &SessionId,
         config_root: &Path,
+        journal: &str,
         branch_id: &str,
         ordinal: usize,
         committed_count: usize,
@@ -262,6 +263,7 @@ impl SessionStore {
         let dir = sessions
             .sub_dir(&session.id)
             .map_err(|_| StoreError::Io("open existing session directory failed".into()))?;
+        let (_, dir) = journal::select(&dir, &session.id, Some(journal))?;
         Self::read_archived_round_through_from_dir(&dir, branch_id, ordinal, committed_count)
     }
 }

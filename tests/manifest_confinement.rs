@@ -134,11 +134,13 @@ fn all_manifest_names_are_validated_before_current_or_retained_selection() {
     }
 }
 
+/// Format 13 authenticates the manifest, so renaming artifacts and rewriting it from
+/// outside the store is tampering. Readers and writers refuse it without repairing or
+/// changing any file.
 #[test]
-fn safe_local_names_preserve_read_only_and_writable_retained_recovery() {
+fn externally_renamed_artifacts_are_refused_unchanged() {
     let root = tempfile::tempdir().unwrap();
     let (id, directory, mut manifest) = fixture(root.path());
-    // No speculative generated-name grammar: ordinary local basenames are valid.
     for set in ["current", "previous"] {
         for artifact in ["snapshot", "segment"] {
             let old = manifest[set][artifact].as_str().unwrap();
@@ -149,12 +151,25 @@ fn safe_local_names_preserve_read_only_and_writable_retained_recovery() {
     }
     publish(&directory, &manifest);
     let before = fingerprint(root.path());
-    let read = SessionStore::read_transcript_at(&id, root.path()).unwrap();
-    assert_eq!(read.branches[0].summary, "done");
+    assert!(matches!(
+        SessionStore::read_transcript_at(&id, root.path()),
+        Err(StoreError::Corrupt(_))
+    ));
     assert_eq!(before, fingerprint(root.path()));
+    // Opening a writer retains its existing chmod contract. Measure after open, then
+    // ensure the refused read cannot repair or fall back.
     let writer = SessionStore::load_at(&id, root.path()).unwrap();
-    assert_eq!(writer.snapshot().unwrap().branches[0].summary, "done");
-    drop(writer);
+    let before = fingerprint(root.path());
+    assert!(matches!(writer.snapshot(), Err(StoreError::Corrupt(_))));
+    assert_eq!(before, fingerprint(root.path()));
+}
+
+/// A damaged current snapshot falls back to the retained set for both a read-only
+/// transcript read, which changes nothing, and a writer, which republishes.
+#[test]
+fn damaged_current_snapshot_recovers_from_the_retained_set() {
+    let root = tempfile::tempdir().unwrap();
+    let (id, directory, manifest) = fixture(root.path());
     std::fs::write(
         directory.join(manifest["current"]["snapshot"].as_str().unwrap()),
         b"broken snapshot",

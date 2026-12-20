@@ -64,9 +64,11 @@ impl super::Turn<'_> {
                 let first = failure
                     .context_limit_message()
                     .expect("context limit guard");
-                if !self.compact_provider_context(store, reserved, requests, &[])? {
+                if !self.pressure(store, reserved, requests, &[], tools)? {
                     return Err(self.bound_unchanged_dead(store, reserved, &first, &[]));
                 }
+                let active = self.active(store, reserved);
+                let (store, reserved) = active.pair();
                 self.check_request_budget(store, reserved, requests, tools, &[])?;
                 match self.opening_round(requests, tools, &usage, (store, reserved, 1)) {
                     Ok(reply) => reply,
@@ -87,6 +89,8 @@ impl super::Turn<'_> {
             }
             Err(failure) => return Err(self.round_failure(store, reserved, failure, &[])),
         };
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
         if !retryable(&[], &first) {
             return Ok(first);
         }

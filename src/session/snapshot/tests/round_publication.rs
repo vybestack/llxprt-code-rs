@@ -30,15 +30,15 @@ fn rotation_carries_exact_sidecar_ends() {
         .unwrap();
     }
     compact(&dir, &mut loaded).unwrap();
-    let mut metadata = loaded.state.clone();
+    let mut metadata = loaded.materialize(&dir).unwrap().0;
     metadata.branches[0].prompt = "metadata-only change".into();
     metadata.branches[0].digest = crate::limits::prompt_digest("metadata-only change");
     let before_replace = loaded;
     let loaded = replace_materialized(&dir, &metadata).unwrap();
 
-    let branch = loaded.sidecar_frontier.branches[0].branch;
+    let branch = loaded.materialize(&dir).unwrap().1.branches[0].branch;
     let digest = expected_round_digest(&dir, branch);
-    let round_frontier = &loaded.sidecar_frontier.branches[0].rounds;
+    let round_frontier = &loaded.materialize(&dir).unwrap().1.branches[0].rounds;
     assert_eq!(round_frontier.round_count, 2);
     assert_eq!(round_frontier.index_digest, digest);
 
@@ -51,11 +51,8 @@ fn rotation_carries_exact_sidecar_ends() {
         snapshot_frontier["ledger"]["end_offset"],
         loaded.sidecar_frontier.ledger.end_offset
     );
-    assert_eq!(
-        snapshot_frontier["branches"][0]["rounds"]["index_digest"],
-        serde_json::to_value(digest).unwrap()
-    );
-
+    assert_eq!(snapshot_frontier["branches"], serde_json::json!([]));
+    assert_eq!(snapshot_frontier["root"]["count"], 1);
     assert_round_head_digest(root.path(), digest);
 
     let retained = load_set(
@@ -72,8 +69,8 @@ fn rotation_carries_exact_sidecar_ends() {
         loaded.sidecar_frontier.ledger
     );
     assert_eq!(
-        retained.sidecar_frontier.branches,
-        loaded.sidecar_frontier.branches
+        retained.materialize(&dir).unwrap().1.branches,
+        loaded.materialize(&dir).unwrap().1.branches
     );
 }
 
@@ -119,15 +116,8 @@ fn uncommitted_round_sidecar_tail_is_removed_during_recovery() {
     let root = tempfile::tempdir().unwrap();
     let (dir, loaded) = loaded_reserved_session(root.path());
     let event = checkpoint_event(indexed_test_round());
-    let sequence = loaded.cursor.seq + 1;
-    let (_stored, references) = bind_round_references(
-        &dir,
-        &loaded.sidecar_frontier,
-        sequence,
-        loaded.cursor.digest,
-        &[event],
-    )
-    .unwrap();
+    let references =
+        bind_round_references(&dir, &loaded.materialize(&dir).unwrap().1, &event).unwrap();
     let reference = &references[0];
     assert!(
         log::round_archive::lookup_round(&dir, reference.branch, reference.ordinal)
@@ -136,7 +126,7 @@ fn uncommitted_round_sidecar_tail_is_removed_during_recovery() {
     );
 
     let recovered = load_set(&dir, &loaded.manifest, &loaded.manifest.current, true).unwrap();
-    assert!(recovered.state.branches[0].round_count == 0);
+    assert!(recovered.materialize(&dir).unwrap().0.branches[0].round_count == 0);
     assert!(log::round_archive::read_round_at(
         &dir,
         reference.branch,
@@ -153,15 +143,9 @@ fn read_round_through_accepts_only_verified_unpublished_ordinals() {
     let round = indexed_test_round();
     let event = checkpoint_event(round.clone());
     let sequence = loaded.cursor.seq + 1;
-    let (stored_events, references) = bind_round_references(
-        &dir,
-        &loaded.sidecar_frontier,
-        sequence,
-        loaded.cursor.digest,
-        &[event],
-    )
-    .unwrap();
-    let frame = log::encode_frame(sequence, loaded.cursor.digest, &stored_events).unwrap();
+    let mut staging = load_state(&dir, "round-crash").unwrap();
+    let (frame, references, _) =
+        transaction::prepare(&dir, &mut staging, &[event], sequence).unwrap();
     log::append_frame(
         &dir,
         &loaded.manifest.current.segment,
@@ -190,7 +174,14 @@ fn read_round_through_accepts_only_verified_unpublished_ordinals() {
         true,
     )
     .unwrap();
-    assert_eq!(replayed.branches[0].round_count, 1);
+    assert_eq!(
+        replayed_frontier
+            .root
+            .rounds(&dir, "b1")
+            .unwrap()
+            .round_count,
+        1
+    );
 
     let before = std::fs::read_dir(root.path())
         .unwrap()
@@ -204,7 +195,11 @@ fn read_round_through_accepts_only_verified_unpublished_ordinals() {
             &dir,
             reference.branch,
             reference.ordinal,
-            replayed.branches[0].round_count as u64,
+            replayed_frontier
+                .root
+                .rounds(&dir, "b1")
+                .unwrap()
+                .round_count,
         )
         .unwrap();
         let rendered_round: RoundRecord = serde_json::from_slice(&bytes).unwrap();
@@ -230,15 +225,9 @@ fn committed_round_reference_recovers_before_head_publication() {
     let round = indexed_test_round();
     let event = checkpoint_event(round.clone());
     let sequence = loaded.cursor.seq + 1;
-    let (stored_events, references) = bind_round_references(
-        &dir,
-        &loaded.sidecar_frontier,
-        sequence,
-        loaded.cursor.digest,
-        &[event],
-    )
-    .unwrap();
-    let frame = log::encode_frame(sequence, loaded.cursor.digest, &stored_events).unwrap();
+    let mut staging = load_state(&dir, "round-crash").unwrap();
+    let (frame, references, _) =
+        transaction::prepare(&dir, &mut staging, &[event], sequence).unwrap();
     log::append_frame(
         &dir,
         &loaded.manifest.current.segment,

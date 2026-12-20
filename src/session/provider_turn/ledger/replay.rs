@@ -126,20 +126,14 @@ fn replay_tail(
     let mut last_ids = (None, None);
     while offset < manifest.committed_offset {
         let header = read_replay_header(file, generation, offset, sequence, previous)?;
-        let is_base = is_base_position(generation, offset);
         let next_sequence = u64_at(&header, 16);
         let payload_len = u32_at(&header, 12) as usize;
-        if !is_base && payload_len > MAX_PAYLOAD {
+        if payload_len > MAX_PAYLOAD {
             return Err(StoreError::Corrupt(
                 "provider ledger frame exceeds its byte cap".into(),
             ));
         }
-        let overhead = if is_base {
-            HEADER_LEN + DIGEST_LEN
-        } else {
-            TRANSITION_OVERHEAD
-        };
-        let frame_len = overhead + payload_len;
+        let frame_len = TRANSITION_OVERHEAD + payload_len;
         let end = offset
             .checked_add(frame_len as u64)
             .ok_or_else(|| StoreError::Corrupt("provider ledger offset overflow".into()))?;
@@ -147,14 +141,6 @@ fn replay_tail(
             return Err(StoreError::Corrupt(
                 "manifest commits a partial provider ledger frame".into(),
             ));
-        }
-        if is_base {
-            let (base, digest) = read_base(&mut *file, key, &header)?;
-            *turns = base;
-            sequence = next_sequence;
-            offset = end;
-            previous = digest;
-            continue;
         }
         let (entry, digest) = read_transition(file, key, &header, frame_len)?;
         visit(turns, &entry)?;
@@ -193,11 +179,9 @@ fn read_replay_header(
         .map_err(|_| StoreError::Io("seek provider ledger failed".into()))?;
     file.read_exact(&mut header)
         .map_err(|_| StoreError::Corrupt("committed provider ledger header is torn".into()))?;
-    let is_base = is_base_position(generation, offset);
     let next_sequence = u64_at(&header, 16);
     if !valid_header(&header, generation, offset)
-        || (is_base && next_sequence == 0)
-        || (!is_base && sequence.checked_add(1) != Some(next_sequence))
+        || sequence.checked_add(1) != Some(next_sequence)
         || header[56..72] != previous
     {
         return Err(StoreError::Corrupt(

@@ -80,6 +80,8 @@ Start with `tests/journal_memory.rs` and `tests/journal_io.rs`: `inactive_siblin
 
 **Exit:** all numeric gates below pass on the wired path. Keep event and I/O traces that explain each remaining pass and durability barrier.
 
+Measured results for the implementation are in [journal-results.md](journal-results.md).
+
 ## Acceptance matrix
 
 Run the following against the compiled production path. Use unit tests for codec and projection boundaries, subprocess tests for crash and wire behavior, and release probes for memory and I/O. Prepare each fixture using the format native to the binary. Do not open a format-12 control with the candidate. Keep fixture prompts, tool output and replies synthetic and use loopback only.

@@ -8,8 +8,8 @@ use std::io::{Seek as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 
 pub(super) const FORMAT_VERSION: u32 = 1;
-pub(super) const SEGMENT_BYTE_THRESHOLD: u64 = 4 * 1024 * 1024;
-pub(super) const EVENT_THRESHOLD: u64 = 1024;
+pub(super) const SEGMENT_BYTE_THRESHOLD: u64 = 256 * 1024;
+pub(super) const EVENT_THRESHOLD: u64 = 128;
 const MAGIC: &[u8; 8] = b"LLXLOG01";
 const HEADER_LEN: usize = 56;
 pub(super) const DIGEST_LEN: usize = 16;
@@ -101,6 +101,10 @@ pub(super) struct EventBatch {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Event {
+    Commit {
+        change: Box<snapshot::transaction::Change>,
+        authentication: pages::Id,
+    },
     Provider {
         branch_id: String,
         owner: String,
@@ -158,19 +162,6 @@ pub(super) enum Event {
         rounds: Vec<RoundRecord>,
         error: String,
     },
-    IndexedHistory {
-        sequence: u64,
-        previous_digest: [u8; DIGEST_LEN],
-        round_references: Vec<RoundReference>,
-        event: Box<Event>,
-    },
-    IndexedProvider {
-        sequence: u64,
-        previous_digest: [u8; DIGEST_LEN],
-        ledger_reference: crate::session::provider_turn::ledger::LedgerReference,
-        branch_id: String,
-        owner: String,
-    },
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +175,7 @@ pub(super) struct RoundReference {
 pub(super) struct EncodedFrame {
     pub bytes: Vec<u8>,
     pub digest: [u8; DIGEST_LEN],
+    #[cfg(test)]
     pub batch: EventBatch,
 }
 
@@ -324,6 +316,7 @@ pub(super) fn encode_frame(
     Ok(EncodedFrame {
         bytes,
         digest,
+        #[cfg(test)]
         batch,
     })
 }
@@ -415,7 +408,7 @@ fn scan_inner(
         return Err(corrupt("session segment shrank").into());
     }
     let remaining = file_len - cursor.offset;
-    if remaining > max_replay_bytes() {
+    if remaining > max_replay_bytes() || (sidecars.is_some() && file_len > SEGMENT_BYTE_THRESHOLD) {
         return Err(corrupt("active session segment exceeds replay bound").into());
     }
     file.seek(std::io::SeekFrom::Start(cursor.offset))
@@ -424,6 +417,9 @@ fn scan_inner(
     let mut scan = ReplayScan::at_cursor(cursor, file_len);
     let mut segment_bytes_read = 0usize;
     while cursor.offset < file_len {
+        if sidecars.is_some() && cursor.events >= EVENT_THRESHOLD {
+            return Err(corrupt("journal replay transaction limit").into());
+        }
         let frame_offset = cursor.offset;
         let available = file_len - frame_offset;
         let Some(frame) = read_scanned_frame(file, &cursor, available, &mut segment_bytes_read)?
@@ -460,6 +456,16 @@ fn scan_inner(
         }
     }
     crate::telemetry::store_io::artifact("segment.log", segment_bytes_read, false);
+    if let Some((dir, frontier)) = sidecars {
+        if let Some(id) = frontier.root.control {
+            let header: SessionState =
+                pages::open(dir, &id, 128 * 1024).map_err(ReplayError::Sidecar)?;
+            if header.session_id != state.session_id {
+                return Err(ReplayError::Sidecar(pages::corrupt()));
+            }
+            *state = header;
+        }
+    }
     state.validate()?;
     scan.cursor = cursor;
     Ok(scan)
@@ -534,24 +540,12 @@ fn apply_scanned_frame(
     previous_digest: [u8; DIGEST_LEN],
 ) -> Result<Vec<SidecarAdvance>, ReplayError> {
     let advances = if let Some((dir, frontier)) = sidecars {
-        let advances = super::replay::apply_committed_batch(
-            dir,
-            state,
-            frontier,
-            batch,
-            sequence,
-            previous_digest,
-        )?;
-        frontier.sync_branches(state)?;
-        advances
+        snapshot::transaction::replay(dir, state, frontier, batch, sequence, previous_digest)
+            .map_err(ReplayError::Sidecar)?
     } else {
         if matches!(
             batch.events.first(),
-            Some(
-                Event::IndexedHistory { .. }
-                    | Event::IndexedProvider { .. }
-                    | Event::Provider { .. }
-            )
+            Some(Event::Commit { .. } | Event::Provider { .. })
         ) {
             return Err(corrupt("indexed event replay requires its sidecar directory").into());
         }

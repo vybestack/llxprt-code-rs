@@ -149,6 +149,11 @@ impl super::Turn<'_> {
         reserved: &ReservedRequest,
     ) -> Result<History, AgentError> {
         self.renew(store, reserved)?;
+        if let Some((_, count)) = store.seed_progress(reserved) {
+            return self
+                .seed_history(store, reserved, count)
+                .map_err(AgentError::from_store);
+        }
         let tail = |parent: &crate::session::HistoryTurn| -> Result<
             Vec<serdes_ai::core::ModelRequest>,
             crate::session::StoreError,
@@ -207,7 +212,7 @@ impl super::Turn<'_> {
             return Ok(history);
         }
         let original = history.shape().total_bytes(&tools);
-        self.compact_provider_context(store, reserved, &mut history, &[])?;
+        self.pressure(store, reserved, &mut history, &[], &tools)?;
         if history.over_budget(&tools, self.context_limit) {
             let message = over_limit_message(
                 original,
@@ -241,11 +246,12 @@ impl super::Turn<'_> {
                 let first = failure
                     .context_limit_message()
                     .expect("context limit guard");
-                if !self.compact_provider_context(
+                if !self.pressure(
                     store,
                     reserved,
                     &mut attempt.requests,
                     &attempt.rounds,
+                    tools,
                 )? {
                     return Err(self.bound_unchanged_dead(
                         store,
@@ -254,6 +260,8 @@ impl super::Turn<'_> {
                         &attempt.rounds,
                     ));
                 }
+                let active = self.active(store, reserved);
+                let (store, reserved) = active.pair();
                 self.check_request_budget(
                     store,
                     reserved,
@@ -450,7 +458,7 @@ impl super::Turn<'_> {
             return Ok(());
         }
         let original = requests.shape().total_bytes(tools);
-        self.compact_provider_context(store, reserved, requests, rounds)?;
+        self.pressure(store, reserved, requests, rounds, tools)?;
         if requests.over_budget(tools, self.context_limit) {
             let message = over_limit_message(
                 original,

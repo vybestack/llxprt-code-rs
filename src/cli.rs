@@ -346,14 +346,20 @@ fn context_declaration(session_dir: &std::path::Path) -> ContextDeclaration {
     // Both readable locations are consulted independently: the manifest keeps
     // supplying `preserved`, while the best-effort marker the store drops beside
     // the session when only `context/` is unwritable wins for `quiesce`.
-    let manifest = std::fs::read_to_string(
-        crate::session::context_artifact_dir(session_dir).join("manifest.json"),
-    )
-    .ok()
-    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
-    let marker = std::fs::read_to_string(session_dir.join("context-quiesce.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    // Both live in the active journal, which a pressure rollover may have replaced
+    // during the run. An unreadable locator declares nothing.
+    let read = |path: std::path::PathBuf| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    };
+    let journal_dir = crate::session::active_journal_dir(session_dir);
+    let manifest = journal_dir
+        .as_deref()
+        .and_then(|dir| read(crate::session::context_artifact_dir(dir).join("manifest.json")));
+    let marker = journal_dir
+        .as_deref()
+        .and_then(|dir| read(dir.join("context-quiesce.json")));
     if let Some(value) = &marker {
         if let Some(outcome) = value.get("quiesce").and_then(serde_json::Value::as_str) {
             if !outcome.is_empty() {

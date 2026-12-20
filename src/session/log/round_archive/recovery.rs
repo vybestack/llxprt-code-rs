@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 
 #[derive(Default)]
@@ -9,79 +8,29 @@ pub(in crate::session) struct BranchArtifacts {
     segments: Vec<u32>,
 }
 
-pub(in crate::session) fn inventory(
+pub(in crate::session) fn stage_artifacts(
     dir: &openat::Dir,
-) -> Result<HashMap<RecordHandle, BranchArtifacts>, StoreError> {
-    let mut inventory: HashMap<RecordHandle, BranchArtifacts> = HashMap::new();
-    for entry in dir
-        .list_dir(".")
-        .map_err(|e| StoreError::Io(format!("list session artifacts: {e}")))?
-    {
-        let entry = entry.map_err(|e| StoreError::Io(format!("list session artifact: {e}")))?;
-        let Some(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        let Some((prefix, rest)) = name
-            .strip_prefix("round-")
-            .and_then(|name| name.split_once('-'))
-        else {
-            continue;
-        };
-        let Some((hex, suffix)) = rest.split_once('-') else {
-            continue;
-        };
-        if hex.len() != 32 || !hex.bytes().all(is_lower_hex) {
-            continue;
-        }
-        let mut branch = RecordHandle([0; 16]);
-        for (i, byte) in branch.0.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("validated hex");
-        }
-        if prefix == "index" && suffix == "head.json" {
-            inventory.entry(branch).or_default().head = true;
-        } else if prefix == "index" {
-            if let Some(page) = artifact_number(suffix, 'p', ".json", 16) {
-                inventory.entry(branch).or_default().pages.push(page);
-            }
-        } else if prefix == "data" {
-            if let Some(segment) = artifact_number(suffix, 's', ".dat", 8) {
-                inventory
-                    .entry(branch)
-                    .or_default()
-                    .segments
-                    .push(segment as u32);
-            }
-        }
+    branch: RecordHandle,
+    end: &RoundFrontier,
+) -> Result<BranchArtifacts, StoreError> {
+    let mut artifacts = BranchArtifacts {
+        head: inspect_file(dir, &head_name(branch))?.is_some(),
+        ..Default::default()
+    };
+    let mut number = end.round_count.div_ceil(RoundIndexPage::MAX_ENTRIES as u64);
+    while inspect_file(dir, &page_name(branch, number))?.is_some() {
+        artifacts.pages.push(number);
+        number = number.checked_add(1).ok_or_else(pages::corrupt)?;
     }
-    Ok(inventory)
-}
-
-fn artifact_number(suffix: &str, marker: char, extension: &str, width: usize) -> Option<u64> {
-    let digits = suffix.strip_prefix(marker)?.strip_suffix(extension)?;
-    if digits.len() != width || !digits.bytes().all(is_lower_hex) {
-        return None;
+    let mut number = match end.last_location {
+        Some(last) => last.segment.checked_add(1).ok_or_else(pages::corrupt)?,
+        None => 0,
+    };
+    while inspect_file(dir, &segment_name(branch, number))?.is_some() {
+        artifacts.segments.push(number);
+        number = number.checked_add(1).ok_or_else(pages::corrupt)?;
     }
-    u64::from_str_radix(digits, 16).ok()
-}
-
-fn is_lower_hex(byte: u8) -> bool {
-    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-}
-
-pub(in crate::session) fn check_unproved_heads(
-    dir: &openat::Dir,
-    inventory: HashMap<RecordHandle, BranchArtifacts>,
-) -> Result<(), StoreError> {
-    for (branch, artifacts) in inventory {
-        if artifacts.head
-            && read_head(dir, branch)?.is_some_and(|head| head.frontier != RoundFrontier::default())
-        {
-            return Err(StoreError::Corrupt(
-                "published round head names a branch absent from replay".into(),
-            ));
-        }
-    }
-    Ok(())
+    Ok(artifacts)
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -96,6 +45,7 @@ pub(in crate::session) struct BranchRepair {
 pub(in crate::session) struct BranchInspection<'a> {
     dir: &'a openat::Dir,
     retained: bool,
+    explicit: bool,
     name: String,
     bytes: Vec<u8>,
 }
@@ -105,9 +55,30 @@ impl<'a> BranchInspection<'a> {
         Self {
             dir,
             retained,
+            explicit: false,
             name: String::new(),
             bytes: Vec::new(),
         }
+    }
+
+    pub(in crate::session) fn verify_snapshot(
+        &mut self,
+        rows: &[records::BranchFrontier],
+    ) -> Result<(), StoreError> {
+        self.explicit = true;
+        let mut repairs = Vec::new();
+        for row in rows {
+            let artifacts = stage_artifacts(self.dir, row.branch, &row.rounds)?;
+            let (_, repair) =
+                self.inspect_branch(row.branch, &row.rounds, &row.rounds, &[], artifacts)?;
+            if let Some(repair) = repair {
+                repairs.push(repair);
+            }
+        }
+        for repair in repairs {
+            reconcile_branch(self.dir, repair)?;
+        }
+        Ok(())
     }
 
     fn set_name(&mut self, branch: RecordHandle, artifact: ArchiveArtifact) {
@@ -143,7 +114,7 @@ impl<'a> BranchInspection<'a> {
             name: &mut self.name,
         };
         let covered = files.update(&mut probe, &RoundFrontier::default(), proved)?;
-        let audit = retained || advance || !covered || probe != installed.probe;
+        let audit = retained || advance || (self.explicit && probe != installed.probe);
         if audit {
             audit_branch(dir, branch, proved)?;
         }
@@ -359,7 +330,7 @@ fn required_evidence(dir: &openat::Dir, name: &str) -> Result<FileEvidence, Stor
     FileEvidence::read(&file)
 }
 
-fn audit_branch(
+pub(in crate::session) fn audit_branch(
     dir: &openat::Dir,
     branch: RecordHandle,
     proved: &RoundFrontier,

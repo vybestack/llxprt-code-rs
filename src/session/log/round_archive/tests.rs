@@ -274,7 +274,7 @@ fn bounded_index_page_metadata_scales_to_one_hundred_thousand_rounds() {
             page_count,
             record_count.div_ceil(RoundIndexPage::MAX_ENTRIES)
         );
-        assert!(max_page_bytes < 64 * 1024);
+        assert!(max_page_bytes < 16 * 1024);
     }
 }
 

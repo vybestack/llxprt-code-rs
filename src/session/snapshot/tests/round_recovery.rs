@@ -25,7 +25,7 @@ fn rotated_round_fixture(root: &Path) -> (SessionId, SessionStore, openat::Dir, 
             })
     });
     assert_eq!(
-        loaded.sidecar_frontier.branches[0]
+        loaded.materialize(&dir).unwrap().1.branches[0]
             .rounds
             .last_location
             .unwrap()
@@ -145,8 +145,8 @@ fn clean_open_only_reads_referenced_round_frames() {
     assert_eq!(fresh.snapshot().unwrap().branches[0].round_count, 4);
     assert_eq!(
         take_payload_reads(),
-        [3],
-        "only the active reference should read a round payload"
+        Vec::<u64>::new(),
+        "authenticated tail replay needs no published payloads"
     );
     assert_eq!(log::recovery_sync_calls() - syncs, 0);
 
@@ -160,71 +160,23 @@ fn clean_open_only_reads_referenced_round_frames() {
     assert_eq!(log::recovery_sync_calls() - syncs, 0);
 }
 
-fn append_unpublished_checkpoints(dir: &openat::Dir, loaded: &LoadedStore, ids: &[&str]) {
-    use log::round_archive::{branch_handle, round_handle, stage_round};
-
-    let mut cursor = loaded.cursor;
-    let branch = branch_handle("b1");
-    let first = loaded.sidecar_frontier.branches[0].rounds.round_count;
-    for (ordinal, id) in (first..).zip(ids) {
-        let location = stage_round(
-            dir,
-            branch,
-            ordinal,
-            round_handle(branch, ordinal),
-            &serde_json::to_vec(&tool_round(id)).unwrap(),
-        )
-        .unwrap();
-        let mut event = checkpoint_event(tool_round(id));
-        let log::Event::Checkpoint { rounds, .. } = &mut event else {
-            unreachable!()
-        };
-        rounds.clear();
-        let sequence = cursor.seq + 1;
-        let event = log::Event::IndexedHistory {
-            sequence,
-            previous_digest: cursor.digest,
-            round_references: vec![log::RoundReference {
-                branch_id: "b1".into(),
-                branch,
-                ordinal,
-                location,
-            }],
-            event: Box::new(event),
-        };
-        let frame = log::encode_frame(sequence, cursor.digest, &[event]).unwrap();
-        log::append_frame(dir, &loaded.manifest.current.segment, cursor.offset, &frame).unwrap();
-        cursor.seq = sequence;
-        cursor.offset += frame.bytes.len() as u64;
-        cursor.digest = frame.digest;
-    }
-}
-
 fn assert_duplicate_replay_is_read_only(ids: &[&str]) {
     let root = tempfile::tempdir().unwrap();
     let (_, store, dir, loaded) = rotated_round_fixture(root.path());
-    append_unpublished_checkpoints(&dir, &loaded, ids);
+    let mut event = checkpoint_event(indexed_test_round());
+    let log::Event::Checkpoint { rounds, .. } = &mut event else {
+        unreachable!()
+    };
+    *rounds = ids.iter().map(|id| tool_round(id)).collect();
     let before = artifact_inventory(store.session_dir());
     log::round_archive::take_payload_reads();
-    let calls = log::recovery_sync_calls();
-    // Inspect the current set directly so a valid retained set cannot mask the replay result.
-    let result = load_set(&dir, &loaded.manifest, &loaded.manifest.current, true);
-    let duplicate_rejected = match &result {
-        Err(StoreError::Corrupt(message)) => message.contains("duplicate tool call id"),
-        _ => false,
-    };
-    assert!(
-        duplicate_rejected,
-        "expected duplicate rejection, got {:?}",
-        result.err()
-    );
+    let result = append(&dir, loaded, vec![event]);
+    assert!(matches!(
+        result,
+        Err(StoreError::Corrupt(_)) | Err(StoreError::Invalid(_))
+    ));
     assert!(artifact_inventory(store.session_dir()) == before);
-    assert_eq!(log::recovery_sync_calls() - calls, 0);
-    assert_eq!(
-        log::round_archive::take_payload_reads(),
-        (3..3 + ids.len() as u64).collect::<Vec<_>>(),
-        "duplicate validation must read only the unpublished references"
-    );
+    assert!(log::round_archive::take_payload_reads().is_empty());
 }
 
 #[test]

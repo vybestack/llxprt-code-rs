@@ -23,7 +23,16 @@ pub(crate) fn artifact(name: &str, bytes: usize, written: bool) {
         let Some(operation) = slot.as_mut() else {
             return;
         };
-        let counter = if name.ends_with(".log") {
+        // Journal objects are named by their ciphertext SHA-256. They and the round
+        // archive have their own counters so segment bytes stay the transaction log.
+        let object = name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let counter = if object || matches!(name, "round-segment" | "journal-object") {
+            if written {
+                &mut operation.object_written_bytes
+            } else {
+                &mut operation.object_read_bytes
+            }
+        } else if name.ends_with(".log") {
             if written {
                 &mut operation.segment_written_bytes
             } else {

@@ -61,10 +61,11 @@ pub(super) fn load_retained(
         }
         let current = &manifest.current.ledger;
         ledger::inspect_frontier(dir, current, current, &[], true)?;
-        ledger::audit(dir, retained.generation)?;
-        if current.generation != retained.generation {
-            ledger::audit(dir, current.generation)?;
-        }
+        ledger::audit(
+            dir,
+            retained,
+            &candidate.loaded.sidecar_frontier.root.provider,
+        )?;
         Ok(())
     };
     check_ledgers().map_err(|error| retained_sidecar_error(current_error, error))?;
@@ -135,6 +136,11 @@ pub(super) fn initial_manifest(
     frame_digest: [u8; 16],
     previous: Option<RecoverySet>,
 ) -> Result<Manifest, StoreError> {
+    if previous.is_none() {
+        nonce_reservation::initialize(dir)?;
+        ensure_private_subdir(dir, "journal-pages")?;
+        sync_dir(dir)?;
+    }
     state.validate()?;
     check_logical_write(state)?;
     validate_frontier(state, sidecar_frontier)?;
@@ -194,6 +200,7 @@ fn publish_set(
         sealed_digest: None,
     };
     let manifest = Manifest {
+        authentication: None,
         format_version: STORE_VERSION,
         generation,
         current,
@@ -215,7 +222,8 @@ pub(super) fn rotate(
         .generation
         .checked_add(1)
         .ok_or_else(|| StoreError::Corrupt("manifest generation overflow".into()))?;
-    frontier.ledger = ledger::stage_generation(dir, &previous.ledger, generation)?;
+    ledger::inspect_frontier(dir, &previous.ledger, &previous.ledger, &[], true)?;
+    let expired = provider_turn::index::checkpoint(dir, &mut frontier.root.provider)?;
     let manifest = publish_set(
         dir,
         state,
@@ -225,6 +233,15 @@ pub(super) fn rotate(
         Some(previous),
         generation,
     )?;
+    if !expired.is_empty() {
+        let objects = dir.sub_dir("journal-pages").map_err(|_| pages::corrupt())?;
+        for extent in expired {
+            objects
+                .remove_file(pages::name(&extent))
+                .map_err(|_| StoreError::Io("remove cleared provider reply".into()))?;
+        }
+        sync_dir(&objects)?;
+    }
     if let Some(old) = &loaded.manifest.previous {
         remove_set(dir, old, &manifest)?;
     }
@@ -368,6 +385,7 @@ pub(super) fn load_candidate(
             manifest: manifest.clone(),
             state,
             cursor,
+            ledger_identity: ledger::identity(dir, &sidecar_frontier.ledger)?,
             sidecar_frontier,
             segment_identity: identity,
             repaired_tail: false,

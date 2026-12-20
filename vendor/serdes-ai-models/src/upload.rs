@@ -138,6 +138,38 @@ pub struct BodyWriter {
     bytes: u64,
 }
 
+/// A validation or lookahead pass can traverse many records between writes.
+/// Check cancellation at the same boundary even when no chunk is queued yet.
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+mod records {
+    use super::*;
+    use crate::history::{RecordFeed, RecordSource, SourceError};
+    struct Feed(Arc<dyn RecordFeed>, Arc<Shared>);
+    struct Pass(Box<dyn RecordSource>, Arc<Shared>);
+
+    impl BodyWriter {
+        pub(crate) fn records(&self, feed: Arc<dyn RecordFeed>) -> impl RecordFeed {
+            Feed(feed, Arc::clone(&self.shared))
+        }
+    }
+    impl RecordFeed for Feed {
+        fn open(&self) -> Result<Box<dyn RecordSource>, SourceError> {
+            Ok(Box::new(Pass(self.0.open()?, Arc::clone(&self.1))))
+        }
+    }
+    impl RecordSource for Pass {
+        fn advance(&mut self) -> Result<bool, SourceError> {
+            if self.1.cancelled.load(Ordering::Acquire) {
+                return Err(SourceError("upload cancelled".into()));
+            }
+            self.0.advance()
+        }
+        fn current(&self) -> &serdes_ai_core::ModelRequest {
+            self.0.current()
+        }
+    }
+}
+
 impl BodyWriter {
     fn new(shared: Arc<Shared>) -> Self {
         Self {

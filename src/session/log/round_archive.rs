@@ -14,7 +14,7 @@ mod recovery;
 use probe::{ProbeFiles, RoundProbe};
 use recovery::sync_parent;
 pub(in crate::session) use recovery::{
-    check_unproved_heads, inventory, reconcile_branch, BranchInspection, BranchRepair,
+    audit_branch, reconcile_branch, stage_artifacts, BranchInspection, BranchRepair,
 };
 
 const ROUND_MAGIC: &[u8; 8] = b"LLXRR011";
@@ -289,6 +289,7 @@ pub(in crate::session) fn read_round_through(
     read_payload_at(dir, branch, ordinal, entry.record)
 }
 
+#[cfg(test)]
 pub(in crate::session) fn read_round(
     dir: &openat::Dir,
     branch: RecordHandle,
@@ -413,6 +414,7 @@ fn read_round_frame(
     let mut frame = vec![0; location.frame_len as usize];
     file.read_exact(&mut frame)
         .map_err(|_| StoreError::Corrupt("indexed round frame is truncated".into()))?;
+    crate::telemetry::store_io::artifact("round-segment", frame.len(), false);
     decode_round_frame(key, frame, branch, ordinal, location)
 }
 

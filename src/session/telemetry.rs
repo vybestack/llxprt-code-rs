@@ -23,15 +23,17 @@ impl SessionStore {
         telemetry: &crate::telemetry::Telemetry,
     ) -> Result<(), StoreError> {
         self.locked(|| {
-            let state = self.read()?;
-            let branch = state
-                .branches
-                .iter()
-                .find(|b| b.branch_id == reserved.branch_id)
-                .ok_or(StoreError::Stale)?;
-            if branch.owner != reserved.owner {
-                return Err(StoreError::Stale);
-            }
+            self.with_branch(reserved, |state| {
+                let branch = state
+                    .branches
+                    .iter()
+                    .find(|b| b.branch_id == reserved.branch_id)
+                    .ok_or(StoreError::Stale)?;
+                if branch.owner != reserved.owner {
+                    return Err(StoreError::Stale);
+                }
+                Ok(())
+            })?;
             self.append_event(log::Event::Telemetry {
                 branch_id: reserved.branch_id.clone(),
                 owner: reserved.owner.clone(),

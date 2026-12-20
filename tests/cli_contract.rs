@@ -4,7 +4,7 @@
 //! insecure-http error. JSON-on-stdout contract is verified with a deliberately broken
 //! profile so no model request occurs.
 
-use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore};
+use llxprt_code_rs::session::{RoundRecord, SessionId, SessionState, SessionStore, StoreError};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -57,7 +57,8 @@ fn uniq() -> String {
     format!("c{}", nanos % 1_000_000_000_000)
 }
 
-fn corrupt_snapshot(root: &Path, session_id: &str, turns: usize, corrupt: impl FnOnce(&mut Value)) {
+/// Seed `turns` turns, finalizing all but the last, which stays pending.
+fn seed(root: &Path, session_id: &str, turns: usize) -> SessionStore {
     let store = SessionStore::load_at(&SessionId::parse(session_id).unwrap(), root).unwrap();
     for turn in 1..=turns {
         let reserved = store.start_request(None, None, "P", root).unwrap();
@@ -76,6 +77,14 @@ fn corrupt_snapshot(root: &Path, session_id: &str, turns: usize, corrupt: impl F
                 .unwrap();
         }
     }
+    store
+}
+
+/// Seed `turns` turns, then edit the stored snapshot header and re-hash it in the
+/// manifest. Format 13 authenticates the header, so the edit models on-disk tampering:
+/// it can never reach semantic validation without the session key.
+fn tamper_snapshot(root: &Path, session_id: &str, turns: usize, corrupt: impl FnOnce(&mut Value)) {
+    let store = seed(root, session_id, turns);
     store.replace_snapshot(&store.snapshot().unwrap()).unwrap();
     let manifest_path = store.session_dir().join("session.manifest.json");
     let mut manifest: Value =
@@ -94,11 +103,51 @@ fn corrupt_snapshot(root: &Path, session_id: &str, turns: usize, corrupt: impl F
     std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 }
 
-/// An ordered corrupt session with an oversized persisted scalar in one required slot:
-/// the corrupt `branch_id`, `cwd`, or `parent_branch` field is 1 MiB, the CLI
-/// must emit exactly one JSON error with a bounded message, and no panic exit.
+/// Seed a session and return its store and materialized state.
+fn seeded(root: &Path, session_id: &str, turns: usize) -> (SessionStore, SessionState) {
+    let store = seed(root, session_id, turns);
+    let state = store.snapshot().unwrap();
+    (store, state)
+}
+
+/// Installing a state is the only way branch fields reach disk. A 1 MiB `branch_id`,
+/// `cwd` or `parent_branch` is refused there with a typed error whose rendered
+/// diagnostic is bounded, and the stored session is unchanged.
 #[test]
-fn oversized_corrupt_branch_cwd_parent_field_is_one_bounded_json() {
+fn oversized_branch_cwd_parent_field_is_refused_with_a_bounded_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["cwd", "branch", "parent"] {
+        let session_id = format!("{}{name}", uniq());
+        let (store, original) = seeded(dir.path(), &session_id, 2);
+        let mut state = original.clone();
+        let big = "a".repeat(1024 * 1024);
+        match name {
+            "cwd" => state.cwd = Some(big),
+            "branch" => state.branches[0].branch_id = big,
+            _ => state.branches[1].parent_branch = Some(big),
+        }
+        let error = match store.replace_snapshot(&state) {
+            Err(error @ (StoreError::Corrupt(_) | StoreError::Invalid(_))) => error,
+            other => panic!("{name}: an oversized field must be refused, got {other:?}"),
+        };
+        let shown = llxprt_code_rs::redact::scrub_and_bound_diagnostic(&error.to_string());
+        assert!(
+            shown.len() <= llxprt_code_rs::redact::MAX_DIAGNOSTIC_BYTES,
+            "{name}: diagnostic must be bounded, got {} bytes",
+            shown.len()
+        );
+        assert_eq!(
+            serde_json::to_value(store.snapshot().unwrap()).unwrap(),
+            serde_json::to_value(&original).unwrap(),
+            "{name}: a refused install leaves the session unchanged"
+        );
+    }
+}
+
+/// On-disk tampering with an oversized header field is caught by authentication before
+/// any request: exactly one bounded JSON error, a session exit code, and never a panic.
+#[test]
+fn tampered_oversized_snapshot_field_is_one_bounded_json() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("bigfield.json");
     std::fs::write(
@@ -107,55 +156,30 @@ fn oversized_corrupt_branch_cwd_parent_field_is_one_bounded_json() {
             "ephemeralSettings":{"base-url":"http://127.0.0.1:1/v1","auth-key":"k"}}"#,
     )
     .unwrap();
-
-    let run_case = |name: &str, session_id: &str| {
-        let turns = if name == "parent" { 2 } else { 1 };
-        corrupt_snapshot(dir.path(), session_id, turns, |snapshot| {
-            let big = "a".repeat(1024 * 1024);
-            match name {
-                "cwd" => snapshot["state"]["cwd"] = big.into(),
-                "branch" => {
-                    // The physical frontier must agree with the ID for semantic validation to run.
-                    let mut digest = Sha256::new();
-                    digest.update(b"llxprt-session-round-branch-v1");
-                    digest.update(big.as_bytes());
-                    snapshot["sidecar_frontier"]["branches"][0]["branch"] =
-                        serde_json::json!(&digest.finalize()[..16]);
-                    snapshot["state"]["branches"][0]["branch_id"] = big.into();
-                }
-                "parent" => snapshot["state"]["branches"][1]["parent_branch"] = big.into(),
-                other => panic!("unknown case {other}"),
-            }
-        });
-        let out = bin()
-            .env("LLXPRT_CONFIG_DIR", dir.path())
-            .arg("--profile-load")
-            .arg(&profile)
-            .arg("--session")
-            .arg(session_id)
-            .arg("-p")
-            .arg("hi")
-            .output()
-            .unwrap();
-        let parsed: Value = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|e| panic!("{name}: exactly one JSON object: {e}"));
-        assert_eq!(parsed["status"], "error", "{name}");
-        let msg = parsed["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        assert_eq!(parsed["error"]["code"], "turn", "{name}");
-        assert!(
-            msg.len() <= llxprt_code_rs::redact::MAX_DIAGNOSTIC_BYTES,
-            "{name}: diagnostic must be bounded, got {} bytes",
-            msg.len()
-        );
-        assert!(out.status.code() != Some(101), "{name}: never panic");
-    };
-
-    run_case("cwd", &format!("{}cwd", uniq()));
-    run_case("branch", &format!("{}br", uniq()));
-    run_case("parent", &format!("{}pa", uniq()));
+    let session_id = format!("{}cwd", uniq());
+    tamper_snapshot(dir.path(), &session_id, 1, |snapshot| {
+        snapshot["state"]["cwd"] = "a".repeat(1024 * 1024).into();
+    });
+    let out = bin()
+        .env("LLXPRT_CONFIG_DIR", dir.path())
+        .arg("--profile-load")
+        .arg(&profile)
+        .arg("--session")
+        .arg(&session_id)
+        .arg("-p")
+        .arg("hi")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(llxprt_code_rs::cli::Code::Session as i32),
+        "session exit, no panic: {out:?}"
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("exactly one JSON object");
+    assert_eq!(parsed["status"], "error");
+    let msg = parsed["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("corrupt session state"), "{msg}");
+    assert!(msg.len() <= llxprt_code_rs::redact::MAX_DIAGNOSTIC_BYTES);
 }
 
 /// `auth-key-name` names a provider key (issue 6): the CLI resolves it through the
@@ -481,57 +505,31 @@ fn configuration_root_must_be_available_and_absolute() {
     );
 }
 
+/// An ordered corrupt state (a child whose parent branch has turn u32::MAX, listed
+/// first) is refused with a typed error when installed, never a panic, and the stored
+/// session is unchanged. Format 13 authenticates stored state, so this install seam is
+/// where such a state can be offered.
+#[test]
+fn parent_turn_max_is_refused_with_a_typed_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, original) = seeded(dir.path(), "maxover", 2);
+    let mut state = original.clone();
+    // Validate the child before the parent so the checked parent.turn + 1 is reached.
+    state.branches[0].turn = u32::MAX;
+    state.branches[1].parent_turn = u32::MAX;
+    state.branches.swap(0, 1);
+    match store.replace_snapshot(&state) {
+        Err(StoreError::Corrupt(_) | StoreError::Invalid(_)) => {}
+        other => panic!("a turn-max parent must be refused, got {other:?}"),
+    }
+    assert_eq!(
+        serde_json::to_value(store.snapshot().unwrap()).unwrap(),
+        serde_json::to_value(&original).unwrap()
+    );
+}
 /// The dsflash default resolves against the real config dir when no explicit profile is
 /// given (fast fail on the http gate so no network), while a remote loopback URL in a
 /// file profile is allowed at config time.
-/// An ordered corrupt state (a child whose parent branch has turn u32::MAX, listed
-/// first) must surface as exactly one typed JSON error through the compiled CLI: a
-/// typed session/turn error, no panic (never exit 101) even in a debug build.
-#[test]
-fn corrupt_parent_turn_max_emits_one_json_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let profile = dir.path().join("max.json");
-    std::fs::write(
-        &profile,
-        r#"{"provider":"openai","model":"m",
-            "ephemeralSettings":{"base-url":"http://127.0.0.1:1/v1","auth-key":"k"}}"#,
-    )
-    .unwrap();
-
-    corrupt_snapshot(dir.path(), "maxover", 2, |snapshot| {
-        // Validate the child before the parent so the checked parent.turn + 1 is reached.
-        let branches = snapshot["state"]["branches"].as_array_mut().unwrap();
-        branches[0]["turn"] = u32::MAX.into();
-        branches[1]["parent_turn"] = u32::MAX.into();
-        branches.swap(0, 1);
-        snapshot["sidecar_frontier"]["branches"]
-            .as_array_mut()
-            .unwrap()
-            .swap(0, 1);
-    });
-
-    let out = bin()
-        .env("LLXPRT_CONFIG_DIR", dir.path())
-        .arg("--profile-load")
-        .arg(&profile)
-        .arg("--session")
-        .arg("maxover")
-        .arg("-p")
-        .arg("hi")
-        .output()
-        .unwrap();
-    // The session state read fails with the typed corruption before any request: one JSON
-    // error, a session exit code, and never a panic exit 101.
-    assert_eq!(
-        out.status.code(),
-        Some(llxprt_code_rs::cli::Code::Turn as i32),
-        "type exit, no panic: {out:?}"
-    );
-    let parsed: Value = serde_json::from_slice(&out.stdout).expect("exactly one JSON object");
-    assert_eq!(parsed["status"], "error");
-    assert!(parsed["error"]["code"].is_string());
-    assert_eq!(parsed["session_id"], "maxover");
-}
 #[test]
 fn dsflash_http_mapping_obeys_allow_insecure_http() {
     let dir = tempfile::tempdir().unwrap();

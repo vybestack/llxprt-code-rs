@@ -14,7 +14,7 @@ pub const MAX_RECORDS: usize = 4096;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Telemetry {
-    #[schemars(range(min = 2, max = 2))]
+    #[schemars(range(min = 3, max = 3))]
     pub version: u8,
     pub turn_wall_ms: u64,
     pub round_count: u64,
@@ -40,7 +40,7 @@ pub struct Telemetry {
 impl Default for Telemetry {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: 3,
             turn_wall_ms: 0,
             round_count: 0,
             model_calls: 0,
@@ -128,6 +128,9 @@ pub struct StoreOperation {
     pub segment_written_bytes: u64,
     pub manifest_read_bytes: u64,
     pub manifest_written_bytes: u64,
+    /// Content-addressed journal objects and round archive segments.
+    pub object_read_bytes: u64,
+    pub object_written_bytes: u64,
 }
 
 impl Telemetry {
@@ -175,7 +178,7 @@ impl Telemetry {
     }
 
     pub(crate) fn valid(&self) -> bool {
-        self.version == 2
+        self.version == 3
             && self.rounds.len() <= MAX_RECORDS
             && self.tools.len() <= MAX_RECORDS
             && self.store_operations.len() <= MAX_RECORDS

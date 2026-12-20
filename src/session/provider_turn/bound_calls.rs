@@ -8,12 +8,12 @@
 //! telemetry, a send refused after its intent, a reclaimed owner) prove nothing, and
 //! that branch contributes no pair and no baseline.
 use super::*;
-use crate::context_gateway::{TurnKind, TurnRecord};
-use std::collections::HashMap;
+use crate::context_gateway::TurnKind;
+use serde::{Deserialize, Serialize};
 
 /// One completed call's pre-send estimate and the provider's normalized input count,
 /// under the render contract the ledger recorded for the send.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CalibrationPair {
     pub contract_hash: String,
     pub estimated_input: u64,
@@ -34,142 +34,156 @@ pub(crate) struct AdmittedCall {
     pub reply: Vec<u8>,
 }
 
-struct CallFacts {
-    completed: bool,
-    estimated_input: u64,
-    reported_input: Option<u64>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
+#[derive(Serialize, Deserialize)]
+struct Observation {
+    branch: String,
+    pair: CalibrationPair,
 }
 
-struct BranchCalls {
-    branch_id: String,
-    owner: String,
-    calls: Vec<CallFacts>,
+#[derive(Serialize, Deserialize)]
+struct Anchor {
+    ordinal: u64,
+    reported: Option<u64>,
+    input: Option<u64>,
+    output: Option<u64>,
 }
 
-type Conversation<'a> = HashMap<(&'a str, &'a str), Vec<&'a TurnRecord>>;
+/// A branch's last admitted call and its calibration pairs, once its telemetry aligns.
+struct Aligned {
+    anchor: Option<Anchor>,
+    additions: Vec<Observation>,
+}
 
-fn conversations(turns: &[TurnRecord]) -> Conversation<'_> {
-    let mut grouped = Conversation::new();
-    for record in turns
-        .iter()
-        .filter(|r| r.intent.kind == TurnKind::Conversation)
-    {
-        grouped
-            .entry((record.intent.branch.as_str(), record.intent.owner.as_str()))
-            .or_default()
-            .push(record);
+/// Pair a branch's telemetry calls with its owner's conversation intents in dispatch
+/// order. `None` when the counts or outcomes do not align, which proves nothing.
+fn align(
+    dir: &openat::Dir,
+    idx: &impl pages::Lookup,
+    b: &BranchRecord,
+    telemetry: &crate::telemetry::Telemetry,
+) -> Result<Option<Aligned>, StoreError> {
+    let branch = &b.branch_id;
+    let mut anchor = None;
+    let mut additions = vec![];
+    let mut calls = telemetry.rounds.iter();
+    let mut aligned = true;
+    for n in 0..index::count(dir, idx, branch)? {
+        let fact = index::at(dir, idx, branch, n)?;
+        if fact.intent.owner != b.owner || fact.intent.kind != TurnKind::Conversation {
+            continue;
+        }
+        let Some(call) = calls.next() else {
+            aligned = false;
+            break;
+        };
+        if fact.status != Status::Admitted {
+            continue;
+        }
+        if call.outcome != "completed" {
+            aligned = false;
+            break;
+        }
+        anchor = Some(Anchor {
+            ordinal: n,
+            reported: call.reported_input_tokens,
+            input: call.input_tokens,
+            output: call.output_tokens,
+        });
+        if let Some(observed_input) = call.input_tokens {
+            additions.push(Observation {
+                branch: branch.clone(),
+                pair: CalibrationPair {
+                    contract_hash: fact.intent.contract_hash,
+                    estimated_input: call.request_token_estimate,
+                    observed_input,
+                },
+            });
+            if additions.len() > 32 {
+                additions.remove(0);
+            }
+        }
     }
-    grouped
+    Ok((aligned && calls.next().is_none()).then_some(Aligned { anchor, additions }))
 }
 
-/// The branch's ledger records paired with its telemetry calls, or `None` when the two
-/// cannot be shown to describe the same sends.
-fn align<'a>(
-    conversations: &Conversation<'a>,
-    branch: &'a BranchCalls,
-) -> Option<Vec<(&'a TurnRecord, &'a CallFacts)>> {
-    let records = conversations.get(&(branch.branch_id.as_str(), branch.owner.as_str()))?;
-    if records.len() != branch.calls.len() {
-        return None;
+/// Replace this owner's contribution, never append a second copy on a telemetry retry.
+pub(in crate::session) fn update(
+    dir: &openat::Dir,
+    idx: &mut pages::Draft,
+    b: &BranchRecord,
+    event: &log::Event,
+) -> Result<(), StoreError> {
+    let branch = &b.branch_id;
+    if matches!(event, log::Event::RenderContract { .. }) {
+        return idx.put(dir, "observations", &Vec::<Observation>::new());
     }
-    let pairs: Vec<_> = records.iter().copied().zip(&branch.calls).collect();
-    pairs
-        .iter()
-        .all(|(record, call)| record.status != Status::Admitted || call.completed)
-        .then_some(pairs)
+    if !matches!(
+        event,
+        log::Event::Telemetry { .. }
+            | log::Event::BranchReclaimed { .. }
+            | log::Event::Provider {
+                command: Command::Intent(_),
+                ..
+            }
+    ) {
+        return Ok(());
+    }
+    let mut rows: Vec<Observation> = idx.get(dir, "observations")?.unwrap_or_default();
+    let old = rows.len();
+    rows.retain(|r| r.branch != *branch);
+    let mut anchor = None;
+    if let (log::Event::Telemetry { .. }, Some(telemetry)) = (event, &b.telemetry) {
+        if let Some(aligned) = align(dir, idx, b, telemetry)? {
+            rows.extend(aligned.additions);
+            anchor = aligned.anchor;
+        }
+    }
+    if old != 0 || !rows.is_empty() {
+        rows.drain(
+            ..rows
+                .len()
+                .saturating_sub(32.min(crate::telemetry::MAX_RECORDS)),
+        );
+        idx.put(dir, "observations", &rows)?;
+    }
+    idx.put(dir, ("anchor", branch), &anchor)
 }
 
 impl SessionStore {
-    fn branch_calls(&self, only: Option<&str>) -> Result<Vec<BranchCalls>, StoreError> {
-        self.with_read(|state| {
-            Ok(state
-                .branches
-                .iter()
-                .filter(|b| only.is_none_or(|id| b.branch_id == id))
-                .filter_map(|b| {
-                    let telemetry = b.telemetry.as_ref()?;
-                    Some(BranchCalls {
-                        branch_id: b.branch_id.clone(),
-                        owner: b.owner.clone(),
-                        calls: telemetry
-                            .rounds
-                            .iter()
-                            .map(|c| CallFacts {
-                                completed: c.outcome == "completed",
-                                estimated_input: c.request_token_estimate,
-                                reported_input: c.reported_input_tokens,
-                                input_tokens: c.input_tokens,
-                                output_tokens: c.output_tokens,
-                            })
-                            .collect(),
-                    })
-                })
-                .collect())
-        })
-    }
-
-    /// Estimate/observation pairs of every branch whose telemetry aligns with its ledger,
-    /// oldest first, bounded like the telemetry detail arrays.
     pub(crate) fn calibration_pairs(&self) -> Result<Vec<CalibrationPair>, StoreError> {
         self.locked(|| {
-            let branches = self.branch_calls(None)?;
-            self.with_provider_turns(|turns| {
-                let conversations = conversations(turns);
-                let mut pairs: Vec<_> = branches
-                    .iter()
-                    .filter_map(|branch| align(&conversations, branch))
-                    .flatten()
-                    .filter(|(_, call)| call.completed)
-                    .filter_map(|(record, call)| {
-                        Some(CalibrationPair {
-                            contract_hash: record.intent.contract_hash.clone(),
-                            estimated_input: call.estimated_input,
-                            observed_input: call.input_tokens?,
-                        })
-                    })
-                    .rev()
-                    .take(crate::telemetry::MAX_RECORDS)
-                    .collect();
-                pairs.reverse();
-                Ok(pairs)
+            self.with_loaded(|loaded| {
+                let rows: Vec<Observation> = loaded
+                    .sidecar_frontier
+                    .root
+                    .provider
+                    .get(&self.dir, "observations")?
+                    .unwrap_or_default();
+                Ok(rows.into_iter().map(|r| r.pair).collect())
             })
         })
     }
-
-    /// The branch's last admitted reply, when the ledger and telemetry agree on which
-    /// sends the branch made and on what the provider reported for that reply.
     pub(crate) fn last_admitted_call(
         &self,
         branch_id: &str,
     ) -> Result<Option<AdmittedCall>, StoreError> {
         self.locked(|| {
-            let branches = self.branch_calls(Some(branch_id))?;
-            self.with_provider_turns(|turns| {
-                let conversations = conversations(turns);
-                let Some((record, call)) = branches
-                    .iter()
-                    .find_map(|branch| align(&conversations, branch))
-                    .and_then(|pairs| {
-                        pairs
-                            .into_iter()
-                            .rev()
-                            .find(|(record, _)| record.status == Status::Admitted)
-                    })
+            self.with_loaded(|loaded| {
+                let idx = &loaded.sidecar_frontier.root.provider;
+                let Some(anchor) = idx
+                    .get::<Option<Anchor>>(&self.dir, ("anchor", branch_id))?
+                    .flatten()
                 else {
                     return Ok(None);
                 };
-                let reply = record
-                    .response
-                    .clone()
-                    .ok_or_else(|| StoreError::Corrupt("admitted reply missing".into()))?;
+                let fact = index::at(&self.dir, idx, branch_id, anchor.ordinal)?;
+                let reply = fact.reply(&self.dir)?;
                 Ok(Some(AdmittedCall {
-                    contract_hash: record.intent.contract_hash.clone(),
-                    request_hash: record.intent.request_hash.clone(),
-                    reported_input: call.reported_input,
-                    input_tokens: call.input_tokens,
-                    output_tokens: call.output_tokens,
+                    contract_hash: fact.intent.contract_hash,
+                    request_hash: fact.intent.request_hash,
+                    reported_input: anchor.reported,
+                    input_tokens: anchor.input,
+                    output_tokens: anchor.output,
                     reply,
                 }))
             })

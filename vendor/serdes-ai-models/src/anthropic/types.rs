@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 /// Messages API request.
 #[derive(Debug, Clone, Serialize)]
-pub struct MessagesRequest<Messages = Vec<AnthropicMessage>> {
+pub struct MessagesRequest<Messages = Vec<AnthropicMessage>, System = SystemContent> {
     /// Model to use.
     pub model: String,
     /// Conversation messages.
@@ -21,7 +21,7 @@ pub struct MessagesRequest<Messages = Vec<AnthropicMessage>> {
     pub max_tokens: u64,
     /// System prompt (separate from messages).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub system: Option<SystemContent>,
+    pub system: Option<System>,
     /// Sampling temperature.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,

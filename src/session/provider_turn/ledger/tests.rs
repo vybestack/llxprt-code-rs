@@ -285,14 +285,6 @@ pub(in crate::session::provider_turn) fn decoded_log_bytes(
         u64::from_str_radix(hex, 16).unwrap()
     };
     let mut bytes = Vec::new();
-    if generation != 0 {
-        let mut file = open_log(dir, generation, libc::O_RDONLY).unwrap();
-        let mut header = [0; HEADER_LEN];
-        file.read_exact(&mut header).unwrap();
-        let key = PayloadKey::open_existing(dir, LEDGER_PURPOSE).unwrap();
-        serde_json::to_writer(&mut bytes, &read_base(file, &key, &header).unwrap().0).unwrap();
-    }
-
     let mut turns = Vec::new();
     replay_from(
         dir,

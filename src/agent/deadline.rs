@@ -16,6 +16,8 @@ const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_mi
 /// detached instead of delaying the terminal envelope.
 pub(super) struct Turn<'a> {
     agent: &'a CodingAgent,
+    /// The child journal and reservation after a pressure rollover in this turn.
+    pub(super) promoted: std::cell::RefCell<Option<std::rc::Rc<(SessionStore, ReservedRequest)>>>,
     pub(super) checkpoint_pending:
         std::cell::Cell<Option<crate::context_policy::cache::CutTrigger>>,
     /// A committed compaction in this turn already cleared eligible narration,
@@ -89,6 +91,7 @@ impl<'a> Turn<'a> {
         };
         Ok(Self {
             agent,
+            promoted: Default::default(),
             checkpoint_pending: Default::default(),
             narration_cleared: Default::default(),
             calibration: Default::default(),

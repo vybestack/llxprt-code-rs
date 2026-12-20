@@ -179,7 +179,7 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
         let rt = turn.runtime.as_ref().unwrap();
         rt.block_on(async { tokio::time::pause() });
         let _entered = rt.enter();
-        let evidence = "raw \"evidence\"\n\t\0".repeat(if recover { 24 } else { 1 });
+        let evidence = "raw \"evidence\"\n\t\0".repeat(if recover { 48 } else { 1 });
         let mut requests = requests(&evidence);
         let raw = serde_json::to_vec(&requests).unwrap();
         if recover {
@@ -195,7 +195,23 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
             );
             assert_eq!(serde_json::to_vec(&requests).unwrap(), raw);
         }
-        let records = store.committed_provider_turns().unwrap();
+        let active = turn.active(&store, &reserved);
+        let (current, owner) = active.pair();
+        let records = if recover {
+            assert_eq!(current.generation(), 1);
+            assert_ne!(store.journal_id(), current.journal_id());
+            assert_ne!(reserved.owner, owner.owner);
+            let mut source = store.sealed_provider_turns().unwrap();
+            assert_eq!(source.len(), 2);
+            assert!(source[0].executions[0].completion.is_some());
+            let mut retry = current.committed_provider_turns().unwrap();
+            assert_eq!(retry.len(), 1);
+            assert_eq!(retry[0].intent.owner, owner.owner);
+            vec![source.pop().unwrap(), retry.pop().unwrap()]
+        } else {
+            assert_eq!(current.journal_id(), store.journal_id());
+            store.committed_provider_turns().unwrap()
+        };
         assert_eq!(records.len(), 2);
         assert!(matches!(
             records[0].status,
@@ -205,7 +221,7 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
         let seen = seen.borrow();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].2 == seen[1].2, !recover);
-        let prefix = segment(&store, &reserved);
+        let prefix = segment(current, owner);
         assert_eq!(prefix, serde_json::to_vec(&requests).unwrap());
         assert_base_fixture(recover, &requests, &records, &prefix, &seen[1].2);
     }
@@ -218,17 +234,36 @@ fn recover_bound(
     requests: Vec<ModelRequest>,
     evidence: String,
 ) -> Vec<ModelRequest> {
-    let mut attempt = AttemptState {
+    let mut attempt = bound_attempt(requests, evidence);
+    record_durable_read(store, reserved, &attempt);
+    turn.provider_round_with_recovery(
+        store,
+        reserved,
+        &[],
+        &mut attempt,
+        ("model_call_before", "model_call_after"),
+    )
+    .unwrap();
+    std::mem::take(
+        attempt
+            .requests
+            .requests()
+            .expect("a resident history is readable"),
+    )
+}
+
+fn bound_attempt(requests: Vec<ModelRequest>, evidence: String) -> AttemptState {
+    AttemptState {
         requests: crate::agent::history::History::resident(requests),
         rounds: vec![
             RoundRecord {
-                assistant: String::new(),
+                assistant: "healthy".into(),
                 thinking: String::new(),
                 continuation: None,
                 calls: vec![crate::session::ToolCallRecord {
                     id: "read".into(),
                     name: "read_file".into(),
-                    args: "{}".into(),
+                    args: r#"{"path":"example"}"#.into(),
                     ok: true,
                     refused: false,
                     result: "digest".into(),
@@ -251,21 +286,53 @@ fn recover_bound(
             total_calls: 0,
         },
         budget_exhausted: false,
-    };
-    turn.provider_round_with_recovery(
-        store,
-        reserved,
-        &[],
-        &mut attempt,
-        ("model_call_before", "model_call_after"),
-    )
-    .unwrap();
-    std::mem::take(
-        attempt
-            .requests
-            .requests()
-            .expect("a resident history is readable"),
-    )
+    }
+}
+
+fn record_durable_read(store: &SessionStore, reserved: &ReservedRequest, attempt: &AttemptState) {
+    // The admitted read belongs to the source. A rollover requires its durable
+    // completion and checkpoint; the empty follow-up is not an archived tool batch.
+    use crate::context_gateway::{self as gateway, ExecutionIntent, SendIntent};
+    let call = &attempt.rounds[0].calls[0];
+    let permit = store
+        .provider_intent(
+            reserved,
+            SendIntent {
+                identity: String::new(),
+                branch: reserved.branch_id.clone(),
+                owner: reserved.owner.clone(),
+                epoch: 0,
+                context_version: 0,
+                request_hash: gateway::digest(b"read"),
+                contract_hash: gateway::digest(b"fixture"),
+                class: gateway::ProviderClass::AtMostOneAttempt,
+                kind: gateway::TurnKind::Conversation,
+                allowance: 4096,
+            },
+        )
+        .unwrap();
+    let identity = store.admit_send(reserved, permit).unwrap().identity;
+    let response = reply(vec![ToolCall {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        args_json: call.args.clone(),
+    }]);
+    store
+        .admit_provider_response(
+            reserved,
+            &identity,
+            serde_json::to_vec(&response).unwrap(),
+            vec![ExecutionIntent {
+                id: call.id.clone(),
+                tool: call.name.clone(),
+                args: call.args.clone(),
+                read_only: true,
+                completion: None,
+            }],
+        )
+        .unwrap();
+    store.complete_provider_tool(reserved, call).unwrap();
+    store.checkpoint(reserved, &attempt.rounds[..1]).unwrap();
 }
 
 fn assert_base_fixture(
@@ -303,7 +370,7 @@ fn assert_base_fixture(
         let expected_intent = serde_json::to_vec(&(
             "context-request",
             &records[0].intent.contract_hash,
-            1,
+            0, // The child starts its own epoch sequence.
             &quoted,
         ))
         .unwrap();

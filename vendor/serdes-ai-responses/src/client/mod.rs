@@ -121,6 +121,7 @@ struct Session {
     socket: Option<WebSocketStream>,
     previous_response_id: Option<String>,
     sent_requests: usize,
+    scope: Option<String>,
 }
 
 struct Inner {
@@ -222,6 +223,7 @@ impl OpenResponsesModel {
                     socket: None,
                     previous_response_id: None,
                     sent_requests: 0,
+                    scope: None,
                 }),
             }),
         }
@@ -358,6 +360,17 @@ async fn run_ws_turn(
     sink: &mut dyn EventSink,
 ) -> Result<ResponseObject, ModelError> {
     let mut session = inner.session.lock().await;
+    let scope = settings
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.get("continuation_scope"))
+        .and_then(serde_json::Value::as_str);
+    if session.scope.as_deref() != scope {
+        session.socket = None;
+        session.previous_response_id = None;
+        session.sent_requests = 0;
+        session.scope = scope.map(str::to_owned);
+    }
     let mut streamed_any = false;
     let mut last_cause: Option<String> = None;
 

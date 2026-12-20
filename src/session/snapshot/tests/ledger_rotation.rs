@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn interrupted_ledger_rotation_keeps_old_generation_and_cleans_stage() {
+fn interrupted_rotation_keeps_ledger_and_old_checkpoint() {
     let root = tempfile::tempdir().unwrap();
     let (session, store, dir) = recovery_fixture(root.path());
     let loaded = load_state(&dir, &session.id).unwrap();
@@ -22,8 +22,8 @@ fn interrupted_ledger_rotation_keeps_old_generation_and_cleans_stage() {
     assert_eq!(std::fs::read(&manifest).unwrap(), installed);
     assert_eq!(
         count_ledger_files(),
-        4,
-        "new ledger was staged before the switch"
+        2,
+        "rotation must not restage the ledger"
     );
     let fresh = SessionStore::load_at(&session, root.path()).unwrap();
     assert_eq!(fresh.committed_provider_turns().unwrap().len(), 1);
@@ -36,7 +36,7 @@ fn interrupted_ledger_rotation_keeps_old_generation_and_cleans_stage() {
 
 #[test]
 fn missing_referenced_ledger_generation_refuses_without_writes() {
-    for retained in [false, true] {
+    {
         let root = tempfile::tempdir().unwrap();
         let (session, store, dir) = recovery_fixture(root.path());
         let loaded = load_state(&dir, &session.id).unwrap();
@@ -51,7 +51,7 @@ fn missing_referenced_ledger_generation_refuses_without_writes() {
                 name.to_str().unwrap().starts_with("provider-turn-ledger")
                     && name.to_str().unwrap().ends_with(".log")
                     && !bytes.is_empty()
-                    && existed == retained
+                    && existed
             })
             .expect("referenced generation log");
         std::fs::remove_file(store.session_dir().join(name)).unwrap();
@@ -75,7 +75,7 @@ fn retained_set_reads_agreeing_ledger_generations() {
                 && name.to_str().unwrap().ends_with(".log")
         })
         .count();
-    assert_eq!(ledger_count, 2);
+    assert_eq!(ledger_count, 1);
     std::fs::write(
         store.session_dir().join(&loaded.manifest.current.snapshot),
         b"broken snapshot",
