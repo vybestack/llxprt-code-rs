@@ -1,0 +1,51 @@
+//! Append-only session logs, format 14.
+pub mod format;
+mod frame;
+mod key;
+mod reader;
+mod writer;
+pub use format::{Offset, RecordKind, MAX_BODY_SIZE};
+pub use reader::Record;
+pub use writer::LogFile;
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, thiserror::Error)]
+pub enum LogError {
+    #[error("invalid log file magic")]
+    FileMagic,
+    #[error("unsupported log version {0}")]
+    Version(u16),
+    #[error("nonzero reserved bytes or flags")]
+    Reserved,
+    #[error("invalid log generation")]
+    Generation,
+    #[error("invalid record offset")]
+    Offset,
+    #[error("unknown record kind {0}")]
+    UnknownKind(u8),
+    #[error("record body of {0} bytes exceeds the format limit")]
+    TooLarge(usize),
+    #[error("invalid record trailer magic")]
+    TrailerMagic,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Clock(#[from] std::time::SystemTimeError),
+    #[error("OS random source unavailable")]
+    Entropy,
+    #[error("invalid session key length")]
+    InvalidKey,
+    #[error("expected a private, user-owned regular file with one link")]
+    UnsafeFile,
+    #[error("invalid session name")]
+    Name,
+    #[error("record length mismatch")]
+    Length,
+    #[error("record authentication failed")]
+    Authentication,
+    #[error("record encryption failed")]
+    Encryption,
+    #[error("log changed or write failed; reopen before appending")]
+    Stale,
+}
