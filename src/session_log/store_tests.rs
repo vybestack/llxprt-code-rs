@@ -238,3 +238,114 @@ fn every_append_boundary_recovers_only_missing_close_records() {
         assert!(s.last_end().unwrap().unwrap() == end);
     }
 }
+
+#[test]
+fn fork_replay_and_forward_cursor_follow_only_the_selected_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let first = start(&mut s, root);
+    finish(&mut s, &first);
+    let old = s.start_request(None, None, "old", root).unwrap();
+    finish(&mut s, &old);
+    let third = s.start_request(None, None, "third", root).unwrap();
+    finish(&mut s, &third);
+    let fork = s.start_request(Some(2), None, "new", root).unwrap();
+    assert_eq!(fork.attempt, 2);
+    let history = s.history(&fork).unwrap();
+    assert_eq!(history.offsets().len(), 3);
+    assert!(history.offsets().windows(2).all(|pair| pair[0] < pair[1]));
+    for &offset in history.offsets() {
+        assert!(!(old.start..fork.start).contains(&offset));
+    }
+    let messages = history.cursor().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert!(String::from_utf8(messages[2].encode().unwrap())
+        .unwrap()
+        .contains("new"));
+    finish(&mut s, &fork);
+    let selected = s
+        .start_request(Some(2), Some(&third.branch_id), "old", root)
+        .unwrap();
+    assert!(selected.replay);
+    assert_eq!(selected.start, old.start);
+    assert_eq!(s.history(&selected).unwrap().offsets().len(), 4);
+    let fresh = s.start_request(Some(2), None, "old", root).unwrap();
+    assert!(!fresh.replay);
+    assert_eq!(fresh.attempt, 3);
+}
+
+#[test]
+fn abandoned_bodies_are_skipped_but_verify_reports_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let first = start(&mut s, root);
+    finish(&mut s, &first);
+    let old = s.start_request(None, None, "gone", root).unwrap();
+    finish(&mut s, &old);
+    let fork = s.start_request(Some(2), None, "kept", root).unwrap();
+    finish(&mut s, &fork);
+    drop(s);
+    let path = root.join("chat.0001.log");
+    let mut bytes = fs::read(&path).unwrap();
+    let mut pos = old.start.get() as usize;
+    while pos < fork.start.get() as usize {
+        let size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        bytes[pos + format::RECORD_HEADER_SIZE] ^= 1;
+        pos += size + format::OVERHEAD;
+    }
+    fs::write(path, bytes).unwrap();
+    let mut s = open(root);
+    let next = s.start_request(None, None, "next", root).unwrap();
+    assert_eq!(next.turn, 3);
+    let messages = s
+        .history(&next)
+        .unwrap()
+        .cursor()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(messages.len(), 5);
+    finish(&mut s, &next);
+    drop(s);
+    let Err(LogError::At { offset, source, .. }) = verify(root, "chat") else {
+        panic!("expected damage");
+    };
+    assert_eq!(offset, old.start.get());
+    assert!(matches!(*source, LogError::Authentication));
+}
+
+#[test]
+fn repeated_cursors_stream_the_live_projection_and_reauthenticate_each_message() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let r = start(&mut s, root);
+    let _permit = s.send_intent(&r, intent(&r, "first")).unwrap();
+    admit(&mut s, &r, "first", &["a"]).unwrap();
+    s.complete_tool(&r, &tool("a")).unwrap();
+    let history = s.history(&r).unwrap();
+    let mut cursor = history.cursor();
+    let output = cursor.nth(2).unwrap().unwrap();
+    assert!(String::from_utf8(output.encode().unwrap())
+        .unwrap()
+        .contains("sanitized output"));
+    assert!(cursor.next().is_none());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("chat.0001.log"))
+        .unwrap();
+    let pos = history.offsets()[1].get() + format::RECORD_HEADER_SIZE as u64;
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, pos).unwrap();
+    file.write_all_at(&[byte[0] ^ 1], pos).unwrap();
+    let mut cursor = history.cursor();
+    assert!(cursor.next().unwrap().is_ok());
+    assert!(matches!(
+        cursor.next(),
+        Some(Err(StoreError::File(LogError::Authentication)))
+    ));
+    assert!(cursor.next().is_none());
+}

@@ -1,0 +1,96 @@
+use super::{
+    records::{Message, Outcome, Payload, TurnEnd},
+    store::Result,
+    LogFile, Offset, RecordKind, Request, Store, StoreError,
+};
+
+/// The borrowed descriptor pins the generation and prevents writes during a pass.
+pub struct History<'a> {
+    log: &'a LogFile,
+    offsets: Vec<Offset>,
+}
+impl Store {
+    pub fn history(&self, request: &Request) -> Result<History<'_>> {
+        let tip = self.history_tip(request)?;
+        let mut offsets = Vec::new();
+        let mut next = Some(tip);
+        let mut expected_start = Some(request.start);
+        while let Some(pos) = next {
+            // Authenticate the link before following it. Never scan physical neighbors.
+            let frame = self.log.read_at(pos)?;
+            match frame.kind {
+                RecordKind::TurnEnd => {
+                    let end = TurnEnd::decode(&frame)?;
+                    if !matches!(end.outcome, Outcome::Completed { .. })
+                        || expected_start.is_some_and(|s| s != end.start)
+                    {
+                        return Err(StoreError::Corrupt);
+                    }
+                    expected_start = Some(end.start);
+                }
+                RecordKind::TurnStart => {
+                    if expected_start.take() != Some(pos) {
+                        return Err(StoreError::Corrupt);
+                    }
+                }
+                RecordKind::Message => offsets.push(pos),
+                RecordKind::Head | RecordKind::Seed => return Err(StoreError::Corrupt),
+                _ => (),
+            }
+            next = frame.back;
+        }
+        if expected_start.is_some() {
+            return Err(StoreError::Corrupt);
+        }
+        offsets.reverse();
+        Ok(History {
+            log: &self.log,
+            offsets,
+        })
+    }
+    fn history_tip(&self, r: &Request) -> Result<Offset> {
+        if self.file_salt()? != r.file_salt {
+            return Err(StoreError::Stale);
+        }
+        if let Some(end) = r.end {
+            return Ok(end);
+        }
+        if self.active.is_some() {
+            return Ok(self.current(r)?.tip);
+        }
+        let pos = self.head.latest_completed.ok_or(StoreError::Stale)?;
+        if TurnEnd::decode(&self.log.read_at(pos)?)?.start != r.start {
+            return Err(StoreError::Stale);
+        }
+        Ok(pos)
+    }
+}
+impl History<'_> {
+    pub fn offsets(&self) -> &[Offset] {
+        &self.offsets
+    }
+    pub fn cursor(&self) -> HistoryCursor<'_> {
+        HistoryCursor {
+            log: self.log,
+            remaining: &self.offsets,
+        }
+    }
+}
+
+pub struct HistoryCursor<'a> {
+    log: &'a LogFile,
+    remaining: &'a [Offset],
+}
+impl Iterator for HistoryCursor<'_> {
+    type Item = Result<Message>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&pos, rest) = self.remaining.split_first()?;
+        let entry = self
+            .log
+            .read_at(pos)
+            .map_err(StoreError::from)
+            .and_then(|frame| Ok(Message::decode(&frame)?));
+        self.remaining = if entry.is_ok() { rest } else { &[] };
+        Some(entry)
+    }
+}

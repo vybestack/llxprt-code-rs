@@ -85,3 +85,5 @@ mod store_tests;
 mod turn;
 pub use store::{Request, Store, StoreError};
 pub use turn::SendPermit;
+mod history;
+pub use history::{History, HistoryCursor};
