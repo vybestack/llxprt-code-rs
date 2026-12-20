@@ -68,7 +68,7 @@ impl Store {
             prompt: start.prompt,
             start: end.start,
             replay: false,
-            retry: false,
+            retry: start.retry,
             round_count: end.totals.rounds,
             summary: String::new(),
             end: None,
@@ -173,11 +173,16 @@ impl Store {
 
     pub(super) fn project(&self, start: Offset, recover: bool) -> Result<Projection> {
         let frame = self.log.read_at(start)?;
-        let mut view = Projection::new(self.read_start(&frame)?);
         let seed = frame.kind == RecordKind::Seed;
-        if seed {
-            view.rounds = self.seed_rounds()?;
-        }
+        let mut view = if seed {
+            let carry = super::rollover::Seed::decode(&frame)?;
+            let mut view = Projection::new(self.validate_start(&frame, carry.start)?);
+            view.rounds = carry.rounds;
+            view.retries = carry.retries;
+            view
+        } else {
+            Projection::new(self.read_start(&frame)?)
+        };
         let mut tip = start;
         let mut next = start.get() + (OVERHEAD + frame.body.len()) as u64;
         drop(frame);
@@ -196,6 +201,7 @@ impl Store {
                 }
                 RecordKind::TurnEnd => {
                     view.finish(start, TurnEnd::decode(&frame)?)?;
+                    view.after_end = Some(next);
                     return Ok(view);
                 }
                 _ => view.event(&frame, recover)?,
@@ -219,6 +225,7 @@ pub(super) struct Projection {
     pub start: TurnStart,
     pub rounds: Vec<RoundRecord>,
     pub outcome: Option<Outcome>,
+    pub after_end: Option<u64>,
     pub retries: Vec<StreamRetryRecord>,
     pub telemetry: Option<Telemetry>,
     providers: Vec<ProviderTurn>,
@@ -233,6 +240,7 @@ impl Projection {
             start,
             rounds: vec![],
             outcome: None,
+            after_end: None,
             retries: vec![],
             telemetry: None,
             providers: vec![],

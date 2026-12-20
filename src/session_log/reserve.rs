@@ -68,6 +68,7 @@ impl Store {
             .checked_add(1)
             .ok_or(StoreError::Limit)?;
         let start = TurnStart {
+            retry,
             turn: target,
             attempt,
             branch: format!("b{}", self.head.next_branch_seq),
@@ -86,8 +87,7 @@ impl Store {
         if let Some(floor) = self.pending_floor.take() {
             batch.push(&super::policy::Delta::Floor(floor))?;
         }
-        let mut active = self.begin(&batch.frames[0])?;
-        active.request.retry = retry;
+        let active = self.begin(&batch.frames[0])?;
         let request = active.request.clone();
         self.commit_turn(active, batch, 1, false)?;
         self.pending_policy = None;
@@ -116,6 +116,9 @@ impl Store {
         } else {
             TurnStart::decode(frame)?
         };
+        self.validate_start(frame, start)
+    }
+    pub(super) fn validate_start(&self, frame: &Record, start: TurnStart) -> Result<TurnStart> {
         if start.parent != frame.back
             || start.turn < self.head.first_turn
             || start.attempt == 0

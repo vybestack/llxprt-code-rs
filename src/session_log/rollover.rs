@@ -38,7 +38,9 @@ pub(super) struct Seed {
     pub totals: Totals,
     pub ids: BTreeSet<String>,
     pub sends: BTreeSet<String>,
-    rounds: Vec<RoundRecord>,
+    pub rounds: Vec<RoundRecord>,
+    #[serde(default)]
+    pub retries: Vec<crate::session::StreamRetryRecord>,
     requests: usize,
     context: ContextState,
     policy: Policy,
@@ -121,7 +123,8 @@ impl Store {
             return Err(StoreError::Transition);
         }
         let cache = cut(&messages, prior.array_len, carry)?;
-        let mut start = self.read_start(&self.log.read_at(r.start)?)?;
+        let view = self.project(r.start, false)?;
+        let mut start = view.start;
         start.parent = None;
         let policy = turn
             .policy
@@ -134,7 +137,8 @@ impl Store {
             totals: turn.totals.clone(),
             ids: turn.ids.clone(),
             sends: turn.sends.clone(),
-            rounds: self.rounds(r)?,
+            rounds: view.rounds,
+            retries: view.retries,
             requests: messages.len(),
             context: turn.context.clone(),
             policy: policy.clone(),

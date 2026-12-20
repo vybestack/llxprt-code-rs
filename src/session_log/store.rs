@@ -100,6 +100,9 @@ impl Store {
         } else {
             LogFile::open_latest(root, name)?
         };
+        Self::from_log(log, workspace)
+    }
+    pub(super) fn from_log(log: LogFile, workspace: Workspace) -> Result<Self> {
         let head = Head {
             generation: 0,
             journal_id: "initial".into(),

@@ -195,3 +195,4 @@ fn seed_rounds_survive_a_cut_but_are_not_recovered_twice() {
     assert!(recovered.rounds.is_empty());
     assert_eq!(s.inspect().unwrap()[0].status, Status::Admitted);
 }
+mod transcript;

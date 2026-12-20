@@ -158,6 +158,10 @@ pub struct Workspace {
 
 #[derive(Serialize, Deserialize)]
 pub struct TurnStart {
+    /// A fork also increments attempt. Keep the reservation decision here so
+    /// a reader need not open a failed sibling to distinguish the two.
+    #[serde(default)]
+    pub retry: bool,
     pub turn: u32,
     pub attempt: u32,
     pub branch: String,

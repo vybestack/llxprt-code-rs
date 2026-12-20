@@ -95,3 +95,5 @@ mod history;
 pub use history::{History, HistoryCursor};
 mod views;
 pub use views::{Cancellation, InFlight, ProviderTurn, Recovery};
+mod transcript;
+pub use transcript::{TranscriptBranch, TranscriptLifecycle, TranscriptSelection, TranscriptView};

@@ -57,7 +57,7 @@ impl Store {
             turn: s.turn,
             attempt: s.attempt,
             replay: false,
-            retry: false,
+            retry: s.retry,
             round_count: 0,
             summary: String::new(),
             prompt: s.prompt,
