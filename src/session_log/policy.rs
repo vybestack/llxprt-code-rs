@@ -235,7 +235,13 @@ impl Store {
         let history = self.history(r)?;
         let mut cache = EpochCache::default();
         let epoch = cache
-            .start(history.digest()?, history.offsets().len())
+            .start(
+                format!(
+                    "{:064x}",
+                    sha2::digest::Output::<sha2::Sha256>::from(history.prefix(0)?.tail_digest)
+                ),
+                history.offsets().len(),
+            )
             .map_err(|_| StoreError::Limit)?;
         self.delta(r, Delta::Epoch(cache))?;
         Ok(epoch)

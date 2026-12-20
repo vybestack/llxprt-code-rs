@@ -111,7 +111,11 @@ impl Store {
         })
     }
     pub(super) fn read_start(&self, frame: &Record) -> Result<TurnStart> {
-        let start = TurnStart::decode(frame)?;
+        let start = if frame.kind == RecordKind::Seed {
+            super::rollover::Seed::decode(frame)?.start
+        } else {
+            TurnStart::decode(frame)?
+        };
         if start.parent != frame.back
             || start.turn < self.head.first_turn
             || start.attempt == 0
@@ -149,7 +153,7 @@ impl Store {
         while pos < self.log.end {
             let header = RecordHeader::decode(reader::read(&self.log.file, pos)?)?;
             let offset = Offset::new(pos)?;
-            if header.kind == RecordKind::TurnStart {
+            if matches!(header.kind, RecordKind::TurnStart | RecordKind::Seed) {
                 if selected.is_some() {
                     return Err(StoreError::Corrupt);
                 }

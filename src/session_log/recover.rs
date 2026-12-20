@@ -12,7 +12,7 @@ impl Store {
             if head.workspace != self.head.workspace {
                 return Err(StoreError::Invalid("workspace identity"));
             }
-            if head.active_tip != frame.back
+            if head.seed_tip.or(head.active_tip) != frame.back
                 || head.next_branch_seq == 0
                 || head.first_turn == 0
                 || head.latest_completed.is_some_and(|p| p >= frame.offset)
@@ -21,13 +21,19 @@ impl Store {
             }
             self.head = head;
         }
-        if let Some((start, rest)) = scan.suffix.split_first() {
+        self.check_link()?;
+        if self.head.seed_tip.is_some() {
+            self.restore_turn(&self.log.read_at(super::Offset::FIRST)?, &scan.suffix)?;
+        } else if let Some((start, rest)) = scan.suffix.split_first() {
             self.restore_turn(start, rest)?;
         }
         Ok(())
     }
     fn restore_turn(&mut self, start: &Record, rest: &[Record]) -> Result<()> {
         let mut turn = self.begin(start)?;
+        if let Some(tip) = self.head.seed_tip {
+            turn.resume(super::rollover::Seed::decode(start)?, tip);
+        }
         let (closing, events) = match rest.split_last() {
             Some((frame, events)) if frame.kind == RecordKind::TurnEnd => (Some(frame), events),
             _ => (None, rest),

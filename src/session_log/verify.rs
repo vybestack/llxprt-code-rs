@@ -22,9 +22,28 @@ pub fn verify(root: &Path, name: &str) -> Result<(), LogError> {
     }
     let mut held = Vec::new();
     for &generation in &generations {
-        let log = LogFile::locked(dir.try_clone()?, name, generation, false)
+        let mut log = LogFile::locked(dir.try_clone()?, name, generation, false)
             .map_err(|e| at(generation, 0, e))?;
         verify_records(&log)?;
+        log.restore_tail()?;
+        if let Some(old) = held.last() {
+            use super::{
+                records::{Head, Payload},
+                rollover::Seed,
+            };
+            let frame = log.read_at(Offset::FIRST)?;
+            // Low-level LogFile users may store opaque bodies. A published
+            // Store head always requires a typed link, even for a malformed Seed.
+            let published = log
+                .scan_back_to(RecordKind::Head)?
+                .found
+                .is_some_and(|h| Head::decode(&h).is_ok());
+            if published || Seed::decode(&frame).is_ok() {
+                let seed = Seed::decode(&frame).map_err(|_| LogError::Generation)?;
+                seed.check(old)
+                    .map_err(|e| at(generation, Offset::FIRST.get(), e))?;
+            }
+        }
         held.push(log);
     }
     if list(&dir, name)? != generations {

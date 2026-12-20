@@ -58,8 +58,8 @@ pub struct Store {
     pub(super) settings_digest: [u8; 32],
     pub(super) pending_policy: Option<Policy>,
     pub(super) pending_floor: Option<usize>,
-    syncs: usize,
-    poisoned: bool,
+    pub(super) syncs: usize,
+    pub(super) poisoned: bool,
 }
 
 impl Workspace {
@@ -101,6 +101,11 @@ impl Store {
             LogFile::open_latest(root, name)?
         };
         let head = Head {
+            generation: 0,
+            journal_id: "initial".into(),
+            progress: None,
+            seed_tip: None,
+            calls: Default::default(),
             active_tip: None,
             latest_completed: None,
             next_branch_seq: 1,
@@ -194,6 +199,13 @@ pub(super) struct Batch {
     back: Option<Offset>,
 }
 impl Batch {
+    pub fn fresh() -> Self {
+        Self {
+            frames: vec![],
+            next: Offset::FIRST.get(),
+            back: None,
+        }
+    }
     pub fn new(log: &LogFile, back: Option<Offset>) -> Self {
         Self {
             frames: Vec::new(),

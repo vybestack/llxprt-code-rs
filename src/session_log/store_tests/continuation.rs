@@ -1,0 +1,173 @@
+use super::*;
+use crate::{adapter::user_request, session::StreamRetryRecord};
+
+fn round(s: &mut Store, r: &Request, id: &str) {
+    let _permit = s.send_intent(r, intent(r, id)).unwrap();
+    admit(s, r, id, &[id]).unwrap();
+    s.complete_tool(r, &tool(id)).unwrap();
+}
+#[test]
+fn three_cuts_keep_two_files_and_the_completed_frontier() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let floor = s.digest_size_floor() + 1;
+    s.set_digest_size_floor(floor).unwrap();
+    let mut r = start(&mut s, root);
+    assert_eq!(s.journal_id(), "initial");
+    s.start_epoch(&r).unwrap();
+    for n in 1..=3 {
+        round(&mut s, &r, &format!("tool{n}"));
+        let candidate = vec![user_request("hello")];
+        let old = r;
+        r = s.promote(&old, candidate, SeedCarry::default()).unwrap();
+        assert_eq!(s.generation(), n);
+        assert_eq!(s.seed_progress(&r), Some((n as usize, 1)));
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+        assert_eq!(s.history(&r).unwrap().offsets().len(), 1);
+        assert!(s.history(&old).is_err());
+        assert_eq!(s.seed_rounds().unwrap().len(), n as usize);
+        assert!(s
+            .promote(&r, vec![user_request("hello")], SeedCarry::default())
+            .is_err());
+        let cache = s.epoch_cache().unwrap();
+        assert_eq!(cache.records()[0].invalidations, 1);
+        assert!(cache.records()[0].bytes_reclaimed > 0);
+    }
+    let journal = s.journal_id().to_owned();
+    let _permit = s.send_intent(&r, intent(&r, "last")).unwrap();
+    assert!(admit(&mut s, &r, "last", &["tool1"]).is_err());
+    admit(&mut s, &r, "last", &[]).unwrap();
+    s.finalize(&r, "answer", None).unwrap();
+    let cache = s.epoch_cache().unwrap();
+    drop(s);
+    verify(root, "chat").unwrap();
+    let mut s = open(root);
+    assert_eq!(s.journal_id(), journal);
+    assert_eq!(s.digest_size_floor(), floor);
+    assert_eq!(s.epoch_cache().unwrap(), cache);
+    let replay = s.start_request(Some(1), Some("b1"), "hello", root).unwrap();
+    assert!(replay.replay);
+    assert_eq!(s.history(&replay).unwrap().offsets().len(), 2);
+    let next = start(&mut s, root);
+    finish(&mut s, &next);
+    assert_eq!(s.head().totals.tool_entries, 3);
+}
+#[test]
+fn every_promotion_boundary_reopens_and_accepts_a_send() {
+    for stage in 1..=4 {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut s = open(root);
+        let r = start(&mut s, root);
+        round(&mut s, &r, "one");
+        let result = s.publish_seed(
+            &r,
+            vec![user_request("hello")],
+            SeedCarry::default(),
+            |point| {
+                if point == stage {
+                    Err(StoreError::Stale)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.is_err());
+        drop(s);
+        let mut s = open(root);
+        assert_eq!(s.generation(), u64::from(stage == 4));
+        assert!(fs::read_dir(root).unwrap().count() <= 3);
+        let retry = start(&mut s, root);
+        assert!(retry.retry);
+        finish(&mut s, &retry);
+    }
+}
+#[test]
+fn valid_append_to_predecessor_breaks_seed_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let r = start(&mut s, root);
+    round(&mut s, &r, "one");
+    s.promote(&r, vec![user_request("hello")], SeedCarry::default())
+        .unwrap();
+    drop(s);
+    let mut old = LogFile::open(root, "chat", 1).unwrap();
+    old.append(None, RecordKind::Telemetry, b"{}").unwrap();
+    drop(old);
+    assert!(verify(root, "chat").is_err());
+    assert!(Store::open(root, "chat", root).is_err());
+}
+fn measure(s: &mut Store, r: &Request, count: u64) {
+    let mut send = intent(r, "send");
+    send.estimated_input = 12;
+    let _permit = s.send_intent(r, send).unwrap();
+    let mut result = reply(&[]);
+    result.usage.request_tokens = Some(count);
+    s.admit_reply(r, "send", &result, vec![]).unwrap();
+    s.finalize(r, "answer", None).unwrap();
+}
+#[test]
+fn calibration_and_baseline_ignore_abandoned_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let a = start(&mut s, root);
+    measure(&mut s, &a, 10);
+    let b = start(&mut s, root);
+    measure(&mut s, &b, 20);
+    drop(s);
+    let mut s = open(root);
+    let c = s.start_request(Some(2), None, "fork", root).unwrap();
+    assert!(s.last_admitted_call("b2").unwrap().is_none());
+    assert_eq!(
+        s.last_admitted_call("b1").unwrap().unwrap().input_tokens,
+        Some(10)
+    );
+    let prefix = s.inherited_prefix("b3", "b1").unwrap().unwrap();
+    assert_eq!(prefix.requests, 1);
+    assert_eq!(
+        prefix.array_len,
+        serde_json::to_vec(&vec![user_request("hello")])
+            .unwrap()
+            .len() as u64
+    );
+    measure(&mut s, &c, 30);
+    drop(s);
+    let s = open(root);
+    let pairs = s.calibration_pairs().unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].observed_input, 10);
+    assert_eq!(pairs[1].observed_input, 30);
+}
+#[test]
+fn stream_retry_only_syncs_with_reissue() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let r = start(&mut s, root);
+    let _permit = s.send_intent(&r, intent(&r, "first")).unwrap();
+    s.record_stream_retry(
+        &r,
+        StreamRetryRecord {
+            round: 1,
+            retry: 1,
+            delay_ms: 250,
+            events: 3,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.sync_count(), 1);
+    assert_eq!(s.log.last().unwrap().unwrap().kind, RecordKind::Telemetry);
+    let permit = s.send_intent(&r, intent(&r, "second")).unwrap();
+    assert_eq!(permit.intent().retry, 1);
+    drop(s);
+    let s = open(root);
+    assert_eq!(
+        s.last_end().unwrap().unwrap().outcome,
+        Outcome::Interrupted {
+            reason: Some(Interruption::SendIntent("second".into()))
+        }
+    );
+}

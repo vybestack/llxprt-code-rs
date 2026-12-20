@@ -28,13 +28,13 @@ impl Store {
                     }
                     expected_start = Some(end.start);
                 }
-                RecordKind::TurnStart => {
+                RecordKind::TurnStart | RecordKind::Seed => {
                     if expected_start.take() != Some(pos) {
                         return Err(StoreError::Corrupt);
                     }
                 }
                 RecordKind::Message => offsets.push(pos),
-                RecordKind::Head | RecordKind::Seed => return Err(StoreError::Corrupt),
+                RecordKind::Head => return Err(StoreError::Corrupt),
                 _ => (),
             }
             next = frame.back;
@@ -66,18 +66,26 @@ impl Store {
     }
 }
 impl History<'_> {
-    pub(super) fn digest(&self) -> Result<String> {
+    pub(super) fn prefix(&self, epoch: u64) -> Result<super::InheritedPrefix> {
         use sha2::{Digest, Sha256};
+        let mut array_len = 2;
         let mut hash = Sha256::new();
         hash.update(b"[");
         for (i, &pos) in self.offsets.iter().enumerate() {
             if i != 0 {
                 hash.update(b",");
             }
-            hash.update(self.log.read_at(pos)?.body);
+            let frame = self.log.read_at(pos)?;
+            array_len += frame.body.len() as u64 + u64::from(i > 0);
+            hash.update(frame.body);
         }
         hash.update(b"]");
-        Ok(format!("{:x}", hash.finalize()))
+        Ok(super::InheritedPrefix {
+            epoch,
+            requests: self.offsets.len(),
+            array_len,
+            tail_digest: hash.finalize().into(),
+        })
     }
     pub fn offsets(&self) -> &[Offset] {
         &self.offsets

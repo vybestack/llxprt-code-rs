@@ -28,13 +28,15 @@ pub(super) struct Turn {
     pub request: Request,
     pub tip: Offset,
     pub totals: Totals,
-    parent: Option<Offset>,
+    pub parent: Option<Offset>,
+    pub calls: super::gateway::Calls,
+    pub retry: Option<SendIntent>,
     phase: Phase,
-    policy: Option<Policy>,
+    pub policy: Option<Policy>,
     pub context: super::ContextState,
     telemetry: bool,
-    sends: BTreeSet<String>,
-    ids: BTreeSet<String>,
+    pub sends: BTreeSet<String>,
+    pub ids: BTreeSet<String>,
     sent: Option<SendIntent>,
     planned: VecDeque<ToolStart>,
     pub pending: VecDeque<ToolStart>,
@@ -68,6 +70,8 @@ impl Store {
             tip: frame.offset,
             totals: Totals::default(),
             parent: s.parent,
+            calls: self.selected_calls(s.parent)?,
+            retry: None,
             phase: Phase::Prompt,
             policy: None,
             context: self.head.context.clone(),
@@ -94,6 +98,17 @@ impl From<&ExecutionIntent> for ToolStart {
 }
 
 impl Turn {
+    pub fn can_cut(&self) -> bool {
+        self.phase == Phase::Ready && self.retry.is_none()
+    }
+    pub fn resume(&mut self, seed: super::rollover::Seed, tip: Offset) {
+        self.phase = Phase::Ready;
+        self.tip = tip;
+        self.totals = seed.totals;
+        self.sends = seed.sends;
+        self.ids = seed.ids;
+        self.request.round_count = self.totals.rounds;
+    }
     pub fn apply(&mut self, frame: &Record) -> Result<()> {
         if self.telemetry || frame.back != Some(self.tip) {
             return Err(StoreError::Transition);
@@ -103,7 +118,9 @@ impl Turn {
             RecordKind::SendIntent if self.phase == Phase::Ready => {
                 self.send(SendIntent::decode(frame)?)?
             }
-            RecordKind::Reply if self.phase == Phase::Sent => self.reply(Reply::decode(frame)?)?,
+            RecordKind::Reply if self.phase == Phase::Sent => {
+                self.reply(Reply::decode(frame)?, frame.offset)?
+            }
             RecordKind::ToolStart if self.phase == Phase::Starting => {
                 let tool = ToolStart::decode(frame)?;
                 if self.planned.pop_front().as_ref() != Some(&tool) {
@@ -137,13 +154,29 @@ impl Turn {
                     change => self.context.apply(change)?,
                 }
             }
-            RecordKind::Telemetry => {
-                Telemetry::decode(frame)?;
-                self.telemetry = true;
-            }
+            RecordKind::Telemetry => self.telemetry(frame)?,
             _ => return Err(StoreError::Transition),
         }
         self.tip = frame.offset;
+        Ok(())
+    }
+    fn telemetry(&mut self, frame: &Record) -> Result<()> {
+        let telemetry = Telemetry::decode(frame)?;
+        if let Some(value) = telemetry.0.get("stream_retry") {
+            let record: crate::session::StreamRetryRecord =
+                serde_json::from_value(value.clone()).map_err(|_| StoreError::Transition)?;
+            let sent = self.sent.take().ok_or(StoreError::Transition)?;
+            if sent.class != ProviderClass::StatelessAttested
+                || record.round != self.totals.rounds + 1
+                || sent.retry.checked_add(1) != Some(record.retry)
+            {
+                return Err(StoreError::Transition);
+            }
+            self.retry = Some(sent);
+            self.phase = Phase::Ready;
+        } else {
+            self.telemetry = true;
+        }
         Ok(())
     }
     fn message(&mut self, frame: &Record) -> Result<()> {
@@ -160,6 +193,21 @@ impl Turn {
         Ok(())
     }
     fn send(&mut self, intent: SendIntent) -> Result<()> {
+        if let Some(old) = self.retry.take() {
+            if old.retry.checked_add(1) != Some(intent.retry)
+                || old.request_hash != intent.request_hash
+                || old.contract_hash != intent.contract_hash
+                || old.prefix != intent.prefix
+                || old.class != intent.class
+                || old.kind != intent.kind
+                || old.size != intent.size
+                || old.epoch != intent.epoch
+            {
+                return Err(StoreError::Transition);
+            }
+        } else if intent.retry != 0 {
+            return Err(StoreError::Transition);
+        }
         if intent.branch != self.request.branch_id
             || intent.attempt != self.request.attempt
             || intent.epoch == 0
@@ -178,7 +226,7 @@ impl Turn {
         self.phase = Phase::Sent;
         Ok(())
     }
-    fn reply(&mut self, reply: Reply) -> Result<()> {
+    fn reply(&mut self, reply: Reply, pos: Offset) -> Result<()> {
         let sent = self.sent.take().ok_or(StoreError::Transition)?;
         if reply.identity != sent.identity || reply.response.len() > sent.allowance {
             return Err(StoreError::Invalid("response identity or allowance"));
@@ -208,6 +256,12 @@ impl Turn {
             self.totals.argument_bytes += e.args.len();
             self.planned.push_back(ToolStart::from(e));
         }
+        self.calls.admit(
+            &sent,
+            &reply,
+            pos,
+            sent.prefix.clone().ok_or(StoreError::Corrupt)?,
+        );
         let t = &mut self.totals;
         t.rounds += 1;
         t.reply_bytes += reply.response.len() as u64;
@@ -252,14 +306,17 @@ impl Turn {
             start: self.request.start,
             outcome,
             totals: self.totals.clone(),
+            calls: self.calls.clone(),
         })
     }
     pub fn advance(&self, previous: &Head, pos: Offset, completed: bool) -> Result<Head> {
         let mut head = previous.clone();
         head.context = self.context.clone();
+        head.seed_tip = None;
         head.active_tip = Some(pos);
         if completed {
             head.latest_completed = Some(pos);
+            head.calls = self.calls.clone();
         }
         head.next_branch_seq = add(head.next_branch_seq, 1)?;
         head.turn_count = add(head.turn_count, 1)?;

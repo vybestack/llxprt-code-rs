@@ -184,6 +184,9 @@ pub struct SendIntent {
     pub request_hash: String,
     pub contract_hash: String,
     pub size: u64,
+    pub estimated_input: u64,
+    pub retry: u8,
+    pub prefix: Option<super::InheritedPrefix>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -192,6 +195,7 @@ pub struct Reply {
     /// Exact UTF-8 JSON bytes of the validated adapter LlmResult.
     pub response: String,
     pub usage: LlmUsage,
+    pub input_tokens: Option<u64>,
     pub executions: Vec<ExecutionIntent>,
 }
 
@@ -246,6 +250,7 @@ pub enum Outcome {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnEnd {
+    pub(super) calls: super::gateway::Calls,
     pub start: Offset,
     pub outcome: Outcome,
     pub totals: Totals,
@@ -262,6 +267,11 @@ pub struct LastAttempt {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Head {
+    pub generation: u64,
+    pub journal_id: String,
+    pub progress: Option<(String, usize, usize)>,
+    pub seed_tip: Option<Offset>,
+    pub(super) calls: super::gateway::Calls,
     pub active_tip: Option<Offset>,
     pub latest_completed: Option<Offset>,
     pub next_branch_seq: u64,

@@ -25,6 +25,9 @@ fn intent(r: &Request, id: &str) -> SendIntent {
         request_hash: "a".repeat(64),
         contract_hash: "b".repeat(64),
         size: 42,
+        estimated_input: 0,
+        retry: 0,
+        prefix: None,
     }
 }
 fn reply(ids: &[&str]) -> LlmResult {
@@ -424,4 +427,5 @@ fn invalid_turn_branch_prompt_and_workspace_do_not_append() {
     drop(s);
     assert!(Store::open(root, "chat", other.path()).is_err());
 }
+mod continuation;
 mod policy;

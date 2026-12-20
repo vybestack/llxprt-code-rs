@@ -41,9 +41,15 @@ impl Store {
         self.active = Some(turn);
         Ok(())
     }
-    pub fn send_intent(&mut self, r: &Request, intent: SendIntent) -> Result<SendPermit> {
+    pub fn send_intent(&mut self, r: &Request, mut intent: SendIntent) -> Result<SendPermit> {
         let turn = self.current(r)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));
+        intent.retry = turn
+            .retry
+            .as_ref()
+            .map_or(0, |old| old.retry.saturating_add(1));
+        let epoch = turn.context.epochs.records().last().map_or(0, |e| e.epoch);
+        intent.prefix = Some(self.history(r)?.prefix(epoch)?);
         batch.push(&intent)?;
         self.commit_turn(turn.clone(), batch, 0, true)?;
         Ok(SendPermit(intent))
@@ -55,9 +61,20 @@ impl Store {
         result: &LlmResult,
         executions: Vec<ExecutionIntent>,
     ) -> Result<()> {
+        self.admit_measured_reply(r, identity, result, executions, result.usage.request_tokens)
+    }
+    pub fn admit_measured_reply(
+        &mut self,
+        r: &Request,
+        identity: &str,
+        result: &LlmResult,
+        executions: Vec<ExecutionIntent>,
+        input_tokens: Option<u64>,
+    ) -> Result<()> {
         let turn = self.current(r)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));
         let reply = Reply {
+            input_tokens,
             identity: identity.into(),
             response: serde_json::to_string(result).map_err(|_| StoreError::Invalid("reply"))?,
             usage: result.usage.clone(),
@@ -138,6 +155,9 @@ impl Store {
         let end = turn.end(outcome)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));
         if let Some(value) = telemetry {
+            if value.0.get("stream_retry").is_some() {
+                return Err(StoreError::Invalid("reserved telemetry tag"));
+            }
             batch.push(&value)?;
         }
         let pos = batch.push(&end)?;
