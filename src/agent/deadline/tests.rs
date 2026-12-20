@@ -178,11 +178,9 @@ impl Fixture {
         assert_eq!(error.key, "turn-time-exhausted");
         assert_eq!(error.code, crate::envelope::Code::Turn);
         assert_eq!(error.code as i32, 6);
-        assert!(
-            error
-                .message
-                .contains("raise --turn-time or pass 0 to disable")
-        );
+        assert!(error
+            .message
+            .contains("raise --turn-time or pass 0 to disable"));
         assert_eq!(self.agent.model_calls(), calls);
         assert_eq!(self.active.get(), 0, "cancelled request must be dropped");
         let snapshot = self.store.snapshot().unwrap();
@@ -193,13 +191,11 @@ impl Fixture {
             .expect("the active reservation remains in the snapshot");
         assert_eq!(branch.lifecycle, Lifecycle::Failed);
         assert_eq!(branch.round_count, rounds);
-        assert!(
-            !self
-                .store
-                .session_dir()
-                .join("tool-in-flight.json")
-                .exists()
-        );
+        assert!(!self
+            .store
+            .session_dir()
+            .join("tool-in-flight.json")
+            .exists());
         let retry = self
             .store
             .start_request(None, None, "P", self._root.path())

@@ -177,7 +177,7 @@ fn seed_rounds_survive_a_cut_but_are_not_recovered_twice() {
     let next = s
         .promote(
             &r,
-            vec![crate::adapter::user_request("short")],
+            vec![crate::session::conversation::user_request("short")],
             SeedCarry::default(),
         )
         .unwrap();

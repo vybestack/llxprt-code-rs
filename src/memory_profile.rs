@@ -230,15 +230,7 @@ impl Profiler {
             .seq
             .checked_add(1)
             .ok_or_else(|| ProfilingError::new("write", "profile sequence overflow"))?;
-        if let Some(value) = data.branch_count {
-            state.branch_count = Some(value);
-        }
-        if let Some(value) = data.round_count {
-            state.round_count = Some(value);
-        }
-        if data.journal_io.is_some() {
-            state.journal_io = data.journal_io;
-        }
+        state.observe_counts(&data);
         let event = Event {
             journal_io: state.journal_io,
             schema_version: 1,
@@ -291,6 +283,20 @@ impl Profiler {
         self.0
             .lock()
             .map_err(|_| ProfilingError::new(stage, "profile state lock poisoned"))
+    }
+}
+
+impl State {
+    fn observe_counts(&mut self, data: &EventData) {
+        if let Some(value) = data.branch_count {
+            self.branch_count = Some(value);
+        }
+        if let Some(value) = data.round_count {
+            self.round_count = Some(value);
+        }
+        if data.journal_io.is_some() {
+            self.journal_io = data.journal_io;
+        }
     }
 }
 

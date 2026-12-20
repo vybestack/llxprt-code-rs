@@ -1,5 +1,7 @@
 //! Session domain API. One locked log per open store, including across generation changes.
-use crate::session_log::{self, LogError, Store};
+pub(crate) mod conversation;
+pub mod log_file;
+use log_file::{LogError, Store};
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -127,7 +129,7 @@ pub struct ReservedRequest {
     /// read from the log on demand. Sibling branches are never mixed in.
     pub history: HistoryCursor,
     /// The log validates this handle on each transition.
-    pub(crate) request: session_log::Request,
+    pub(crate) request: log_file::Request,
 }
 
 /// Session id: a validated, bounded identifier (a single safe path component), so
@@ -186,9 +188,9 @@ impl From<crate::request_source::InvalidPortableHistory> for StoreError {
         StoreError::Corrupt(error.to_string())
     }
 }
-impl From<session_log::StoreError> for StoreError {
-    fn from(error: session_log::StoreError) -> Self {
-        use session_log::StoreError as E;
+impl From<log_file::StoreError> for StoreError {
+    fn from(error: log_file::StoreError) -> Self {
+        use log_file::StoreError as E;
         match error {
             E::Busy => Self::Busy,
             E::Stale | E::File(LogError::Stale) => Self::Stale,
@@ -273,7 +275,7 @@ impl SessionStore {
     pub(crate) fn verify_at(session: &SessionId, config: &Path) -> Result<(), StoreError> {
         let root = config.join("code-rs-sessions");
         version::refuse_directory(&root, &session.id)?;
-        session_log::verify(&root, &session.id).map_err(session_log::StoreError::from)?;
+        log_file::verify(&root, &session.id).map_err(log_file::StoreError::from)?;
         Ok(())
     }
     pub fn load(session: &SessionId) -> Result<Self, StoreError> {
@@ -390,7 +392,7 @@ impl SessionStore {
 }
 
 impl ReservedRequest {
-    pub(crate) fn new(request: session_log::Request, history: Vec<HistoryTurn>) -> Self {
+    pub(crate) fn new(request: log_file::Request, history: Vec<HistoryTurn>) -> Self {
         Self {
             branch_id: request.branch_id.clone(),
             turn: request.turn,

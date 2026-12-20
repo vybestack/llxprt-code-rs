@@ -164,11 +164,9 @@ fn over_limit_preflight_compacts_once_and_proceeds() {
     assert_eq!(agent.run(&store, &reserved).unwrap().status, "ok");
     assert_eq!(agent.model_calls(), 1);
     let captured = backend.requests.lock().unwrap();
-    assert!(
-        serde_json::to_string(captured.last().unwrap())
-            .unwrap()
-            .contains("current prompt verbatim")
-    );
+    assert!(serde_json::to_string(captured.last().unwrap())
+        .unwrap()
+        .contains("current prompt verbatim"));
 }
 
 #[test]

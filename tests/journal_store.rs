@@ -1,5 +1,5 @@
-mod log_fixture;
-use llxprt_code_rs::session::{RoundRecord, STORE_VERSION, SessionId, SessionStore, StoreError};
+pub mod log_fixture;
+use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, StoreError, STORE_VERSION};
 use log_fixture::Fixture;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -20,7 +20,7 @@ fn finish(store: &SessionStore, root: &Path, prompt: &str) -> String {
 }
 
 fn damage_only_round(store: &SessionStore) {
-    use llxprt_code_rs::session_log::format::*;
+    use llxprt_code_rs::session::log_file::format::*;
     let path = store.session_dir().with_extension("0001.log");
     let mut bytes = fs::read(&path).unwrap();
     let mut at = FILE_HEADER_SIZE;

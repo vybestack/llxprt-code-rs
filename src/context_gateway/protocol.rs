@@ -104,21 +104,6 @@ pub enum GatewayError {
     #[error("request history exceeds a tool identity limit")]
     Limit,
 }
-/// Intentionally neither Clone nor serializable. Only the live writer receives it.
-pub struct SendPermit {
-    intent: SendIntent,
-}
-impl SendPermit {
-    pub(crate) fn new(intent: SendIntent) -> Self {
-        Self { intent }
-    }
-    pub fn intent(&self) -> &SendIntent {
-        &self.intent
-    }
-    pub fn consume(self) -> SendIntent {
-        self.intent
-    }
-}
 fn record<'a>(records: &'a mut [TurnRecord], id: &str) -> Result<&'a mut TurnRecord, GatewayError> {
     records
         .iter_mut()

@@ -1,4 +1,4 @@
-mod log_fixture;
+pub mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, StoreError};
 use log_fixture::Fixture;
 #[test]

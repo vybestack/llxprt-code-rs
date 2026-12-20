@@ -159,7 +159,7 @@ impl super::Turn<'_> {
         let mut history = if self.backend.streams_history() {
             History::saved(pin, Vec::new()).map_err(AgentError::from_store)?
         } else {
-            use crate::session::messages::{COLLECT_BUDGET, collect_bounded};
+            use crate::session::messages::{collect_bounded, COLLECT_BUDGET};
             History::resident(
                 collect_bounded(&pin, COLLECT_BUDGET).map_err(AgentError::from_store)?,
             )
@@ -268,6 +268,7 @@ impl super::Turn<'_> {
 
     /// Commit recovery only for an eligible strict content reduction. Internal
     /// serialization timestamps still count in admission, never retry eligibility.
+    #[cfg(test)]
     pub(super) fn compact_provider_context(
         &self,
         store: &SessionStore,

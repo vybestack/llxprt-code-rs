@@ -1,10 +1,8 @@
 //! Exercise the public turn, ingress and authenticated recovery boundaries.
-mod log_fixture;
+pub mod log_fixture;
 use llxprt_code_rs::adapter::{ChatBackend, LlmResult, LlmUsage, ToolCall};
 use llxprt_code_rs::agent::CodingAgent;
-use llxprt_code_rs::session::{
-    Lifecycle, ReservedRequest, SessionId, SessionStore, StoreError, ToolResultProjection,
-};
+use llxprt_code_rs::session::{ReservedRequest, SessionId, SessionStore, StoreError};
 use llxprt_code_rs::tools::ToolSpec;
 use log_fixture::Fixture;
 use serdes_ai::core::FinishReason;
@@ -163,12 +161,9 @@ fn run_bulk_turn(store: &SessionStore, cwd: &Path, name: &str, id: &str) {
         finish_reason: Some(FinishReason::ToolCall),
     };
 
-    let reserved = reserved(&store, None, None, "P1", &cwd).unwrap();
-    let a = agent(
-        Box::new(MockBackend::new(vec![round, result("done")])),
-        &cwd,
-    );
-    let out = a.run(&store, &reserved).expect("bulk turn runs");
+    let reserved = reserved(store, None, None, "P1", cwd).unwrap();
+    let a = agent(Box::new(MockBackend::new(vec![round, result("done")])), cwd);
+    let out = a.run(store, &reserved).expect("bulk turn runs");
     assert_eq!(out.status, "ok", "the attempt completes");
 }
 
@@ -237,7 +232,7 @@ fn vault_key_is_private_entropy_not_a_function_of_public_state() {
 }
 #[test]
 fn corrupt_spine_fails_the_exchange_instead_of_truncating() {
-    use llxprt_code_rs::session_log::format::*;
+    use llxprt_code_rs::session::log_file::format::*;
     let cwd = workspace();
     let first = store("damaged");
     run_bulk_turn(&first, &cwd, "bulk.txt", "c0");
@@ -632,7 +627,7 @@ fn content_and_sanitized_handles_share_one_digest_basis() {
         payload.windows(base.len()).any(|w| w == base.as_bytes()),
         "the located frame is the secret-bearing record itself"
     );
-    let rederived = content_handle(&payload);
+    let rederived = content_handle(payload);
     assert_eq!(
         handle_raw, rederived,
         "the persisted handle re-derives from the recorded payload bytes exactly"

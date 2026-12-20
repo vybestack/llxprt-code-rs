@@ -359,10 +359,24 @@ impl RunGuard {
 pub fn envelope(outcome: &Result<RunOutcome, AppError>, error_session_id: &str) -> Envelope {
     envelope_with_context(outcome, error_session_id, Default::default())
 }
+fn profiling_envelope(error_session_id: &str, error: &AppError) -> Envelope {
+    let mut envelope = Envelope::profiling_error(
+        error_session_id,
+        error.message.clone(),
+        error.profiling_stage.unwrap_or("sample"),
+        error.session_status.as_deref().unwrap_or("ok"),
+    );
+    if let Envelope::Error(detail) = &mut envelope {
+        detail.error.retry_attempts = error.retry_attempts();
+        detail.telemetry = error.telemetry().cloned().map(Box::new);
+    }
+    envelope
+}
+
 fn envelope_with_context(
     outcome: &Result<RunOutcome, AppError>,
     error_session_id: &str,
-    declared: crate::session_log::ContextCheckpoint,
+    declared: crate::session::log_file::ContextCheckpoint,
 ) -> Envelope {
     use crate::context_policy::progress::TerminalOutcome;
     let mut envelope = match outcome {
@@ -408,19 +422,7 @@ fn envelope_with_context(
                 }),
             })
         }
-        Err(error) if error.code == Code::Profiling => {
-            let mut envelope = Envelope::profiling_error(
-                error_session_id,
-                error.message.clone(),
-                error.profiling_stage.unwrap_or("sample"),
-                error.session_status.as_deref().unwrap_or("ok"),
-            );
-            if let Envelope::Error(detail) = &mut envelope {
-                detail.error.retry_attempts = error.retry_attempts();
-                detail.telemetry = error.telemetry().cloned().map(Box::new);
-            }
-            envelope
-        }
+        Err(error) if error.code == Code::Profiling => profiling_envelope(error_session_id, error),
         Err(error) => {
             let mut envelope = Envelope::error(
                 error_session_id,

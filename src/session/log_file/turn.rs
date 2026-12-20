@@ -5,8 +5,8 @@ use super::{
     Request, Store, StoreError,
 };
 use crate::{
-    adapter::{assistant_request, tool_return_request, LlmResult},
     context_gateway::ExecutionIntent,
+    session::conversation::{assistant_request, tool_return_request, LlmResult},
     session::ToolCallRecord,
 };
 use sha2::{Digest, Sha256};

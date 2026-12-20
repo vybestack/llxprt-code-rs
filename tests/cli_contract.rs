@@ -4,11 +4,10 @@
 //! insecure-http error. JSON-on-stdout contract is verified with a deliberately broken
 //! profile so no model request occurs.
 
-mod log_fixture;
+pub mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionState, SessionStore, StoreError};
 use log_fixture::Fixture;
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};

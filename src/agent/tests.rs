@@ -302,10 +302,8 @@ fn budget_notice_reports_remaining_and_escalates_near_the_end() {
         budget_notice(Some(16), 4),
         "[budget: 12 of 16 tool calls left]"
     );
-    assert!(
-        budget_notice(Some(16), 13)
-            .contains("only 3 of 16 tool calls left; wrap up and produce your final summary")
-    );
+    assert!(budget_notice(Some(16), 13)
+        .contains("only 3 of 16 tool calls left; wrap up and produce your final summary"));
     assert!(budget_notice(Some(16), 16).contains("reply with your final summary only"));
     assert_eq!(budget_notice(None, 999), "");
 }

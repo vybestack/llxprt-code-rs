@@ -9,8 +9,8 @@
 use super::*;
 use crate::request_source::ReplayTarget;
 use crate::request_source::{RequestSource, SliceSource};
+use crate::session::messages::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
 use crate::session::StoreError;
-use crate::session::messages::{COLLECT_BUDGET, PinnedPrefix, collect_bounded};
 use serdes_ai::core::ModelRequestPart;
 use serdes_ai::models::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
 use std::borrow::Cow;

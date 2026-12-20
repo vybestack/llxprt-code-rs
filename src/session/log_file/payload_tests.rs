@@ -2,7 +2,7 @@ use super::{records::*, Offset, Record, RecordKind};
 
 #[test]
 fn message_is_one_unwrapped_neutral_request() {
-    let request = crate::adapter::user_request("hello\n🪐");
+    let request = crate::session::conversation::user_request("hello\n🪐");
     let body = request.encode().unwrap();
     assert_eq!(body, serde_json::to_vec(&request).unwrap());
     let frame = Record {

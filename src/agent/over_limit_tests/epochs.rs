@@ -33,7 +33,7 @@ fn actual_pressure_cut_is_one_invalidation_then_only_appends_across_turns() {
     assert_eq!(child.generation(), 1);
     assert_ne!(child.journal_id(), old.journal_id());
     let child_id = child.journal_id().to_owned();
-    let before = epochs(&child);
+    let before = epochs(child);
     assert_eq!(before.records().len(), 1);
     assert_eq!(before.records()[0].invalidations, 1);
     assert_eq!(
@@ -43,11 +43,9 @@ fn actual_pressure_cut_is_one_invalidation_then_only_appends_across_turns() {
     assert!(before.records()[0].bytes_reclaimed > 0);
     drop(old);
     let last: Vec<ModelRequest> = backend.requests.lock().unwrap().last().unwrap().clone();
-    assert!(
-        serde_json::to_string(&last)
-            .unwrap()
-            .contains("context-checkpoint")
-    );
+    assert!(serde_json::to_string(&last)
+        .unwrap()
+        .contains("context-checkpoint"));
     drop(store);
     let reopened = SessionStore::load(&SessionId::parse("epoch-live-cut").unwrap()).unwrap();
     let next = reopened

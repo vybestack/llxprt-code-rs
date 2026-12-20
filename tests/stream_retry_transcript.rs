@@ -1,5 +1,5 @@
 //! Retry metadata is durable and visible through the stock transcript subcommand.
-mod log_fixture;
+pub mod log_fixture;
 use llxprt_code_rs::session::{SessionId, SessionStore, StreamRetryRecord};
 use log_fixture::Fixture;
 use std::process::Command;

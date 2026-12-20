@@ -1,7 +1,7 @@
 use super::{
-    LogFile, Offset, RecordKind, Request, Store, StoreError,
     records::{Message, Outcome, Payload, TurnEnd},
     store::Result,
+    LogFile, Offset, RecordKind, Request, Store, StoreError,
 };
 
 /// The borrowed descriptor pins the generation and prevents writes during a pass.

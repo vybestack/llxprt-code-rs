@@ -858,7 +858,7 @@ fn session_dir(prepared: &runner::Prepared) -> Option<PathBuf> {
         .config_home
         .join("code-rs-sessions")
         .join(&prepared.session);
-    let generations = crate::session_log::discover(dir.parent()?, &prepared.session).ok()?;
+    let generations = crate::session::log_file::discover(dir.parent()?, &prepared.session).ok()?;
     (!generations.is_empty()).then_some(dir)
 }
 

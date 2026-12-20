@@ -1,12 +1,12 @@
 //! Read one attempt at a time. A branch occupies a contiguous range, except
 //! that the initial publication Head inside a seed is not a logical predecessor.
 use super::{
-    Offset, Record, RecordKind, Request, Store, StoreError, format::OVERHEAD, records::*,
-    store::Result,
+    format::OVERHEAD, records::*, store::Result, Offset, Record, RecordKind, Request, Store,
+    StoreError,
 };
 use crate::{
-    adapter::LlmResult,
     context_gateway::{ExecutionIntent, Status, TurnKind},
+    session::conversation::LlmResult,
     session::{RoundRecord, StreamRetryRecord, ToolCallRecord},
 };
 use std::collections::VecDeque;

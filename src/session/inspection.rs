@@ -1,14 +1,14 @@
 //! Explicit inspection only. Reservation and request projection follow parent
 //! offsets instead of materializing this all-attempts view.
 use super::*;
-use session_log::{TranscriptBranch, TranscriptLifecycle, TranscriptSelection};
+use log_file::{TranscriptBranch, TranscriptLifecycle, TranscriptSelection};
 use sha2::{Digest, Sha256};
 
 impl SessionStore {
-    pub fn context_state(&self) -> Result<session_log::ContextState, StoreError> {
+    pub fn context_state(&self) -> Result<log_file::ContextState, StoreError> {
         Ok(self.log()?.context().clone())
     }
-    pub fn context_checkpoint(&self) -> Result<session_log::ContextCheckpoint, StoreError> {
+    pub fn context_checkpoint(&self) -> Result<log_file::ContextCheckpoint, StoreError> {
         Ok(self.log()?.context().checkpoint.clone())
     }
     pub fn read_transcript_at(
@@ -28,10 +28,8 @@ impl SessionStore {
             .collect::<Result<Vec<_>, _>>()?;
         let binding = &head.policy.0;
         let render_contracts = if binding.get("contract_hash").is_some() {
-            vec![
-                serde_json::from_value(binding.clone())
-                    .map_err(|_| StoreError::Corrupt("render contract".into()))?,
-            ]
+            vec![serde_json::from_value(binding.clone())
+                .map_err(|_| StoreError::Corrupt("render contract".into()))?]
         } else {
             vec![]
         };

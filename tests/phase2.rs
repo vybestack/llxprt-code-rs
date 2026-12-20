@@ -6,7 +6,7 @@
 //! daemon config dir is set **once** to a shared per-process root and every test uses a
 //! unique session id under it. No test mutates the env afterwards.
 
-mod log_fixture;
+pub mod log_fixture;
 use llxprt_code_rs::adapter::{ChatBackend, LlmResult, LlmUsage, ToolCall};
 use llxprt_code_rs::agent::CodingAgent;
 use llxprt_code_rs::session::{
@@ -25,7 +25,6 @@ use std::sync::Mutex;
 struct MockBackend {
     replies: Mutex<std::collections::VecDeque<LlmResult>>,
     calls: Mutex<usize>,
-    observer: Option<Box<dyn Fn(usize)>>,
 }
 
 /// Assert the forward wire contract before checking the exact underlying tool bytes.
@@ -55,13 +54,7 @@ impl MockBackend {
         MockBackend {
             replies: Mutex::new(replies.into()),
             calls: Mutex::new(0),
-            observer: None,
         }
-    }
-
-    fn with_observer(mut self, observer: impl Fn(usize) + 'static) -> Self {
-        self.observer = Some(Box::new(observer));
-        self
     }
 }
 
@@ -72,14 +65,7 @@ impl ChatBackend for MockBackend {
         _tools: &'a [ToolSpec],
     ) -> llxprt_code_rs::adapter::ModelFuture<'a> {
         Box::pin(async move {
-            let call_number = {
-                let mut calls = self.calls.lock().unwrap();
-                *calls += 1;
-                *calls
-            };
-            if let Some(observer) = &self.observer {
-                observer(call_number);
-            }
+            *self.calls.lock().unwrap() += 1;
             let mut q = self.replies.lock().unwrap();
             Ok(if let Some(r) = q.pop_front() {
                 r
@@ -1021,11 +1007,9 @@ fn later_round_context_overflow_stops_before_next_call() {
         .compact_tool_result("read_file", &"r".repeat(1024))
         .unwrap()
         .0;
-    assert!(
-        recovered_projection
-            .persisted
-            .starts_with("CTXDIGEST v1 tool=read_file ")
-    );
+    assert!(recovered_projection
+        .persisted
+        .starts_with("CTXDIGEST v1 tool=read_file "));
     let checkpoint = recovered.context_checkpoint().unwrap();
     assert!(checkpoint.terminal.is_none());
     assert!(checkpoint.applied > 0);
@@ -1698,14 +1682,12 @@ fn output_budget_exhaustion_fails_the_next_call_before_execution() {
         })
         .collect::<Vec<_>>();
     assert_eq!(serde_json::to_value(&recovered_rounds).unwrap(), durable);
-    assert!(
-        reopened
-            .read_archived_round(&recovered_branch.branch_id, 0)
-            .unwrap()
-            .calls
-            .iter()
-            .all(|c| c.result_live.is_empty())
-    );
+    assert!(reopened
+        .read_archived_round(&recovered_branch.branch_id, 0)
+        .unwrap()
+        .calls
+        .iter()
+        .all(|c| c.result_live.is_empty()));
 
     // Independent positive pass over the SAME live-byte derivation: a run that replays the
     // granted prefix THROUGH the slack-draining write - only the final refused write short of the
@@ -1905,11 +1887,9 @@ fn oversized_search_output_is_bounded_before_retention() {
     let archived_rounds = (0..branch.round_count)
         .map(|ordinal| st.read_archived_round(&branch.branch_id, ordinal).unwrap())
         .collect::<Vec<_>>();
-    assert!(
-        archived_rounds
-            .iter()
-            .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) })
-    );
+    assert!(archived_rounds
+        .iter()
+        .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) }));
     let retained = &archived_rounds[0].calls[0].result;
     assert!(
         retained.starts_with("CTXDIGEST v1 tool=search_file_content "),
@@ -1956,7 +1936,7 @@ fn store_publication_releases_resident_live_bytes_without_mutating_agent_rounds(
     let cwd = new_cwd();
     let checkpoint_store = store("live-publication-completed");
     let checkpoint_reservation = reserved(&checkpoint_store, None, None, "P1", &cwd).unwrap();
-    let rounds = vec![
+    let rounds = [
         RoundRecord {
             thinking: String::new(),
             continuation: None,

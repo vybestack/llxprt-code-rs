@@ -1,5 +1,5 @@
 //! A real worker's signal exit must retain the tool that never returned.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};

@@ -1,5 +1,5 @@
 use super::{hex, layout::header};
-use crate::session_log::{frame::Frame, key, *};
+use crate::session::log_file::{frame::Frame, key, *};
 use std::{
     fs,
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},

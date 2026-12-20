@@ -1,4 +1,4 @@
-use crate::session_log::{format::RECORD_HEADER_SIZE, *};
+use crate::session::log_file::{format::RECORD_HEADER_SIZE, *};
 use std::fs;
 use tempfile::tempdir;
 

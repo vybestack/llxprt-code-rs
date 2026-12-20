@@ -49,7 +49,6 @@ fn persisted_layout_changes_require_a_store_version_bump() {
     // Discover the complete storage-module trees, including newly added codecs.
     for module in [
         "session",
-        "session_log",
         "context_gateway",
         "context_ingress",
         "context_kernel",

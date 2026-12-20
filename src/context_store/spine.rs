@@ -7,20 +7,6 @@
 use crate::context_kernel::canonical::{digest, digest_parts};
 use std::ops::Range;
 
-use std::sync::Arc;
-
-/// A verified prefix whose bytes can be read without retaining them in memory.
-pub(crate) trait SpinePrefix: Send + Sync {
-    fn logical_end(&self) -> u64;
-    fn record_count(&self) -> usize;
-    fn read(
-        &self,
-        records: &[SpineRecord],
-        range: Range<u64>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), String>;
-}
-
 /// One framed record in the spine.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SpineRecord {
@@ -73,10 +59,9 @@ pub enum SpineError {
     StoredFrame(String),
 }
 
-/// Append-only spine, with either a resident prefix or a verified disk prefix.
+/// Append-only in-memory spine.
 pub struct Spine {
     bytes: Vec<u8>,
-    prefix: Option<Arc<dyn SpinePrefix>>,
     records: Vec<SpineRecord>,
     /// How many tail FRAMES the last in-process salvage dropped. The salvage
     /// stops at the first frame that fails validation, so this is a count of
@@ -96,23 +81,14 @@ impl Spine {
     pub fn new() -> Self {
         Self {
             bytes: Vec::new(),
-            prefix: None,
             records: Vec::new(),
             dropped_tail_frames: 0,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn resident_payload_bytes(&self) -> usize {
-        self.bytes.len()
-    }
-
     /// Total bytes in the spine.
     pub fn len(&self) -> u64 {
-        self.prefix
-            .as_ref()
-            .map_or(0, |prefix| prefix.logical_end())
-            + self.bytes.len() as u64
+        self.bytes.len() as u64
     }
 
     /// Whether the spine is empty.
@@ -138,41 +114,7 @@ impl Spine {
     /// Checkpoint digests are computed over a record prefix, so the prefix
     /// encoder and `encode` must agree byte for byte on what one record is.
     pub fn record_bytes(&self, record: &SpineRecord) -> &[u8] {
-        assert!(
-            self.prefix.is_none(),
-            "record_bytes requires a standalone spine"
-        );
-        self.tail_bytes(record)
-    }
-
-    pub(crate) fn tail_bytes(&self, record: &SpineRecord) -> &[u8] {
-        let base = self
-            .prefix
-            .as_ref()
-            .map_or(0, |prefix| prefix.logical_end());
-        &self.bytes[(record.range.start - base) as usize..(record.range.end - base) as usize]
-    }
-
-    pub(crate) fn pending_records(&self) -> &[SpineRecord] {
-        &self.records[self
-            .prefix
-            .as_ref()
-            .map_or(0, |prefix| prefix.record_count())..]
-    }
-
-    pub(crate) fn from_verified(prefix: Arc<dyn SpinePrefix>, records: Vec<SpineRecord>) -> Self {
-        Self {
-            prefix: Some(prefix),
-            records,
-            ..Self::new()
-        }
-    }
-
-    pub(crate) fn bind(&mut self, prefix: Arc<dyn SpinePrefix>) {
-        assert_eq!(prefix.logical_end(), self.len());
-        assert_eq!(prefix.record_count(), self.records.len());
-        self.prefix = Some(prefix);
-        self.bytes = Vec::new();
+        &self.bytes[record.range.start as usize..record.range.end as usize]
     }
 
     /// Appends sanitized bytes; the spine is append-only, so no range ever moves.
@@ -201,28 +143,7 @@ impl Spine {
         let wanted = (range.end - range.start) as usize;
         let take = wanted.min(limit);
         let end = range.start + take as u64;
-        let mut bytes = Vec::with_capacity(take);
-        let disk_end = self
-            .prefix
-            .as_ref()
-            .map_or(0, |prefix| prefix.logical_end());
-        if let Some(prefix) = &self.prefix {
-            if range.start < end.min(disk_end) {
-                prefix
-                    .read(
-                        &self.records[..prefix.record_count()],
-                        range.start..end.min(disk_end),
-                        &mut bytes,
-                    )
-                    .map_err(SpineError::StoredFrame)?;
-            }
-        }
-        if end > disk_end {
-            bytes.extend_from_slice(
-                &self.bytes
-                    [(range.start.max(disk_end) - disk_end) as usize..(end - disk_end) as usize],
-            );
-        }
+        let bytes = self.bytes[range.start as usize..end as usize].to_vec();
         let remaining = if take < wanted {
             Some((range.start + take as u64)..range.end)
         } else {
@@ -246,7 +167,6 @@ impl Spine {
 
     /// Encodes every record with framing.
     pub fn encode(&self) -> Vec<u8> {
-        assert!(self.prefix.is_none(), "encode requires a standalone spine");
         let mut out = Vec::new();
         for record in &self.records {
             let bytes = &self.bytes[record.range.start as usize..record.range.end as usize];

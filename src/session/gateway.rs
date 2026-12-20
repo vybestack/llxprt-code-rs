@@ -1,8 +1,6 @@
 use super::*;
 use crate::context_gateway::{ExecutionIntent, RenderPublication};
-use session_log::{
-    AdmittedCall, CalibrationPair, InheritedPrefix, SendPermit, records::SendIntent,
-};
+use log_file::{records::SendIntent, AdmittedCall, CalibrationPair, InheritedPrefix, SendPermit};
 
 impl SessionStore {
     /// Low-level append boundaries for callers supplying their own send identity.
@@ -17,7 +15,7 @@ impl SessionStore {
         &self,
         r: &ReservedRequest,
         identity: &str,
-        reply: &crate::adapter::LlmResult,
+        reply: &crate::session::conversation::LlmResult,
         executions: Vec<ExecutionIntent>,
     ) -> Result<(), StoreError> {
         Ok(self
@@ -54,10 +52,10 @@ impl SessionStore {
         &self,
         r: &ReservedRequest,
         identity: &str,
-        reply: &crate::adapter::LlmResult,
+        reply: &crate::session::conversation::LlmResult,
         executions: Vec<ExecutionIntent>,
         input: Option<u64>,
-        message: session_log::records::Message,
+        message: log_file::records::Message,
     ) -> Result<(), StoreError> {
         Ok(self
             .log()?

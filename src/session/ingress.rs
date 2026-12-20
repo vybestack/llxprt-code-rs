@@ -9,7 +9,7 @@ use crate::{
     context_kernel::canonical::digest,
     context_policy::runtime::ProposalOnlyController,
     context_store::spine::SpineFrame,
-    session_log::{ContextCheckpoint, records::Admission},
+    session::log_file::{records::Admission, ContextCheckpoint},
 };
 use std::time::Instant;
 

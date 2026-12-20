@@ -1,5 +1,5 @@
 use super::hex;
-use crate::session_log::{format::*, LogError};
+use crate::session::log_file::{format::*, LogError};
 
 pub(super) fn header() -> FileHeader {
     FileHeader {

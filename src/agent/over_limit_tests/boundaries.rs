@@ -139,11 +139,9 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
         })
         .collect::<Vec<_>>();
     assert_eq!(archived_rounds[0].calls[0].id, "new-call");
-    assert!(
-        archived_rounds
-            .iter()
-            .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) })
-    );
+    assert!(archived_rounds
+        .iter()
+        .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) }));
 }
 
 #[test]

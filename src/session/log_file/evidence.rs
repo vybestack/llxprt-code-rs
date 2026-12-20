@@ -2,9 +2,9 @@
 //! The head points to the newest admission. Each result links to the previous
 //! admission, so range reads need neither unrelated messages nor a disk index.
 use super::{
-    MAX_BODY_SIZE, Offset, RecordKind, Store, StoreError,
     records::{Payload, ToolResult},
     store::{Batch, Result},
+    Offset, RecordKind, Store, StoreError, MAX_BODY_SIZE,
 };
 use crate::context_store::spine::{Page, SpineFrame};
 use std::ops::Range;

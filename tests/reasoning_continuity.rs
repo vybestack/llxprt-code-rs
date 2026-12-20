@@ -1,7 +1,7 @@
 //! Stock process-per-turn provider contracts: forced summary, restart and retained recovery.
 #[path = "../src/test_loopback.rs"]
 mod loopback;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::process::Command;
@@ -176,13 +176,11 @@ fn run(provider: &'static str) {
     }
     // First turn's final-answer phase survives the process restart.
     if provider == "openai-responses" {
-        assert!(
-            requests[2]["input"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v["phase"] == "final_answer")
-        );
+        assert!(requests[2]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["phase"] == "final_answer"));
     }
 }
 
@@ -228,13 +226,11 @@ fn assert_prior(provider: &str, request: &Value, prior: usize) {
             assert_eq!(message["content"][2]["id"], format!("call-{prior}"));
         }
     } else {
-        assert!(
-            request["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| m["role"] == "assistant" && m["reasoning_content"] == needle)
-        );
+        assert!(request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["reasoning_content"] == needle));
     }
 }
 

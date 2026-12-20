@@ -1,4 +1,4 @@
-use crate::session_log::*;
+use crate::session::log_file::*;
 use std::{
     env, fs,
     io::{self, BufRead, Read, Write},
@@ -49,7 +49,7 @@ fn killed_owner_releases_lock() {
     let mut child = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
-            "session_log::tests::locks::killed_owner_releases_lock",
+            "session::log_file::tests::locks::killed_owner_releases_lock",
             "--nocapture",
         ])
         .env(CHILD, dir.path())

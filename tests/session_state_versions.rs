@@ -1,8 +1,8 @@
 //! Worker-repin contract exercised through the stock CLI, with no live provider.
-mod log_fixture;
-use llxprt_code_rs::session::{RoundRecord, STORE_VERSION, SessionId, SessionStore};
+pub mod log_fixture;
+use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, STORE_VERSION};
 use log_fixture::Fixture;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};

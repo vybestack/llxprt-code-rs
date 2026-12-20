@@ -1,10 +1,12 @@
 use super::{
-    Offset, Record, RecordKind, Request, Store, StoreError,
-    format::{OVERHEAD, RecordHeader},
+    format::{RecordHeader, OVERHEAD},
     records::*,
     store::{Batch, Result},
+    Offset, Record, RecordKind, Request, Store, StoreError,
 };
-use crate::{adapter::user_request, limits::prompt_digest, session::MAX_PROMPT_BYTES};
+use crate::{
+    limits::prompt_digest, session::conversation::user_request, session::MAX_PROMPT_BYTES,
+};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -88,14 +90,18 @@ impl Store {
             settings_digest: self.settings_digest,
             parent,
         };
-        let mut batch = Batch::new(&self.log, parent);
+        self.reserve_turn(start)
+    }
+
+    fn reserve_turn(&mut self, start: TurnStart) -> Result<Request> {
+        let mut batch = Batch::new(&self.log, start.parent);
         batch.push(&start)?;
-        if parent.is_none() {
+        if start.parent.is_none() {
             if let Some(system) = &self.system_message {
                 batch.push(system)?;
             }
         }
-        batch.push(&user_request(prompt))?;
+        batch.push(&user_request(&start.prompt))?;
         if let Some(policy) = &self.pending_policy {
             batch.push(&super::policy::Delta::Binding(policy.clone()))?;
         }

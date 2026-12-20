@@ -3,21 +3,22 @@
 use crate::context_policy::cache::{CheckpointCut, CutTrigger, EpochCache};
 use crate::context_policy::governor::{Admission, Governor, GovernorConfig};
 use crate::context_policy::ladder::{
-    Candidate, Capabilities, DegradationClass, LadderChoice, Rung, escalate, operation, select,
-    select_candidate,
+    escalate, operation, select, select_candidate, Candidate, Capabilities, DegradationClass,
+    LadderChoice, Rung,
 };
 use crate::context_policy::monitor::{MonitorSignal, RuntimeMonitor};
 use crate::context_policy::params::{
-    PARAMETERS, ParameterClass, ParameterRegistry, UpdateAuthority, UpdateError, all, lookup,
+    all, lookup, ParameterClass, ParameterRegistry, UpdateAuthority, UpdateError, PARAMETERS,
 };
 use crate::context_policy::pressure::{Pressure, SafetyTier, Thresholds};
 use crate::context_policy::progress::{
-    DegradationModes, Macrostep, ProgressState, TerminalOutcome, lexicographically_decreases,
-    next_action, operation_for_degradation, terminal_reserve, verify_adversarial_reachable_states,
+    lexicographically_decreases, next_action, operation_for_degradation, terminal_reserve,
+    verify_adversarial_reachable_states, DegradationModes, Macrostep, ProgressState,
+    TerminalOutcome,
 };
 use crate::context_policy::queue::{
-    ClassedQueues, OperationClass, Proposal, QueueClass, QueueConfig, SemanticKey, SourceRange,
-    find_admissible,
+    find_admissible, ClassedQueues, OperationClass, Proposal, QueueClass, QueueConfig, SemanticKey,
+    SourceRange,
 };
 
 fn near(a: f64, b: f64) -> bool {
@@ -492,11 +493,9 @@ fn every_degradation_axis_changes_the_selected_registered_operation() {
             operation, baseline,
             "degradation bit {bits} was behaviorally inert"
         );
-        assert!(
-            operation
-                .and_then(crate::context_txn::operation::find)
-                .is_some()
-        );
+        assert!(operation
+            .and_then(crate::context_txn::operation::find)
+            .is_some());
     }
 }
 
@@ -623,11 +622,11 @@ fn rate_and_unwritable_quiesce_are_distinct_terminals_and_both_recover() {
 
     // The two distinct reasons must survive checkpoint encoding.
     for reason in ["quiesce_rate", "quiesce_unwritable"] {
-        let checkpoint = crate::session_log::ContextCheckpoint {
+        let checkpoint = crate::session::log_file::ContextCheckpoint {
             quiesce: Some(reason.into()),
             ..Default::default()
         };
-        let decoded: crate::session_log::ContextCheckpoint =
+        let decoded: crate::session::log_file::ContextCheckpoint =
             serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
         assert_eq!(decoded.quiesce.as_deref(), Some(reason));
     }

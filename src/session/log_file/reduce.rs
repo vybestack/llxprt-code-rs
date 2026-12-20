@@ -1,12 +1,12 @@
 //! The same state machine checks prospective batches and authenticated crash suffixes.
 use super::{
-    Offset, Record, RecordKind, Request, Store, StoreError, format::FileHeader, records::*,
-    store::Result,
+    format::FileHeader, records::*, store::Result, Offset, Record, RecordKind, Request, Store,
+    StoreError,
 };
 use crate::{
-    adapter::LlmResult,
-    context_gateway::{ExecutionIntent, ProviderClass, hash_valid},
+    context_gateway::{hash_valid, ExecutionIntent, ProviderClass},
     limits::*,
+    session::conversation::LlmResult,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};
@@ -136,58 +136,7 @@ impl Turn {
                 }
             }
             RecordKind::ToolResult if self.phase == Phase::Tools => {
-                let result = ToolResult::decode(frame)?;
-                let call = self.pending.pop_front().ok_or(StoreError::Transition)?;
-                if call.id != result.id || result.refused && result.ok {
-                    return Err(StoreError::Transition);
-                }
-                if result.ok
-                    && call.name == "run_shell_command"
-                    && self.totals.rounds == 1
-                    && self.ids.len() == 1
-                {
-                    let text = result.live.as_ref().unwrap_or(&result.compact);
-                    let answer = if text.trim().is_empty() {
-                        "Named shell command completed successfully (no output)."
-                    } else {
-                        text.as_str()
-                    };
-                    self.command_hash = Some(Sha256::digest(answer).into());
-                }
-                if let Some(admission) = result.admission {
-                    let bytes = admission
-                        .dropped
-                        .as_ref()
-                        .or(result.live.as_ref())
-                        .unwrap_or(&result.compact)
-                        .as_bytes();
-                    let previous = &self.context.checkpoint;
-                    if admission.previous != self.context.evidence_tip
-                        || admission.start != previous.spine_len
-                        || admission.checkpoint.spine_len
-                            != admission
-                                .start
-                                .checked_add(bytes.len() as u64)
-                                .ok_or(StoreError::Limit)?
-                        || admission.checkpoint.applied
-                            != previous.applied.checked_add(1).ok_or(StoreError::Limit)?
-                        || admission.handle
-                            != crate::context_store::spine::SpineFrame::canonical_handle(
-                                admission.start,
-                                bytes,
-                            )
-                    {
-                        return Err(StoreError::Transition);
-                    }
-                    self.context.evidence_tip = Some(frame.offset);
-                    self.context
-                        .apply(super::policy::Delta::Checkpoint(Box::new(
-                            admission.checkpoint,
-                        )))?;
-                }
-                self.totals.tool_entries += 1;
-                self.totals.result_bytes += result.compact.len();
-                self.phase = Phase::ResultMessage;
+                self.tool_result(frame)?;
             }
             RecordKind::Policy if self.phase != Phase::Prompt => {
                 use super::policy::Delta;
@@ -207,6 +156,62 @@ impl Turn {
         self.tip = frame.offset;
         Ok(())
     }
+    fn tool_result(&mut self, frame: &Record) -> Result<()> {
+        let result = ToolResult::decode(frame)?;
+        let call = self.pending.pop_front().ok_or(StoreError::Transition)?;
+        if call.id != result.id || result.refused && result.ok {
+            return Err(StoreError::Transition);
+        }
+        if result.ok
+            && call.name == "run_shell_command"
+            && self.totals.rounds == 1
+            && self.ids.len() == 1
+        {
+            let text = result.live.as_ref().unwrap_or(&result.compact);
+            let answer = if text.trim().is_empty() {
+                "Named shell command completed successfully (no output)."
+            } else {
+                text.as_str()
+            };
+            self.command_hash = Some(Sha256::digest(answer).into());
+        }
+        if let Some(admission) = result.admission {
+            let bytes = admission
+                .dropped
+                .as_ref()
+                .or(result.live.as_ref())
+                .unwrap_or(&result.compact)
+                .as_bytes();
+            let previous = &self.context.checkpoint;
+            if admission.previous != self.context.evidence_tip
+                || admission.start != previous.spine_len
+                || admission.checkpoint.spine_len
+                    != admission
+                        .start
+                        .checked_add(bytes.len() as u64)
+                        .ok_or(StoreError::Limit)?
+                || admission.checkpoint.applied
+                    != previous.applied.checked_add(1).ok_or(StoreError::Limit)?
+                || admission.handle
+                    != crate::context_store::spine::SpineFrame::canonical_handle(
+                        admission.start,
+                        bytes,
+                    )
+            {
+                return Err(StoreError::Transition);
+            }
+            self.context.evidence_tip = Some(frame.offset);
+            self.context
+                .apply(super::policy::Delta::Checkpoint(Box::new(
+                    admission.checkpoint,
+                )))?;
+        }
+        self.totals.tool_entries += 1;
+        self.totals.result_bytes += result.compact.len();
+        self.phase = Phase::ResultMessage;
+        Ok(())
+    }
+
     fn telemetry(&mut self, frame: &Record) -> Result<()> {
         let telemetry = Telemetry::decode(frame)?;
         if let Some(value) = telemetry.0.get("rejected_send") {

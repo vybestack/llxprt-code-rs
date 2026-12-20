@@ -3,8 +3,8 @@ use crate::adapter::{
     assistant_request, openai_chat_model, system_request, tool_return_request, user_request,
 };
 use serdes_ai::core::{ModelRequest, ModelRequestPart};
-use serdes_ai::models::Model as _;
 use serdes_ai::models::history::SharedHistory;
+use serdes_ai::models::Model as _;
 use std::io::{BufRead, Write};
 use std::{rc::Rc, time::Duration};
 
@@ -290,7 +290,7 @@ fn record_durable_read(store: &SessionStore, reserved: &ReservedRequest, attempt
 fn assert_base_fixture(
     recover: bool,
     requests: &[ModelRequest],
-    records: &[crate::session_log::ProviderTurn],
+    records: &[crate::session::log_file::ProviderTurn],
     prefix: &[u8],
     second_body: &[u8],
 ) {

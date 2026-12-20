@@ -1,5 +1,5 @@
 use super::*;
-use crate::session_log::TranscriptSelection::{All, Branch, Selected};
+use crate::session::log_file::TranscriptSelection::{All, Branch, Selected};
 use std::{os::unix::fs::FileExt, path::PathBuf, time::SystemTime};
 
 fn inventory(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
@@ -139,7 +139,7 @@ fn previous_reads_the_locked_predecessor_and_never_falls_back_to_current() {
     let next = s
         .promote(
             &r,
-            vec![crate::adapter::user_request("short")],
+            vec![crate::session::conversation::user_request("short")],
             SeedCarry::default(),
         )
         .unwrap();

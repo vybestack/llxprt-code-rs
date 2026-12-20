@@ -1,7 +1,7 @@
 //! Versioned report schema for context evals.
 //! Cache accounting is loaded from the runtime-owned epoch accounting when available.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::Path;
 
 use crate::context_eval::REQUEST_SHAPE_DIGEST_KEY;

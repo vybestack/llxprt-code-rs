@@ -1,7 +1,7 @@
 use llxprt_code_rs::session::{SessionId, SessionStore};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, symlink},
+    os::unix::fs::{symlink, MetadataExt},
 };
 #[test]
 fn neither_reader_nor_writer_follows_log_or_key_links() {

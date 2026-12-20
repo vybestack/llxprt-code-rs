@@ -1,7 +1,7 @@
 use super::{records::*, *};
 use crate::{
-    adapter::{LlmResult, ToolCall},
     context_gateway::{ExecutionIntent, ProviderClass, TurnKind},
+    session::conversation::{LlmResult, ToolCall},
     session::ToolCallRecord,
 };
 use std::{fs, path::Path};

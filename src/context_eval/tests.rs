@@ -9,8 +9,8 @@
 
 use crate::context_eval::grader::{self, Dimension, Evidence, Verdict};
 use crate::context_eval::loopback::ObservedRequest;
-use crate::context_eval::{ARTIFACT_STREAM_CAP, manifest, report, runner, secrets};
-use serde_json::{Value, json};
+use crate::context_eval::{manifest, report, runner, secrets, ARTIFACT_STREAM_CAP};
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -536,12 +536,10 @@ fn false_success_from_a_model_claim_is_caught() {
     };
     let graded = grader::grade(&scen, &lying);
     assert!(!graded.passed, "a model-authored claim passed the grader");
-    assert!(
-        graded
-            .failures
-            .iter()
-            .any(|f| f.contains("without the provider ever issuing it"))
-    );
+    assert!(graded
+        .failures
+        .iter()
+        .any(|f| f.contains("without the provider ever issuing it")));
     // Protocol breakage is graded on its own dimension, not as harness infrastructure.
     assert!(
         graded.failures.iter().any(|f| f.starts_with("[protocol]")),

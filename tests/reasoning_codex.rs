@@ -4,7 +4,7 @@ mod loopback;
 use llxprt_code_rs::adapter::{ChatBackend, LlmResult};
 use llxprt_code_rs::agent::CodingAgent;
 use llxprt_code_rs::session::{SessionId, SessionStore};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use serdes_ai::models::Model as _;
 use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -203,13 +203,11 @@ fn codex_completed_items_keep_encryption_ids_order_and_phase_across_restart() {
             }
         }
         if i >= 2 {
-            assert!(
-                r["input"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|v| v["phase"] == "final_answer")
-            );
+            assert!(r["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["phase"] == "final_answer"));
         }
     }
     switch_to_chat(root.path());

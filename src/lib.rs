@@ -5,7 +5,6 @@
 #[cfg(test)]
 extern crate self as llxprt_code_rs;
 #[cfg(test)]
-#[path = "../tests/log_fixture/mod.rs"]
 mod log_fixture;
 
 mod allocation_counters;
@@ -36,7 +35,6 @@ pub mod redact;
 pub mod request_source;
 mod safe_file;
 pub mod session;
-pub mod session_log;
 pub mod settings;
 pub mod telemetry;
 pub mod tools;

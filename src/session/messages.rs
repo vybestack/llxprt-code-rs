@@ -1,7 +1,7 @@
 //! A generation and authenticated message positions pin the selected history.
 //! Hold the mutex for one positional read, never during provider transport.
 use super::*;
-use session_log::{Offset, records::Message};
+use log_file::{records::Message, Offset};
 pub(crate) const COLLECT_BUDGET: usize = 128 << 20;
 
 #[derive(Clone)]
@@ -38,7 +38,7 @@ impl SessionStore {
         let next = self.log()?.promote(
             &r.request,
             seed,
-            session_log::SeedCarry {
+            log_file::SeedCarry {
                 trigger,
                 ..Default::default()
             },

@@ -2,7 +2,7 @@
 use super::*;
 use crate::context_gateway::{self as gateway, Capability, RenderPublication, TurnKind};
 
-use crate::session_log::records::SendIntent;
+use crate::session::log_file::records::SendIntent;
 
 impl Turn<'_> {
     pub(super) fn gateway_round(

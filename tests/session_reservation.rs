@@ -9,7 +9,7 @@
 //! The two stores share the same on-disk session (two independent `SessionStore`
 //! values under one config home). All checks are structural.
 
-mod log_fixture;
+pub mod log_fixture;
 use llxprt_code_rs::adapter::{ChatBackend, LlmResult, LlmUsage};
 use llxprt_code_rs::session::{
     BranchRecord, Lifecycle, ReservedRequest, RoundRecord, SessionId, SessionState, SessionStore,
@@ -332,7 +332,6 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
     // A cycle-shaped graph is rejected as corruption (the +1 turn contract makes the
     // parent cycle itself inconsistent, so the rejection is always deterministic).
     cycle_state.branches[COMMITTED_CHAIN_LEN - 1].parent_branch = Some("b1".to_string());
-    let store_cy = SessionStore::load(&SessionId::parse("resv-cycle").unwrap()).unwrap();
     match cycle_state.validate() {
         Err(StoreError::Corrupt(_)) => {}
         other => panic!("a cycle-shaped near-max state must be Corrupt, got {other:?}"),
@@ -362,7 +361,6 @@ fn near_max_branches_chain_validates_and_cycle_shaped_state_is_corrupt() {
         s.branches.push(extra);
         s
     };
-    let store_over = SessionStore::load(&SessionId::parse("resv-over").unwrap()).unwrap();
     match over.validate() {
         Err(StoreError::Corrupt(m)) if m.contains("too many branches") => {}
         other => panic!("over-cap branches must be the early cap, got {other:?}"),

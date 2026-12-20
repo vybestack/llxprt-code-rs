@@ -32,7 +32,6 @@ pub fn run_guarded(
     profiler: Option<crate::memory_profile::Profiler>,
     guard: &mut RunGuard,
 ) -> Result<RunOutcome, AppError> {
-    use sha2::{Digest, Sha256};
     let config_home = crate::config::ConfigHomeRoot::discover()
         .map_err(|error| AppError::new(Code::Config, "config-home", error))?;
     let cache_output = open_cache_output(&args, &config_home)?;
@@ -72,26 +71,7 @@ pub fn run_guarded(
         profiler.clone(),
     )?
     .with_cache_output(cache_output);
-    let session_error = |e: crate::session::StoreError| {
-        AppError::new(Code::Session, "session-store", e.to_string())
-    };
-    let store = guard.0.insert(
-        SessionStore::open_in(
-            &session_id,
-            dependencies.config_home().as_path(),
-            Some(&cwd),
-            false,
-        )
-        .map_err(session_error)?,
-    );
-    let settings_bytes = serde_json::to_vec(&settings)
-        .map_err(|e| AppError::new(Code::Config, "settings-json", e.to_string()))?;
-    store
-        .log()
-        .map_err(session_error)?
-        .configure(Sha256::digest(settings_bytes).into(), None)
-        .map_err(|e| session_error(e.into()))?;
-    store.log().map_err(session_error)?.system_message = Some(agent.system_message());
+    let store = open_session(guard, &session_id, &dependencies, &cwd, &settings, &agent)?;
     profile_event(&profiler, "session_store_opened", Default::default())?;
     // Issue 125: the resolved digest admission floor rides onto the session store so
     // the filter registry and every CTXDIGEST record agree on what a re-fetch window
@@ -130,6 +110,38 @@ pub fn run_guarded(
         run,
         output_caps,
     })
+}
+
+fn open_session<'a>(
+    guard: &'a mut RunGuard,
+    session_id: &SessionId,
+    dependencies: &RuntimeDependencies,
+    cwd: &std::path::Path,
+    settings: &Settings,
+    agent: &CodingAgent,
+) -> Result<&'a SessionStore, AppError> {
+    use sha2::{Digest, Sha256};
+    let session_error = |e: crate::session::StoreError| {
+        AppError::new(Code::Session, "session-store", e.to_string())
+    };
+    let store = guard.0.insert(
+        SessionStore::open_in(
+            session_id,
+            dependencies.config_home().as_path(),
+            Some(cwd),
+            false,
+        )
+        .map_err(session_error)?,
+    );
+    let settings_bytes = serde_json::to_vec(settings)
+        .map_err(|e| AppError::new(Code::Config, "settings-json", e.to_string()))?;
+    store
+        .log()
+        .map_err(session_error)?
+        .configure(Sha256::digest(settings_bytes).into(), None)
+        .map_err(|e| session_error(e.into()))?;
+    store.log().map_err(session_error)?.system_message = Some(agent.system_message());
+    Ok(store)
 }
 
 fn open_cache_output(

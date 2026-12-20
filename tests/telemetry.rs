@@ -2,7 +2,7 @@
 #[path = "../src/test_loopback.rs"]
 mod loopback;
 use loopback::Connection as TcpStream;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -94,11 +94,9 @@ fn envelope(output: &Output) -> Value {
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("telemetry-private-secret"));
     let schema: Value = serde_json::from_slice(&llxprt_code_rs::envelope::schema_bytes()).unwrap();
-    assert!(
-        jsonschema::draft202012::new(&schema)
-            .unwrap()
-            .is_valid(&value)
-    );
+    assert!(jsonschema::draft202012::new(&schema)
+        .unwrap()
+        .is_valid(&value));
     value
 }
 
@@ -402,16 +400,12 @@ fn partial_tail_recovery_is_visible_and_store_reads_are_not_old_prefix_estimates
     let replay = envelope(&output);
     assert_eq!(replay["telemetry"]["repaired_tail"], true);
     let operations = replay["telemetry"]["store_operations"].as_array().unwrap();
-    assert!(
-        operations
-            .iter()
-            .any(|o| o["segment_read_bytes"].as_u64().unwrap() == tail_bytes)
-    );
-    assert!(
-        operations
-            .iter()
-            .any(|o| o["snapshot_read_bytes"].as_u64().unwrap() == snapshot_bytes)
-    );
+    assert!(operations
+        .iter()
+        .any(|o| o["segment_read_bytes"].as_u64().unwrap() == tail_bytes));
+    assert!(operations
+        .iter()
+        .any(|o| o["snapshot_read_bytes"].as_u64().unwrap() == snapshot_bytes));
     assert!(operations.iter().all(|o| o["segment_written_bytes"] == 0));
     assert_eq!(persisted(work.path()), value["telemetry"]);
 }

@@ -1,5 +1,5 @@
 //! Read-only selection must not publish the retained recovery set.
-mod log_fixture;
+pub mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore};
 use log_fixture::Fixture;
 

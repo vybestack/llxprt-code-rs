@@ -15,9 +15,11 @@
 //! validated before any side effect; unknown or disabled tools return charged failures.
 //! Malformed argument JSON is a hard error, not a normalized `{}` that could execute.
 
+#[cfg(test)]
+use crate::adapter::persisted_round_requests;
 use crate::adapter::{
-    assistant_request, make_adapter, persisted_round_requests, system_request, tool_return_request,
-    user_request, ChatBackend, LlmResult, ToolCall,
+    assistant_request, make_adapter, system_request, tool_return_request, user_request,
+    ChatBackend, LlmResult, ToolCall,
 };
 use crate::model::ModelConfig;
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
@@ -339,6 +341,7 @@ impl CodingAgent {
         ))
     }
 
+    #[cfg(test)]
     fn materialize_requests(
         &self,
         store: &SessionStore,
@@ -630,7 +633,7 @@ impl Turn<'_> {
         round: &mut RoundRecord,
         call: &ToolCall,
         position: (usize, usize),
-    ) -> Result<Option<crate::session_log::records::Admission>, ToolCallFailure> {
+    ) -> Result<Option<crate::session::log_file::records::Admission>, ToolCallFailure> {
         // `position` is `(index, total)` packed into one argument so the call site and
         // the signature stay inside clippy's argument budget now that the session store
         // handle is threaded in for pre-entry compaction.

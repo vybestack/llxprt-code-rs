@@ -66,22 +66,6 @@ pub(crate) fn mac(key: &[u8], data: &[u8]) -> [u8; 32] {
     hmac.finalize()
 }
 
-/// Derives a purpose-specific key so the vault key itself is never used as an
-/// HMAC key and different metadata kinds cannot be compared with each other.
-pub(crate) fn derive_key(root: &[u8], purpose: &[u8]) -> [u8; 32] {
-    mac(root, purpose)
-}
-
-/// Equality that does not stop at the first differing byte.
-pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,12 +119,5 @@ mod tests {
         hmac.write_all(b"split ").unwrap();
         hmac.write_all(b"input").unwrap();
         assert_eq!(hmac.finalize(), mac(b"key", b"split input"));
-    }
-
-    #[test]
-    fn constant_time_eq_compares_length_and_bytes() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"ab"));
     }
 }

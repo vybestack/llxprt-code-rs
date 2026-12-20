@@ -1,10 +1,10 @@
 //! Bodies are JSON inside the authenticated frame. The kind lives only in the frame.
-use super::{MAX_BODY_SIZE, Offset, Record, RecordKind};
+use super::{Offset, Record, RecordKind, MAX_BODY_SIZE};
 use crate::{
-    adapter::LlmUsage,
     context_gateway::{ExecutionIntent, ProviderClass, TurnKind},
+    session::conversation::LlmUsage,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Write};
 
 impl Serialize for Offset {

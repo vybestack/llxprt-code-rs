@@ -1,10 +1,9 @@
 //! The store facade: modes, retrieval index, checkpoints, and the quiesce contract.
 
 use crate::context_ingress::ingress::SpinePlacement;
-use crate::context_store::spine::{Spine, SpineError, SpineFrame, SpineLoadError, SpinePrefix};
+use crate::context_store::spine::{Spine, SpineError, SpineFrame, SpineLoadError};
 use crate::context_store::vault::{Vault, VaultError, VaultKey};
 use std::ops::Range;
-use std::sync::Arc;
 
 /// Explicit store mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,10 +71,6 @@ impl ContextStore {
     /// Opens a store in normal mode with the given vault key.
     pub fn open(key: &VaultKey) -> Self {
         Self::with_vault(Vault::open(key))
-    }
-
-    pub(crate) fn with_reservation(key: &VaultKey, nonce: super::vault::ReserveNonce) -> Self {
-        Self::with_vault(Vault::with_reservation(key, nonce))
     }
 
     fn with_vault(vault: Vault) -> Self {
@@ -240,10 +235,6 @@ impl ContextStore {
     /// encoding.
     pub fn spine_ref(&self) -> &crate::context_store::spine::Spine {
         &self.spine
-    }
-
-    pub(crate) fn bind_spine(&mut self, prefix: Arc<dyn SpinePrefix>) {
-        self.spine.bind(prefix);
     }
 
     /// Replaces the spine from encoded bytes, rebuilding the index.

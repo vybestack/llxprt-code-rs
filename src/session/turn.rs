@@ -31,9 +31,9 @@ impl std::fmt::Debug for ToolResultProjection {
     }
 }
 
-fn terminal(telemetry: &Telemetry) -> Result<session_log::records::Telemetry, StoreError> {
+fn terminal(telemetry: &Telemetry) -> Result<log_file::records::Telemetry, StoreError> {
     serde_json::to_value(telemetry)
-        .map(session_log::records::Telemetry)
+        .map(log_file::records::Telemetry)
         .map_err(|e| StoreError::Invalid(e.to_string()))
 }
 impl SessionStore {
@@ -44,7 +44,7 @@ impl SessionStore {
         &self,
         r: &ReservedRequest,
         call: &ToolCallRecord,
-        admission: Option<session_log::records::Admission>,
+        admission: Option<log_file::records::Admission>,
     ) -> Result<(), StoreError> {
         Ok(self
             .log()?
@@ -78,7 +78,7 @@ impl SessionStore {
     pub(crate) fn recover_provider_turns(
         &self,
         r: &ReservedRequest,
-    ) -> Result<session_log::Recovery, StoreError> {
+    ) -> Result<log_file::Recovery, StoreError> {
         Ok(self.log()?.recovery(&r.request)?)
     }
     pub fn record_stream_retry(
@@ -105,20 +105,22 @@ impl SessionStore {
         r: &ReservedRequest,
         summary: &str,
     ) -> Result<(), StoreError> {
-        let message = crate::adapter::assistant_request(&crate::adapter::LlmResult {
-            continuation: None,
-            thinking: String::new(),
-            text: summary.to_owned(),
-            calls: vec![],
-            finish_reason: None,
-            usage: Default::default(),
-        });
+        let message = crate::session::conversation::assistant_request(
+            &crate::session::conversation::LlmResult {
+                continuation: None,
+                thinking: String::new(),
+                text: summary.to_owned(),
+                calls: vec![],
+                finish_reason: None,
+                usage: Default::default(),
+            },
+        );
         self.follow_up(r, &message)
     }
     pub(crate) fn follow_up(
         &self,
         r: &ReservedRequest,
-        message: &session_log::records::Message,
+        message: &log_file::records::Message,
     ) -> Result<(), StoreError> {
         Ok(self.log()?.follow_up(&r.request, message)?)
     }

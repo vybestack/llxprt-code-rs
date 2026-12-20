@@ -1,12 +1,12 @@
 //! Lookback adapter. A branch owns its display rounds, so filtering by turn
 //! cannot change which branch a round ordinal addresses.
 use super::{
-    Cancellation, LogError, LogFile, Offset, Store, StoreError,
     format::OVERHEAD,
     records::{Head, Outcome, Payload},
     rollover::Seed,
     store::Result,
     views::Projection,
+    Cancellation, LogError, LogFile, Offset, Store, StoreError,
 };
 use crate::session::{RoundRecord, StreamRetryRecord};
 

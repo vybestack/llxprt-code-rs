@@ -17,8 +17,10 @@ impl Error {
     }
 }
 
+use crate::session::log_file::{
+    Cancellation, TranscriptBranch, TranscriptSelection, TranscriptView,
+};
 use crate::session::{RoundRecord, SessionId, SessionStore};
-use crate::session_log::{Cancellation, TranscriptBranch, TranscriptSelection, TranscriptView};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::json;
@@ -291,6 +293,7 @@ fn render_json(read: &TranscriptView) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_fixture::Fixture;
     use crate::session::{Lifecycle, ToolCallRecord};
 
     fn files(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
@@ -358,8 +361,8 @@ mod tests {
             .unwrap_or_else(|error| panic!("{}", error.message));
             if json_mode {
                 assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&output).unwrap()["turns"][0]["rounds"]
-                        [0]["text"],
+                    serde_json::from_str::<serde_json::Value>(&output).unwrap()["turns"][0]
+                        ["rounds"][0]["text"],
                     "synced response"
                 );
             } else {
@@ -373,6 +376,3 @@ mod tests {
         assert_eq!(state.branches[0].round_count, 1);
     }
 }
-
-#[cfg(test)]
-use crate::log_fixture::Fixture;

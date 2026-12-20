@@ -87,7 +87,7 @@ fn recovered_usage(rounds: &[RoundRecord]) -> TurnUsage {
 }
 
 fn restore_responses(
-    recovered: &mut crate::session_log::Recovery,
+    recovered: &mut crate::session::log_file::Recovery,
 ) -> Result<Option<LlmResult>, AgentError> {
     let mut final_reply = None;
     for bytes in &recovered.replies {

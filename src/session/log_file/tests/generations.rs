@@ -1,4 +1,4 @@
-use crate::session_log::*;
+use crate::session::log_file::*;
 use std::fs;
 use tempfile::tempdir;
 

@@ -22,7 +22,7 @@ struct State {
     version: u32,
 }
 
-fn legacy_version(dir: &openat::Dir) -> Option<u32> {
+fn older_format_version(dir: &openat::Dir) -> Option<u32> {
     let bytes = read_artifact(dir, "session.manifest.json", 256 * 1024).ok()?;
     let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
     // The version-10 manifest used a separate container version (1).
@@ -60,7 +60,7 @@ pub(super) fn refuse_directory(root: &Path, name: &str) -> Result<(), StoreError
         _ => (),
     }
     let dir = crate::tools::open_root(&root.join(name)).map_err(StoreError::Io)?;
-    Err(match legacy_version(&dir){
+    Err(match older_format_version(&dir){
         Some(found) if found!=STORE_VERSION=>StoreError::UnsupportedFormat{found},
         _=>StoreError::Corrupt(format!("Existing session directory cannot be opened by this format-{STORE_VERSION} build. Start a new session. No files were changed.")),
     })
@@ -74,7 +74,7 @@ pub(crate) fn persisted_version(name: &str) -> Option<u32> {
         Err(_) => return None,
         Ok(()) => (),
     }
-    let generation = session_log::discover(&root, name).ok()?.pop()?;
+    let generation = log_file::discover(&root, name).ok()?.pop()?;
     let dir = crate::tools::open_root(&root).ok()?;
     let mut file = open_regular_at(
         &dir,
@@ -83,9 +83,9 @@ pub(crate) fn persisted_version(name: &str) -> Option<u32> {
         0,
     )
     .ok()?;
-    let mut header = [0; session_log::format::FILE_HEADER_SIZE];
+    let mut header = [0; log_file::format::FILE_HEADER_SIZE];
     file.read_exact(&mut header).ok()?;
-    match session_log::format::FileHeader::decode(header) {
+    match log_file::format::FileHeader::decode(header) {
         Ok(h) if h.generation == generation => Some(STORE_VERSION),
         Err(LogError::Version(v)) => Some(v.into()),
         _ => None,

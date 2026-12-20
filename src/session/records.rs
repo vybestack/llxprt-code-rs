@@ -1,4 +1,4 @@
-//! Session read shapes. Storage payloads live in session_log::records.
+//! Session read shapes. Storage payloads live in log_file::records.
 use serde::{Deserialize, Serialize};
 
 /// One round of the turn loop: the assistant message (with its tool calls) and the

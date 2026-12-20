@@ -1,7 +1,7 @@
 //! Real CLI and HTTP boundary coverage for opt-in transcript emission.
 #[path = "../src/test_loopback.rs"]
 mod loopback;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Output};
 
@@ -344,35 +344,25 @@ fn budget_and_unknown_refusals_match_wire_in_execution_order() {
     assert_eq!(results[0]["refused"], false);
     assert_eq!(results[1]["refused"], true);
     assert_eq!(results[2]["refused"], true);
-    assert!(
-        results[0]["result"]
-            .as_str()
-            .unwrap()
-            .contains("unknown or disabled tool not_registered")
-    );
-    assert!(
-        results[0]["result"]
-            .as_str()
-            .unwrap()
-            .contains("budget: 0 of 1")
-    );
-    assert!(
-        results[1]["result"]
-            .as_str()
-            .unwrap()
-            .contains("budget exhausted")
-    );
-    assert!(
-        results[2]["result"]
-            .as_str()
-            .unwrap()
-            .contains("budget exhausted")
-    );
-    assert!(
-        !results
-            .iter()
-            .any(|result| result["result"].as_str().unwrap().contains("hello"))
-    );
+    assert!(results[0]["result"]
+        .as_str()
+        .unwrap()
+        .contains("unknown or disabled tool not_registered"));
+    assert!(results[0]["result"]
+        .as_str()
+        .unwrap()
+        .contains("budget: 0 of 1"));
+    assert!(results[1]["result"]
+        .as_str()
+        .unwrap()
+        .contains("budget exhausted"));
+    assert!(results[2]["result"]
+        .as_str()
+        .unwrap()
+        .contains("budget exhausted"));
+    assert!(!results
+        .iter()
+        .any(|result| result["result"].as_str().unwrap().contains("hello")));
 }
 
 #[test]
@@ -443,12 +433,10 @@ fn charged_naming_then_bulk_read_match_wire_and_durable_order() {
         results[0]["result"],
         format!("Error: {}", calls[0]["result"].as_str().unwrap())
     );
-    assert!(
-        calls[1]["result"]
-            .as_str()
-            .unwrap()
-            .starts_with("CTXDIGEST")
-    );
+    assert!(calls[1]["result"]
+        .as_str()
+        .unwrap()
+        .starts_with("CTXDIGEST"));
     assert_ne!(results[1]["result"], calls[1]["result"]);
     assert_eq!(before, snapshot(&directory));
 }
