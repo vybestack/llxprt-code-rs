@@ -1,11 +1,11 @@
 //! The same state machine checks prospective batches and authenticated crash suffixes.
 use super::{
-    format::FileHeader, records::*, store::Result, Offset, Record, RecordKind, Request, Store,
-    StoreError,
+    Offset, Record, RecordKind, Request, Store, StoreError, format::FileHeader, records::*,
+    store::Result,
 };
 use crate::{
     adapter::LlmResult,
-    context_gateway::{hash_valid, ExecutionIntent, ProviderClass},
+    context_gateway::{ExecutionIntent, ProviderClass, hash_valid},
     limits::*,
 };
 use sha2::{Digest, Sha256};
@@ -35,6 +35,7 @@ pub(super) struct Turn {
     pub policy: Option<Policy>,
     pub context: super::ContextState,
     telemetry: bool,
+    pub(super) bare_root: bool,
     pub sends: BTreeSet<String>,
     pub ids: BTreeSet<String>,
     sent: Option<SendIntent>,
@@ -77,6 +78,7 @@ impl Store {
             policy: None,
             context: self.head.context.clone(),
             telemetry: false,
+            bare_root: false,
             sends: BTreeSet::new(),
             ids: BTreeSet::new(),
             sent: None,
@@ -194,7 +196,7 @@ impl Turn {
                         self.policy = Some(p)
                     }
                     Delta::Floor(_) if !self.sends.is_empty() => {
-                        return Err(StoreError::Transition)
+                        return Err(StoreError::Transition);
                     }
                     change => self.context.apply(change)?,
                 }
@@ -239,7 +241,14 @@ impl Turn {
             {
                 Phase::Prompt
             }
-            (Phase::Prompt, [UserPrompt(_)]) => Phase::Ready,
+            (Phase::Prompt, [UserPrompt(_)]) => {
+                self.bare_root = self.parent.is_none() && self.tip == self.request.start;
+                Phase::Ready
+            }
+            (Phase::Ready, [SystemPrompt(_)]) if self.bare_root && self.sends.is_empty() => {
+                self.bare_root = false;
+                Phase::Ready
+            }
             (Phase::Ready | Phase::Final, [UserPrompt(_)]) if self.retry.is_none() => Phase::Ready,
             // The host may close a single-command mission with the successful
             // shell output itself. This message is not a provider reply.

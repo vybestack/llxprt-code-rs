@@ -148,9 +148,13 @@ impl super::Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<History, AgentError> {
+        store
+            .log()
+            .map_err(AgentError::from_store)?
+            .bind_root_system(&reserved.request, || self.system_message())
+            .map_err(|e| AgentError::from_store(e.into()))?;
         let pin = store
             .pin_messages(reserved)
-            .and_then(|pin| pin.with_system(|| self.system_message()))
             .map_err(AgentError::from_store)?;
         let mut history = if self.backend.streams_history() {
             History::saved(pin, Vec::new()).map_err(AgentError::from_store)?

@@ -1457,7 +1457,7 @@ fn admitted_live_bytes_are_digest_only_after_authenticated_reopen() {
     // (NOT the context/ artifacts, which legitimately retain the admitted bytes) must never
     // carry the result_live key nor the raw fixture bytes.
     let mut durable = Vec::new();
-    for entry in std::fs::read_dir(&st2.session_dir).unwrap() {
+    for entry in std::fs::read_dir(st2.session_root()).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
         if !entry.file_type().unwrap().is_file() {

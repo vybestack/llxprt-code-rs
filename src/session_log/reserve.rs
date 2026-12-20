@@ -27,8 +27,13 @@ impl Store {
         if self.head.workspace.cwd.is_empty() && self.log.end == Offset::FIRST.get() {
             self.head.workspace = workspace.clone();
         }
-        if prompt.len() > MAX_PROMPT_BYTES || workspace != self.head.workspace {
-            return Err(StoreError::Invalid("prompt size or workspace identity"));
+        if prompt.len() > MAX_PROMPT_BYTES {
+            return Err(StoreError::Invalid("prompt exceeds session byte limit"));
+        }
+        if workspace != self.head.workspace {
+            return Err(StoreError::Invalid(
+                "session is pinned to another workspace identity",
+            ));
         }
         let tip = match branch {
             Some(label) => Some(self.branch_end(label)?),
@@ -41,7 +46,7 @@ impl Store {
         };
         let target = turn.unwrap_or(next);
         if target < self.head.first_turn || target > next {
-            return Err(StoreError::Invalid("turn gap outside selected lineage"));
+            return Err(StoreError::Invalid("turn gap beyond the selected lineage"));
         }
         let mut parent = tip;
         let mut previous = 0;

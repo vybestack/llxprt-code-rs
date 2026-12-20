@@ -10,7 +10,6 @@ pub(crate) struct PinnedPrefix {
     generation: u64,
     offsets: Arc<[Offset]>,
     encoded_bytes: usize,
-    system: Option<Message>,
 }
 impl SessionStore {
     pub(crate) fn pin_messages(&self, r: &ReservedRequest) -> Result<PinnedPrefix, StoreError> {
@@ -21,21 +20,11 @@ impl SessionStore {
             generation: log.generation(),
             offsets: offsets.into(),
             encoded_bytes,
-            system: None,
         })
     }
     pub(crate) fn seal_messages(&self, r: &ReservedRequest, len: usize) -> Result<u64, StoreError> {
         let mut log = self.log()?;
-        let history = log.history(&r.request)?;
-        let stored = history.offsets().len();
-        let projected_system = stored.checked_add(1) == Some(len)
-            && history.cursor().next().transpose()?.is_some_and(|m| {
-                matches!(
-                    m.parts.first(),
-                    Some(serdes_ai::core::ModelRequestPart::UserPrompt(_))
-                )
-            });
-        if stored != len && !projected_system {
+        if log.history(&r.request)?.offsets().len() != len {
             return Err(StoreError::Stale);
         }
         Ok(log.start_epoch(&r.request)?)
@@ -58,29 +47,6 @@ impl SessionStore {
     }
 }
 impl PinnedPrefix {
-    // Library callers can reserve before constructing their agent. Only supply
-    // a system message when the pinned lineage starts with a bare user prompt.
-    pub(crate) fn with_system(
-        mut self,
-        system: impl FnOnce() -> Message,
-    ) -> Result<Self, StoreError> {
-        let mut cursor = self.records();
-        if cursor.advance()?
-            && matches!(
-                cursor.current().parts.first(),
-                Some(serdes_ai::core::ModelRequestPart::UserPrompt(_))
-            )
-        {
-            let message = system();
-            self.encoded_bytes = self.encoded_bytes.saturating_add(
-                serde_json::to_vec(&message)
-                    .map_err(|e| StoreError::Invalid(e.to_string()))?
-                    .len(),
-            );
-            self.system = Some(message);
-        }
-        Ok(self)
-    }
     pub(crate) fn records(&self) -> Cursor {
         Cursor {
             pin: self.clone(),
@@ -97,13 +63,7 @@ pub(crate) struct Cursor {
 impl Cursor {
     pub(crate) fn advance(&mut self) -> Result<bool, StoreError> {
         self.current = None;
-        if self.next == 0 && self.pin.system.is_some() {
-            self.current = self.pin.system.clone();
-            self.next += 1;
-            return Ok(true);
-        }
-        let index = self.next - usize::from(self.pin.system.is_some());
-        let Some(&offset) = self.pin.offsets.get(index) else {
+        let Some(&offset) = self.pin.offsets.get(self.next) else {
             return Ok(false);
         };
         let log = self

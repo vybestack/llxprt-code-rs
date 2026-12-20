@@ -1,7 +1,7 @@
 use super::{
+    LogFile, Offset, RecordKind, Request, Store, StoreError,
     records::{Message, Outcome, Payload, TurnEnd},
     store::Result,
-    LogFile, Offset, RecordKind, Request, Store, StoreError,
 };
 
 /// The borrowed descriptor pins the generation and prevents writes during a pass.
@@ -11,6 +11,20 @@ pub struct History<'a> {
     encoded_bytes: usize,
 }
 impl Store {
+    // A library caller may reserve before constructing its agent. Publish
+    // its instructions once before the first send, using the same Message
+    // codec and the same sync boundary as a CLI reservation.
+    pub(crate) fn bind_root_system(
+        &mut self,
+        r: &Request,
+        system: impl FnOnce() -> Message,
+    ) -> Result<()> {
+        let turn = self.current(r)?;
+        if turn.bare_root && turn.sends.is_empty() {
+            self.follow_up(r, &system())?;
+        }
+        Ok(())
+    }
     pub fn history(&self, request: &Request) -> Result<History<'_>> {
         let tip = self.history_tip(request)?;
         let mut offsets = Vec::new();
@@ -48,6 +62,24 @@ impl Store {
             return Err(StoreError::Corrupt);
         }
         offsets.reverse();
+        // A late-bound system message physically follows the root prompt.
+        // Project it first for all consumers, including inherited prefixes.
+        if let [first, second, ..] = offsets.as_slice() {
+            use serdes_ai::core::ModelRequestPart::{SystemPrompt, UserPrompt};
+            if matches!(
+                Message::decode(&self.log.read_at(*first)?)?
+                    .parts
+                    .as_slice(),
+                [UserPrompt(_)]
+            ) && matches!(
+                Message::decode(&self.log.read_at(*second)?)?
+                    .parts
+                    .as_slice(),
+                [SystemPrompt(_)]
+            ) {
+                offsets.swap(0, 1);
+            }
+        }
         Ok(History {
             log: &self.log,
             offsets,
