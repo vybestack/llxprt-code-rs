@@ -31,6 +31,7 @@ pub(super) struct Turn {
     parent: Option<Offset>,
     phase: Phase,
     policy: Option<Policy>,
+    pub context: super::ContextState,
     telemetry: bool,
     sends: BTreeSet<String>,
     ids: BTreeSet<String>,
@@ -69,6 +70,7 @@ impl Store {
             parent: s.parent,
             phase: Phase::Prompt,
             policy: None,
+            context: self.head.context.clone(),
             telemetry: false,
             sends: BTreeSet::new(),
             ids: BTreeSet::new(),
@@ -123,10 +125,17 @@ impl Turn {
                 self.totals.result_bytes += result.compact.len();
                 self.phase = Phase::ResultMessage;
             }
-            RecordKind::Policy
-                if self.phase == Phase::Ready && self.sends.is_empty() && self.policy.is_none() =>
-            {
-                self.policy = Some(Policy::decode(frame)?);
+            RecordKind::Policy if self.phase != Phase::Prompt => {
+                use super::policy::Delta;
+                match Delta::decode(frame)? {
+                    Delta::Binding(p) if self.sends.is_empty() && self.policy.is_none() => {
+                        self.policy = Some(p)
+                    }
+                    Delta::Floor(_) if !self.sends.is_empty() => {
+                        return Err(StoreError::Transition)
+                    }
+                    change => self.context.apply(change)?,
+                }
             }
             RecordKind::Telemetry => {
                 Telemetry::decode(frame)?;
@@ -247,6 +256,7 @@ impl Turn {
     }
     pub fn advance(&self, previous: &Head, pos: Offset, completed: bool) -> Result<Head> {
         let mut head = previous.clone();
+        head.context = self.context.clone();
         head.active_tip = Some(pos);
         if completed {
             head.latest_completed = Some(pos);

@@ -143,6 +143,7 @@ impl Payload for TurnEnd {
 }
 impl Payload for Head {
     fn validate(&self) -> Result<(), PayloadError> {
+        self.context.validate()?;
         self.policy.validate()
     }
     const KIND: RecordKind = RecordKind::Head;
@@ -268,6 +269,7 @@ pub struct Head {
     pub turn_count: u64,
     pub totals: Totals,
     pub policy: Policy,
+    pub context: super::ContextState,
     pub workspace: Workspace,
     pub last_attempt: Option<LastAttempt>,
 }

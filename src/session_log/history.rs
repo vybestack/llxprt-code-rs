@@ -66,6 +66,19 @@ impl Store {
     }
 }
 impl History<'_> {
+    pub(super) fn digest(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"[");
+        for (i, &pos) in self.offsets.iter().enumerate() {
+            if i != 0 {
+                hash.update(b",");
+            }
+            hash.update(self.log.read_at(pos)?.body);
+        }
+        hash.update(b"]");
+        Ok(format!("{:x}", hash.finalize()))
+    }
     pub fn offsets(&self) -> &[Offset] {
         &self.offsets
     }

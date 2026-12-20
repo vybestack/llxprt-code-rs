@@ -81,7 +81,10 @@ impl Store {
         batch.push(&start)?;
         batch.push(&user_request(prompt))?;
         if let Some(policy) = &self.pending_policy {
-            batch.push(policy)?;
+            batch.push(&super::policy::Delta::Binding(policy.clone()))?;
+        }
+        if let Some(floor) = self.pending_floor.take() {
+            batch.push(&super::policy::Delta::Floor(floor))?;
         }
         let mut active = self.begin(&batch.frames[0])?;
         active.request.retry = retry;

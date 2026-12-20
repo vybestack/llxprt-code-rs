@@ -75,7 +75,9 @@ pub enum LogError {
 
 #[cfg(test)]
 mod payload_tests;
+mod policy;
 pub mod records;
+pub use policy::{ContextCheckpoint, ContextState};
 mod recover;
 mod reduce;
 mod reserve;

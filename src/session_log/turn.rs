@@ -36,7 +36,7 @@ impl Store {
             turn.apply(frame)?;
         }
         // Refuse counter overflow before releasing any effect, not at close.
-        turn.advance(&self.head, turn.tip, false)?;
+        turn.advance(&self.head, turn.tip, false)?.encode()?;
         self.write(batch, sync)?;
         self.active = Some(turn);
         Ok(())

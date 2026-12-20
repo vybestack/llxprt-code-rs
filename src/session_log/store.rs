@@ -57,6 +57,7 @@ pub struct Store {
     pub(super) preview: Option<TurnEnd>,
     pub(super) settings_digest: [u8; 32],
     pub(super) pending_policy: Option<Policy>,
+    pub(super) pending_floor: Option<usize>,
     syncs: usize,
     poisoned: bool,
 }
@@ -107,6 +108,7 @@ impl Store {
             turn_count: 0,
             totals: Totals::default(),
             policy: Policy::default(),
+            context: Default::default(),
             workspace,
             last_attempt: None,
         };
@@ -117,6 +119,7 @@ impl Store {
             preview: None,
             settings_digest: [0; 32],
             pending_policy: None,
+            pending_floor: None,
             syncs: 0,
             poisoned: false,
         };
