@@ -24,7 +24,11 @@ impl Store {
         cwd: &Path,
     ) -> Result<Request> {
         self.idle()?;
-        if prompt.len() > MAX_PROMPT_BYTES || Workspace::resolve(cwd)? != self.head.workspace {
+        let workspace = Workspace::resolve(cwd)?;
+        if self.head.workspace.cwd.is_empty() && self.log.end == Offset::FIRST.get() {
+            self.head.workspace = workspace.clone();
+        }
+        if prompt.len() > MAX_PROMPT_BYTES || workspace != self.head.workspace {
             return Err(StoreError::Invalid("prompt size or workspace identity"));
         }
         let tip = match branch {
@@ -180,5 +184,37 @@ impl Store {
         selected
             .map(|start| (start, None))
             .ok_or(StoreError::Invalid("unknown branch"))
+    }
+}
+
+impl Store {
+    /// Follow only completed parent links. No branch catalogue or round reads.
+    pub(crate) fn prior_turns(&self, r: &Request) -> Result<Vec<crate::session::HistoryTurn>> {
+        if r.replay {
+            return Ok(Vec::new());
+        }
+        let mut parent = self.current(r)?.parent;
+        let mut turns = Vec::new();
+        while let Some(pos) = parent {
+            let c = self.completed(pos)?;
+            parent = c.start.parent;
+            let Outcome::Completed { summary } = c.end.outcome else {
+                return Err(StoreError::Corrupt);
+            };
+            let t = c.end.totals;
+            turns.push(crate::session::HistoryTurn {
+                turn: c.start.turn,
+                attempt: c.start.attempt,
+                branch_id: c.start.branch,
+                prompt: c.start.prompt,
+                round_count: t.rounds,
+                assistant_bytes: t.assistant_bytes,
+                argument_bytes: t.argument_bytes,
+                result_bytes: t.result_bytes,
+                summary,
+            });
+        }
+        turns.reverse();
+        Ok(turns)
     }
 }

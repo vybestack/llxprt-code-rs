@@ -149,7 +149,7 @@ impl Payload for Head {
     const KIND: RecordKind = RecordKind::Head;
     const LIMIT: usize = 256 * 1024;
 }
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub cwd: String,
     pub dev: u64,

@@ -24,6 +24,15 @@ pub fn run_profiled(
     args: Args,
     profiler: Option<crate::memory_profile::Profiler>,
 ) -> Result<RunOutcome, AppError> {
+    run_guarded(args, profiler, &mut RunGuard::default())
+}
+
+pub fn run_guarded(
+    args: Args,
+    profiler: Option<crate::memory_profile::Profiler>,
+    guard: &mut RunGuard,
+) -> Result<RunOutcome, AppError> {
+    use sha2::{Digest, Sha256};
     let config_home = crate::config::ConfigHomeRoot::discover()
         .map_err(|error| AppError::new(Code::Config, "config-home", error))?;
     let cache_output = open_cache_output(&args, &config_home)?;
@@ -63,8 +72,25 @@ pub fn run_profiled(
         profiler.clone(),
     )?
     .with_cache_output(cache_output);
-    let store = load_session_store_in(&session_id, dependencies.config_home())
-        .map_err(|error| AppError::new(Code::Session, "session-store", error))?;
+    let session_error = |e: crate::session::StoreError| {
+        AppError::new(Code::Session, "session-store", e.to_string())
+    };
+    let store = guard.0.insert(
+        SessionStore::open_in(
+            &session_id,
+            dependencies.config_home().as_path(),
+            Some(&cwd),
+            false,
+        )
+        .map_err(session_error)?,
+    );
+    let settings_bytes = serde_json::to_vec(&settings)
+        .map_err(|e| AppError::new(Code::Config, "settings-json", e.to_string()))?;
+    store
+        .log()
+        .map_err(session_error)?
+        .configure(Sha256::digest(settings_bytes).into(), None)
+        .map_err(|e| session_error(e.into()))?;
     profile_event(&profiler, "session_store_opened", Default::default())?;
     // Issue 125: the resolved digest admission floor rides onto the session store so
     // the filter registry and every CTXDIGEST record agree on what a re-fetch window
@@ -81,7 +107,7 @@ pub fn run_profiled(
             &cwd,
             agent.workspace_cap(),
         )
-        .map_err(|error| reservation_error(&store, error))?;
+        .map_err(|error| reservation_error(store, error))?;
     let metrics = store.take_profile_metrics();
     profile_event(
         &profiler,
@@ -95,10 +121,7 @@ pub fn run_profiled(
         },
     )?;
     let output_caps = agent.output_caps();
-    let cancellation = crate::session::interruption::arm(&store, &reserved)
-        .map_err(|error| AppError::new(Code::Session, "cancellation-record", error.to_string()))?;
-    let result = agent.run(&store, &reserved).map_err(agent_error);
-    drop(cancellation);
+    let result = agent.run(store, &reserved).map_err(agent_error);
     let run = publish_telemetry(telemetry_output, result)?;
     Ok(RunOutcome {
         session: session_id,

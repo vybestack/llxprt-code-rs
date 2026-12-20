@@ -9,7 +9,7 @@ impl Store {
         let scan = self.log.scan_back_to(RecordKind::Head)?;
         if let Some(frame) = scan.found {
             let head = Head::decode(&frame)?;
-            if head.workspace != self.head.workspace {
+            if !self.head.workspace.cwd.is_empty() && head.workspace != self.head.workspace {
                 return Err(StoreError::Invalid("workspace identity"));
             }
             if head.seed_tip.or(head.active_tip) != frame.back
@@ -25,6 +25,9 @@ impl Store {
         if self.head.seed_tip.is_some() {
             self.restore_turn(&self.log.read_at(super::Offset::FIRST)?, &scan.suffix)?;
         } else if let Some((start, rest)) = scan.suffix.split_first() {
+            if self.head.workspace.cwd.is_empty() {
+                self.head.workspace = TurnStart::decode(start)?.workspace;
+            }
             self.restore_turn(start, rest)?;
         }
         Ok(())

@@ -53,7 +53,8 @@ fn main() {
         },
         None => None,
     };
-    let mut outcome = cli::run_profiled(args, profiler.clone());
+    let mut guard = cli::RunGuard::default();
+    let mut outcome = cli::run_guarded(args, profiler.clone(), &mut guard);
     let mut summary = None;
     if let Some(profiler) = profiler {
         if outcome
@@ -72,7 +73,7 @@ fn main() {
             }
         }
     }
-    let value = cli::json(&outcome, &session_hint);
+    let value = guard.json(&outcome, &session_hint);
     let code = cli::exit_code(&outcome);
     println!("{value}");
     // Default thinking reserves stderr for transcript JSONL; profiling stays in its file.

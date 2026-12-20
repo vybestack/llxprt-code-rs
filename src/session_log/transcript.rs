@@ -94,7 +94,7 @@ impl Store {
         old.restore_tail()?;
         let seed = Seed::decode(&self.log.read_at(Offset::FIRST)?)?;
         seed.check(&old)?;
-        let previous = Self::from_log(old, self.head.workspace.clone())?;
+        let previous = Self::from_log(old, Some(self.head.workspace.clone()))?;
         let mut view = previous.transcript(selection)?;
         // The retained tail is a snapshot at a successful cut. The successor
         // proves this attempt continued rather than dying at the cut.

@@ -17,31 +17,6 @@ impl SessionStore {
         }
     }
 
-    pub(crate) fn record_telemetry(
-        &self,
-        reserved: &ReservedRequest,
-        telemetry: &crate::telemetry::Telemetry,
-    ) -> Result<(), StoreError> {
-        self.locked(|| {
-            self.with_branch(reserved, |state| {
-                let branch = state
-                    .branches
-                    .iter()
-                    .find(|b| b.branch_id == reserved.branch_id)
-                    .ok_or(StoreError::Stale)?;
-                if branch.owner != reserved.owner {
-                    return Err(StoreError::Stale);
-                }
-                Ok(())
-            })?;
-            self.append_event(log::Event::Telemetry {
-                branch_id: reserved.branch_id.clone(),
-                owner: reserved.owner.clone(),
-                telemetry: Box::new(telemetry.clone()),
-            })
-        })
-    }
-
     pub(crate) fn observe_store(&self, telemetry: &mut crate::telemetry::Telemetry) {
         let observations = self.observations.lock().expect("store observations mutex");
         telemetry.store_operations = observations.operations.clone();
@@ -54,15 +29,11 @@ impl SessionStore {
 
     pub(super) fn reservation_observed(&self, result: &Result<ReservedRequest, StoreError>) {
         let mut observations = self.observations.lock().expect("store observations mutex");
-        // Reclaim explicitly sets its classification before returning.
-        if observations.reservation == "stale-reclaim" {
-            return;
-        }
         observations.reservation = match result {
             Ok(r) if r.replay => "replay",
             Ok(r) if r.retry => "retry",
             Ok(_) => "fresh",
-            Err(StoreError::Busy(_)) => "busy",
+            Err(StoreError::Busy) => "busy",
             Err(_) => "failed",
         }
         .into();

@@ -7,9 +7,11 @@ use super::{
 use crate::{
     adapter::LlmResult,
     context_gateway::{ExecutionIntent, Status, TurnKind},
-    session::{interruption::MAX_ARGS_BYTES, RoundRecord, StreamRetryRecord, ToolCallRecord},
+    session::{RoundRecord, StreamRetryRecord, ToolCallRecord},
 };
 use std::collections::VecDeque;
+
+const MAX_ARGS_BYTES: usize = 8192;
 
 /// Conversation replies after the seed. A no-tool reply is the agent's current
 /// answer, not another completed tool round.

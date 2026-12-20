@@ -35,7 +35,7 @@ impl From<LogError> for StoreError {
 }
 pub(super) type Result<T> = std::result::Result<T, StoreError>;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub branch_id: String,
     pub turn: u32,
@@ -78,16 +78,21 @@ impl Workspace {
 
 impl Store {
     pub fn open(root: &Path, name: &str, cwd: &Path) -> Result<Self> {
-        Self::load(root, name, cwd, true)
+        Self::load(root, name, Some(cwd), true)
     }
     pub fn open_read_only(root: &Path, name: &str, cwd: &Path) -> Result<Self> {
-        Self::load(root, name, cwd, false)
+        Self::load(root, name, Some(cwd), false)
     }
-    fn load(root: &Path, name: &str, cwd: &Path, writable: bool) -> Result<Self> {
+    /// Inspection has no caller workspace. The first authenticated start or Head
+    /// supplies the identity, and subsequent reservations still verify it.
+    pub(crate) fn open_unbound(root: &Path, name: &str, writable: bool) -> Result<Self> {
+        Self::load(root, name, None, writable)
+    }
+    fn load(root: &Path, name: &str, cwd: Option<&Path>, writable: bool) -> Result<Self> {
         if !crate::session::is_safe_component(name) {
             return Err(StoreError::Invalid("session name"));
         }
-        let workspace = Workspace::resolve(cwd)?;
+        let workspace = cwd.map(Workspace::resolve).transpose()?;
         let log = if !writable {
             LogFile::open_latest_read_only(root, name)?
         } else if !root.try_exists().map_err(LogError::Io)? || discover(root, name)?.is_empty() {
@@ -102,7 +107,7 @@ impl Store {
         };
         Self::from_log(log, workspace)
     }
-    pub(super) fn from_log(log: LogFile, workspace: Workspace) -> Result<Self> {
+    pub(super) fn from_log(log: LogFile, workspace: Option<Workspace>) -> Result<Self> {
         let head = Head {
             generation: 0,
             journal_id: "initial".into(),
@@ -117,7 +122,7 @@ impl Store {
             totals: Totals::default(),
             policy: Policy::default(),
             context: Default::default(),
-            workspace,
+            workspace: workspace.unwrap_or_default(),
             last_attempt: None,
         };
         let mut store = Self {
