@@ -1,3 +1,29 @@
+# Stage C cutover, 2026-12-20, third session
+
+Stage C remains open on `feat/session-log`. No push or fixture regeneration. The older sections below are historical, not a failure list for this revision. Use the worktree and environment in the first command block below. Run one Cargo command at a time. Logs named here are in `target/tmp`.
+
+## Checks by code revision
+
+* `4296eb57`: `cargo build --offline --locked -j4 --all-targets` exited 0 with warnings (`c3-build`). The resulting executables passed issue215_single_turn_compaction 21/21, but context_recovery was 18/19. `torn_publication_never_yields_a_mixed_generation` at tests/context_recovery.rs:284 returned `incomplete append at Offset(143337)` on the read-only transcript. The damaged evidence tip case passed.
+* `2f066dc0` changes, before storage edits: agent::over_limit_tests 29/29 (`c3-unit`). The Cargo parent was stopped after linking to free the slot. Its `EXIT=143` precedes the still-running test executable's final two passes and `test result: ok. 29 passed`. This was not a successful Cargo exit.
+* `dfc2ef2f`: context_recovery 19/19 and issue215_single_turn_compaction 21/21 (`c3-gate`). The latter includes both the latest-result refusal and the observed-results shrink at the original guard. Phase2 has 30 passes including all four former failures; oversized_search_output_is_bounded_before_retention still running at this checkpoint. The new executables from this same Cargo invocation also passed prompt_cache_overflow 20/20, telemetry 26/26 and session_format_guard 2/2 when invoked directly (`c3-dfc-it`).
+
+## Changes and test disposition
+
+`2f066dc0` keeps a strictly smaller but oversized candidate for the terminal diagnostic, without promoting it or sending again. `dfc2ef2f` uses u128 for log token sums so two valid u64 reports cannot block tool or terminal persistence. The cache aggregate still reports invalid totals on overflow. Workspace mismatch takes precedence over a second reservation on a pinned store. Transcript inspection bounds its view at a checked partial frame under lock. Verify remains strict. Writer repair reports actual header and block reads separately from probes, authentication and replay, without counting them twice. The reviewed version 14 pin is the left value from `c3-left`, including session_log and the still-disconnected session sources.
+
+No test lost an assertion. These are the fixture and contract changes, relative to the second session:
+
+* Decisions 1, 2 and 4: a no-tool assistant answer needs an actual summary follow-up before another checked send. The prior-turn helper now publishes that sequence for `over_limit_preflight_compacts_once_and_proceeds`, `over_limit_provider_verdict_is_returned_without_compaction_or_replay`, `reduced_but_oversized_preflight_names_both_estimates`, `explicit_request_uses_existing_compactor_but_idle_turn_does_not_cut`, `genuine_history_shrink_retains_unaffected_metadata_and_is_idempotent`, `one_recovery_keeps_reducing_oldest_batches_until_the_complete_guard_fits` and `marginal_narration_savings_do_not_buy_a_checkpoint`. `mandatory_history_rejection_calls_backend_exactly_once` now pins 100 real completed turns and checks all 202 messages instead of editing only the history cursor.
+* Decisions 2 and 4: `latest_mandatory_mass_fails_without_dropping_new_calls` and `reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint` run the outer failure close with telemetry before checking the archived failure, and assert generation zero. `assistant_dominated_long_turn_compacts_under_guard_and_continues` checks zero before the run and the same advanced generation on the live and reopened handles. It still checks multiple cuts, all 25 rounds and the resumed prefix.
+* Decisions 2, 3 and 11: `compaction_does_not_refund_live_output_usage_under_backpressure` and `current_tool_history_compacts_at_the_owning_request_source` capture the pre-cut journal ID and drop before reopen. `aggregate_overflow_keeps_one_terminal_envelope_and_replayable_tool_history` releases the reader before CLI replay and reloads for byte and round comparisons. `output_budget_exhaustion_fails_the_next_call_before_execution` drops before authenticated reopen. No lock bypass. The secure mode and admitted-byte path fixes were already present at the starting revision.
+
+## Next steps
+
+Finish the pending checks above, then run the complete Stage C gate on one revision before considering D. Keep the earlier audit list for non-gate ports, reducer negatives, management and eval, format 13 refusal, coverage and performance. Do not bless wire fixtures.
+
+---
+
 # Stage C test cutover, 2026-12-20, second session
 
 **Still open. No push.** Worktree `/Volumes/ext3/acoliver/projects/llxprt-code-rs/session-log`, `feat/session-log`. Set TMPDIR and jobs as below. Never bless wire fixtures. Earlier handoff follows this update.
