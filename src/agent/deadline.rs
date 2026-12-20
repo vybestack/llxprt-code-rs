@@ -166,12 +166,18 @@ impl<'a> Turn<'a> {
 
     pub(super) fn round_once(
         &self,
+        store: &SessionStore,
         requests: &SendView<'_>,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         basis: &request_budget::baseline::SendBasis,
     ) -> Result<LlmResult, RoundFailure> {
-        self.observed_round(requests, tools, reattempt, basis)
+        let before = self.profiler.as_ref().map(|_| store.io());
+        let result = self.observed_round(requests, tools, reattempt, basis);
+        if let (Some(profile), Some(before)) = (&self.profiler, before) {
+            profile.provider_wait(before, store.io());
+        }
+        result
     }
 
     pub(super) fn round_once_inner(

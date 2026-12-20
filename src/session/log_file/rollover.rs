@@ -209,6 +209,7 @@ impl Store {
             io.include(self.io());
             io.rotations += 1;
         });
+        self.pinned = Default::default();
         self.log = next;
         self.poisoned = false;
         Ok(request)

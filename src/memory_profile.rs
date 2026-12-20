@@ -58,6 +58,10 @@ pub struct EventData {
 struct Event<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     journal_io: Option<crate::telemetry::JournalIo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_wait_before: Option<crate::telemetry::JournalIo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_wait_after: Option<crate::telemetry::JournalIo>,
     schema_version: u8,
     seq: u64,
     ts_unix_ms: u64,
@@ -100,6 +104,7 @@ struct Event<'a> {
 }
 
 struct State {
+    provider_wait: Option<(crate::telemetry::JournalIo, crate::telemetry::JournalIo)>,
     journal_io: Option<crate::telemetry::JournalIo>,
     sink: sink::Sink,
     seq: u64,
@@ -151,6 +156,7 @@ impl Profiler {
             branch_count: None,
             round_count: None,
             finalized: false,
+            provider_wait: None,
             journal_io: None,
         })));
         profiler.record_sample("startup_observed", EventData::default(), None, initial)?;
@@ -161,6 +167,18 @@ impl Profiler {
     pub fn event(&self, phase: &'static str, data: EventData) -> Result<(), ProfilingError> {
         let sample = sample::sample().map_err(|e| ProfilingError::new("sample", e))?;
         self.record_sample(phase, data, None, sample)
+    }
+
+    // Attach the two real snapshots to the next sample without introducing a
+    // new allocation/peak interval inside a model call.
+    pub(crate) fn provider_wait(
+        &self,
+        before: crate::telemetry::JournalIo,
+        after: crate::telemetry::JournalIo,
+    ) {
+        if let Ok(mut state) = self.0.lock() {
+            state.provider_wait = Some((before, after));
+        }
     }
 
     /// Update cumulative turn gauges before recording a boundary.
@@ -231,7 +249,10 @@ impl Profiler {
             .checked_add(1)
             .ok_or_else(|| ProfilingError::new("write", "profile sequence overflow"))?;
         state.observe_counts(&data);
+        let wait = state.provider_wait.take();
         let event = Event {
+            provider_wait_before: wait.map(|pair| pair.0),
+            provider_wait_after: wait.map(|pair| pair.1),
             journal_io: state.journal_io,
             schema_version: 1,
             seq: state.seq,

@@ -101,7 +101,7 @@ impl Turn<'_> {
             .provider_intent(reserved, intent)
             .map_err(RoundFailure::RetryStore)?;
         let admitted = permit.consume();
-        let reply = match self.round_once(requests, tools, reattempt, &basis) {
+        let reply = match self.round_once(store, requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
                 Self::reject_failure(store, reserved, &admitted, &error)?;

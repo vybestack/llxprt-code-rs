@@ -1,12 +1,37 @@
 use super::{
     records::{Message, Outcome, Payload, TurnEnd},
     store::Result,
-    LogFile, Offset, RecordKind, Request, Store, StoreError,
+    LogFile, Offset, Record, RecordKind, Request, Store, StoreError,
 };
+use std::{collections::BTreeMap, sync::Arc};
+
+// Projection, size checks, prefix hashing and transport make independent passes
+// over the same immutable chain. Share only authenticated frames for one turn.
+// Large histories still stream, and inspection and verification bypass this map.
+#[derive(Default)]
+pub(super) struct PinnedFrames {
+    bytes: usize,
+    frames: BTreeMap<Offset, Arc<Record>>,
+}
+
+impl Store {
+    fn history_record(&self, pos: Offset) -> Result<Arc<Record>> {
+        let mut pinned = self.pinned.borrow_mut();
+        if let Some(frame) = pinned.frames.get(&pos) {
+            return Ok(Arc::clone(frame));
+        }
+        let frame = Arc::new(self.log.read_at(pos)?);
+        if pinned.frames.len() < 128 && pinned.bytes + frame.body.len() <= 256 * 1024 {
+            pinned.bytes += frame.body.len();
+            pinned.frames.insert(pos, Arc::clone(&frame));
+        }
+        Ok(frame)
+    }
+}
 
 /// The borrowed descriptor pins the generation and prevents writes during a pass.
 pub struct History<'a> {
-    log: &'a LogFile,
+    store: &'a Store,
     offsets: Vec<Offset>,
     encoded_bytes: usize,
 }
@@ -33,7 +58,7 @@ impl Store {
         let mut expected_start = Some(request.start);
         while let Some(pos) = next {
             // Authenticate the link before following it. Never scan physical neighbors.
-            let frame = self.log.read_at(pos)?;
+            let frame = self.history_record(pos)?;
             match frame.kind {
                 RecordKind::TurnEnd => {
                     let end = TurnEnd::decode(&frame)?;
@@ -67,12 +92,12 @@ impl Store {
         if let [first, second, ..] = offsets.as_slice() {
             use serdes_ai::core::ModelRequestPart::{SystemPrompt, UserPrompt};
             if matches!(
-                Message::decode(&self.log.read_at(*first)?)?
+                Message::decode(&*self.history_record(*first)?)?
                     .parts
                     .as_slice(),
                 [UserPrompt(_)]
             ) && matches!(
-                Message::decode(&self.log.read_at(*second)?)?
+                Message::decode(&*self.history_record(*second)?)?
                     .parts
                     .as_slice(),
                 [SystemPrompt(_)]
@@ -81,7 +106,7 @@ impl Store {
             }
         }
         Ok(History {
-            log: &self.log,
+            store: self,
             offsets,
             encoded_bytes,
         })
@@ -113,9 +138,9 @@ impl History<'_> {
             if i != 0 {
                 hash.update(b",");
             }
-            let frame = self.log.read_at(pos)?;
+            let frame = self.store.history_record(pos)?;
             array_len += frame.body.len() as u64 + u64::from(i > 0);
-            hash.update(frame.body);
+            hash.update(&frame.body);
         }
         hash.update(b"]");
         Ok(super::InheritedPrefix {
@@ -133,7 +158,7 @@ impl History<'_> {
     }
     pub fn cursor(&self) -> HistoryCursor<'_> {
         HistoryCursor {
-            log: self.log,
+            log: &self.store.log,
             remaining: &self.offsets,
         }
     }
@@ -162,6 +187,6 @@ impl Store {
         if self.generation() != generation {
             return Err(StoreError::Stale);
         }
-        Ok(Message::decode(&self.log.read_at(offset)?)?)
+        Ok(Message::decode(&*self.history_record(offset)?)?)
     }
 }

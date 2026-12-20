@@ -24,18 +24,7 @@ impl Store {
         prompt: &str,
         cwd: &Path,
     ) -> Result<Request> {
-        let workspace = Workspace::resolve(cwd)?;
-        let unbound = self.head.workspace.cwd.is_empty() && self.log.end == Offset::FIRST.get();
-        if !unbound && workspace != self.head.workspace {
-            return Err(StoreError::Invalid(
-                "session is pinned to another workspace identity",
-            ));
-        }
-        self.idle()?;
-        self.check_evidence_tip()?;
-        if unbound {
-            self.head.workspace = workspace;
-        }
+        self.prepare_workspace(cwd)?;
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err(StoreError::Invalid("prompt exceeds session byte limit"));
         }
@@ -43,16 +32,29 @@ impl Store {
             Some(label) => Some(self.branch_end(label)?),
             None => self.head.latest_completed,
         };
-        let mut selected = tip.map(|pos| self.completed(pos)).transpose()?;
+        // Head already authenticates the last attempt and its parent. A different
+        // prompt at that same tip abandons it; do not fetch its summary or prompt.
+        let replaced = self.head.last_attempt.as_ref().filter(|a| {
+            branch.is_none()
+                && self.head.active_tip == tip
+                && tip.is_some()
+                && turn == Some(a.turn)
+                && a.prompt_hash != <[u8; 32]>::from(Sha256::digest(prompt))
+        });
+        let mut selected = if replaced.is_some() {
+            None
+        } else {
+            tip.map(|pos| self.completed(pos)).transpose()?
+        };
         let next = match &selected {
             Some(c) => c.start.turn.checked_add(1).ok_or(StoreError::Limit)?,
-            None => self.head.first_turn,
+            None => replaced.map_or(self.head.first_turn, |a| a.turn),
         };
         let target = turn.unwrap_or(next);
         if target < self.head.first_turn || target > next {
             return Err(StoreError::Invalid("turn gap beyond the selected lineage"));
         }
-        let mut parent = tip;
+        let mut parent = replaced.map_or(tip, |a| a.parent);
         let mut previous = 0;
         while let Some(c) = selected {
             if c.start.turn < target {
@@ -94,6 +96,23 @@ impl Store {
             parent,
         };
         self.reserve_turn(start)
+    }
+
+    fn prepare_workspace(&mut self, cwd: &Path) -> Result<()> {
+        let workspace = Workspace::resolve(cwd)?;
+        let unbound = self.head.workspace.cwd.is_empty() && self.log.end == Offset::FIRST.get();
+        if !unbound && workspace != self.head.workspace {
+            return Err(StoreError::Invalid(
+                "session is pinned to another workspace identity",
+            ));
+        }
+        self.idle()?;
+        self.pinned = Default::default();
+        self.check_evidence_tip()?;
+        if unbound {
+            self.head.workspace = workspace;
+        }
+        Ok(())
     }
 
     fn resume_answer(

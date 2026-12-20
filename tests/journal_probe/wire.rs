@@ -35,7 +35,7 @@ fn line(r: &mut impl BufRead) -> String {
         .to_owned()
 }
 
-fn receive(r: &mut impl BufRead, provider: &str, hold: impl FnOnce()) -> Vec<u8> {
+pub(crate) fn receive(r: &mut impl BufRead, provider: &str, hold: impl FnOnce()) -> Vec<u8> {
     let path = match provider {
         "openai" => "/v1/chat/completions",
         "anthropic" => "/v1/messages",
@@ -77,7 +77,7 @@ fn receive(r: &mut impl BufRead, provider: &str, hold: impl FnOnce()) -> Vec<u8>
     }
 }
 
-pub(super) fn serve(
+pub(crate) fn serve(
     peer: loopback::Listener,
     provider: &str,
     home: &Path,
@@ -126,7 +126,7 @@ pub(super) fn serve(
     posts
 }
 
-pub(super) fn reply(provider: &str, id: &str, tool: bool, text: &str) -> Value {
+pub(crate) fn reply(provider: &str, id: &str, tool: bool, text: &str) -> Value {
     let args = json!({"path":"fixture.txt", "max_output_bytes":16384});
     let narration = if id.starts_with("add-") {
         "n".repeat(12288)

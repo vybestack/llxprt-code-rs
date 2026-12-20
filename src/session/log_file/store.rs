@@ -52,6 +52,7 @@ pub struct Request {
 
 pub struct Store {
     pub(super) log: LogFile,
+    pub(super) pinned: std::cell::RefCell<super::history::PinnedFrames>,
     pub(super) head: Head,
     pub(super) active: Option<Turn>,
     pub(super) admitted: Option<Turn>,
@@ -130,6 +131,7 @@ impl Store {
             last_attempt: None,
         };
         let mut store = Self {
+            pinned: Default::default(),
             log,
             head,
             active: None,

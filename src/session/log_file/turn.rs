@@ -194,6 +194,7 @@ impl Store {
         batch.push(&head)?;
         self.write(batch, true)?;
         self.head = head;
+        self.pinned = Default::default();
         self.active = None;
         Ok(())
     }
