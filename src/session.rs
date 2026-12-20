@@ -12,6 +12,7 @@ pub const MAX_BRANCHES: usize = 4096;
 pub const MAX_TOOL_ENTRIES: usize = 20_000;
 
 mod gateway;
+mod ingress;
 pub(crate) mod keyed_digest;
 pub(crate) mod messages;
 mod output_ownership;
@@ -208,6 +209,7 @@ pub struct SessionStore {
     pub session_id: String,
     inner: Arc<Mutex<Store>>,
     observations: Mutex<telemetry::Observations>,
+    ingress: Mutex<Option<ingress::Runtime>>,
 }
 
 pub(crate) fn open_regular_at(
@@ -295,6 +297,7 @@ impl SessionStore {
             session_id: session.id.clone(),
             inner: Arc::new(Mutex::new(inner)),
             observations: Default::default(),
+            ingress: Default::default(),
         })
     }
     pub(crate) fn log(&self) -> Result<MutexGuard<'_, Store>, StoreError> {

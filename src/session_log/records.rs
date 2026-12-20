@@ -213,12 +213,25 @@ pub struct ToolStart {
 
 #[derive(Serialize, Deserialize)]
 pub struct ToolResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admission: Option<Admission>,
     pub id: String,
     pub ok: bool,
     pub refused: bool,
     pub compact: String,
     /// Admitted, sanitized output only. Never persist quarantined bytes.
     pub live: Option<String>,
+}
+
+/// For pass and digest verdicts the admitted bytes already live in the result.
+/// A drop stub must never replace the evidence in a range read.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Admission {
+    pub checkpoint: super::ContextCheckpoint,
+    pub events: Vec<serde_json::Value>,
+    pub start: u64,
+    pub handle: String,
+    pub dropped: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

@@ -138,6 +138,35 @@ impl Turn {
                 {
                     return Err(StoreError::Transition);
                 }
+                if let Some(admission) = result.admission {
+                    let bytes = admission
+                        .dropped
+                        .as_ref()
+                        .or(result.live.as_ref())
+                        .unwrap_or(&result.compact)
+                        .as_bytes();
+                    let previous = &self.context.checkpoint;
+                    if admission.start != previous.spine_len
+                        || admission.checkpoint.spine_len
+                            != admission
+                                .start
+                                .checked_add(bytes.len() as u64)
+                                .ok_or(StoreError::Limit)?
+                        || admission.checkpoint.applied
+                            != previous.applied.checked_add(1).ok_or(StoreError::Limit)?
+                        || admission.handle
+                            != crate::context_store::spine::SpineFrame::canonical_handle(
+                                admission.start,
+                                bytes,
+                            )
+                    {
+                        return Err(StoreError::Transition);
+                    }
+                    self.context
+                        .apply(super::policy::Delta::Checkpoint(Box::new(
+                            admission.checkpoint,
+                        )))?;
+                }
                 self.totals.tool_entries += 1;
                 self.totals.result_bytes += result.compact.len();
                 self.phase = Phase::ResultMessage;

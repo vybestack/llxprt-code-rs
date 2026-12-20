@@ -50,6 +50,8 @@ pub struct ContextCheckpoint {
     pub kernel_chain: (u64, u64),
     pub applied: u64,
     pub spine_len: u64,
+    #[serde(default)]
+    pub region_admitted: u64,
     pub spine_digest: u64,
     pub logical_time: u64,
     #[serde(with = "Mode")]
@@ -72,6 +74,7 @@ impl Default for ContextCheckpoint {
             kernel_chain: (FIRST_SEQUENCE, GENESIS_CHECKSUM),
             applied: 0,
             spine_len: 0,
+            region_admitted: 0,
             spine_digest: 0,
             logical_time: 0,
             mode: StoreMode::Normal,

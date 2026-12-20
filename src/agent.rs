@@ -626,7 +626,7 @@ impl Turn<'_> {
         round: &mut RoundRecord,
         call: &ToolCall,
         position: (usize, usize),
-    ) -> Result<(), ToolCallFailure> {
+    ) -> Result<Option<crate::session_log::records::Admission>, ToolCallFailure> {
         // `position` is `(index, total)` packed into one argument so the call site and
         // the signature stay inside clippy's argument budget now that the session store
         // handle is threaded in for pre-entry compaction.
@@ -678,7 +678,7 @@ impl Turn<'_> {
         // record yields two projections (#66): the live sanitized admitted content
         // the provider sees and the turn budget charges, and the compact persisted
         // representation the round and checkpoint keep.
-        let projection = store
+        let (projection, admission) = store
             .compact_tool_result(&call.name, &text)
             .map_err(ToolCallFailure::Session)?;
         attempt.usage.output_bytes = attempt
@@ -692,7 +692,7 @@ impl Turn<'_> {
             &projection.live,
         ));
         round.calls.push(tool_call_record(call, ok, projection));
-        Ok(())
+        Ok(admission)
     }
 
     fn request_next_round(

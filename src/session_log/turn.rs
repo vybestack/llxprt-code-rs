@@ -108,6 +108,14 @@ impl Store {
     }
     /// Supply only the sanitized output admitted by ingress, never raw tool bytes.
     pub fn complete_tool(&mut self, r: &Request, call: &ToolCallRecord) -> Result<()> {
+        self.complete_admitted_tool(r, call, None)
+    }
+    pub(crate) fn complete_admitted_tool(
+        &mut self,
+        r: &Request,
+        call: &ToolCallRecord,
+        admission: Option<Admission>,
+    ) -> Result<()> {
         let turn = self.current(r)?;
         let next = turn.pending.front().ok_or(StoreError::Transition)?;
         if next.id != call.id
@@ -118,6 +126,7 @@ impl Store {
         }
         let mut batch = Batch::new(&self.log, Some(turn.tip));
         let result = ToolResult {
+            admission,
             id: call.id.clone(),
             ok: call.ok,
             refused: call.refused,

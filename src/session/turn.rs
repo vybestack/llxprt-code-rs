@@ -11,7 +11,7 @@ pub struct ToolResultProjection {
 
 impl ToolResultProjection {
     /// Below-threshold behavior: one string, both projections identical.
-    fn verbatim(text: String) -> Self {
+    pub(super) fn verbatim(text: String) -> Self {
         Self {
             live: text.clone(),
             persisted: text,
@@ -44,8 +44,11 @@ impl SessionStore {
         &self,
         r: &ReservedRequest,
         call: &ToolCallRecord,
+        admission: Option<session_log::records::Admission>,
     ) -> Result<(), StoreError> {
-        Ok(self.log()?.complete_tool(&r.request, call)?)
+        Ok(self
+            .log()?
+            .complete_admitted_tool(&r.request, call, admission)?)
     }
     pub(crate) fn finalize(
         &self,

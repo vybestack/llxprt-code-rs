@@ -60,7 +60,7 @@ impl super::Turn<'_> {
         attempt.rounds.push(round);
         for call in &attempt.rounds.last().expect("recorded round").calls[emitted_prefix..] {
             store
-                .complete_provider_tool(reserved, call)
+                .complete_provider_tool(reserved, call, None)
                 .map_err(AgentError::from_store)?;
             self.emit_result(reserved.turn, attempt.rounds.len(), call)
                 .map_err(|error| {
@@ -94,11 +94,14 @@ impl super::Turn<'_> {
                 },
             )?;
             let outcome = self.execute_one_call(config, store, attempt, round, call, position);
-            if let Err(failure) = outcome {
-                return Err(self.tool_failure(store, reserved, failure, &attempt.rounds));
-            }
+            let admission = outcome
+                .map_err(|failure| self.tool_failure(store, reserved, failure, &attempt.rounds))?;
             store
-                .complete_provider_tool(reserved, round.calls.last().expect("admitted call record"))
+                .complete_provider_tool(
+                    reserved,
+                    round.calls.last().expect("admitted call record"),
+                    admission,
+                )
                 .map_err(AgentError::from_store)?;
             if let Err(error) = self.emit_result(
                 reserved.turn,
