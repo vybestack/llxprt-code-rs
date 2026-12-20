@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>llxprt-code-rs: one log file per session</title>
+<style>
+  :root { --fg:#1d2330; --muted:#5b6475; --line:#d6dbe4; --bg:#f7f8fb; --blue:#2f6fde; --red:#c8443a; --green:#2c8a4b; --amber:#b7791f; }
+  * { box-sizing:border-box; }
+  body { font:16px/1.55 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; color:var(--fg); margin:0; background:#fff; }
+  main { max-width:1040px; margin:0 auto; padding:32px 28px 80px; }
+  h1 { font-size:30px; margin:0 0 6px; }
+  h2 { font-size:22px; margin:44px 0 10px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:17px; margin:26px 0 8px; }
+  p.lead { color:var(--muted); margin-top:0; }
+  nav { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px 18px; margin:22px 0; }
+  nav a { color:var(--blue); text-decoration:none; margin-right:16px; white-space:nowrap; }
+  table { border-collapse:collapse; width:100%; margin:12px 0 18px; font-size:14.5px; }
+  th, td { border:1px solid var(--line); padding:7px 10px; text-align:left; vertical-align:top; }
+  th { background:var(--bg); font-weight:600; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  code { font:13.5px ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--bg); padding:1px 4px; border-radius:4px; }
+  pre { font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px 14px; overflow-x:auto; }
+  .cols { display:grid; grid-template-columns:1fr 1fr; gap:22px; }
+  .card { border:1px solid var(--line); border-radius:10px; padding:14px 18px; }
+  .card.bad { border-color:#efc2bd; background:#fdf6f5; }
+  .card.good { border-color:#bfe0c9; background:#f5fbf7; }
+  .tag { display:inline-block; font-size:12px; padding:1px 8px; border-radius:10px; background:var(--bg); border:1px solid var(--line); color:var(--muted); }
+  .q { border-left:4px solid var(--amber); background:#fffaf0; padding:10px 14px; margin:12px 0; }
+  svg text { font-family:-apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+  .small { font-size:13.5px; color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>One log file per session</h1>
+<p class="lead">Design for replacing the current session storage in llxprt-code-rs. Draft for review, 2026-12-20. Nothing here is implemented yet.</p>
+
+<nav>
+  <a href="#today">1. What is on disk today</a>
+  <a href="#layout">2. New layout</a>
+  <a href="#file">3. Inside the file</a>
+  <a href="#turn">4. One turn, step by step</a>
+  <a href="#branches">5. Retries and old branches</a>
+  <a href="#compress">6. Compression</a>
+  <a href="#lock">7. Locking</a>
+  <a href="#crash">8. Crashes</a>
+  <a href="#crypto">9. Encryption</a>
+  <a href="#delete">10. What gets deleted</a>
+  <a href="#tests">11. How we know it works</a>
+  <a href="#questions">12. Questions for you</a>
+</nav>
+
+<h2 id="today">1. What is on disk today</h2>
+
+<p>Every session is a directory. Over time each concern got its own store: an event log, a separate provider-request ledger, a context store with its own packs and index, a tool-round archive, interruption markers, nonce bookkeeping, and in format 13 a tree of index pages written as one file per page. Each store has its own manifest and its own integrity proof.</p>
+
+<table>
+  <tr><th>Session</th><th class="num">Files</th><th class="num">On disk</th><th>Source</th></tr>
+  <tr><td>Glimmer smoke, 2 short turns, format 13</td><td class="num">68</td><td class="num">320 KB</td><td>smoke run, 2026-12-19</td></tr>
+  <tr><td>Test store, 4 turns with 8 KB tool output</td><td class="num">265</td><td class="num">1.7 MB</td><td>heap matrix fixture</td></tr>
+  <tr><td>Same, plus 310 abandoned retries</td><td class="num">39,000</td><td class="num">213 MB</td><td>heap matrix fixture; 37,436 are page files</td></tr>
+  <tr><td>Your <code>code-rs-sessions</code> folder on this Mac</td><td class="num">15,456</td><td class="num">1.6 GB</td><td>1,606 session directories, mostly older formats</td></tr>
+</table>
+
+<h3>The 68 files of a two-turn session</h3>
+<table>
+  <tr><th class="num">Files</th><th>Name</th><th>What it is for</th></tr>
+  <tr><td class="num">38</td><td><code>journal-pages/&lt;hash&gt;</code></td><td>Format 13 index pages. Every update writes several new page files and never deletes the old ones. About 110 new files per turn.</td></tr>
+  <tr><td class="num">13</td><td><code>context/*</code></td><td>The provider-request store: saved request records in pack files, an index, metadata, checkpoints, epochs, an event log, a manifest, a key chain marker.</td></tr>
+  <tr><td class="num">5</td><td><code>round-index-*</code>, <code>round-data-*</code></td><td>Tool-round archive, separate files per branch.</td></tr>
+  <tr><td class="num">3</td><td><code>segment-*.log</code>, <code>snapshot-*.json</code>, <code>session.manifest.json</code></td><td>The actual event log, a snapshot, and a manifest naming both.</td></tr>
+  <tr><td class="num">2</td><td><code>provider-turn-ledger.*</code></td><td>A second log of send, reply and tool records.</td></tr>
+  <tr><td class="num">2 to 4</td><td><code>interruption-*</code></td><td>Markers written when a tool is interrupted, because a signal handler cannot take the store lock.</td></tr>
+  <tr><td class="num">6</td><td>lock files, nonce high-water, vault key, locator, stage file</td><td>Locks and encryption nonce bookkeeping.</td></tr>
+</table>
+
+<p>Each turn also renews a one-hour "lease" on the session while waiting on the model. In format 13 every renewal rewrote index pages and synced them to disk. Near 300 abandoned retries a single turn took minutes, mostly opening page files and doing those renewals.</p>
+
+<h2 id="layout">2. New layout</h2>
+
+<div class="cols">
+  <div class="card bad">
+    <span class="tag">today</span>
+    <pre>code-rs-sessions/
+  my-session/
+    session.manifest.json
+    snapshot-3-41.json
+    segment-3-41.log
+    provider-turn-ledger.log
+    provider-turn-ledger.manifest
+    round-index-…-head.json   (per branch)
+    round-index-…-p0.json     (per branch)
+    round-data-…-s0.dat       (per branch)
+    interruption-….signal     (per tool)
+    interruption-….tool.json  (per tool)
+    journal-locator
+    journal-round-stage.json
+    context-vault-key
+    context-nonce-high-water
+    .lock  .context-nonce.lock
+    context/committed/  (13 files)
+    journal-pages/      (38 to 37,000 files)</pre>
+  </div>
+  <div class="card good">
+    <span class="tag">proposed</span>
+    <pre>code-rs-sessions/
+  .key                     one per user, 32 bytes
+  my-session.0001.log      before the first compression
+  my-session.0002.log      current
+</pre>
+    <p>A session is one append-only file. Compression starts a new file for the same session name, and the file before it is kept so you can still read it. When a third would appear, the oldest is deleted. So a session never has more than 2 files.</p>
+    <p>The encryption key moves out of each session into one file for all sessions.</p>
+    <p>No directories per session, no lock files, no manifests, no index files.</p>
+  </div>
+</div>
+
+<h2 id="file">3. Inside the file</h2>
+
+<p>The file is a 64-byte header followed by records. Records are only ever appended. Nothing in the file is rewritten.</p>
+
+<svg viewBox="0 0 980 120" width="100%" role="img" aria-label="file layout">
+  <rect x="5" y="30" width="110" height="50" fill="#e8eefc" stroke="#2f6fde"/><text x="60" y="60" text-anchor="middle" font-size="14">header 64 B</text>
+  <rect x="115" y="30" width="120" height="50" fill="#fff" stroke="#5b6475"/><text x="175" y="52" text-anchor="middle" font-size="13">Seed or</text><text x="175" y="68" text-anchor="middle" font-size="13">TurnStart</text>
+  <rect x="235" y="30" width="100" height="50" fill="#fff" stroke="#5b6475"/><text x="285" y="60" text-anchor="middle" font-size="13">Message</text>
+  <rect x="335" y="30" width="100" height="50" fill="#fff" stroke="#5b6475"/><text x="385" y="60" text-anchor="middle" font-size="13">SendIntent</text>
+  <rect x="435" y="30" width="100" height="50" fill="#fff" stroke="#5b6475"/><text x="485" y="60" text-anchor="middle" font-size="13">Reply</text>
+  <rect x="535" y="30" width="100" height="50" fill="#fff" stroke="#5b6475"/><text x="585" y="60" text-anchor="middle" font-size="13">ToolResult</text>
+  <rect x="635" y="30" width="60" height="50" fill="#fff" stroke="#5b6475"/><text x="665" y="60" text-anchor="middle" font-size="13">…</text>
+  <rect x="695" y="30" width="100" height="50" fill="#fff" stroke="#5b6475"/><text x="745" y="60" text-anchor="middle" font-size="13">TurnEnd</text>
+  <rect x="795" y="30" width="100" height="50" fill="#eaf6ee" stroke="#2c8a4b"/><text x="845" y="60" text-anchor="middle" font-size="13">Head</text>
+  <text x="900" y="60" font-size="13" fill="#5b6475">→ appends</text>
+  <text x="845" y="105" text-anchor="middle" font-size="12" fill="#2c8a4b">last record: where to resume</text>
+</svg>
+
+<h3>File header (64 bytes, plain)</h3>
+<table>
+  <tr><th>Bytes</th><th>Field</th><th>Notes</th></tr>
+  <tr><td>0 to 7</td><td>magic <code>LLXSLOG\0</code></td><td>Identifies the file type.</td></tr>
+  <tr><td>8 to 9</td><td>format version</td><td>14. Older session directories are refused, not converted.</td></tr>
+  <tr><td>10 to 15</td><td>reserved, zero</td><td></td></tr>
+  <tr><td>16 to 31</td><td>random salt</td><td>Mixed into this file's encryption key.</td></tr>
+  <tr><td>32 to 39</td><td>generation number</td><td>1 for a new session, +1 per compression.</td></tr>
+  <tr><td>40 to 47</td><td>creation time</td><td>Seconds since 1970.</td></tr>
+  <tr><td>48 to 63</td><td>reserved, zero</td><td></td></tr>
+</table>
+
+<h3>One record</h3>
+<svg viewBox="0 0 980 90" width="100%" role="img" aria-label="record layout">
+  <rect x="5"   y="20" width="70"  height="40" fill="#e8eefc" stroke="#2f6fde"/><text x="40"  y="45" text-anchor="middle" font-size="12">length 4</text>
+  <rect x="75"  y="20" width="55"  height="40" fill="#e8eefc" stroke="#2f6fde"/><text x="102" y="45" text-anchor="middle" font-size="12">kind 1</text>
+  <rect x="130" y="20" width="55"  height="40" fill="#e8eefc" stroke="#2f6fde"/><text x="157" y="45" text-anchor="middle" font-size="12">flags 1</text>
+  <rect x="185" y="20" width="55"  height="40" fill="#e8eefc" stroke="#2f6fde"/><text x="212" y="45" text-anchor="middle" font-size="12">zero 2</text>
+  <rect x="240" y="20" width="90"  height="40" fill="#e8eefc" stroke="#2f6fde"/><text x="285" y="45" text-anchor="middle" font-size="12">back 8</text>
+  <rect x="330" y="20" width="90"  height="40" fill="#e8eefc" stroke="#2f6fde"/><text x="375" y="45" text-anchor="middle" font-size="12">nonce 12</text>
+  <rect x="420" y="20" width="300" height="40" fill="#fff" stroke="#5b6475"/><text x="570" y="45" text-anchor="middle" font-size="12">body, encrypted (length bytes)</text>
+  <rect x="720" y="20" width="90"  height="40" fill="#f3e9fb" stroke="#7a49a5"/><text x="765" y="45" text-anchor="middle" font-size="12">tag 16</text>
+  <rect x="810" y="20" width="80"  height="40" fill="#fdf3e3" stroke="#b7791f"/><text x="850" y="45" text-anchor="middle" font-size="12">length 4</text>
+  <rect x="890" y="20" width="80"  height="40" fill="#fdf3e3" stroke="#b7791f"/><text x="930" y="45" text-anchor="middle" font-size="12">magic 4</text>
+  <text x="5" y="80" font-size="12" fill="#5b6475">28-byte header, body, 16-byte tag, 8-byte trailer: 52 bytes of overhead per record</text>
+</svg>
+
+<table>
+  <tr><th>Field</th><th>Meaning</th></tr>
+  <tr><td>length</td><td>Body size in bytes.</td></tr>
+  <tr><td>kind</td><td>Which record this is (table below).</td></tr>
+  <tr><td>back</td><td>File offset of the previous record in the same conversation thread, or 0 at the start. Following <code>back</code> from the newest record walks the current conversation backwards and skips everything else.</td></tr>
+  <tr><td>nonce, tag</td><td>Encryption of the body (section 9). The tag also covers the record header, the record's own offset, and the previous record's tag, so a record cannot be moved, removed or swapped without detection.</td></tr>
+  <tr><td>trailer</td><td>Length again plus a fixed magic. Lets the reader find the last record by reading the final 8 bytes of the file, and walk backwards record by record.</td></tr>
+</table>
+
+<h3>Record kinds</h3>
+<table>
+  <tr><th>Kind</th><th>Holds</th><th>Written when</th></tr>
+  <tr><td>Seed</td><td>Name and final tag of the previous generation's file, and the compressed history that starts this one.</td><td>First record after a compression.</td></tr>
+  <tr><td>TurnStart</td><td>Turn number, prompt, working directory, settings digest, offset of the previous turn's end.</td><td>Start of each turn or retry.</td></tr>
+  <tr><td>Message</td><td>One history entry exactly as it is sent to the model: user prompt, assistant text, tool call, or tool result. These are the bytes the request body is built from.</td><td>As the conversation grows.</td></tr>
+  <tr><td>SendIntent</td><td>Request size and digest, attempt number.</td><td>Before each model request.</td></tr>
+  <tr><td>Reply</td><td>The model's reply and usage.</td><td>After the reply is complete and validated.</td></tr>
+  <tr><td>ToolStart</td><td>Tool call id, name, argument digest.</td><td>Before running a tool.</td></tr>
+  <tr><td>ToolResult</td><td>Result as kept in history, and the full output if it was trimmed.</td><td>After the tool finishes.</td></tr>
+  <tr><td>Policy</td><td>Settings that persist across turns, such as the digest size floor.</td><td>When they change.</td></tr>
+  <tr><td>Telemetry</td><td>Timing and token counts for the turn.</td><td>End of turn.</td></tr>
+  <tr><td>TurnEnd</td><td>Outcome: completed with summary, failed with error, or interrupted.</td><td>End of turn.</td></tr>
+  <tr><td>Head</td><td>Offset of the newest record in the current conversation, turn count, running totals, current policy values.</td><td>After every TurnEnd and after a Seed. Always the last record of a cleanly closed file.</td></tr>
+</table>
+
+<h2 id="turn">4. One turn, step by step</h2>
+
+<p>Example: a resumed session, the model asks for one tool, then answers.</p>
+
+<table>
+  <tr><th>#</th><th>Step</th><th>Reads</th><th>Appends</th><th>Disk sync</th></tr>
+  <tr><td>1</td><td>Open the file and take the lock</td><td>64-byte header, last 8 bytes, the Head record</td><td></td><td></td></tr>
+  <tr><td>2</td><td>Start the turn</td><td></td><td>TurnStart, Message (prompt)</td><td></td></tr>
+  <tr><td>3</td><td>Before the first request</td><td></td><td>SendIntent</td><td>1</td></tr>
+  <tr><td>4</td><td>Stream the request body</td><td>Message records of this conversation only, one at a time, by following <code>back</code></td><td></td><td></td></tr>
+  <tr><td>5</td><td>Reply arrives with a tool call</td><td></td><td>Reply, Message (assistant call), ToolStart</td><td>2</td></tr>
+  <tr><td>6</td><td>Tool finishes</td><td></td><td>ToolResult, Message (result)</td><td>3</td></tr>
+  <tr><td>7</td><td>Second request</td><td>Same conversation records</td><td>SendIntent</td><td>4</td></tr>
+  <tr><td>8</td><td>Final reply</td><td></td><td>Reply, Message (answer), Telemetry, TurnEnd, Head</td><td>5</td></tr>
+  <tr><td>9</td><td>Exit</td><td></td><td></td><td>lock released by the OS</td></tr>
+</table>
+
+<p>Each sync marks a point we must not lose: the request was about to be sent, the reply and the tools it asked for, the tool result, the end of the turn. A turn with <i>n</i> tool rounds does about 2 + 2<i>n</i> syncs. Today the same fixture does 237. Nothing else is written while waiting on the model.</p>
+
+<p>Memory held during a turn: the header, the Head, the list of record offsets in the current conversation, and one record at a time while streaming. Abandoned retries and older turns that the conversation does not include are never read.</p>
+
+<h2 id="branches">5. Retries and old branches</h2>
+
+<p>Running <code>--turn 3</code> again does not change anything already written. It appends a new TurnStart whose <code>back</code> points at the end of turn 2. The earlier attempt at turn 3 stays in the file, but nothing points to it anymore, so it is never read during a turn.</p>
+
+<svg viewBox="0 0 980 150" width="100%" role="img" aria-label="branches by back pointer">
+  <defs><marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#5b6475"/></marker></defs>
+  <rect x="20" y="55" width="120" height="40" fill="#fff" stroke="#5b6475"/><text x="80" y="80" text-anchor="middle" font-size="13">turn 1</text>
+  <rect x="200" y="55" width="120" height="40" fill="#fff" stroke="#5b6475"/><text x="260" y="80" text-anchor="middle" font-size="13">turn 2</text>
+  <rect x="380" y="15" width="150" height="40" fill="#f4f4f4" stroke="#aab"/><text x="455" y="40" text-anchor="middle" font-size="13" fill="#888">turn 3, first try</text>
+  <rect x="580" y="95" width="150" height="40" fill="#eaf6ee" stroke="#2c8a4b"/><text x="655" y="120" text-anchor="middle" font-size="13">turn 3, retry</text>
+  <rect x="790" y="95" width="120" height="40" fill="#eaf6ee" stroke="#2c8a4b"/><text x="850" y="120" text-anchor="middle" font-size="13">Head</text>
+  <line x1="200" y1="75" x2="142" y2="75" stroke="#5b6475" marker-end="url(#ar)"/>
+  <line x1="380" y1="35" x2="322" y2="68" stroke="#aab" marker-end="url(#ar)"/>
+  <line x1="580" y1="115" x2="322" y2="82" stroke="#5b6475" marker-end="url(#ar)"/>
+  <line x1="790" y1="115" x2="732" y2="115" stroke="#2c8a4b" marker-end="url(#ar)"/>
+  <text x="20" y="145" font-size="12" fill="#5b6475">Arrows are back offsets. In the file, the records sit in the order they were written: 1, 2, 3 first try, 3 retry, Head.</text>
+</svg>
+
+<p>A branch is identified by the file offset of its TurnStart, so <code>--branch</code> and <code>transcript</code> jump straight to it. Reading an old branch reads only that branch's records. The current cost per abandoned branch in memory and per turn goes away.</p>
+
+<h2 id="compress">6. Compression</h2>
+
+<ol>
+  <li>Build the compressed history from the current conversation.</li>
+  <li>Create <code>my-session.0003.log</code>, write the header and a Seed record holding the compressed history and a link to <code>0002</code> (its name and final tag), then a Head. Sync the file and the folder.</li>
+  <li>From now on the session is <code>0003</code>. Delete <code>0001</code>, so only <code>0002</code> and <code>0003</code> remain.</li>
+</ol>
+<p>If the process dies during step 2, the new file has no Head and is deleted on the next open. The session continues from <code>0002</code>. <code>transcript --previous</code> reads the kept older generation.</p>
+
+<h2 id="lock">7. Locking</h2>
+
+<p>One lock: the CLI asks the OS for an exclusive lock on the session file when it opens it and keeps it until it exits. If you start a second CLI on the same session it gets "session busy" immediately. The OS drops the lock when the process exits or crashes, so there is no stale claim to clean up.</p>
+
+<p>Removed: the one-hour lease, lease renewals during model calls and tools, owner IDs in every record, reclaiming expired reservations, the session promotion fence, the separate nonce lock and the lock files.</p>
+
+<p class="small">Without any lock, two CLIs appending to the same file at once would interleave records and break the file. The OS lock is one call at open and nothing at runtime.</p>
+
+<h2 id="crash">8. Crashes</h2>
+<table>
+  <tr><th>Process dies…</th><th>Next open finds</th><th>What happens</th></tr>
+  <tr><td>while appending a record</td><td>A partial record at the end (trailer or tag does not check)</td><td>The partial bytes are cut off. Everything before it is intact.</td></tr>
+  <tr><td>after SendIntent, before Reply</td><td>An open turn ending in SendIntent</td><td>The request may or may not have reached the model. The turn is reported as interrupted. Resume sends a new request.</td></tr>
+  <tr><td>after ToolStart, before ToolResult</td><td>An open turn ending in ToolStart</td><td>The tool is reported as interrupted and is not run again automatically, since it may have changed files.</td></tr>
+  <tr><td>after TurnEnd, before Head</td><td>TurnEnd as the last record</td><td>The turn is complete. A Head is written on open.</td></tr>
+  <tr><td>during compression</td><td>A new file without a Head</td><td>The new file is deleted. The session continues from the previous file.</td></tr>
+</table>
+<p>To find the state after a crash, the reader walks back from the end of the file only until it reaches the last Head. That is at most one turn of records.</p>
+
+<h2 id="crypto">9. Encryption</h2>
+<ul>
+  <li>One 32-byte key per user in <code>code-rs-sessions/.key</code>, readable only by you. Each session file gets its own key derived from that key, the file's salt and the session name.</li>
+  <li>Each record body is encrypted with AES-256-GCM using a fresh random nonce stored in the record. That removes the nonce reservation files and locks we have today.</li>
+  <li>Headers stay readable so the file can be walked without decrypting, but they are covered by the tag, so they cannot be changed undetected.</li>
+  <li>Normal turns check only the records they read. Damage in an abandoned branch shows up if you open that branch, or when you run <code>verify</code>, which checks every record and the whole chain. This is the trade-off you approved.</li>
+</ul>
+
+<h2 id="delete">10. What gets deleted</h2>
+<h3>In the code</h3>
+<ul>
+  <li>Format 13 index pages, the journal locator and promotion, page batching and nonce reuse added last week.</li>
+  <li>The separate provider-turn ledger, the context store's packs, index, metadata, checkpoints and manifest, the round archive and its frontiers, snapshots and segment rotation, interruption files.</li>
+  <li>Leases, renewals, reclaim, owner fencing, the tool lease heartbeat, nonce reservation.</li>
+</ul>
+<p><code>src/session</code> is 23,407 lines today. Most of it is the stores and the checks that keep them consistent with each other, and it is replaced by one writer, one reader and the record definitions. Request bodies stay byte for byte what they are now; that is checked against the existing wire fixtures.</p>
+
+<h3>On your Mac</h3>
+<p>1,606 old session directories, 15,456 files, 1.6 GB in <code>~/Library/Preferences/llxprt-code/code-rs-sessions</code>. The new build cannot read them. Plus 630 MB of measurement stores in the ext3 evidence folder. Delete once you say so.</p>
+
+<h2 id="tests">11. How we know it works</h2>
+<table>
+  <tr><th>Test</th><th>Pass when</th></tr>
+  <tr><td>Files per session</td><td>Never more than 2 session files, including across 3 compressions.</td></tr>
+  <tr><td>Abandoned retries, 0 to 640</td><td>Same request bytes; per-turn time, reads, syncs and memory do not grow with the number of abandoned retries.</td></tr>
+  <tr><td>Disk size</td><td>File size is the content plus about 52 bytes per record.</td></tr>
+  <tr><td>Syncs per turn</td><td>2 plus 2 per tool round.</td></tr>
+  <tr><td>Crash at every append</td><td>Kill the process at each record boundary and mid-record; the next open reports the expected state, never runs a tool twice, never loses a synced record.</td></tr>
+  <tr><td>Tampering</td><td>Changing, moving, removing or swapping any record is detected when it is read and by <code>verify</code>.</td></tr>
+  <tr><td>Second CLI</td><td>Gets "session busy" while the first runs, and opens normally after the first exits or is killed.</td></tr>
+  <tr><td>Wire identity</td><td>Existing Chat, Codex, Responses and Anthropic request fixtures unchanged.</td></tr>
+  <tr><td>Live</td><td>Glimmer two-turn smoke with a tool call.</td></tr>
+</table>
+
+<h2 id="questions">12. Questions for you</h2>
+<div class="q">Keep one older generation after compression, as drawn here, or delete it right away so a session is always exactly one file?</div>
+<div class="q">OK to delete the 1,606 old session directories (1.6 GB) and the measurement stores once the new build is in?</div>
+<div class="q">Is the single OS lock acceptable, or do you want no lock at all and accept a broken file if two CLIs run the same session at once?</div>
+<div class="q">Telemetry lives in the same file in this design. Fine, or drop it from the session and keep it only in <code>--mem-profile</code> output?</div>
+
+</main>
+</body>
+</html>
