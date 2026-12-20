@@ -1,7 +1,7 @@
 //! Versioned report schema for context evals.
 //! Cache accounting is loaded from the runtime-owned epoch accounting when available.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 
 use crate::context_eval::REQUEST_SHAPE_DIGEST_KEY;
@@ -112,6 +112,9 @@ pub fn cache_block_from_session(session_dir: Option<&Path>) -> Value {
         Ok(cache) => cache,
         Err(e) => return json!({"class":"corrupt","error":e}),
     };
+    measured_cache(cache)
+}
+pub(super) fn measured_cache(cache: crate::context_policy::cache::EpochCache) -> Value {
     if let Err(e) = cache.validate() {
         return json!({"class":"corrupt", "error":e.to_string()});
     }

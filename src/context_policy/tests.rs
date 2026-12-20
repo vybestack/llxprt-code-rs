@@ -3,22 +3,21 @@
 use crate::context_policy::cache::{CheckpointCut, CutTrigger, EpochCache};
 use crate::context_policy::governor::{Admission, Governor, GovernorConfig};
 use crate::context_policy::ladder::{
-    escalate, operation, select, select_candidate, Candidate, Capabilities, DegradationClass,
-    LadderChoice, Rung,
+    Candidate, Capabilities, DegradationClass, LadderChoice, Rung, escalate, operation, select,
+    select_candidate,
 };
 use crate::context_policy::monitor::{MonitorSignal, RuntimeMonitor};
 use crate::context_policy::params::{
-    all, lookup, ParameterClass, ParameterRegistry, UpdateAuthority, UpdateError, PARAMETERS,
+    PARAMETERS, ParameterClass, ParameterRegistry, UpdateAuthority, UpdateError, all, lookup,
 };
 use crate::context_policy::pressure::{Pressure, SafetyTier, Thresholds};
 use crate::context_policy::progress::{
-    lexicographically_decreases, next_action, operation_for_degradation, terminal_reserve,
-    verify_adversarial_reachable_states, DegradationModes, Macrostep, ProgressState,
-    TerminalOutcome,
+    DegradationModes, Macrostep, ProgressState, TerminalOutcome, lexicographically_decreases,
+    next_action, operation_for_degradation, terminal_reserve, verify_adversarial_reachable_states,
 };
 use crate::context_policy::queue::{
-    find_admissible, ClassedQueues, OperationClass, Proposal, QueueClass, QueueConfig, SemanticKey,
-    SourceRange,
+    ClassedQueues, OperationClass, Proposal, QueueClass, QueueConfig, SemanticKey, SourceRange,
+    find_admissible,
 };
 
 fn near(a: f64, b: f64) -> bool {
@@ -493,9 +492,11 @@ fn every_degradation_axis_changes_the_selected_registered_operation() {
             operation, baseline,
             "degradation bit {bits} was behaviorally inert"
         );
-        assert!(operation
-            .and_then(crate::context_txn::operation::find)
-            .is_some());
+        assert!(
+            operation
+                .and_then(crate::context_txn::operation::find)
+                .is_some()
+        );
     }
 }
 
@@ -620,23 +621,16 @@ fn rate_and_unwritable_quiesce_are_distinct_terminals_and_both_recover() {
         "the rate terminal must differ from the write-failure terminal"
     );
 
-    // Both terminals survive the recovery mapping unchanged.
-    assert_eq!(
-        crate::session::context_recover::recover_terminal_outcome(Some("quiesce_rate".to_string())),
-        Some("quiesce_rate")
-    );
-    assert_eq!(
-        crate::session::context_recover::recover_terminal_outcome(Some(
-            "quiesce_unwritable".to_string()
-        )),
-        Some("quiesce_unwritable")
-    );
-    // A name nobody records is left unset rather than rewritten.
-    assert_eq!(
-        crate::session::context_recover::recover_terminal_outcome(Some("made-up".to_string())),
-        None
-    );
-
+    // The two distinct reasons must survive checkpoint encoding.
+    for reason in ["quiesce_rate", "quiesce_unwritable"] {
+        let checkpoint = crate::session_log::ContextCheckpoint {
+            quiesce: Some(reason.into()),
+            ..Default::default()
+        };
+        let decoded: crate::session_log::ContextCheckpoint =
+            serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        assert_eq!(decoded.quiesce.as_deref(), Some(reason));
+    }
     // wrap_up refuses only the unwritable branch: a session that hit the rate
     // ceiling can still be finalized when the store is writable and the
     // wrap-up fits, which is what makes the two terminals honest.

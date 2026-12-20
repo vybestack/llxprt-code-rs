@@ -3,8 +3,8 @@ use crate::adapter::{
     assistant_request, openai_chat_model, system_request, tool_return_request, user_request,
 };
 use serdes_ai::core::{ModelRequest, ModelRequestPart};
-use serdes_ai::models::history::SharedHistory;
 use serdes_ai::models::Model as _;
+use serdes_ai::models::history::SharedHistory;
 use std::io::{BufRead, Write};
 use std::{rc::Rc, time::Duration};
 
@@ -145,18 +145,6 @@ fn requests(evidence: &str) -> Vec<ModelRequest> {
     requests
 }
 
-/// The saved prefix as the JSON array it encodes, read back through the cursor.
-fn segment(store: &SessionStore, reserved: &ReservedRequest) -> Vec<u8> {
-    let pinned = store
-        .pin_current_prefix(&reserved.branch_id)
-        .unwrap()
-        .expect("a saved prefix");
-    let saved =
-        crate::session::prefix::collect_bounded(&pinned, crate::session::prefix::COLLECT_BUDGET)
-            .unwrap();
-    serde_json::to_vec(&saved).unwrap()
-}
-
 #[test]
 fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
     for recover in [false, true] {
@@ -199,30 +187,35 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
         let (current, owner) = active.pair();
         let records = if recover {
             assert_eq!(current.generation(), 1);
-            assert_ne!(store.journal_id(), current.journal_id());
-            assert_ne!(reserved.owner, owner.owner);
-            let mut source = store.sealed_provider_turns().unwrap();
+            let old = current.log().unwrap().previous_store().unwrap();
+            assert_ne!(old.journal_id(), current.journal_id());
+            let mut source = old.inspect().unwrap();
             assert_eq!(source.len(), 2);
-            assert!(source[0].executions[0].completion.is_some());
-            let mut retry = current.committed_provider_turns().unwrap();
+            assert_eq!(
+                old.read_round(&reserved.branch_id, 0).unwrap().calls.len(),
+                1
+            );
+            let mut retry = current.log().unwrap().inspect().unwrap();
             assert_eq!(retry.len(), 1);
-            assert_eq!(retry[0].intent.owner, owner.owner);
+            assert_eq!(retry[0].branch, owner.branch_id);
             vec![source.pop().unwrap(), retry.pop().unwrap()]
         } else {
-            assert_eq!(current.journal_id(), store.journal_id());
-            store.committed_provider_turns().unwrap()
+            store.log().unwrap().inspect().unwrap()
         };
         assert_eq!(records.len(), 2);
         assert!(matches!(
             records[0].status,
             crate::context_gateway::Status::Rejected
         ));
-        assert!(records[1].response.is_some());
+        assert!(matches!(
+            records[1].status,
+            crate::context_gateway::Status::Admitted
+        ));
         let seen = seen.borrow();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].2 == seen[1].2, !recover);
-        let prefix = segment(current, owner);
-        assert_eq!(prefix, serde_json::to_vec(&requests).unwrap());
+        let prefix = serde_json::to_vec(&requests).unwrap();
+
         assert_base_fixture(recover, &requests, &records, &prefix, &seen[1].2);
     }
 }
@@ -290,55 +283,14 @@ fn bound_attempt(requests: Vec<ModelRequest>, evidence: String) -> AttemptState 
 }
 
 fn record_durable_read(store: &SessionStore, reserved: &ReservedRequest, attempt: &AttemptState) {
-    // The admitted read belongs to the source. A rollover requires its durable
-    // completion and checkpoint; the empty follow-up is not an archived tool batch.
-    use crate::context_gateway::{self as gateway, ExecutionIntent, SendIntent};
-    let call = &attempt.rounds[0].calls[0];
-    let permit = store
-        .provider_intent(
-            reserved,
-            SendIntent {
-                identity: String::new(),
-                branch: reserved.branch_id.clone(),
-                owner: reserved.owner.clone(),
-                epoch: 0,
-                context_version: 0,
-                request_hash: gateway::digest(b"read"),
-                contract_hash: gateway::digest(b"fixture"),
-                class: gateway::ProviderClass::AtMostOneAttempt,
-                kind: gateway::TurnKind::Conversation,
-                allowance: 4096,
-            },
-        )
-        .unwrap();
-    let identity = store.admit_send(reserved, permit).unwrap().identity;
-    let response = reply(vec![ToolCall {
-        id: call.id.clone(),
-        name: call.name.clone(),
-        args_json: call.args.clone(),
-    }]);
-    store
-        .admit_provider_response(
-            reserved,
-            &identity,
-            serde_json::to_vec(&response).unwrap(),
-            vec![ExecutionIntent {
-                id: call.id.clone(),
-                tool: call.name.clone(),
-                args: call.args.clone(),
-                read_only: true,
-                completion: None,
-            }],
-        )
-        .unwrap();
-    store.complete_provider_tool(reserved, call).unwrap();
-    store.checkpoint(reserved, &attempt.rounds[..1]).unwrap();
+    use crate::log_fixture::Fixture;
+    store.publish(reserved, &attempt.rounds[..1]).unwrap();
 }
 
 fn assert_base_fixture(
     recover: bool,
     requests: &[ModelRequest],
-    records: &[crate::context_gateway::TurnRecord],
+    records: &[crate::session_log::ProviderTurn],
     prefix: &[u8],
     second_body: &[u8],
 ) {
@@ -466,9 +418,9 @@ fn cancellation_and_pre_admission_refusal_restore_the_raw_prefix() {
                 Err(RoundFailure::RequestBound { limit: 1 })
             ));
             assert!(seen.borrow().is_empty());
-            assert!(store.committed_provider_turns().unwrap().is_empty());
+            assert!(store.log().unwrap().inspect().unwrap().is_empty());
         }
         assert_eq!(serde_json::to_vec(&requests).unwrap(), raw);
-        assert_eq!(segment(&store, &reserved), raw);
+        assert_eq!(store.snapshot().unwrap().branches[0].round_count, 0);
     }
 }

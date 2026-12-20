@@ -1,12 +1,12 @@
 //! Lookback adapter. A branch owns its display rounds, so filtering by turn
 //! cannot change which branch a round ordinal addresses.
 use super::{
+    Cancellation, LogError, LogFile, Offset, Store, StoreError,
     format::OVERHEAD,
     records::{Head, Outcome, Payload},
     rollover::Seed,
     store::Result,
     views::Projection,
-    Cancellation, LogError, LogFile, Offset, Store, StoreError,
 };
 use crate::session::{RoundRecord, StreamRetryRecord};
 
@@ -82,19 +82,7 @@ impl Store {
         &self,
         selection: TranscriptSelection<'_>,
     ) -> Result<TranscriptView> {
-        if self.generation() == 0 {
-            return Err(StoreError::Invalid("no previous generation"));
-        }
-        let mut old = LogFile::locked(
-            self.log.dir.try_clone().map_err(LogError::Io)?,
-            &self.log.name,
-            self.log.generation - 1,
-            false,
-        )?;
-        old.restore_tail()?;
-        let seed = Seed::decode(&self.log.read_at(Offset::FIRST)?)?;
-        seed.check(&old)?;
-        let previous = Self::from_log(old, Some(self.head.workspace.clone()))?;
+        let (previous, seed) = self.predecessor()?;
         let mut view = previous.transcript(selection)?;
         // The retained tail is a snapshot at a successful cut. The successor
         // proves this attempt continued rather than dying at the cut.
@@ -177,5 +165,28 @@ impl Store {
             round_count: view.rounds.len(),
             rounds: view.rounds,
         })
+    }
+}
+
+impl Store {
+    #[cfg(test)]
+    pub(crate) fn previous_store(&self) -> Result<Self> {
+        self.predecessor().map(|p| p.0)
+    }
+    fn predecessor(&self) -> Result<(Self, Seed)> {
+        if self.generation() == 0 {
+            return Err(StoreError::Invalid("no previous generation"));
+        }
+        let mut old = LogFile::locked(
+            self.log.dir.try_clone().map_err(LogError::Io)?,
+            &self.log.name,
+            self.log.generation - 1,
+            false,
+        )?;
+        old.restore_tail()?;
+        let seed = Seed::decode(&self.log.read_at(Offset::FIRST)?)?;
+        seed.check(&old)?;
+        let previous = Self::from_log(old, Some(self.head.workspace.clone()))?;
+        Ok((previous, seed))
     }
 }

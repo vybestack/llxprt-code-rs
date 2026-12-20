@@ -1,8 +1,8 @@
 //! Read one attempt at a time. A branch occupies a contiguous range, except
 //! that the initial publication Head inside a seed is not a logical predecessor.
 use super::{
-    format::OVERHEAD, records::*, store::Result, Offset, Record, RecordKind, Request, Store,
-    StoreError,
+    Offset, Record, RecordKind, Request, Store, StoreError, format::OVERHEAD, records::*,
+    store::Result,
 };
 use crate::{
     adapter::LlmResult,
@@ -22,6 +22,8 @@ pub struct Recovery {
 
 /// Diagnostics need the admitted execution IDs, never response or result bodies.
 pub struct ProviderTurn {
+    #[cfg(test)]
+    pub intent: SendIntent,
     pub identity: String,
     pub branch: String,
     pub kind: TurnKind,
@@ -266,6 +268,8 @@ impl Projection {
                     return Err(StoreError::Corrupt);
                 }
                 self.providers.push(ProviderTurn {
+                    #[cfg(test)]
+                    intent: send.clone(),
                     identity: send.identity,
                     branch: send.branch,
                     kind: send.kind,

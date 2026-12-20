@@ -9,8 +9,8 @@
 use super::*;
 use crate::request_source::ReplayTarget;
 use crate::request_source::{RequestSource, SliceSource};
-use crate::session::messages::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
 use crate::session::StoreError;
+use crate::session::messages::{COLLECT_BUDGET, PinnedPrefix, collect_bounded};
 use serdes_ai::core::ModelRequestPart;
 use serdes_ai::models::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
 use std::borrow::Cow;
@@ -524,17 +524,21 @@ mod tests {
     #[test]
     fn a_feed_regenerates_the_same_requests_and_stops_at_a_damaged_record() {
         let (_cwd, store, reserved) = crate::agent::over_limit_tests::recovery_store("feed-damage");
-        let saved = prompts(4);
-        store
-            .record_request_prefix(&reserved, &saved, None)
-            .unwrap();
-        let base = store
-            .pin_current_prefix(&reserved.branch_id)
+        use crate::log_fixture::Fixture;
+        let round = super::super::over_limit_tests::compactable_round();
+        store.publish(&reserved, &[round]).unwrap();
+        let base = store.pin_messages(&reserved).unwrap();
+        let count = store
+            .log()
             .unwrap()
-            .unwrap();
-        let tail = vec![crate::adapter::user_request("unsaved tail")];
-        let mut history = History::saved(base, tail).unwrap();
-        history.seal(&store, &reserved, None).unwrap();
+            .history(&reserved.request)
+            .unwrap()
+            .offsets()
+            .len();
+        assert!(count >= 3);
+        let mut history = History::saved(base, prompts(5 - count)).unwrap();
+        history.reindex();
+        Arc::make_mut(&mut history.kept).append(&mut history.pending);
         let feed = history.feed();
 
         let first = texts(feed.open().unwrap().as_mut()).unwrap();
@@ -543,13 +547,17 @@ mod tests {
         assert_eq!(first, again, "a reissue reads the same pinned view");
 
         // Damage the third record after the view was pinned and preflight read it.
-        let pack = store
-            .session_dir
-            .join("context/committed/prefix-data-0.bin");
+        let pos = store
+            .log()
+            .unwrap()
+            .history(&reserved.request)
+            .unwrap()
+            .offsets()[2]
+            .get();
+        let pack = store.session_dir.with_extension("0001.log");
         let mut bytes = std::fs::read(&pack).unwrap();
-        let each = bytes.len() / 4;
-        bytes[each * 2 + 75] ^= 0x40;
-        std::fs::write(&pack, bytes).unwrap();
+        bytes[pos as usize + 28] ^= 0x40;
+        std::fs::write(pack, bytes).unwrap();
         // Failure on the last requested record must not turn into a verified end.
         let mut limited = Take::new(feed.source(), 3);
         assert!(limited.advance().unwrap());

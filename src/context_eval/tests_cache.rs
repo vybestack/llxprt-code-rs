@@ -44,11 +44,14 @@ fn phase9_expected_red_preserves_actual_failure_evidence_but_pass_cannot() {
 #[test]
 fn phase9_corrupt_epoch_artifact_is_not_reclassified_as_unknown_telemetry() {
     let root = tempfile::tempdir().unwrap();
-    let dir = crate::session::context_artifact_dir(root.path());
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("epochs.json"), b"{truncated").unwrap();
+    let store =
+        crate::session::SessionStore::load_at(&crate::session::SessionId::fresh(), root.path())
+            .unwrap();
+    let dir = store.session_dir().to_owned();
+    drop(store);
+    std::fs::write(dir.with_extension("0001.log"), b"{truncated").unwrap();
     let mut scenario = good_report();
-    scenario["cache"] = report::cache_block_from_session(Some(root.path()));
+    scenario["cache"] = report::cache_block_from_session(Some(&dir));
     assert_eq!(scenario["cache"]["class"], "corrupt");
     assert!(report::validate(&scenario, false).is_err());
 }
@@ -76,12 +79,8 @@ fn aggregate_cache_overflow_is_a_harness_error_not_a_zero_or_unknown_price() {
     let mut cache = crate::context_policy::cache::EpochCache::default();
     cache.start("a".repeat(64), 4).unwrap();
     cache.observe(0, Some(u64::MAX), Some(0), false).unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let dir = crate::session::context_artifact_dir(root.path());
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("epochs.json"), serde_json::to_vec(&cache).unwrap()).unwrap();
     let mut a = good_report();
-    a["cache"] = report::cache_block_from_session(Some(root.path()));
+    a["cache"] = report::measured_cache(cache);
     report::validate(&a, false).unwrap();
     let mut b = a.clone();
     b["id"] = json!("distinct");
