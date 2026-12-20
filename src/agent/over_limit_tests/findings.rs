@@ -30,26 +30,31 @@ fn timestamps_alone_are_never_content_recovery() {
 
 #[test]
 fn mandatory_history_rejection_calls_backend_exactly_once() {
-    let (cwd, store, mut reserved) = recovery_store("mandatory-history-rejection");
-    for i in 0..100 {
-        reserved.history.push(crate::session::HistoryTurn {
-            turn: i,
-            attempt: 1,
-            branch_id: format!("h{i}"),
-            prompt: "prior routing".into(),
-            round_count: 0,
-            assistant_bytes: 0,
-            argument_bytes: 0,
-            result_bytes: 0,
-            summary: "completed summary".into(),
-        });
-    }
+    let (cwd, store) = store_at("mandatory-history-rejection");
     let backend = std::sync::Arc::new(RecoveryBackend::new(vec![Err(
         "context length exceeded".into()
     )]));
     let agent = CodingAgent::with_backend(Box::new(backend), cwd.path().into(), false);
+    store.log().unwrap().system_message = Some(agent.system_message());
+    let summary = "completed summary";
+    let rounds = completed_history_rounds(summary, &[]);
+    for _ in 0..100 {
+        let prior = store
+            .start_request(None, None, "prior routing", cwd.path())
+            .unwrap();
+        store.finish(&prior, summary, &rounds).unwrap();
+    }
+    let reserved = store
+        .start_request(None, None, "current prompt verbatim", cwd.path())
+        .unwrap();
     let turn = Turn::new(&agent).unwrap();
-    let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
+    let mut requests = turn
+        .preflight_recovery(&store, &reserved)
+        .unwrap()
+        .requests()
+        .unwrap()
+        .clone();
+    assert_eq!(requests.len(), 202);
     timestamps(&mut requests, "2026-10-04T03:12:08.269228001Z");
     let before = requests.clone();
     assert!(

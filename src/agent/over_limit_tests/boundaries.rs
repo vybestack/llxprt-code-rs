@@ -120,6 +120,12 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
         result.content.as_text(),
         Some(round.calls[0].result_live.as_str())
     );
+    // The turn owner commits failure together with terminal telemetry.
+    assert_eq!(store.generation(), 0);
+    let closed = agent
+        .close_run(&store, &reserved, Err(error), Default::default(), None)
+        .unwrap_err();
+    assert_eq!(closed.key, "context-limit");
     let state = store.snapshot().unwrap();
     assert_eq!(
         state.branches[0].lifecycle,

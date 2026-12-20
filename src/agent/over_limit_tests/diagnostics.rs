@@ -184,6 +184,12 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
         Some(rounds[1].calls[0].result_live.as_str())
     );
     assert_eq!(agent.model_calls(), 0);
+    // The turn owner commits failure together with terminal telemetry.
+    assert_eq!(store.generation(), 0);
+    let closed = agent
+        .close_run(&store, &reserved, Err(error), Default::default(), None)
+        .unwrap_err();
+    assert_eq!(closed.key, "context-limit");
     let state = store.snapshot().unwrap();
     assert_eq!(
         state.branches[0].lifecycle,

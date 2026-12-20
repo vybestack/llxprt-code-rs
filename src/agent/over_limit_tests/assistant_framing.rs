@@ -29,14 +29,14 @@ pub(super) fn isolated_store_with_prior(
     let cwd = tempfile::tempdir().unwrap();
     let store = SessionStore::load_at(&SessionId::parse(name).unwrap(), &cwd.path().join("config"))
         .unwrap();
-    let prior = store
-        .start_request(None, None, "prior prompt", cwd.path())
-        .unwrap();
-    let completed = super::completed_history_rounds(summary, &[round]);
-    store.finish(&prior, summary, &completed).unwrap();
-    let reserved = store
-        .start_request(None, None, "current prompt verbatim", cwd.path())
-        .unwrap();
+    let reserved = super::reserve_after_prior(
+        &cwd,
+        &store,
+        "prior prompt",
+        "current prompt verbatim",
+        summary,
+        &[round],
+    );
     (cwd, store, reserved)
 }
 
@@ -51,6 +51,7 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
     let backend = std::sync::Arc::new(RecoveryBackend::new(replies));
     let agent = CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().into(), false)
         .with_context_limit(Some(262_144));
+    assert_eq!(store.generation(), 0);
     let run = agent
         .run(&store, &reserved)
         .expect("assistant framing must be reclaimable");
@@ -69,7 +70,8 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
     assert!(json.contains("current prompt verbatim"));
     assert!(json.contains("long-23"));
     assert!(json.contains("latest evidence bytes"));
-    assert_eq!(store.generation(), 0);
+    let generation = store.generation();
+    assert!(generation > 1);
     let last = last.clone();
     drop(captured);
     drop(store);
@@ -78,6 +80,7 @@ fn assistant_dominated_long_turn_compacts_under_guard_and_continues() {
         &cwd.path().join("config"),
     )
     .unwrap();
+    assert_eq!(reopened.generation(), generation);
     assert!(reopened.generation() > 1);
     assert_eq!(reopened.snapshot().unwrap().branches[0].round_count, 25);
     let next = reopened
@@ -144,6 +147,3 @@ fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
         .unwrap()
     );
 }
-
-#[cfg(test)]
-use crate::log_fixture::Fixture;

@@ -117,7 +117,15 @@ fn reserve_after_prior(
         .start_request(None, None, prior_prompt, cwd.path())
         .unwrap();
     let completed = completed_history_rounds(summary, rounds);
-    store.finish(&prior, summary, &completed).unwrap();
+    for (index, round) in completed.iter().enumerate() {
+        if index > 0 && completed[index - 1].calls.is_empty() {
+            store.follow_up(&prior, &final_summary_request()).unwrap();
+        }
+        store.publish(&prior, std::slice::from_ref(round)).unwrap();
+    }
+    store
+        .finalize(&prior, summary, &Default::default())
+        .unwrap();
     store.start_request(None, None, prompt, cwd.path()).unwrap()
 }
 

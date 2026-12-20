@@ -76,10 +76,13 @@ impl Turn<'_> {
         }
         history.reindex();
 
-        if history.over_budget(tools, self.context_limit)
-            || history.shape().total_bytes(tools) >= original
-        {
+        if history.shape().total_bytes(tools) >= original {
             *history = History::resident(original_requests);
+            return Ok(false);
+        }
+        // A smaller but still oversized candidate is the basis for the terminal
+        // diagnostic. It never replaces the pinned log input or authorizes a send.
+        if history.over_budget(tools, self.context_limit) {
             return Ok(false);
         }
         self.check_time_limit(store, reserved, rounds)?;
