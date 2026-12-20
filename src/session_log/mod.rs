@@ -1,8 +1,15 @@
 //! Append-only session logs, format 14.
 pub mod format;
 mod frame;
+mod generations;
+pub use generations::{create_next, discover};
+mod verify;
+pub use verify::verify;
 mod key;
+mod ownership;
 mod reader;
+mod recovery;
+pub use recovery::{Scan, MAX_SCAN_BYTES};
 mod writer;
 pub use format::{Offset, RecordKind, MAX_BODY_SIZE};
 pub use reader::Record;
@@ -12,6 +19,22 @@ mod tests;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
+    #[error("incomplete append at {0:?}")]
+    IncompleteTail(Offset),
+    #[error("recovery scan exceeds one turn")]
+    ScanLimit,
+    #[error("read-only log")]
+    ReadOnly,
+    #[error("incomplete rollover at generation {0}")]
+    IncompleteRollover(u64),
+    #[error("generation {generation} at byte {offset}: {source}")]
+    At {
+        generation: u64,
+        offset: u64,
+        source: Box<LogError>,
+    },
+    #[error("session busy")]
+    Busy,
     #[error("invalid log file magic")]
     FileMagic,
     #[error("unsupported log version {0}")]

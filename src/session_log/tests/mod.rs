@@ -8,4 +8,7 @@ fn hex(text: &str) -> Vec<u8> {
 }
 
 mod files;
+mod generations;
+mod locks;
+mod recovery;
 mod tamper;

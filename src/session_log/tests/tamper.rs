@@ -111,13 +111,16 @@ fn oversized_and_mismatched_lengths() {
 }
 
 #[test]
-fn short_frames_are_not_repaired() {
+fn positional_reads_never_repair_short_frames() {
     let dir = tempdir().unwrap();
     let (log, file, two) = records(dir.path());
     for size in (1..55).rev() {
         file.set_len(two.get() + size).unwrap();
         assert!(log.read_at(two).is_err());
-        assert!(LogFile::open(dir.path(), "alpha", 1).is_err());
+        assert!(matches!(
+            LogFile::open(dir.path(), "alpha", 1),
+            Err(LogError::Busy)
+        ));
         assert_eq!(file.metadata().unwrap().len(), two.get() + size);
     }
 }

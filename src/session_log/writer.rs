@@ -1,39 +1,52 @@
-use super::{format::*, frame::Codec, key, reader, LogError};
+use super::{format::*, frame::Codec, key, ownership, reader, LogError};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::DirBuilderExt,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Single-writer handle. Callers must exclude concurrent mutations until locking lands.
+/// The file descriptor owns the exclusive lock until this handle drops.
 pub struct LogFile {
     pub(super) file: File,
+    pub(super) dir: openat::Dir,
+    pub(super) name: String,
+    pub(super) generation: u64,
     pub(super) codec: Codec,
-    end: u64,
-    previous: [u8; TAG_SIZE],
+    pub(super) end: u64,
+    pub(super) writable: bool,
+    pub(super) previous: [u8; TAG_SIZE],
     failed: bool,
 }
 
-fn log_path(root: &Path, name: &str, generation: u64) -> Result<PathBuf, LogError> {
+pub(super) fn log_name(name: &str, generation: u64) -> Result<String, LogError> {
     if generation == 0 {
         return Err(LogError::Generation);
     }
     if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
         return Err(LogError::Name);
     }
-    Ok(root.join(format!("{name}.{generation:04}.log")))
+    Ok(format!("{name}.{generation:04}.log"))
 }
 
 impl LogFile {
     pub fn create(root: &Path, name: &str, generation: u64) -> Result<Self, LogError> {
-        let path = log_path(root, name, generation)?;
+        log_name(name, generation)?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(root)?;
-        let user = key::user_key(root, true)?;
+        Self::create_in(ownership::directory(root)?, name, generation)
+    }
+
+    pub(super) fn create_in(
+        dir: openat::Dir,
+        name: &str,
+        generation: u64,
+    ) -> Result<Self, LogError> {
+        let path = log_name(name, generation)?;
+        let user = key::user_key(&dir, true)?;
         let header = FileHeader {
             salt: key::random()?,
             generation,
@@ -41,47 +54,70 @@ impl LogFile {
         };
         let derived = key::derive(&user, &header.salt, name);
         let codec = Codec::new(header, derived);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(&codec.header)?;
+        let file = ownership::publish(&dir, &path, &codec.header)?;
         Ok(Self {
             file,
+            dir,
+            name: name.to_owned(),
+            generation,
             codec,
             end: Offset::FIRST.get(),
+            writable: true,
             previous: [0; TAG_SIZE],
             failed: false,
         })
     }
 
-    /// Authenticate the tail before accepting more writes. Never repair on open.
+    /// Authenticate the tail before accepting more writes. Repair only a partial append.
     pub fn open(root: &Path, name: &str, generation: u64) -> Result<Self, LogError> {
-        let path = log_path(root, name, generation)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        let end = key::private_file(&file)?.len();
+        Self::load(root, name, generation, true)
+    }
+
+    pub fn open_read_only(root: &Path, name: &str, generation: u64) -> Result<Self, LogError> {
+        Self::load(root, name, generation, false)
+    }
+
+    fn load(root: &Path, name: &str, generation: u64, writable: bool) -> Result<Self, LogError> {
+        let mut log = Self::locked(ownership::directory(root)?, name, generation, writable)?;
+        log.restore_tail()?;
+        Ok(log)
+    }
+
+    pub(super) fn locked(
+        dir: openat::Dir,
+        name: &str,
+        generation: u64,
+        writable: bool,
+    ) -> Result<Self, LogError> {
+        let path = log_name(name, generation)?;
+        let file = ownership::acquire(&dir, &path, writable)?;
+        let end = file.metadata()?.len();
         let header = FileHeader::decode(reader::read(&file, 0)?)?;
         if header.generation != generation {
             return Err(LogError::Generation);
         }
-        let derived = key::derive(&key::user_key(root, false)?, &header.salt, name);
-        let mut log = Self {
+        let derived = key::derive(&key::user_key(&dir, false)?, &header.salt, name);
+        Ok(Self {
             file,
+            dir,
+            name: name.to_owned(),
+            generation,
             codec: Codec::new(header, derived),
             end,
+            writable,
             previous: [0; TAG_SIZE],
             failed: false,
-        };
-        if let Some((_, tag)) = log.tail(end)? {
-            log.previous = tag;
+        })
+    }
+
+    pub(super) fn check_writer(&self) -> Result<(), LogError> {
+        if !self.writable {
+            return Err(LogError::ReadOnly);
         }
-        Ok(log)
+        if self.failed || self.file.metadata()?.len() != self.end {
+            return Err(LogError::Stale);
+        }
+        Ok(())
     }
 
     pub fn append(
@@ -90,9 +126,7 @@ impl LogFile {
         kind: RecordKind,
         body: &[u8],
     ) -> Result<Offset, LogError> {
-        if self.failed || self.file.metadata()?.len() != self.end {
-            return Err(LogError::Stale);
-        }
+        self.check_writer()?;
         let at = Offset::new(self.end)?;
         if back.is_some_and(|pos| pos >= at) {
             return Err(LogError::Offset);
@@ -112,6 +146,9 @@ impl LogFile {
     }
 
     pub fn sync(&mut self) -> Result<(), LogError> {
+        if !self.writable {
+            return Err(LogError::ReadOnly);
+        }
         if self.failed {
             return Err(LogError::Stale);
         }
@@ -119,5 +156,13 @@ impl LogFile {
         self.file.sync_all()?;
         self.failed = false;
         Ok(())
+    }
+}
+
+impl Drop for LogFile {
+    fn drop(&mut self) {
+        // A concurrent fork may still hold a copy until exec closes it.
+        // Unlock the shared open-file description before closing our descriptor.
+        let _ = fs2::FileExt::unlock(&self.file);
     }
 }

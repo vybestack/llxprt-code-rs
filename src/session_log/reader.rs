@@ -30,6 +30,11 @@ impl LogFile {
         if end == Offset::FIRST.get() {
             return Ok(None);
         }
+        self.read_record(self.frame_start(end)?, Some(end))
+            .map(Some)
+    }
+
+    pub(super) fn frame_start(&self, end: u64) -> Result<Offset, LogError> {
         if end < Offset::FIRST.get() + OVERHEAD as u64 {
             return Err(LogError::Length);
         }
@@ -37,10 +42,10 @@ impl LogFile {
         let start = end
             .checked_sub((len + OVERHEAD) as u64)
             .ok_or(LogError::Length)?;
-        self.read_record(Offset::new(start)?, Some(end)).map(Some)
+        Offset::new(start)
     }
 
-    fn read_record(
+    pub(super) fn read_record(
         &self,
         offset: Offset,
         expected_end: Option<u64>,
@@ -55,6 +60,15 @@ impl LogFile {
         if trailer_len(read(&self.file, trailer_pos)?)? != header.body_len() {
             return Err(LogError::Length);
         }
+        self.authenticate(offset, header)
+    }
+
+    pub(super) fn authenticate(
+        &self,
+        offset: Offset,
+        header: RecordHeader,
+    ) -> Result<(Record, [u8; TAG_SIZE]), LogError> {
+        let pos = offset.get();
         let previous = if offset == Offset::FIRST {
             [0; TAG_SIZE]
         } else {
@@ -63,6 +77,32 @@ impl LogFile {
             }
             read(&self.file, pos - (TRAILER_SIZE + TAG_SIZE) as u64)?
         };
+        self.decrypt_record(offset, header, previous)
+    }
+
+    pub(super) fn sequential(
+        &self,
+        offset: Offset,
+        previous: [u8; TAG_SIZE],
+    ) -> Result<(Record, [u8; TAG_SIZE]), LogError> {
+        let header = RecordHeader::decode(read(&self.file, offset.get())?)?;
+        let end = offset.get() + header.frame_len() as u64;
+        if end > self.end
+            || trailer_len(read(&self.file, end - TRAILER_SIZE as u64)?)? != header.body_len()
+        {
+            return Err(LogError::Length);
+        }
+        self.decrypt_record(offset, header, previous)
+    }
+
+    fn decrypt_record(
+        &self,
+        offset: Offset,
+        header: RecordHeader,
+        previous: [u8; TAG_SIZE],
+    ) -> Result<(Record, [u8; TAG_SIZE]), LogError> {
+        let pos = offset.get();
+        let trailer_pos = pos + (header.frame_len() - TRAILER_SIZE) as u64;
         let tag = read(&self.file, trailer_pos - TAG_SIZE as u64)?;
         let mut body = vec![0; header.body_len()];
         self.file
