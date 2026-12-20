@@ -34,7 +34,7 @@ impl SessionStore {
     pub(crate) fn observe_store(&self, telemetry: &mut crate::telemetry::Telemetry) {
         let io = self.io();
         let observations = self.observations.lock().expect("store observations mutex");
-        telemetry.store_operations = vec![io.operation()];
+        telemetry.store_operations = io.operations();
         telemetry.repaired_tail = io.tail_repairs > 0;
         telemetry.reservation = observations.reservation.clone();
     }

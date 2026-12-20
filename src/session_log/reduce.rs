@@ -348,14 +348,8 @@ impl Turn {
         t.rounds += 1;
         t.reply_bytes += reply.response.len() as u64;
         t.assistant_bytes += result.assistant_bytes();
-        t.request_tokens = add(
-            t.request_tokens,
-            reply.usage.request_tokens.unwrap_or_default(),
-        )?;
-        t.response_tokens = add(
-            t.response_tokens,
-            reply.usage.response_tokens.unwrap_or_default(),
-        )?;
+        t.request_tokens += u128::from(reply.usage.request_tokens.unwrap_or_default());
+        t.response_tokens += u128::from(reply.usage.response_tokens.unwrap_or_default());
         self.answer_hash = Sha256::digest(&result.text).into();
         self.phase = Phase::Assistant;
         Ok(())
@@ -442,8 +436,14 @@ impl Totals {
             .ok_or(StoreError::Limit)?;
         self.request_bytes = add(self.request_bytes, other.request_bytes)?;
         self.reply_bytes = add(self.reply_bytes, other.reply_bytes)?;
-        self.request_tokens = add(self.request_tokens, other.request_tokens)?;
-        self.response_tokens = add(self.response_tokens, other.response_tokens)?;
+        self.request_tokens = self
+            .request_tokens
+            .checked_add(other.request_tokens)
+            .ok_or(StoreError::Limit)?;
+        self.response_tokens = self
+            .response_tokens
+            .checked_add(other.response_tokens)
+            .ok_or(StoreError::Limit)?;
         Ok(())
     }
 }

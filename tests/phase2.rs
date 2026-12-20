@@ -1681,6 +1681,7 @@ fn output_budget_exhaustion_fails_the_next_call_before_execution() {
     let serialized = serde_json::to_string(&durable).unwrap();
     assert!(!serialized.contains("result_live"));
     assert!(!serialized.contains(&"a".repeat(payload_len)));
+    drop(st);
     let reopened = store("sagg-output-exhausted");
     let recovered = reopened.snapshot().expect("authenticated reopen");
     let recovered_branch = recovered

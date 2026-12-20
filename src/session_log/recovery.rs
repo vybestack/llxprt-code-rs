@@ -74,18 +74,27 @@ impl LogFile {
             .end
             .saturating_sub(MAX_SCAN_BYTES)
             .max(Offset::FIRST.get());
-        let mut high = self.end - 1;
+        // Report the opening header and the bounded block search separately
+        // from trailer probes, authentication and subsequent replay traffic.
+        self.count(|io| io.recovery_scan_bytes += FILE_HEADER_SIZE as u64);
+        let mut high = self.end;
         let mut buf = vec![0; BLOCK + TRAILER_SIZE - 1];
         while high >= floor + OVERHEAD as u64 {
             let low = high.saturating_sub(buf.len() as u64).max(floor);
             let chunk = &mut buf[..(high - low) as usize];
             self.file.read_exact_at(chunk, low)?;
-            self.count(|io| io.metadata_read_bytes += chunk.len() as u64);
+            self.count(|io| {
+                io.metadata_read_bytes += chunk.len() as u64;
+                io.recovery_scan_bytes += chunk.len() as u64;
+            });
             for (index, window) in chunk.windows(TRAILER_SIZE).enumerate().rev() {
                 if window[4..] != TRAILER_MAGIC.to_le_bytes() {
                     continue;
                 }
                 let end = low + (index + TRAILER_SIZE) as u64;
+                if end == self.end {
+                    continue; // Already checked by tail().
+                }
                 let start = match self.frame_start(end) {
                     Ok(at) if at.get() >= floor => at,
                     Err(LogError::Io(e)) => return Err(e.into()),

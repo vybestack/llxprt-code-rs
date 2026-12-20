@@ -79,21 +79,30 @@ impl LogFile {
     }
 
     pub fn open_latest(root: &Path, name: &str) -> Result<Self, LogError> {
-        Self::select(root, name, true)
+        Self::select(root, name, true, false)
     }
 
     pub fn open_latest_read_only(root: &Path, name: &str) -> Result<Self, LogError> {
-        Self::select(root, name, false)
+        Self::select(root, name, false, false)
     }
 
-    fn select(root: &Path, name: &str, writable: bool) -> Result<Self, LogError> {
+    pub(super) fn open_transcript(root: &Path, name: &str) -> Result<Self, LogError> {
+        Self::select(root, name, false, true)
+    }
+
+    fn select(root: &Path, name: &str, writable: bool, preview: bool) -> Result<Self, LogError> {
         let dir = ownership::directory(root)?;
         let (previous, n) = retained(&dir, name)?;
         let mut latest = Self::locked(dir.try_clone()?, name, n, writable)?;
         if retained(&dir, name)? != (previous, n) {
             return Err(LogError::Stale);
         }
-        latest.restore_tail()?;
+        match latest.restore_tail() {
+            // A transcript may inspect the authenticated prefix under the same
+            // lock. Only a writer repairs it; verify still reports the tear.
+            Err(LogError::IncompleteTail(at)) if preview => latest.end = at.get(),
+            result => result?,
+        }
         let Some(previous) = previous else {
             return Ok(latest);
         };

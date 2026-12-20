@@ -94,7 +94,9 @@ impl Store {
             return Err(StoreError::Invalid("session name"));
         }
         let workspace = cwd.map(Workspace::resolve).transpose()?;
-        let log = if !writable {
+        let log = if !writable && cwd.is_none() {
+            LogFile::open_transcript(root, name)?
+        } else if !writable {
             LogFile::open_latest_read_only(root, name)?
         } else if !root.try_exists().map_err(LogError::Io)? || discover(root, name)?.is_empty() {
             match LogFile::create(root, name, 1) {

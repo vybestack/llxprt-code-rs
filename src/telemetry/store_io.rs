@@ -10,6 +10,9 @@ pub struct JournalIo {
     pub syncs: u64,
     pub rotations: u64,
     pub tail_repairs: u64,
+    /// Subset of metadata reads: opening header and block search on a torn log.
+    #[serde(skip)]
+    pub(crate) recovery_scan_bytes: u64,
 }
 impl JournalIo {
     pub(crate) fn read_bytes(self) -> u64 {
@@ -25,12 +28,21 @@ impl JournalIo {
         self.syncs += other.syncs;
         self.rotations += other.rotations;
         self.tail_repairs += other.tail_repairs;
+        self.recovery_scan_bytes += other.recovery_scan_bytes;
     }
-    pub(crate) fn operation(self) -> super::StoreOperation {
-        super::StoreOperation {
-            segment_read_bytes: self.read_bytes(),
+    pub(crate) fn operations(self) -> Vec<super::StoreOperation> {
+        let mut operations = Vec::new();
+        if self.recovery_scan_bytes != 0 {
+            operations.push(super::StoreOperation {
+                segment_read_bytes: self.recovery_scan_bytes,
+                ..Default::default()
+            });
+        }
+        operations.push(super::StoreOperation {
+            segment_read_bytes: self.read_bytes() - self.recovery_scan_bytes,
             segment_written_bytes: self.total_written_bytes,
             ..Default::default()
-        }
+        });
+        operations
     }
 }

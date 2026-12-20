@@ -22,19 +22,20 @@ impl Store {
         prompt: &str,
         cwd: &Path,
     ) -> Result<Request> {
-        self.idle()?;
-        self.check_evidence_tip()?;
         let workspace = Workspace::resolve(cwd)?;
-        if self.head.workspace.cwd.is_empty() && self.log.end == Offset::FIRST.get() {
-            self.head.workspace = workspace.clone();
-        }
-        if prompt.len() > MAX_PROMPT_BYTES {
-            return Err(StoreError::Invalid("prompt exceeds session byte limit"));
-        }
-        if workspace != self.head.workspace {
+        let unbound = self.head.workspace.cwd.is_empty() && self.log.end == Offset::FIRST.get();
+        if !unbound && workspace != self.head.workspace {
             return Err(StoreError::Invalid(
                 "session is pinned to another workspace identity",
             ));
+        }
+        self.idle()?;
+        self.check_evidence_tip()?;
+        if unbound {
+            self.head.workspace = workspace;
+        }
+        if prompt.len() > MAX_PROMPT_BYTES {
+            return Err(StoreError::Invalid("prompt exceeds session byte limit"));
         }
         let tip = match branch {
             Some(label) => Some(self.branch_end(label)?),

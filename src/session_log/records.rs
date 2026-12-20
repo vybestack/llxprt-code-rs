@@ -249,8 +249,10 @@ pub struct Totals {
     pub result_bytes: usize,
     pub request_bytes: u64,
     pub reply_bytes: u64,
-    pub request_tokens: u64,
-    pub response_tokens: u64,
+    // Each reply can report u64::MAX. The sum of up to usize::MAX
+    // replies fits in u128 even when the public u64 aggregate is unavailable.
+    pub request_tokens: u128,
+    pub response_tokens: u128,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
