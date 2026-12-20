@@ -142,6 +142,7 @@ impl Store {
                 TranscriptLifecycle::Failed
             }
             Some(Outcome::Interrupted { .. }) => TranscriptLifecycle::Interrupted,
+            None if cancellation.is_some() => TranscriptLifecycle::Interrupted,
             None => TranscriptLifecycle::Pending,
         };
         for round in &mut view.rounds {

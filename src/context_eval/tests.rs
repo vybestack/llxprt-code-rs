@@ -9,8 +9,8 @@
 
 use crate::context_eval::grader::{self, Dimension, Evidence, Verdict};
 use crate::context_eval::loopback::ObservedRequest;
-use crate::context_eval::{manifest, report, runner, secrets, ARTIFACT_STREAM_CAP};
-use serde_json::{json, Value};
+use crate::context_eval::{ARTIFACT_STREAM_CAP, manifest, report, runner, secrets};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -500,16 +500,20 @@ fn terminal_outcomes_are_allowed_alternatives() {
 
 #[test]
 fn cache_acceptance_report_reads_durable_conditional_telemetry() {
-    let dir = std::env::temp_dir().join(format!("ctxeval-cache-{}", crate::harness::uniq()));
-    fs::create_dir_all(dir.join("context")).unwrap();
-    let mut epochs = crate::context_policy::cache::EpochCache::default();
-    epochs.start("a".repeat(64), 1).unwrap();
-    epochs.observe(0, Some(100), Some(50), true).unwrap();
-    fs::write(
-        dir.join("context/epochs.json"),
-        serde_json::to_vec(&epochs).unwrap(),
-    )
-    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store =
+        crate::session::SessionStore::load_at(&crate::session::SessionId::fresh(), root.path())
+            .unwrap();
+    let dir = store.session_dir().to_owned();
+    let r = store
+        .start_request(None, None, "cache", root.path())
+        .unwrap();
+    store.log().unwrap().start_epoch(&r.request).unwrap();
+    store
+        .observe_epoch_usage(&r, 0, Some(100), Some(50), true)
+        .unwrap();
+    store.fail(&r, "closed", &Default::default()).unwrap();
+    drop(store);
     let cache = report::cache_block_from_session(Some(&dir));
     assert_eq!(cache["class"], "measured");
     assert_eq!(cache["epochs"][0]["invalidations"], 0);
@@ -532,10 +536,12 @@ fn false_success_from_a_model_claim_is_caught() {
     };
     let graded = grader::grade(&scen, &lying);
     assert!(!graded.passed, "a model-authored claim passed the grader");
-    assert!(graded
-        .failures
-        .iter()
-        .any(|f| f.contains("without the provider ever issuing it")));
+    assert!(
+        graded
+            .failures
+            .iter()
+            .any(|f| f.contains("without the provider ever issuing it"))
+    );
     // Protocol breakage is graded on its own dimension, not as harness infrastructure.
     assert!(
         graded.failures.iter().any(|f| f.starts_with("[protocol]")),

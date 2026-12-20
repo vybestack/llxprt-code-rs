@@ -1,7 +1,7 @@
 //! Real CLI and HTTP boundary coverage for opt-in transcript emission.
 #[path = "../src/test_loopback.rs"]
 mod loopback;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Output};
 
@@ -162,7 +162,7 @@ fn emission_matches_model_ingress_and_read_only_lookback() {
         .find(|message| message["role"] == "tool")
         .unwrap();
     assert_eq!(environment_result(model_result), result);
-    let session_dir = temp.path().join("code-rs-sessions/demo");
+    let session_dir = temp.path().join("code-rs-sessions");
     let before = snapshot(&session_dir);
     let lookback = bin(temp.path())
         .args(["transcript", "--session", "demo", "--json"])
@@ -270,7 +270,7 @@ fn bulk_live_result_is_exact_quoted_payload_while_lookback_is_durable() {
     let live = event["result"].as_str().unwrap();
     assert!(!live.starts_with("CTXDIGEST"));
     assert!(live.contains("hello [redacted]"));
-    let session_dir = root.path().join("code-rs-sessions/demo");
+    let session_dir = root.path().join("code-rs-sessions");
     let before = snapshot(&session_dir);
     let lookback = bin(root.path())
         .args(["transcript", "--session", "demo", "--json"])
@@ -344,25 +344,35 @@ fn budget_and_unknown_refusals_match_wire_in_execution_order() {
     assert_eq!(results[0]["refused"], false);
     assert_eq!(results[1]["refused"], true);
     assert_eq!(results[2]["refused"], true);
-    assert!(results[0]["result"]
-        .as_str()
-        .unwrap()
-        .contains("unknown or disabled tool not_registered"));
-    assert!(results[0]["result"]
-        .as_str()
-        .unwrap()
-        .contains("budget: 0 of 1"));
-    assert!(results[1]["result"]
-        .as_str()
-        .unwrap()
-        .contains("budget exhausted"));
-    assert!(results[2]["result"]
-        .as_str()
-        .unwrap()
-        .contains("budget exhausted"));
-    assert!(!results
-        .iter()
-        .any(|result| result["result"].as_str().unwrap().contains("hello")));
+    assert!(
+        results[0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("unknown or disabled tool not_registered")
+    );
+    assert!(
+        results[0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("budget: 0 of 1")
+    );
+    assert!(
+        results[1]["result"]
+            .as_str()
+            .unwrap()
+            .contains("budget exhausted")
+    );
+    assert!(
+        results[2]["result"]
+            .as_str()
+            .unwrap()
+            .contains("budget exhausted")
+    );
+    assert!(
+        !results
+            .iter()
+            .any(|result| result["result"].as_str().unwrap().contains("hello"))
+    );
 }
 
 #[test]
@@ -410,7 +420,7 @@ fn charged_naming_then_bulk_read_match_wire_and_durable_order() {
         assert_eq!(event["id"], message["tool_call_id"]);
         assert_eq!(event["result"], environment_result(message));
     }
-    let directory = root.path().join("code-rs-sessions/demo");
+    let directory = root.path().join("code-rs-sessions");
     let before = snapshot(&directory);
     let look = bin(root.path())
         .args(["transcript", "--session", "demo", "--json"])
@@ -433,10 +443,12 @@ fn charged_naming_then_bulk_read_match_wire_and_durable_order() {
         results[0]["result"],
         format!("Error: {}", calls[0]["result"].as_str().unwrap())
     );
-    assert!(calls[1]["result"]
-        .as_str()
-        .unwrap()
-        .starts_with("CTXDIGEST"));
+    assert!(
+        calls[1]["result"]
+            .as_str()
+            .unwrap()
+            .starts_with("CTXDIGEST")
+    );
     assert_ne!(results[1]["result"], calls[1]["result"]);
     assert_eq!(before, snapshot(&directory));
 }

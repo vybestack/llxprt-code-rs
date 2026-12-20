@@ -150,11 +150,12 @@ impl super::Turn<'_> {
     ) -> Result<History, AgentError> {
         let pin = store
             .pin_messages(reserved)
+            .and_then(|pin| pin.with_system(|| self.system_message()))
             .map_err(AgentError::from_store)?;
         let mut history = if self.backend.streams_history() {
             History::saved(pin, Vec::new()).map_err(AgentError::from_store)?
         } else {
-            use crate::session::messages::{collect_bounded, COLLECT_BUDGET};
+            use crate::session::messages::{COLLECT_BUDGET, collect_bounded};
             History::resident(
                 collect_bounded(&pin, COLLECT_BUDGET).map_err(AgentError::from_store)?,
             )

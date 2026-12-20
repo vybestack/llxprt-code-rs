@@ -103,12 +103,16 @@ fn grader_requires_current_committed_generation_not_stale_flat_artifacts() {
         .1;
     let root = tempfile::tempdir().unwrap();
     let flat = root.path().join("context");
-    let committed = flat.join("committed");
-    std::fs::create_dir_all(&committed).unwrap();
+    std::fs::create_dir_all(&flat).unwrap();
+    let store =
+        crate::session::SessionStore::load_at(&crate::session::SessionId::fresh(), root.path())
+            .unwrap();
     let ev = super::grader::Evidence {
-        session_dir: Some(root.path().to_path_buf()),
+        session_dir: Some(store.session_dir().to_owned()),
         ..Default::default()
     };
+    let id = crate::session::SessionId::parse(&store.session_id).unwrap();
+    drop(store);
     for name in ["events.log", "checkpoints"] {
         std::fs::write(flat.join(name), b"stale").unwrap();
     }
@@ -121,9 +125,20 @@ fn grader_requires_current_committed_generation_not_stale_flat_artifacts() {
             .count(),
         2
     );
-    for name in ["events.log", "checkpoints"] {
-        std::fs::write(committed.join(name), b"fixture").unwrap();
-    }
+    let store = crate::session::SessionStore::load_at(&id, root.path()).unwrap();
+    let request = store
+        .start_request(None, None, "evidence", root.path())
+        .unwrap();
+    let mut checkpoint = store.context_checkpoint().unwrap();
+    checkpoint.revision += 1;
+    checkpoint.applied += 1;
+    store
+        .log()
+        .unwrap()
+        .record_context(&request.request, checkpoint)
+        .unwrap();
+    store.fail(&request, "closed", &Default::default()).unwrap();
+    drop(store);
     let after = super::grader::grade(scenario, &ev);
     assert_eq!(
         after

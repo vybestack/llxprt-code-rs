@@ -1,8 +1,8 @@
 use super::{
-    format::{RecordHeader, OVERHEAD},
+    Offset, Record, RecordKind, Request, Store, StoreError,
+    format::{OVERHEAD, RecordHeader},
     records::*,
     store::{Batch, Result},
-    Offset, Record, RecordKind, Request, Store, StoreError,
 };
 use crate::{adapter::user_request, limits::prompt_digest, session::MAX_PROMPT_BYTES};
 use sha2::{Digest, Sha256};
@@ -40,8 +40,8 @@ impl Store {
             None => self.head.first_turn,
         };
         let target = turn.unwrap_or(next);
-        if target < self.head.first_turn || (selected.is_some() && target > next) {
-            return Err(StoreError::Invalid("turn outside selected lineage"));
+        if target < self.head.first_turn || target > next {
+            return Err(StoreError::Invalid("turn gap outside selected lineage"));
         }
         let mut parent = tip;
         let mut previous = 0;

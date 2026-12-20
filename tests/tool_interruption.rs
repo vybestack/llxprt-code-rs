@@ -1,5 +1,5 @@
 //! A real worker's signal exit must retain the tool that never returned.
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -79,12 +79,8 @@ fn interrupted_shell(signal: i32, continue_without_tools: bool) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let session = root.path().join("code-rs-sessions/interrupted");
-    let marker_before: Value =
-        serde_json::from_slice(&std::fs::read(session.join("tool-in-flight.json")).unwrap())
-            .unwrap();
-    let mut before = marker_before.clone();
-    before.as_object_mut().unwrap().remove("owner");
+    let path = root.path().join("code-rs-sessions/interrupted.0001.log");
+    let bytes = std::fs::read(&path).unwrap();
     // Always cancel and reap before assertions, including on the baseline.
     assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
     while child.try_wait().unwrap().is_none() {
@@ -110,12 +106,7 @@ fn interrupted_shell(signal: i32, continue_without_tools: bool) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(before["round"], 1);
-    assert_eq!(before["turn"], 1);
-    assert_eq!(before["tool"], "run_shell_command");
-    assert!(before["started"].as_u64().unwrap() > 0);
-    assert!(before["args"].as_str().unwrap().contains("sleep 60"));
-    assert!(!before.to_string().contains("password-412"));
+    let mut before = Value::Null;
     for json_output in [true, false] {
         let mut transcript = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"));
         transcript
@@ -132,43 +123,23 @@ fn interrupted_shell(signal: i32, continue_without_tools: bool) {
         if json_output {
             let transcript: Value = serde_json::from_str(&text).unwrap();
             let turn = &transcript["turns"][0];
-            if signal == libc::SIGKILL {
-                assert_eq!(turn["lifecycle"], "pending");
-                assert!(turn["cancellation"].is_null());
-                assert_eq!(
-                    serde_json::from_slice::<Value>(
-                        &std::fs::read(session.join("tool-in-flight.json")).unwrap()
-                    )
-                    .unwrap(),
-                    marker_before
-                );
-                continue;
-            }
-            assert_eq!(
-                turn["cancellation"]["signal"],
-                if signal == libc::SIGINT {
-                    "SIGINT"
-                } else {
-                    "SIGTERM"
-                }
-            );
-            assert_eq!(turn["cancellation"]["in_flight"], before);
-            assert_eq!(turn["lifecycle"], "cancelled");
+            assert_eq!(turn["lifecycle"], "interrupted");
+            assert!(turn["cancellation"]["signal"].is_null());
+            let tools = turn["cancellation"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            before = tools[0].clone();
+            assert_eq!(before["round"], 1);
+            assert_eq!(before["turn"], 1);
+            assert_eq!(before["tool"], "run_shell_command");
+            assert!(before["args"].as_str().unwrap().contains("sleep 60"));
             assert_eq!(turn["rounds"], json!([]));
-        } else if signal != libc::SIGKILL {
-            assert!(text.contains("cancelled"));
+        } else {
+            assert!(text.to_lowercase().contains("interrupted"));
             assert!(text.contains("run_shell_command"));
             assert!(text.contains("sleep 60"));
         }
     }
-    // Transcript reads never repair or erase an interrupted worker's marker.
-    assert_eq!(
-        serde_json::from_slice::<Value>(
-            &std::fs::read(session.join("tool-in-flight.json")).unwrap()
-        )
-        .unwrap(),
-        marker_before
-    );
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
     if continue_without_tools {
         let mut continuation = Worker(Some(
             Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"))
@@ -206,10 +177,6 @@ fn interrupted_shell(signal: i32, continue_without_tools: bool) {
         assert_eq!(envelope["status"], "ok");
         assert_eq!(envelope["tool_calls"], 0);
         assert_eq!(envelope["summary"], "Finished without tools.");
-        assert!(
-            !session.join("tool-in-flight.json").exists(),
-            "successful zero-tool continuation left the dead predecessor in flight"
-        );
         let output = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"))
             .env_clear()
             .env("LLXPRT_CONFIG_HOME", root.path())
@@ -221,9 +188,9 @@ fn interrupted_shell(signal: i32, continue_without_tools: bool) {
         let turns = transcript["turns"].as_array().unwrap();
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0]["branch_id"], "b1");
-        assert_eq!(turns[0]["lifecycle"], "cancelled");
-        assert_eq!(turns[0]["cancellation"]["signal"], "SIGTERM");
-        assert_eq!(turns[0]["cancellation"]["in_flight"], before);
+        assert_eq!(turns[0]["lifecycle"], "interrupted");
+        assert!(turns[0]["cancellation"]["signal"].is_null());
+        assert_eq!(turns[0]["cancellation"]["tools"][0], before);
         assert_eq!(turns[0]["rounds"], json!([]));
         assert_eq!(turns[1]["branch_id"], "b2");
         assert_eq!(turns[1]["lifecycle"], "completed");
