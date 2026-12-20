@@ -22,7 +22,7 @@ impl<'de> Deserialize<'de> for Offset {
 pub enum PayloadError {
     #[error("unexpected record kind")]
     Kind,
-    #[error("{0:?} exceeds its encoded size limit")]
+    #[error("{0:?} exceeds its payload limits")]
     Limit(RecordKind),
     #[error("invalid {0:?} payload")]
     Json(RecordKind),
@@ -48,7 +48,11 @@ impl Write for Bounded {
 pub trait Payload: Serialize + DeserializeOwned {
     const KIND: RecordKind;
     const LIMIT: usize;
+    fn validate(&self) -> Result<(), PayloadError> {
+        Ok(())
+    }
     fn encode(&self) -> Result<Vec<u8>, PayloadError> {
+        self.validate()?;
         let mut out = Bounded {
             bytes: Vec::new(),
             limit: Self::LIMIT,
@@ -69,7 +73,10 @@ pub trait Payload: Serialize + DeserializeOwned {
         if frame.body.len() > Self::LIMIT {
             return Err(PayloadError::Limit(Self::KIND));
         }
-        serde_json::from_slice(&frame.body).map_err(|_| PayloadError::Json(Self::KIND))
+        let payload: Self =
+            serde_json::from_slice(&frame.body).map_err(|_| PayloadError::Json(Self::KIND))?;
+        payload.validate()?;
+        Ok(payload)
     }
 }
 
@@ -97,11 +104,36 @@ impl Payload for ToolResult {
     const KIND: RecordKind = RecordKind::ToolResult;
     const LIMIT: usize = MAX_BODY_SIZE;
 }
+// Leave room below serde_json's recursion limit for embedding values in Head.
+fn check_depth(
+    value: &serde_json::Value,
+    kind: RecordKind,
+    depth: usize,
+) -> Result<(), PayloadError> {
+    if depth > 64 {
+        return Err(PayloadError::Limit(kind));
+    }
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .try_for_each(|v| check_depth(v, kind, depth + 1)),
+        serde_json::Value::Object(fields) => fields
+            .values()
+            .try_for_each(|v| check_depth(v, kind, depth + 1)),
+        _ => Ok(()),
+    }
+}
 impl Payload for Policy {
+    fn validate(&self) -> Result<(), PayloadError> {
+        check_depth(&self.0, Self::KIND, 0)
+    }
     const KIND: RecordKind = RecordKind::Policy;
     const LIMIT: usize = 64 * 1024;
 }
 impl Payload for Telemetry {
+    fn validate(&self) -> Result<(), PayloadError> {
+        check_depth(&self.0, Self::KIND, 0)
+    }
     const KIND: RecordKind = RecordKind::Telemetry;
     const LIMIT: usize = 1024 * 1024;
 }
@@ -110,6 +142,9 @@ impl Payload for TurnEnd {
     const LIMIT: usize = 8 * 1024 * 1024;
 }
 impl Payload for Head {
+    fn validate(&self) -> Result<(), PayloadError> {
+        self.policy.validate()
+    }
     const KIND: RecordKind = RecordKind::Head;
     const LIMIT: usize = 256 * 1024;
 }

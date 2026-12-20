@@ -349,3 +349,78 @@ fn repeated_cursors_stream_the_live_projection_and_reauthenticate_each_message()
     ));
     assert!(cursor.next().is_none());
 }
+
+#[test]
+fn opaque_json_must_fit_the_recovery_decoder_before_any_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let deep = (0..140).fold(serde_json::Value::Null, |v, _| {
+        serde_json::Value::Array(vec![v])
+    });
+    assert!(s.configure([0; 32], Some(Policy(deep.clone()))).is_err());
+    let r = start(&mut s, root);
+    let before = s.log.end;
+    assert!(s.fail(&r, "error", Some(Telemetry(deep))).is_err());
+    assert_eq!(s.log.end, before);
+    assert_eq!(s.sync_count(), 0);
+    s.fail(&r, "error", None).unwrap();
+}
+
+#[test]
+fn pending_settings_survive_a_second_crash_during_interruption_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let value = serde_json::json!({"floor":120});
+    s.configure([7; 32], Some(Policy(value.clone()))).unwrap();
+    let r = start(&mut s, root);
+    let frame = s.log.read_at(r.start).unwrap();
+    assert_eq!(TurnStart::decode(&frame).unwrap().settings_digest, [7; 32]);
+    assert_eq!(s.sync_count(), 0);
+    drop(s);
+    let s = open(root);
+    let head = s.log.last().unwrap().unwrap();
+    assert_eq!(head.kind, RecordKind::Head);
+    drop(s);
+    let path = root.join("chat.0001.log");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(head.offset.get())
+        .unwrap();
+    let s = open(root);
+    assert_eq!(s.head().policy.0, value);
+    assert_eq!(s.head().turn_count, 1);
+    assert_eq!(s.log.last().unwrap().unwrap().body, head.body);
+    assert_eq!(
+        s.last_end().unwrap().unwrap().outcome,
+        Outcome::Interrupted { reason: None }
+    );
+}
+
+#[test]
+fn invalid_turn_branch_prompt_and_workspace_do_not_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let r = start(&mut s, root);
+    finish(&mut s, &r);
+    let failed = start(&mut s, root);
+    s.fail(&failed, "oops", None).unwrap();
+    let before = s.log.end;
+    for n in [0, 3] {
+        assert!(s.start_request(Some(n), None, "p", root).is_err());
+    }
+    for label in ["b2", "b99"] {
+        assert!(s.start_request(None, Some(label), "p", root).is_err());
+    }
+    let large = "a".repeat(crate::session::MAX_PROMPT_BYTES + 1);
+    assert!(s.start_request(None, None, &large, root).is_err());
+    assert!(s.start_request(None, None, "p", other.path()).is_err());
+    assert_eq!(s.log.end, before);
+    drop(s);
+    assert!(Store::open(root, "chat", other.path()).is_err());
+}
