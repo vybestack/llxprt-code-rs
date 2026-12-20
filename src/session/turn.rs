@@ -56,6 +56,7 @@ impl SessionStore {
         summary: &str,
         telemetry: &Telemetry,
     ) -> Result<(), StoreError> {
+        self.close_ingress(r, true)?;
         Ok(self
             .log()?
             .finalize(&r.request, summary, Some(terminal(telemetry)?))?)
@@ -66,6 +67,7 @@ impl SessionStore {
         error: &str,
         telemetry: &Telemetry,
     ) -> Result<(), StoreError> {
+        self.close_ingress(r, false)?;
         Ok(self
             .log()?
             .fail(&r.request, error, Some(terminal(telemetry)?))?)

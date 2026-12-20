@@ -122,6 +122,7 @@ impl SessionStore {
         Ok((
             projection,
             Some(Admission {
+                previous: context.evidence_tip,
                 checkpoint: state.checkpoint,
                 events,
                 start,
@@ -427,4 +428,69 @@ fn digest_record(
         record.push('\n');
     }
     record
+}
+
+impl SessionStore {
+    pub fn context_read_page(
+        &self,
+        range: std::ops::Range<u64>,
+        limit: usize,
+    ) -> Result<crate::context_store::spine::Page, String> {
+        self.log()
+            .map_err(|e| e.to_string())?
+            .context_page(range, limit)
+            .map_err(|e| e.to_string())
+    }
+    pub fn epoch_cache(&self) -> Result<crate::context_policy::cache::EpochCache, StoreError> {
+        Ok(self.log()?.epoch_cache()?)
+    }
+    pub(super) fn close_ingress(
+        &self,
+        r: &super::ReservedRequest,
+        completed: bool,
+    ) -> Result<(), StoreError> {
+        let Some(mut runtime) = self
+            .ingress
+            .lock()
+            .map_err(|_| StoreError::Lock("ingress".into()))?
+            .take()
+        else {
+            return Ok(());
+        };
+        runtime.policy.finish_session_window();
+        if !completed {
+            return Ok(());
+        }
+        let mut log = self.log()?;
+        let mut checkpoint = log.context().checkpoint.clone();
+        let room = ADMISSION_REGION_BUDGET.saturating_sub(checkpoint.region_admitted);
+        runtime
+            .policy
+            .wrap_up(64 << 10, room, checkpoint.mode.writable());
+        use crate::context_policy::progress::TerminalOutcome;
+        checkpoint.terminal = match runtime.policy.terminal_outcome() {
+            Some("wrap_up") => Some(TerminalOutcome::WrapUp),
+            Some("disarmed") => Some(TerminalOutcome::Disarmed),
+            Some(reason) => {
+                checkpoint.quiesce = Some(reason.into());
+                Some(TerminalOutcome::Quiesced)
+            }
+            None => None,
+        };
+        checkpoint.terminal_fit_available = runtime.policy.terminal_fit_room();
+        checkpoint.terminal_fit_saturated = runtime.policy.terminal_fit_saturated();
+        checkpoint.logical_time = runtime.policy.logical_time();
+        checkpoint.revision = checkpoint
+            .revision
+            .checked_add(1)
+            .ok_or(StoreError::Stale)?;
+        let refused = checkpoint.quiesce.is_some();
+        log.record_context(&r.request, checkpoint)?;
+        if refused {
+            return Err(StoreError::Invalid(
+                "context policy quiesced, refusing completion".into(),
+            ));
+        }
+        Ok(())
+    }
 }

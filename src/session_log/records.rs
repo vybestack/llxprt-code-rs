@@ -227,6 +227,7 @@ pub struct ToolResult {
 /// A drop stub must never replace the evidence in a range read.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Admission {
+    pub previous: Option<Offset>,
     pub checkpoint: super::ContextCheckpoint,
     pub events: Vec<serde_json::Value>,
     pub start: u64,

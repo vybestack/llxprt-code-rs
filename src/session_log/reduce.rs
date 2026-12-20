@@ -146,7 +146,8 @@ impl Turn {
                         .unwrap_or(&result.compact)
                         .as_bytes();
                     let previous = &self.context.checkpoint;
-                    if admission.start != previous.spine_len
+                    if admission.previous != self.context.evidence_tip
+                        || admission.start != previous.spine_len
                         || admission.checkpoint.spine_len
                             != admission
                                 .start
@@ -162,6 +163,7 @@ impl Turn {
                     {
                         return Err(StoreError::Transition);
                     }
+                    self.context.evidence_tip = Some(frame.offset);
                     self.context
                         .apply(super::policy::Delta::Checkpoint(Box::new(
                             admission.checkpoint,

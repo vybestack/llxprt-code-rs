@@ -131,7 +131,7 @@ impl Store {
             .policy
             .clone()
             .unwrap_or_else(|| self.head.policy.clone());
-        let seed = Seed {
+        let mut seed = Seed {
             predecessor: log_name(&self.log.name, self.log.generation)?,
             tag: self.log.previous,
             start,
@@ -157,7 +157,9 @@ impl Store {
         head.policy = policy;
         head.progress = Some((r.branch_id.clone(), seed.rounds.len(), messages.len()));
         let mut batch = Batch::fresh();
+        seed.context.evidence_tip = None;
         batch.push(&seed)?;
+        head.context.evidence_tip = self.carry_spans(&mut batch)?;
         for message in messages {
             batch.push(&message)?;
             batch.check_budget(Offset::FIRST)?;

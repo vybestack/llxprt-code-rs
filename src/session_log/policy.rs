@@ -90,6 +90,8 @@ impl Default for ContextCheckpoint {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ContextState {
+    #[serde(default)]
+    pub(crate) evidence_tip: Option<super::Offset>,
     pub rules: Vec<FilterRules>,
     pub vocabularies: Vec<VocabularySnapshot>,
     pub checkpoint: ContextCheckpoint,
@@ -100,6 +102,7 @@ impl Default for ContextState {
     fn default() -> Self {
         let registry = FilterRegistry::new();
         Self {
+            evidence_tip: None,
             rules: registry.rules_history().to_vec(),
             vocabularies: registry.vocabulary_snapshots(),
             checkpoint: Default::default(),
