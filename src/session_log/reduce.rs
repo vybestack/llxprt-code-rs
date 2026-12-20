@@ -41,6 +41,7 @@ pub(super) struct Turn {
     planned: VecDeque<ToolStart>,
     pub pending: VecDeque<ToolStart>,
     answer_hash: [u8; 32],
+    command_hash: Option<[u8; 32]>,
 }
 
 impl Store {
@@ -82,6 +83,7 @@ impl Store {
             planned: VecDeque::new(),
             pending: VecDeque::new(),
             answer_hash: [0; 32],
+            command_hash: None,
         })
     }
 }
@@ -133,10 +135,22 @@ impl Turn {
             }
             RecordKind::ToolResult if self.phase == Phase::Tools => {
                 let result = ToolResult::decode(frame)?;
-                if self.pending.pop_front().is_none_or(|c| c.id != result.id)
-                    || result.refused && result.ok
-                {
+                let call = self.pending.pop_front().ok_or(StoreError::Transition)?;
+                if call.id != result.id || result.refused && result.ok {
                     return Err(StoreError::Transition);
+                }
+                if result.ok
+                    && call.name == "run_shell_command"
+                    && self.totals.rounds == 1
+                    && self.ids.len() == 1
+                {
+                    let text = result.live.as_ref().unwrap_or(&result.compact);
+                    let answer = if text.trim().is_empty() {
+                        "Named shell command completed successfully (no output)."
+                    } else {
+                        text.as_str()
+                    };
+                    self.command_hash = Some(Sha256::digest(answer).into());
                 }
                 if let Some(admission) = result.admission {
                     let bytes = admission
@@ -227,6 +241,21 @@ impl Turn {
             }
             (Phase::Prompt, [UserPrompt(_)]) => Phase::Ready,
             (Phase::Ready | Phase::Final, [UserPrompt(_)]) if self.retry.is_none() => Phase::Ready,
+            // The host may close a single-command mission with the successful
+            // shell output itself. This message is not a provider reply.
+            (Phase::Ready, [ModelResponse(response)]) => {
+                let [serdes_ai::core::ModelResponsePart::Text(text)] = response.parts.as_slice()
+                else {
+                    return Err(StoreError::Transition);
+                };
+                self.answer_hash = Sha256::digest(&text.content).into();
+                if self.command_hash.take() != Some(self.answer_hash) {
+                    return Err(StoreError::Transition);
+                }
+                self.totals.rounds += 1;
+                self.totals.assistant_bytes += text.content.len();
+                Phase::Final
+            }
             (Phase::Assistant, [ModelResponse(_)]) if self.planned.is_empty() => Phase::Final,
             (Phase::Assistant, [ModelResponse(_)]) => Phase::Starting,
             (Phase::ResultMessage, [ToolReturn(_)]) if self.pending.is_empty() => Phase::Ready,
@@ -265,6 +294,7 @@ impl Turn {
             return Err(StoreError::Invalid("send intent"));
         }
         self.totals.request_bytes = add(self.totals.request_bytes, intent.size)?;
+        self.command_hash = None;
         self.sent = Some(intent);
         self.phase = Phase::Sent;
         Ok(())

@@ -100,6 +100,21 @@ impl SessionStore {
             .log()?
             .observe_epoch_usage(&r.request, epoch, input, cached, armed)?)
     }
+    pub(crate) fn record_command_answer(
+        &self,
+        r: &ReservedRequest,
+        summary: &str,
+    ) -> Result<(), StoreError> {
+        let message = crate::adapter::assistant_request(&crate::adapter::LlmResult {
+            continuation: None,
+            thinking: String::new(),
+            text: summary.to_owned(),
+            calls: vec![],
+            finish_reason: None,
+            usage: Default::default(),
+        });
+        self.follow_up(r, &message)
+    }
     pub(crate) fn follow_up(
         &self,
         r: &ReservedRequest,

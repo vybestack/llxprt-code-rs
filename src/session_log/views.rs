@@ -234,6 +234,7 @@ pub(super) struct Projection {
     replies: Vec<(usize, Vec<u8>)>,
     planned: VecDeque<ExecutionIntent>,
     pending: VecDeque<ExecutionIntent>,
+    after_tool: bool,
 }
 
 impl Projection {
@@ -249,11 +250,13 @@ impl Projection {
             replies: vec![],
             planned: VecDeque::new(),
             pending: VecDeque::new(),
+            after_tool: false,
         }
     }
     fn event(&mut self, frame: &Record, recover: bool) -> Result<()> {
         match frame.kind {
             RecordKind::SendIntent => {
+                self.after_tool = false;
                 let send = SendIntent::decode(frame)?;
                 if send.branch != self.start.branch
                     || self.pending_send().is_some()
@@ -278,7 +281,28 @@ impl Projection {
                 }
                 self.pending.push_back(call);
             }
-            RecordKind::ToolResult => self.complete(ToolResult::decode(frame)?)?,
+            RecordKind::ToolResult => {
+                self.complete(ToolResult::decode(frame)?)?;
+                self.after_tool = true;
+            }
+            RecordKind::Message if self.after_tool => {
+                if let [serdes_ai::core::ModelRequestPart::ModelResponse(response)] =
+                    Message::decode(frame)?.parts.as_slice()
+                {
+                    let [serdes_ai::core::ModelResponsePart::Text(text)] =
+                        response.parts.as_slice()
+                    else {
+                        return Err(StoreError::Corrupt);
+                    };
+                    self.rounds.push(RoundRecord {
+                        thinking: String::new(),
+                        assistant: text.content.clone(),
+                        continuation: None,
+                        calls: vec![],
+                    });
+                    self.after_tool = false;
+                }
+            }
             RecordKind::Telemetry => {
                 let mut telemetry = Telemetry::decode(frame)?;
                 if let Some(value) = telemetry.0.get("rejected_send") {

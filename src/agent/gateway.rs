@@ -119,6 +119,14 @@ impl Turn<'_> {
         finish_check(&reply).map_err(RoundFailure::FinishReason)?;
         validate_calls(&mut std::collections::HashSet::new(), &reply)
             .map_err(RoundFailure::InvalidToolCall)?;
+        // Refused missions have no execution intent. Let the mission handler
+        // render its typed refusal without publishing a reply or tool starts.
+        if let Ok(Some(command)) = one_command::command(&reserved.prompt) {
+            if one_command::validate_mission_reply(command, &reply).is_err() {
+                Self::reject_send(store, reserved, admitted.identity)?;
+                return Ok(reply);
+            }
+        }
         self.admit_reply(store, reserved, &admitted, &reply, requests.len())?;
         self.accept_reply(&basis, requests.len());
         Ok(reply)

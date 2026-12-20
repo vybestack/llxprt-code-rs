@@ -13,6 +13,7 @@ pub const MAX_TOOL_ENTRIES: usize = 20_000;
 
 mod gateway;
 mod ingress;
+mod inspection;
 pub(crate) mod keyed_digest;
 pub(crate) mod messages;
 mod output_ownership;
