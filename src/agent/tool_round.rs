@@ -248,6 +248,7 @@ mod tests {
             .find(|b| b.branch_id == reserved.branch_id)
             .unwrap();
         assert_written_prefix(&store, branch, &write);
+        drop(store);
         let reopened =
             SessionStore::load(&crate::session::SessionId::parse("later-invalid-prefix").unwrap())
                 .unwrap();
@@ -258,42 +259,11 @@ mod tests {
     }
 
     fn admit_fixture(store: &SessionStore, reserved: &ReservedRequest, write: &ToolCall) {
-        let permit = store
-            .provider_intent(
-                reserved,
-                crate::context_gateway::SendIntent {
-                    identity: String::new(),
-                    branch: reserved.branch_id.clone(),
-                    owner: reserved.owner.clone(),
-                    epoch: 1,
-                    context_version: 1,
-                    request_hash: crate::context_gateway::digest(b"fixture"),
-                    contract_hash: crate::context_gateway::digest(b"contract"),
-                    class: crate::context_gateway::ProviderClass::AtMostOneAttempt,
-                    kind: crate::context_gateway::TurnKind::Conversation,
-                    allowance: 4096,
-                },
-            )
-            .unwrap();
-        let identity = store.admit_send(reserved, permit).unwrap().identity;
+        use crate::log_fixture::Fixture;
         let mut reply = fixture_reply();
         reply.calls = vec![write.clone()];
-        store
-            .admit_provider_response(
-                reserved,
-                &identity,
-                serde_json::to_vec(&reply).unwrap(),
-                vec![crate::context_gateway::ExecutionIntent {
-                    id: write.id.clone(),
-                    tool: write.name.clone(),
-                    args: write.args_json.clone(),
-                    read_only: false,
-                    completion: None,
-                }],
-            )
-            .unwrap();
+        store.admit(reserved, &reply).unwrap();
     }
-
     fn fixture_reply() -> LlmResult {
         LlmResult {
             continuation: None,

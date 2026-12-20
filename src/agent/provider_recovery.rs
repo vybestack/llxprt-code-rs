@@ -119,7 +119,7 @@ fn restore_responses(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context_gateway::{self as gateway, ProviderClass, SendIntent, TurnKind};
+
     #[test]
     fn fresh_agent_finishes_admitted_reply_without_another_provider_request() {
         let root = tempfile::tempdir().unwrap();
@@ -127,36 +127,10 @@ mod tests {
             SessionStore::load_at(&crate::session::SessionId::fresh(), root.path()).unwrap();
         let reserved = store.start_request(None, None, "P", root.path()).unwrap();
         let reply = super::super::naming_recovery_tests::reply(vec![]);
-        let permit = store
-            .provider_intent(
-                &reserved,
-                SendIntent {
-                    identity: String::new(),
-                    branch: reserved.branch_id.clone(),
-                    owner: reserved.owner.clone(),
-                    epoch: 1,
-                    context_version: 1,
-                    request_hash: gateway::digest(b"request"),
-                    contract_hash: gateway::digest(b"contract"),
-                    class: ProviderClass::AtMostOneAttempt,
-                    kind: TurnKind::Conversation,
-                    allowance: 4096,
-                },
-            )
-            .unwrap();
-        let identity = store.admit_send(&reserved, permit).unwrap().identity;
-        store
-            .admit_provider_response(
-                &reserved,
-                &identity,
-                serde_json::to_vec(&reply).unwrap(),
-                vec![],
-            )
-            .unwrap();
-        let mut state = store.snapshot().unwrap();
-        state.branches[0].reserved_at = 1;
-        state.branches[0].lease_expiry = 2;
-        store.replace_snapshot(&state).unwrap();
+        use crate::log_fixture::Fixture;
+        store.admit(&reserved, &reply).unwrap();
+        let state = store.snapshot().unwrap();
+        drop(store);
         let fresh = SessionStore::load_at(
             &crate::session::SessionId::parse(&state.session_id).unwrap(),
             root.path(),
@@ -192,6 +166,6 @@ mod tests {
             "provider-class"
         );
         assert_eq!(agent.model_calls(), 0);
-        assert!(store.committed_provider_turns().unwrap().is_empty());
+        assert!(store.log().unwrap().inspect().unwrap().is_empty());
     }
 }

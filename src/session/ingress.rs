@@ -9,7 +9,7 @@ use crate::{
     context_kernel::canonical::digest,
     context_policy::runtime::ProposalOnlyController,
     context_store::spine::SpineFrame,
-    session_log::{records::Admission, ContextCheckpoint},
+    session_log::{ContextCheckpoint, records::Admission},
 };
 use std::time::Instant;
 
@@ -56,7 +56,7 @@ struct ContextState<'a> {
     runtime: &'a mut Runtime,
 }
 impl SessionStore {
-    pub(crate) fn compact_tool_result(
+    pub fn compact_tool_result(
         &self,
         tool: &str,
         result: &str,
@@ -223,10 +223,9 @@ pub(super) fn executor_refusal(error: &crate::context_txn::executor::ExecutorErr
             format!("admission transition {from:?} to {to:?} is illegal")
         }
         ExecutorError::NotRebaseSafe => "admission row is not rebase-safe".to_string(),
-        ExecutorError::BoundDisagrees {
-            claimed,
-            computed,
-        } => format!("admission bound {claimed} disagrees with the computed bound {computed}"),
+        ExecutorError::BoundDisagrees { claimed, computed } => {
+            format!("admission bound {claimed} disagrees with the computed bound {computed}")
+        }
         ExecutorError::Illegal { which, predicate } => {
             format!("admission legality gate rejected the projection: {which} ({predicate})")
         }

@@ -4,7 +4,7 @@ mod loopback;
 use llxprt_code_rs::adapter::{ChatBackend, LlmResult};
 use llxprt_code_rs::agent::CodingAgent;
 use llxprt_code_rs::session::{SessionId, SessionStore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use serdes_ai::models::Model as _;
 use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -163,18 +163,15 @@ fn codex_completed_items_keep_encryption_ids_order_and_phase_across_restart() {
             format!("codex-readable-{}", if turn == 0 { 1 } else { 4 })
         );
         if turn == 0 {
-            store.replace_snapshot(&state).unwrap();
-            let manifest: Value = serde_json::from_slice(
-                &std::fs::read(store.session_dir().join("session.manifest.json")).unwrap(),
-            )
-            .unwrap();
-            std::fs::write(
-                store
-                    .session_dir()
-                    .join(manifest["current"]["snapshot"].as_str().unwrap()),
-                "broken",
-            )
-            .unwrap();
+            let path = store.session_dir().with_extension("0001.log");
+            drop(store);
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(b"torn")
+                .unwrap();
         }
     }
     for (i, r) in server.join().unwrap().iter().enumerate() {
@@ -206,11 +203,13 @@ fn codex_completed_items_keep_encryption_ids_order_and_phase_across_restart() {
             }
         }
         if i >= 2 {
-            assert!(r["input"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v["phase"] == "final_answer"));
+            assert!(
+                r["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["phase"] == "final_answer")
+            );
         }
     }
     switch_to_chat(root.path());

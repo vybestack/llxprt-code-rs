@@ -331,23 +331,17 @@ mod tests {
             }],
         };
         store
-            .checkpoint(&reserved, std::slice::from_ref(&round))
+            .publish(&reserved, std::slice::from_ref(&round))
             .unwrap();
-        let session_dir = store.session_dir().to_path_buf();
+        let log = store.session_dir().with_extension("0001.log");
         drop(store);
-
-        let head_path = std::fs::read_dir(&session_dir)
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(log)
             .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().ends_with("-head.json"))
-            })
+            .write_all(b"torn")
             .unwrap();
-        let mut head: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&head_path).unwrap()).unwrap();
-        head["round_count"] = json!(0);
-        std::fs::write(&head_path, serde_json::to_vec(&head).unwrap()).unwrap();
         let before = files(root.path());
 
         for json_mode in [false, true] {
@@ -357,13 +351,15 @@ mod tests {
                 json: json_mode,
                 max_bytes: 4096,
                 journal: None,
+                previous: false,
+                branch: None,
             }
             .render_at(root.path())
             .unwrap_or_else(|error| panic!("{}", error.message));
             if json_mode {
                 assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&output).unwrap()["turns"][0]
-                        ["rounds"][0]["text"],
+                    serde_json::from_str::<serde_json::Value>(&output).unwrap()["turns"][0]["rounds"]
+                        [0]["text"],
                     "synced response"
                 );
             } else {
@@ -377,3 +373,6 @@ mod tests {
         assert_eq!(state.branches[0].round_count, 1);
     }
 }
+
+#[cfg(test)]
+use crate::log_fixture::Fixture;

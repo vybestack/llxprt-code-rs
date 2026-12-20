@@ -704,7 +704,7 @@ fn compact_tool_result_surfaces_ingest_failure_when_store_present() {
     // refused before any spine byte is written.
     let oversized = 40 << 20;
     let error = store
-        .compact_tool_result("read_file", &"h".repeat(oversized))
+        .prepare("read_file", &"h".repeat(oversized))
         .expect_err("a present store's failed ingestion must fail the turn");
     assert!(!error.to_string().is_empty());
     let after = artifact(&store, "sanitized").len();
@@ -894,7 +894,7 @@ fn checkpoint_digest(store: &SessionStore, prefix: &[u8]) -> u64 {
 
 /// Reconstructs the logical frame bytes independently from the stored format.
 fn decoded_spine(store: &SessionStore) -> Vec<u8> {
-    use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit as _};
+    use aes_gcm::{Aes256Gcm, KeyInit as _, aead::AeadInPlace};
     let bytes = artifact(store, "sanitized");
     let key = hmac(&root_secret(store), b"llxprt sanitized spine v11");
     let cipher = Aes256Gcm::new((&key).into());
@@ -984,7 +984,7 @@ fn a_result_exactly_at_the_bulk_threshold_compacts() {
     let exactly = "x".repeat(1024);
     assert_eq!(exactly.len(), 1024);
     let compacted = store
-        .compact_tool_result("read_file", &exactly)
+        .prepare("read_file", &exactly)
         .expect("compact tool result");
     // The record is no longer the raw payload: the threshold result was
     // admitted through the transaction and replaced by its digest record.
@@ -1010,7 +1010,7 @@ fn a_result_exactly_at_the_bulk_threshold_compacts() {
     let below = "y".repeat(1023);
     let untouched_before = artifact(&store, "sanitized").len();
     let verbatim = store
-        .compact_tool_result("read_file", &below)
+        .prepare("read_file", &below)
         .expect("compact tool result");
     assert_eq!(
         verbatim.live, below,
@@ -1169,7 +1169,7 @@ fn production_secret_corpus_never_reaches_the_durable_artifacts() {
     );
     assert!(payload.len() > 1024, "the corpus is bulk evidence");
     let compacted = store
-        .compact_tool_result("read_file", &payload)
+        .prepare("read_file", &payload)
         .expect("compact tool result");
     assert!(
         compacted
@@ -1309,7 +1309,8 @@ fn restart_preserves_policy_events_and_epoch_cache() {
     );
     let prefix = &events_lines_b[..events_lines_a.len()];
     assert_eq!(
-        prefix, &events_lines_a[..],
+        prefix,
+        &events_lines_a[..],
         "the republished event log preserves process A's records byte for byte, ahead of the new ones"
     );
     for (before, after) in events_lines_a.iter().zip(prefix.iter()) {
@@ -1417,7 +1418,7 @@ fn compact_tool_result_surfaces_persist_failure_when_store_present() {
     std::fs::remove_dir_all(&context).expect("remove context directory");
     std::fs::write(&context, "blocked").expect("replace context directory with file");
     let error = store
-        .compact_tool_result("read_file", &"bulk evidence\n".repeat(128))
+        .prepare("read_file", &"bulk evidence\n".repeat(128))
         .expect_err("a present store's failed persistence must fail the turn");
     assert!(
         error
@@ -1451,7 +1452,7 @@ fn compact_tool_result_falls_back_to_memory_digest_in_store_free_mode() {
     let store = reopen(&store);
 
     let compacted = store
-        .compact_tool_result("read_file", &"bulk evidence\n".repeat(128))
+        .prepare("read_file", &"bulk evidence\n".repeat(128))
         .expect("Unavailable is the explicit memory-only fallback");
     assert!(
         compacted
@@ -1503,7 +1504,7 @@ fn drop_bulk_outcome_is_equivalent_across_memory_and_durable_sinks() {
     });
     let durable = reopen(&durable);
     let durable_record = durable
-        .compact_tool_result("read_file", &noise)
+        .prepare("read_file", &noise)
         .expect("compact tool result");
     assert!(
         durable_record
@@ -1527,7 +1528,7 @@ fn drop_bulk_outcome_is_equivalent_across_memory_and_durable_sinks() {
     let store = reopen(&store);
 
     let memory_record = store
-        .compact_tool_result("read_file", &noise)
+        .prepare("read_file", &noise)
         .expect("Unavailable is the explicit memory-only fallback");
     assert!(
         memory_record
@@ -1599,10 +1600,10 @@ fn content_and_sanitized_handles_share_one_digest_basis() {
     second.push_str("\ndistinguishing tail A");
     assert!(first.len() >= 1024 && second.len() >= 1024);
     let record_a = store
-        .compact_tool_result("read_file", &first)
+        .prepare("read_file", &first)
         .expect("compact tool result");
     let record_b = store
-        .compact_tool_result("read_file", &second)
+        .prepare("read_file", &second)
         .expect("compact tool result");
     let handle_a = digest_handle(&record_a.persisted);
     let handle_b = digest_handle(&record_b.persisted);
@@ -1631,7 +1632,7 @@ fn content_and_sanitized_handles_share_one_digest_basis() {
     let mut raw = format!("marker: {SECRET}\n{base}");
     raw.push_str(&"y".repeat(1024));
     let record_raw = store
-        .compact_tool_result("read_file", &raw)
+        .prepare("read_file", &raw)
         .expect("compact tool result");
     let handle_raw = digest_handle(&record_raw.persisted);
     assert!(
@@ -2072,7 +2073,7 @@ fn digest_record_names_the_floor_and_a_re_fetch_recipe() {
 
     let payload = "noise line 0000\n".repeat(96);
     let compacted = store
-        .compact_tool_result("read_file", &payload)
+        .prepare("read_file", &payload)
         .expect("compact tool result");
     assert_eq!(
         compacted.live, payload,
@@ -2097,7 +2098,7 @@ fn digest_record_names_the_floor_and_a_re_fetch_recipe() {
     // Re-derivation of the same evidence renders the identical record: the floor and the
     // recipe are the only new inputs and both are functions of the floor alone.
     let again = store
-        .compact_tool_result("read_file", &payload)
+        .prepare("read_file", &payload)
         .expect("compact tool result");
     assert_eq!(
         compacted, again.persisted,
@@ -2110,7 +2111,7 @@ fn digest_record_names_the_floor_and_a_re_fetch_recipe() {
     // (issue 125 cycle 2).
     let shell_payload = "noise line 0000\n".repeat(96);
     let shell_compacted = store
-        .compact_tool_result("run_shell_command", &shell_payload)
+        .prepare("run_shell_command", &shell_payload)
         .expect("compact tool result");
     assert_eq!(shell_compacted.live, shell_payload);
     let shell_compacted = shell_compacted.persisted;
@@ -2146,7 +2147,7 @@ fn a_raised_floor_stops_mid_size_results_being_digested() {
     .repeat(125);
     assert_eq!(payload.len(), 2000);
     let compacted = raised
-        .compact_tool_result("read_file", &payload)
+        .prepare("read_file", &payload)
         .expect("compact tool result");
     assert_eq!(
         compacted.live, compacted.persisted,
@@ -2183,7 +2184,7 @@ fn a_raised_floor_stops_mid_size_results_being_digested() {
     b.run(&baseline_store, &baseline_turn)
         .expect("first turn runs");
     let still = baseline_store
-        .compact_tool_result("read_file", &payload)
+        .prepare("read_file", &payload)
         .expect("compact tool result");
     assert_eq!(still.live, payload, "baseline still admits live evidence");
     let still = still.persisted;
@@ -2292,7 +2293,7 @@ mod encrypted_artifacts {
         std::fs::write(spine, []).unwrap();
         let before = inventory(&store.session_dir);
         let fresh = reopen(&store);
-        let result = fresh.compact_tool_result("read_file", &"additional evidence\n".repeat(128));
+        let result = fresh.prepare("read_file", &"additional evidence\n".repeat(128));
         assert!(
             result.is_err(),
             "a valid shorter spine prefix must not replace the committed extent"
@@ -2328,11 +2329,13 @@ mod encrypted_artifacts {
         std::fs::write(target, artifact(&other, "checkpoints")).unwrap();
         let before = inventory(&store.session_dir);
         let fresh = reopen(&store);
-        let result = fresh.compact_tool_result("read_file", &"additional evidence\n".repeat(128));
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("checkpoint prefix digest"));
+        let result = fresh.prepare("read_file", &"additional evidence\n".repeat(128));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("checkpoint prefix digest")
+        );
         assert!(
             inventory(&store.session_dir) == before,
             "refusal changed durable files"
@@ -2375,5 +2378,23 @@ mod encrypted_artifacts {
             inventory(&store.session_dir) == before,
             "read-only transcript changed files"
         );
+    }
+}
+
+trait Prepare {
+    fn prepare(
+        &self,
+        tool: &str,
+        result: &str,
+    ) -> Result<llxprt_code_rs::session::ToolResultProjection, llxprt_code_rs::session::StoreError>;
+}
+impl Prepare for SessionStore {
+    fn prepare(
+        &self,
+        tool: &str,
+        result: &str,
+    ) -> Result<llxprt_code_rs::session::ToolResultProjection, llxprt_code_rs::session::StoreError>
+    {
+        self.compact_tool_result(tool, result).map(|pair| pair.0)
     }
 }

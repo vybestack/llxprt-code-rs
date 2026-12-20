@@ -1,10 +1,29 @@
 use super::*;
 use crate::context_gateway::{ExecutionIntent, RenderPublication};
 use session_log::{
-    records::SendIntent, AdmittedCall, CalibrationPair, InheritedPrefix, SendPermit,
+    AdmittedCall, CalibrationPair, InheritedPrefix, SendPermit, records::SendIntent,
 };
 
 impl SessionStore {
+    /// Low-level append boundaries for callers supplying their own send identity.
+    pub fn send_intent(
+        &self,
+        r: &ReservedRequest,
+        intent: SendIntent,
+    ) -> Result<SendPermit, StoreError> {
+        Ok(self.log()?.send_intent(&r.request, intent)?)
+    }
+    pub fn admit_reply(
+        &self,
+        r: &ReservedRequest,
+        identity: &str,
+        reply: &crate::adapter::LlmResult,
+        executions: Vec<ExecutionIntent>,
+    ) -> Result<(), StoreError> {
+        Ok(self
+            .log()?
+            .admit_reply(&r.request, identity, reply, executions)?)
+    }
     pub(crate) fn publish_render_contract(
         &self,
         r: &ReservedRequest,

@@ -1,7 +1,7 @@
 //! Stock process-per-turn provider contracts: forced summary, restart and retained recovery.
 #[path = "../src/test_loopback.rs"]
 mod loopback;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::process::Command;
@@ -176,11 +176,13 @@ fn run(provider: &'static str) {
     }
     // First turn's final-answer phase survives the process restart.
     if provider == "openai-responses" {
-        assert!(requests[2]["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["phase"] == "final_answer"));
+        assert!(
+            requests[2]["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["phase"] == "final_answer")
+        );
     }
 }
 
@@ -226,11 +228,13 @@ fn assert_prior(provider: &str, request: &Value, prior: usize) {
             assert_eq!(message["content"][2]["id"], format!("call-{prior}"));
         }
     } else {
-        assert!(request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["role"] == "assistant" && m["reasoning_content"] == needle));
+        assert!(
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["reasoning_content"] == needle)
+        );
     }
 }
 
@@ -275,18 +279,15 @@ fn assert_lookback(root: &Path, turn: usize) {
 fn retain(root: &Path) {
     let id = llxprt_code_rs::session::SessionId::parse("reasoning").unwrap();
     let store = llxprt_code_rs::session::SessionStore::load_at(&id, root).unwrap();
-    store.replace_snapshot(&store.snapshot().unwrap()).unwrap();
-    let manifest: Value = serde_json::from_slice(
-        &std::fs::read(store.session_dir().join("session.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        store
-            .session_dir()
-            .join(manifest["current"]["snapshot"].as_str().unwrap()),
-        "corrupt active snapshot",
-    )
-    .unwrap();
+    let path = store.session_dir().with_extension("0001.log");
+    drop(store);
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b"torn")
+        .unwrap();
     assert_lookback(root, 0);
 }
 

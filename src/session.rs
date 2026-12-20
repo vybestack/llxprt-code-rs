@@ -22,6 +22,8 @@ pub(crate) mod records;
 mod telemetry;
 mod turn;
 pub use turn::ToolResultProjection;
+mod stream_retry;
+mod validate;
 mod version;
 pub(crate) use output_ownership::validate_diagnostic_destination;
 pub use paths::is_safe_component;

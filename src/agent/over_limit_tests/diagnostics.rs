@@ -100,9 +100,11 @@ fn no_eligible_history_reports_actual_excess_and_retained_prompt() {
     assert!(after > prompt.len());
     assert_eq!(error.key, "context-limit");
     assert_measurements(&error.message, before, after, 30_000);
-    assert!(error
-        .message
-        .contains("no eligible history or observed tool results could be removed"));
+    assert!(
+        error
+            .message
+            .contains("no eligible history or observed tool results could be removed")
+    );
     assert!(!error.message.contains(&prompt));
     assert_eq!(agent.model_calls(), 0);
 }
@@ -130,9 +132,11 @@ fn reduced_but_oversized_preflight_names_both_estimates() {
     assert!(after > reserved.prompt.len());
     assert_eq!(error.key, "context-limit");
     assert_measurements(&error.message, before, after, 30_000);
-    assert!(error
-        .message
-        .contains("compaction reduced the request but retained content still exceeds the guard"));
+    assert!(
+        error.message.contains(
+            "compaction reduced the request but retained content still exceeds the guard"
+        )
+    );
     assert!(!error.message.contains("no eligible history"));
     assert_eq!(agent.model_calls(), 0);
 }
@@ -149,7 +153,7 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
     let old = boundaries::admitted_round(&store, "observed", &"old evidence\n".repeat(1200));
     let latest = boundaries::admitted_round(&store, "latest", &"界".repeat(15_000));
     let rounds = vec![old, latest];
-    store.checkpoint(&reserved, &rounds).unwrap();
+    store.publish(&reserved, &rounds).unwrap();
     let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     for round in &rounds {
         boundaries::append_live(&mut requests, round);
@@ -165,9 +169,11 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
     let after = request_total_bytes(&requests, &tools);
     assert!(after < before);
     assert_measurements(&error.message, before, after, 30_000);
-    assert!(error
-        .message
-        .contains("compaction reduced the request but retained content still exceeds the guard"));
+    assert!(
+        error.message.contains(
+            "compaction reduced the request but retained content still exceeds the guard"
+        )
+    );
     let returns: Vec<_> = requests.iter().flat_map(|r| r.tool_returns()).collect();
     assert_eq!(
         returns[0].content.as_text(),
@@ -193,3 +199,6 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
         "latest"
     );
 }
+
+#[cfg(test)]
+use crate::log_fixture::Fixture;

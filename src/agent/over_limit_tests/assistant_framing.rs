@@ -33,7 +33,7 @@ pub(super) fn isolated_store_with_prior(
         .start_request(None, None, "prior prompt", cwd.path())
         .unwrap();
     let completed = super::completed_history_rounds(summary, &[round]);
-    store.finalize(&prior, summary, &completed).unwrap();
+    store.finish(&prior, summary, &completed).unwrap();
     let reserved = store
         .start_request(None, None, "current prompt verbatim", cwd.path())
         .unwrap();
@@ -144,3 +144,6 @@ fn signed_older_reasoning_is_elided_as_a_whole_pair_not_rewritten() {
         .unwrap()
     );
 }
+
+#[cfg(test)]
+use crate::log_fixture::Fixture;

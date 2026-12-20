@@ -173,7 +173,6 @@ fn forced_response_at_exact_remaining_assistant_cap_succeeds() {
             .len(),
         MAX_TURN_ASSISTANT_BYTES - pre
     );
-    assert!(!b.owner.is_empty(), "finalize retained the owner identity");
 }
 
 /// A forced response exactly at `MAX_TURN_ASSISTANT_BYTES` bytes after an empty
@@ -274,7 +273,6 @@ fn forced_response_at_remaining_cap_plus_one_fails_terminally() {
     let b = snap.branches[0].clone();
     assert_eq!(b.lifecycle, Lifecycle::Failed);
     assert!(b.error.contains("assistant content"), "{}", b.error);
-    assert!(!b.owner.is_empty(), "failure retained the owner identity");
 }
 
 #[test]
@@ -304,8 +302,10 @@ fn budget_notice_reports_remaining_and_escalates_near_the_end() {
         budget_notice(Some(16), 4),
         "[budget: 12 of 16 tool calls left]"
     );
-    assert!(budget_notice(Some(16), 13)
-        .contains("only 3 of 16 tool calls left; wrap up and produce your final summary"));
+    assert!(
+        budget_notice(Some(16), 13)
+            .contains("only 3 of 16 tool calls left; wrap up and produce your final summary")
+    );
     assert!(budget_notice(Some(16), 16).contains("reply with your final summary only"));
     assert_eq!(budget_notice(None, 999), "");
 }

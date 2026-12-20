@@ -5,7 +5,7 @@ use crate::agent::over_limit::request_total_bytes;
 use crate::session::ToolCallRecord;
 
 pub(super) fn admitted_round(store: &SessionStore, id: &str, text: &str) -> RoundRecord {
-    let projection = store.compact_tool_result("read_file", text).unwrap();
+    let (projection, _) = store.compact_tool_result("read_file", text).unwrap();
     RoundRecord {
         thinking: String::new(),
         continuation: None,
@@ -93,7 +93,7 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
     let turn = Turn::new(&agent).unwrap();
     let round = admitted_round(&store, "new-call", &"界".repeat(15_000));
     store
-        .checkpoint(&reserved, std::slice::from_ref(&round))
+        .publish(&reserved, std::slice::from_ref(&round))
         .unwrap();
     let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     append_live(&mut requests, &round);
@@ -133,9 +133,11 @@ fn latest_mandatory_mass_fails_without_dropping_new_calls() {
         })
         .collect::<Vec<_>>();
     assert_eq!(archived_rounds[0].calls[0].id, "new-call");
-    assert!(archived_rounds
-        .iter()
-        .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) }));
+    assert!(
+        archived_rounds
+            .iter()
+            .all(|round| { round.calls.iter().all(|call| call.result_live.is_empty()) })
+    );
 }
 
 #[test]
@@ -147,7 +149,7 @@ fn compacted_history_keeps_semantic_summary_and_tool_pairs() {
     let round = admitted_round(&store, "prior-call", &"prior evidence\n".repeat(100));
     let summary = "Completed task and test status verbatim";
     let completed = super::completed_history_rounds(summary, &[round]);
-    store.finalize(&prior, summary, &completed).unwrap();
+    store.finish(&prior, summary, &completed).unwrap();
     let reserved = store
         .start_request(None, None, "current prompt verbatim", cwd.path())
         .unwrap();
@@ -237,3 +239,6 @@ fn marginal_narration_savings_do_not_buy_a_checkpoint() {
     assert_eq!(serde_json::to_vec(&requests).unwrap(), before);
     assert!(turn.checkpoint_pending.get().is_none());
 }
+
+#[cfg(test)]
+use crate::log_fixture::Fixture;

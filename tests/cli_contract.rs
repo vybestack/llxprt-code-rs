@@ -4,7 +4,9 @@
 //! insecure-http error. JSON-on-stdout contract is verified with a deliberately broken
 //! profile so no model request occurs.
 
+mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionState, SessionStore, StoreError};
+use log_fixture::Fixture;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -64,7 +66,7 @@ fn seed(root: &Path, session_id: &str, turns: usize) -> SessionStore {
         let reserved = store.start_request(None, None, "P", root).unwrap();
         if turn < turns {
             store
-                .finalize(
+                .finish(
                     &reserved,
                     "done",
                     &[RoundRecord {
@@ -80,27 +82,17 @@ fn seed(root: &Path, session_id: &str, turns: usize) -> SessionStore {
     store
 }
 
-/// Seed `turns` turns, then edit the stored snapshot header and re-hash it in the
-/// manifest. Format 13 authenticates the header, so the edit models on-disk tampering:
-/// it can never reach semantic validation without the session key.
 fn tamper_snapshot(root: &Path, session_id: &str, turns: usize, corrupt: impl FnOnce(&mut Value)) {
     let store = seed(root, session_id, turns);
-    store.replace_snapshot(&store.snapshot().unwrap()).unwrap();
-    let manifest_path = store.session_dir().join("session.manifest.json");
-    let mut manifest: Value =
-        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-    let snapshot_path = store
-        .session_dir()
-        .join(manifest["current"]["snapshot"].as_str().unwrap());
-    let mut snapshot: Value =
-        serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
-    corrupt(&mut snapshot);
-    let bytes = serde_json::to_vec(&snapshot).unwrap();
-    manifest["current"]["snapshot_digest"] = format!("{:x}", Sha256::digest(&bytes)).into();
-    // A retained valid set would recover the session instead of exposing the corrupt field.
-    manifest["previous"] = Value::Null;
-    std::fs::write(snapshot_path, bytes).unwrap();
-    std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let mut view = serde_json::json!({"state":store.snapshot().unwrap()});
+    corrupt(&mut view);
+    let path = store.session_dir().with_extension("0001.log");
+    drop(store);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let payload = serde_json::to_vec(&view).unwrap();
+    bytes[92..100].copy_from_slice(&payload[..8]);
+    bytes.extend(payload);
+    std::fs::write(path, bytes).unwrap();
 }
 
 /// Seed a session and return its store and materialized state.
@@ -126,7 +118,7 @@ fn oversized_branch_cwd_parent_field_is_refused_with_a_bounded_diagnostic() {
             "branch" => state.branches[0].branch_id = big,
             _ => state.branches[1].parent_branch = Some(big),
         }
-        let error = match store.replace_snapshot(&state) {
+        let error = match state.validate() {
             Err(error @ (StoreError::Corrupt(_) | StoreError::Invalid(_))) => error,
             other => panic!("{name}: an oversized field must be refused, got {other:?}"),
         };
@@ -518,7 +510,7 @@ fn parent_turn_max_is_refused_with_a_typed_error() {
     state.branches[0].turn = u32::MAX;
     state.branches[1].parent_turn = u32::MAX;
     state.branches.swap(0, 1);
-    match store.replace_snapshot(&state) {
+    match state.validate() {
         Err(StoreError::Corrupt(_) | StoreError::Invalid(_)) => {}
         other => panic!("a turn-max parent must be refused, got {other:?}"),
     }

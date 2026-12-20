@@ -1,5 +1,7 @@
 //! Retry metadata is durable and visible through the stock transcript subcommand.
+mod log_fixture;
 use llxprt_code_rs::session::{SessionId, SessionStore, StreamRetryRecord};
+use log_fixture::Fixture;
 use std::process::Command;
 
 #[test]
@@ -8,6 +10,7 @@ fn persisted_model_retry_is_readable_as_json_and_human_text_after_reopen() {
     let id = SessionId::parse("retry-evidence").unwrap();
     let store = SessionStore::load_at(&id, root.path()).unwrap();
     let reserved = store.start_request(None, None, "P", root.path()).unwrap();
+    store.send(&reserved).unwrap();
     store
         .record_stream_retry(
             &reserved,
@@ -19,7 +22,9 @@ fn persisted_model_retry_is_readable_as_json_and_human_text_after_reopen() {
             },
         )
         .unwrap();
-    store.fail(&reserved, "transport exhausted", &[]).unwrap();
+    store
+        .fail(&reserved, "transport exhausted", &Default::default())
+        .unwrap();
     drop(store);
     let command = |json: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"));

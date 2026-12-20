@@ -1,10 +1,10 @@
 //! Bodies are JSON inside the authenticated frame. The kind lives only in the frame.
-use super::{Offset, Record, RecordKind, MAX_BODY_SIZE};
+use super::{MAX_BODY_SIZE, Offset, Record, RecordKind};
 use crate::{
     adapter::LlmUsage,
     context_gateway::{ExecutionIntent, ProviderClass, TurnKind},
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Write};
 
 impl Serialize for Offset {
@@ -226,13 +226,13 @@ pub struct ToolResult {
 /// For pass and digest verdicts the admitted bytes already live in the result.
 /// A drop stub must never replace the evidence in a range read.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Admission {
-    pub previous: Option<Offset>,
-    pub checkpoint: super::ContextCheckpoint,
-    pub events: Vec<serde_json::Value>,
-    pub start: u64,
-    pub handle: String,
-    pub dropped: Option<String>,
+pub struct Admission {
+    pub(crate) previous: Option<Offset>,
+    pub(crate) checkpoint: super::ContextCheckpoint,
+    pub(crate) events: Vec<serde_json::Value>,
+    pub(crate) start: u64,
+    pub(crate) handle: String,
+    pub(crate) dropped: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

@@ -117,7 +117,7 @@ fn reserve_after_prior(
         .start_request(None, None, prior_prompt, cwd.path())
         .unwrap();
     let completed = completed_history_rounds(summary, rounds);
-    store.finalize(&prior, summary, &completed).unwrap();
+    store.finish(&prior, summary, &completed).unwrap();
     store.start_request(None, None, prompt, cwd.path()).unwrap()
 }
 
@@ -156,9 +156,11 @@ fn over_limit_preflight_compacts_once_and_proceeds() {
     assert_eq!(agent.run(&store, &reserved).unwrap().status, "ok");
     assert_eq!(agent.model_calls(), 1);
     let captured = backend.requests.lock().unwrap();
-    assert!(serde_json::to_string(captured.last().unwrap())
-        .unwrap()
-        .contains("current prompt verbatim"));
+    assert!(
+        serde_json::to_string(captured.last().unwrap())
+            .unwrap()
+            .contains("current prompt verbatim")
+    );
 }
 
 #[test]
@@ -251,3 +253,6 @@ fn quoted_payload(part: &serdes_ai::core::ToolReturnPart) -> String {
     assert!(envelope.valid());
     envelope.quoted_data
 }
+
+#[cfg(test)]
+use crate::log_fixture::Fixture;

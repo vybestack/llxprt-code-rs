@@ -1,5 +1,7 @@
 //! Current-format reader selection, lineage and no-write guarantees.
+mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore};
+use log_fixture::Fixture;
 use std::path::{Path, PathBuf};
 
 fn files(path: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
@@ -29,7 +31,7 @@ fn complete(
 ) -> String {
     let request = store.start_request(turn, parent, prompt, root).unwrap();
     store
-        .finalize(
+        .finish(
             &request,
             prompt,
             &[RoundRecord {
@@ -70,7 +72,7 @@ fn read_preserves_all_lineages_and_can_run_concurrently() {
 
 #[test]
 fn reader_never_follows_session_symlinks_or_changes_permissions() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let temp = tempfile::tempdir().unwrap();
     let id = SessionId::parse("real").unwrap();
     let store = SessionStore::load_at(&id, temp.path()).unwrap();

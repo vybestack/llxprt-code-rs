@@ -124,7 +124,7 @@ fn unfinished_batch_separates_completed_pairs_from_capped_unmatched_starts() {
             ("read", "b", 1, 1, 1)
         );
         assert!(b.args.contains('日'));
-        assert!(b.args.len() <= crate::session::interruption::MAX_ARGS_BYTES);
+        assert!(b.args.len() <= 8192);
         assert_eq!(pending.tools[1].position, 2);
         assert_eq!(s.inspect().unwrap()[0].executions.len(), 3);
     }

@@ -40,7 +40,7 @@ impl SessionStore {
     pub(crate) fn rounds(&self, r: &ReservedRequest) -> Result<Vec<RoundRecord>, StoreError> {
         Ok(self.log()?.rounds(&r.request)?)
     }
-    pub(crate) fn complete_provider_tool(
+    pub fn complete_provider_tool(
         &self,
         r: &ReservedRequest,
         call: &ToolCallRecord,
@@ -50,7 +50,7 @@ impl SessionStore {
             .log()?
             .complete_admitted_tool(&r.request, call, admission)?)
     }
-    pub(crate) fn finalize(
+    pub fn finalize(
         &self,
         r: &ReservedRequest,
         summary: &str,
@@ -61,7 +61,7 @@ impl SessionStore {
             .log()?
             .finalize(&r.request, summary, Some(terminal(telemetry)?))?)
     }
-    pub(crate) fn fail(
+    pub fn fail(
         &self,
         r: &ReservedRequest,
         error: &str,
