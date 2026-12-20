@@ -64,8 +64,10 @@ or cost estimates are inferred.
   compaction/redaction, and whether the existing truncation marker was present.
   Payloads, arguments, endpoint URLs, credentials, arbitrary provider errors and
   unregistered tool names are never copied into telemetry.
-* Store operations count snapshot/segment/manifest bytes actually consumed or
-  successfully written at the artifact IO boundaries, not previous file lengths.
+* Store operations count snapshot, transaction-log segment, manifest and object
+  bytes actually consumed or successfully written at the artifact IO
+  boundaries, not previous file lengths. Object bytes are the content-addressed
+  journal objects and round archive segments.
   Lock-only/no-IO operations report zero. IO counters do not include sidecar
   markers, OS buffering, directory metadata or partially failed writes. The final
   telemetry record itself is excluded to avoid recursively accounting its own

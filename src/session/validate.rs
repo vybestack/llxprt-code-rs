@@ -28,6 +28,34 @@ fn render_field(s: &str) -> String {
 }
 
 impl SessionState {
+    // The immutable parent was checked at publication. Verify the new edge
+    // against its authenticated row without expanding the other lineages.
+    pub(super) fn validate_change(
+        &self,
+        dir: &openat::Dir,
+        root: &directory::Root<impl pages::Lookup>,
+        b: &BranchRecord,
+    ) -> Result<(), StoreError> {
+        self.validate_header()?;
+        self.validate_cwd()?;
+        let mut index = self.branch_index()?;
+        if let Some(parent) = b.parent_branch.as_deref() {
+            let row = root.get(dir, parent)?.ok_or_else(pages::corrupt)?;
+            if row.branch.turn != b.parent_turn
+                || row.branch.attempt != b.parent_attempt
+                || b.parent_turn.checked_add(1) != Some(b.turn)
+                || row.branch.lifecycle != Lifecycle::Completed
+            {
+                return Err(pages::corrupt());
+            }
+            index.insert(parent, 0);
+        }
+        self.validate_branch_shape(b, &index)?;
+        self.validate_branch_lifecycle(b)?;
+        self.validate_branch_sequence(b)?;
+        self.validate_branch_totals(b)
+    }
+
     /// Validate every semantic invariant of a persisted state. Physical
     /// (unreadable/wrong-version) problems are caught before this is called.
     pub(super) fn validate(&self) -> Result<(), StoreError> {
@@ -142,10 +170,10 @@ impl SessionState {
             None if branch.parent_turn != 0 || branch.parent_attempt != 0 => {
                 return Err(branch_corrupt(branch, "parent metadata on a root"));
             }
-            None if branch.turn != 1 => {
+            None if branch.turn != self.first_turn => {
                 return Err(branch_corrupt(
                     branch,
-                    "a branch without a parent must be at turn 1",
+                    "a branch without a parent must be at the journal first turn",
                 ));
             }
             Some(_) if branch.turn < 2 => {

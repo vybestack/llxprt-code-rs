@@ -7,13 +7,14 @@
 //! since. Everything else that needs the requests as a vector (compaction, routes that
 //! still serialize from memory) collects them under the bounded adapter limit first.
 use super::*;
+use crate::request_source::ReplayTarget;
 use crate::request_source::{RequestSource, SliceSource};
 use crate::session::prefix::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
 use crate::session::StoreError;
 use serdes_ai::core::ModelRequestPart;
 use serdes_ai::models::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// What the budget and admission checks need to know about each request, kept so they do
 /// not read the saved prefix again.
@@ -132,6 +133,7 @@ pub(super) fn through_history<T>(
 }
 
 pub(super) struct History {
+    target: Arc<OnceLock<send_projection::Origin>>,
     /// The newest pin, which appends continue from.
     base: Option<PinnedPrefix>,
     /// The prefix the attempt started from. A send reads it from disk and verifies it.
@@ -150,6 +152,7 @@ impl History {
         Self {
             base: None,
             origin: None,
+            target: Arc::default(),
             kept: Arc::default(),
             pending: requests,
             shape,
@@ -170,13 +173,17 @@ impl History {
         Ok(Self {
             origin: Some(base.clone()),
             base: Some(base),
+            target: Arc::default(),
             kept: Arc::default(),
             pending: tail,
             shape,
         })
     }
 
-    pub(super) fn push(&mut self, request: ModelRequest) {
+    pub(super) fn push(&mut self, mut request: ModelRequest) {
+        if let Some(target) = self.target.get() {
+            target.tag_batch(&mut request, self.shape.len());
+        }
         self.shape.push(&request);
         self.pending.push(request);
     }
@@ -246,6 +253,9 @@ impl History {
         reserved: &ReservedRequest,
         trigger: Option<crate::context_policy::cache::CutTrigger>,
     ) -> Result<u64, StoreError> {
+        if self.origin.is_some() && self.kept.is_empty() {
+            send_projection::tag_parent(&mut self.pending, store, reserved)?;
+        }
         let epoch = if trigger.is_some() || self.base.is_none() {
             let epoch = store.record_request_prefix(reserved, &self.pending, trigger)?;
             self.base = Some(
@@ -274,6 +284,8 @@ impl History {
         );
         debug_assert!(self.pending.is_empty());
         Arc::new(SavedFeed {
+            target: Arc::clone(&self.target),
+            plan: None,
             origin: self.origin.clone(),
             live: Arc::clone(&self.kept),
             shape: self.shape.clone(),
@@ -284,6 +296,8 @@ impl History {
 /// Requests read from a pinned prefix and then from the attempt's own, each quoted for the
 /// wire as it is yielded.
 pub(super) struct QuotedSource {
+    pass: Option<send_projection::Pass>,
+    failed: bool,
     disk: Option<DiskRead>,
     live: Arc<Vec<ModelRequest>>,
     next: usize,
@@ -306,6 +320,8 @@ impl QuotedSource {
             }) as DiskRead
         });
         Self {
+            pass: None,
+            failed: false,
             disk,
             live,
             next: 0,
@@ -319,6 +335,10 @@ impl RequestSource for QuotedSource {
 
     fn advance(&mut self) -> Result<bool, StoreError> {
         self.current = None;
+        if self.failed {
+            return Err(StoreError::Corrupt("failed projection".into()));
+        }
+        self.failed = true;
         let saved = match self.disk.as_mut() {
             Some(read) => {
                 let request = read()?;
@@ -336,9 +356,19 @@ impl RequestSource for QuotedSource {
                     self.next += 1;
                     request.clone()
                 }
-                None => return Ok(false),
+                None => {
+                    if let Some(pass) = &self.pass {
+                        pass.finish()?;
+                    }
+                    self.failed = false;
+                    return Ok(false);
+                }
             },
         };
+        if let Some(pass) = &mut self.pass {
+            pass.apply(&mut request)?;
+        }
+        self.failed = false;
         send_projection::quote_in_place(&mut request);
         self.current = Some(request);
         Ok(true)
@@ -362,6 +392,8 @@ impl RecordSource for QuotedSource {
 /// A pinned prefix that opens a fresh quoted pass each time, so a reissue regenerates its
 /// body from the same view.
 pub(super) struct SavedFeed {
+    target: Arc<OnceLock<send_projection::Origin>>,
+    plan: Option<Arc<send_projection::Plan>>,
     origin: Option<PinnedPrefix>,
     live: Arc<Vec<ModelRequest>>,
     shape: Shape,
@@ -369,7 +401,56 @@ pub(super) struct SavedFeed {
 
 impl SavedFeed {
     fn source(&self) -> QuotedSource {
-        QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live))
+        let mut source = QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live));
+        source.pass = self.plan.as_ref().map(send_projection::Plan::pass);
+        source
+    }
+
+    pub(super) fn project(
+        &self,
+        target: ReplayTarget,
+        context: (&SessionStore, &ReservedRequest),
+        contract: &str,
+    ) -> Result<Arc<Self>, StoreError> {
+        let (store, reserved) = context;
+        let origin = send_projection::Origin::new(target.clone(), reserved);
+        if self.target.get_or_init(|| origin.clone()) != &origin {
+            return Err(StoreError::Stale);
+        }
+        let plan = send_projection::Plan::scan(
+            &mut self.source(),
+            target,
+            &format!("{}:{}", store.session_id, store.journal_id()),
+            contract,
+        )?;
+        let mut feed = Self {
+            target: Arc::clone(&self.target),
+            plan: Some(plan),
+            origin: self.origin.clone(),
+            live: Arc::clone(&self.live),
+            shape: Shape::default(),
+        };
+        let mut source = feed.source();
+        while let Some(request) = source.next_request()? {
+            feed.shape
+                .push_sized(request, request_budget::estimate_one_request(request));
+        }
+        Ok(Arc::new(feed))
+    }
+
+    /// WebSocket sends one frame; reject an oversized resident projection before collection.
+    pub(super) fn frame(&self) -> Result<SharedHistory, StoreError> {
+        if self.shape.quoted_estimate() > COLLECT_BUDGET {
+            return Err(StoreError::Invalid(
+                "WebSocket history exceeds collection bound".into(),
+            ));
+        }
+        let mut records = Vec::with_capacity(self.shape.len());
+        let mut pass = self.source();
+        while RequestSource::advance(&mut pass)? {
+            records.push(pass.current.take().expect("advanced record"));
+        }
+        Ok(SharedHistory::new(records))
     }
 }
 

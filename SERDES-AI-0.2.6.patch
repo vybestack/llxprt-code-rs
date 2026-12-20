@@ -7430,14 +7430,14 @@ index b35e397..913af57 100644
  ## Installation
  
 diff --git a/vendor/serdes-ai-models/src/anthropic/model.rs b/vendor/serdes-ai-models/src/anthropic/model.rs
-index 0d35170..ea04fbc 100644
+index 0d35170..03ad9ab 100644
 --- a/vendor/serdes-ai-models/src/anthropic/model.rs
 +++ b/vendor/serdes-ai-models/src/anthropic/model.rs
-@@ -3,12 +3,14 @@
+@@ -3,12 +3,15 @@
  use super::stream::AnthropicStreamParser;
  use super::types::*;
  use crate::error::ModelError;
-+use crate::history::SharedHistory;
++use crate::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
  use crate::model::{Model, ModelRequestParameters, StreamedResponse, ToolChoice};
  use crate::profile::{anthropic_claude_profile, ModelProfile};
 +use crate::upload::{self, Upload};
@@ -7445,16 +7445,18 @@ index 0d35170..ea04fbc 100644
  use base64::Engine;
 -use reqwest::header::HeaderMap;
  use reqwest::Client;
++use serde::ser::Error as _;
 +use serde::ser::{Serialize, SerializeSeq, Serializer};
  use serdes_ai_core::messages::{
      DocumentContent, ImageContent, RetryPromptPart, TextPart, ThinkingPart, ToolCallArgs,
      ToolCallPart, ToolReturnPart, UserContent, UserContentPart,
-@@ -18,10 +20,11 @@ use serdes_ai_core::{
+@@ -18,10 +21,12 @@ use serdes_ai_core::{
      RequestUsage,
  };
  use serdes_ai_tools::ToolDefinition;
 +use std::collections::BTreeMap;
  use std::time::Duration;
++use std::{cell::RefCell, sync::Arc};
  
  /// Anthropic Claude model.
 -#[derive(Debug, Clone)]
@@ -7462,7 +7464,7 @@ index 0d35170..ea04fbc 100644
  pub struct AnthropicModel {
      model_name: String,
      client: Client,
-@@ -37,6 +40,19 @@ pub struct AnthropicModel {
+@@ -37,6 +42,19 @@ pub struct AnthropicModel {
      enable_caching: bool,
      /// Anthropic API version.
      api_version: String,
@@ -7482,7 +7484,7 @@ index 0d35170..ea04fbc 100644
  }
  
  impl AnthropicModel {
-@@ -47,7 +63,7 @@ impl AnthropicModel {
+@@ -47,7 +65,7 @@ impl AnthropicModel {
  
          Self {
              model_name,
@@ -7491,7 +7493,7 @@ index 0d35170..ea04fbc 100644
              api_key: api_key.into(),
              base_url: "https://api.anthropic.com".to_string(),
              profile,
-@@ -56,6 +72,7 @@ impl AnthropicModel {
+@@ -56,6 +74,7 @@ impl AnthropicModel {
              thinking_budget: None,
              enable_caching: false,
              api_version: "2023-06-01".to_string(),
@@ -7499,7 +7501,7 @@ index 0d35170..ea04fbc 100644
          }
      }
  
-@@ -73,13 +90,6 @@ impl AnthropicModel {
+@@ -73,13 +92,6 @@ impl AnthropicModel {
          self
      }
  
@@ -7513,7 +7515,7 @@ index 0d35170..ea04fbc 100644
      /// Set the default timeout.
      #[must_use]
      pub fn with_timeout(mut self, timeout: Duration) -> Self {
-@@ -119,6 +129,13 @@ impl AnthropicModel {
+@@ -119,6 +131,13 @@ impl AnthropicModel {
          self
      }
  
@@ -7527,7 +7529,7 @@ index 0d35170..ea04fbc 100644
      /// Get the appropriate profile for a model name.
      fn profile_for_model(model: &str) -> ModelProfile {
          let mut profile = anthropic_claude_profile();
-@@ -139,19 +156,17 @@ impl AnthropicModel {
+@@ -139,19 +158,17 @@ impl AnthropicModel {
  
      /// Convert our messages to Anthropic format.
      /// Returns (system_content, messages).
@@ -7549,7 +7551,7 @@ index 0d35170..ea04fbc 100644
                      ModelRequestPart::UserPrompt(user) => {
                          let content = self.convert_user_content(&user.content);
                          // Anthropic requires alternating messages, merge if last was user
-@@ -196,13 +211,7 @@ impl AnthropicModel {
+@@ -196,13 +213,7 @@ impl AnthropicModel {
                      }
                      ModelRequestPart::BuiltinToolReturn(builtin) => {
                          // Convert builtin tool return to a tool result block
@@ -7564,7 +7566,7 @@ index 0d35170..ea04fbc 100644
                          if let Some(last) = api_messages.last_mut() {
                              if last.role == "user" {
                                  Self::add_block_to_content(&mut last.content, block);
-@@ -222,17 +231,35 @@ impl AnthropicModel {
+@@ -222,17 +233,36 @@ impl AnthropicModel {
              }
          }
  
@@ -7572,6 +7574,7 @@ index 0d35170..ea04fbc 100644
 +        (self.system_content(requests), api_messages)
 +    }
 +
++    #[cfg(test)]
 +    fn system_content(&self, requests: &[ModelRequest]) -> Option<SystemContent> {
 +        let mut system_parts = Vec::new();
 +        let mut checkpoint = false;
@@ -7607,7 +7610,7 @@ index 0d35170..ea04fbc 100644
      }
  
      /// Add an assistant response to messages (for multi-turn).
-@@ -241,48 +268,37 @@ impl AnthropicModel {
+@@ -241,48 +271,37 @@ impl AnthropicModel {
          messages: &mut Vec<AnthropicMessage>,
          response: &ModelResponse,
      ) {
@@ -7682,7 +7685,7 @@ index 0d35170..ea04fbc 100644
      fn convert_user_content(&self, content: &UserContent) -> AnthropicContent {
          match content {
              UserContent::Text(text) => AnthropicContent::Text(text.clone()),
-@@ -365,6 +381,7 @@ impl AnthropicModel {
+@@ -365,6 +384,7 @@ impl AnthropicModel {
      }
  
      /// Merge content into existing content.
@@ -7690,7 +7693,7 @@ index 0d35170..ea04fbc 100644
      fn merge_content(existing: &mut AnthropicContent, new: AnthropicContent) {
          match (&mut *existing, new) {
              (AnthropicContent::Text(ref mut s), AnthropicContent::Text(t)) => {
-@@ -386,6 +403,7 @@ impl AnthropicModel {
+@@ -386,6 +406,7 @@ impl AnthropicModel {
      }
  
      /// Add a block to content.
@@ -7698,13 +7701,14 @@ index 0d35170..ea04fbc 100644
      fn add_block_to_content(content: &mut AnthropicContent, block: ContentBlock) {
          match content {
              AnthropicContent::Text(s) => {
-@@ -428,14 +446,14 @@ impl AnthropicModel {
+@@ -428,15 +449,32 @@ impl AnthropicModel {
      }
  
      /// Build the request body.
 -    fn build_request(
 -        &self,
 -        messages: &[ModelRequest],
++    #[cfg(test)]
 +    fn build_request<'a>(
 +        &'a self,
 +        messages: &'a [ModelRequest],
@@ -7714,23 +7718,37 @@ index 0d35170..ea04fbc 100644
 -    ) -> MessagesRequest {
 -        let (system, api_messages) = self.convert_messages(messages);
 +    ) -> MessagesRequest<AnthropicMessages<'a>> {
-+        let system = self.system_content(messages);
++        let lease = SharedHistory::copied_from(messages).lease();
++        self.fields(
++            AnthropicMessages::open(self, &lease).unwrap(),
++            self.system_content(messages),
++            settings,
++            params,
++            stream,
++        )
++    }
  
++    fn fields<M, S>(
++        &self,
++        messages: M,
++        system: Option<S>,
++        settings: &ModelSettings,
++        params: &ModelRequestParameters,
++        stream: bool,
++    ) -> MessagesRequest<M, S> {
          let tools = if params.tools.is_empty() {
              None
-@@ -459,7 +477,10 @@ impl AnthropicModel {
+         } else {
+@@ -459,7 +497,7 @@ impl AnthropicModel {
  
          MessagesRequest {
              model: self.model_name.clone(),
 -            messages: api_messages,
-+            messages: AnthropicMessages {
-+                model: self,
-+                requests: messages,
-+            },
++            messages,
              // Use profile max_tokens as default, or 16384 if not set
              max_tokens: settings
                  .max_tokens
-@@ -475,6 +496,7 @@ impl AnthropicModel {
+@@ -475,6 +513,7 @@ impl AnthropicModel {
              metadata: None,
              stream: if stream { Some(true) } else { None },
              thinking,
@@ -7738,7 +7756,7 @@ index 0d35170..ea04fbc 100644
          }
      }
  
-@@ -512,18 +534,26 @@ impl AnthropicModel {
+@@ -512,18 +551,26 @@ impl AnthropicModel {
              }
          }
  
@@ -7774,11 +7792,45 @@ index 0d35170..ea04fbc 100644
              cache_creation_tokens: resp.usage.cache_creation_input_tokens,
              cache_read_tokens: resp.usage.cache_read_input_tokens,
              details: None,
-@@ -540,46 +570,166 @@ impl AnthropicModel {
+@@ -540,46 +587,278 @@ impl AnthropicModel {
              kind: "response".to_string(),
          })
      }
 +}
++
++struct AnthropicMessages<'a> {
++    model: &'a AnthropicModel,
++    lookahead: RefCell<Parts>,
++    output: RefCell<Parts>,
++    failure: RefCell<Option<SourceError>>,
++}
++
++impl<'a> AnthropicMessages<'a> {
++    fn open(model: &'a AnthropicModel, feed: &dyn RecordFeed) -> Result<Self, SourceError> {
++        Ok(Self {
++            model,
++            lookahead: Parts::open(feed)?,
++            output: Parts::open(feed)?,
++            failure: RefCell::default(),
++        })
++    }
++}
++
++/// An independent read head. Skips non-emitting parts without keeping a run in memory.
++struct Parts {
++    source: Box<dyn RecordSource>,
++    next: Option<usize>,
++    ended: bool,
++}
++
++impl Parts {
++    fn open(feed: &dyn RecordFeed) -> Result<RefCell<Self>, SourceError> {
++        Ok(RefCell::new(Self {
++            source: feed.open()?,
++            next: None,
++            ended: false,
++        }))
++    }
  
 -    fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 -        headers
@@ -7803,12 +7855,28 @@ index 0d35170..ea04fbc 100644
 -                            message: err.error.message,
 -                            code: Some(code),
 -                        };
--                    }
--                }
++    fn next(&mut self, system: bool) -> Result<Option<&ModelRequestPart>, SourceError> {
++        while !self.ended {
++            if let Some(index) = self.next {
++                if let Some(part) = self.source.current().parts.get(index) {
++                    self.next = Some(index + 1);
++                    let selected = if system {
++                        matches!(part, ModelRequestPart::SystemPrompt(_))
++                    } else {
++                        emits_message(part)
++                    };
++                    if selected {
++                        return Ok(Some(&self.source.current().parts[index]));
+                     }
++                    continue;
+                 }
 -                _ => {}
-+struct AnthropicMessages<'a> {
-+    model: &'a AnthropicModel,
-+    requests: &'a [ModelRequest],
+             }
++            self.ended = !self.source.advance()?;
++            self.next = Some(0);
++        }
++        Ok(None)
++    }
 +}
 +
 +fn user_text(part: &ModelRequestPart) -> Option<&str> {
@@ -7832,51 +7900,71 @@ index 0d35170..ea04fbc 100644
 +        _ => true,
 +    }
 +}
-+
-+impl Serialize for AnthropicMessages<'_> {
-+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-+        let mut seq = serializer.serialize_seq(None)?;
-+        let mut parts = self
-+            .requests
-+            .iter()
-+            .flat_map(|request| &request.parts)
-+            .filter(|part| emits_message(part))
-+            .peekable();
-+        while let Some(first) = parts.next() {
-+            if let ModelRequestPart::ModelResponse(response) = first {
-+                seq.serialize_element(&AnthropicMessage {
-+                    role: "assistant".into(),
-+                    content: AssistantBlocks(response),
-+                })?;
-+                continue;
-+            }
-+
-+            let tail = parts.clone();
-+            let mut count = 0;
-+            while parts
-+                .next_if(|part| !matches!(part, ModelRequestPart::ModelResponse(_)))
-+                .is_some()
-+            {
-+                count += 1;
-             }
-+            seq.serialize_element(&AnthropicMessage {
-+                role: "user".into(),
-+                content: UserRun {
-+                    model: self.model,
-+                    parts: std::iter::once(first).chain(tail.take(count)),
-+                },
-+            })?;
-+        }
-+        seq.end()
-+    }
-+}
-+
-+struct AssistantBlocks<'a>(&'a ModelResponse);
  
 -            return ModelError::Api {
 -                message: err.error.message,
 -                code: Some(code),
 -            };
++impl Serialize for AnthropicMessages<'_> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let mut seq = serializer.serialize_seq(None)?;
++        let failed = |error| {
++            self.failure.replace(Some(error));
++            S::Error::custom("history read failed")
++        };
++        let mut ahead = self.lookahead.borrow_mut();
++        let mut output = self.output.borrow_mut();
++        let mut next = ahead.next(false).map_err(failed)?;
++        while let Some(first) = next {
++            if matches!(first, ModelRequestPart::ModelResponse(_)) {
++                let Some(ModelRequestPart::ModelResponse(response)) =
++                    output.next(false).map_err(failed)?
++                else {
++                    return Err(S::Error::custom("inconsistent assistant history"));
++                };
++                seq.serialize_element(&AnthropicMessage {
++                    role: "assistant".into(),
++                    content: AssistantBlocks(response),
++                })?;
++                next = ahead.next(false).map_err(failed)?;
++                continue;
++            }
++            // The first non-text part determines whether the entire run needs array form.
++            let mut leading = 0;
++            let mut blocks = 0;
++            while let Some(part) = next {
++                if matches!(part, ModelRequestPart::ModelResponse(_)) {
++                    break;
++                }
++                if blocks == 0 && user_text(part).is_some() {
++                    leading += 1;
++                } else {
++                    blocks += 1;
++                }
++                next = ahead.next(false).map_err(failed)?;
++            }
++            seq.serialize_element(&AnthropicMessage {
++                role: "user".into(),
++                content: UserRun {
++                    model: self.model,
++                    leading,
++                    blocks,
++                    output: RefCell::new(&mut *output),
++                    failure: &self.failure,
++                },
++            })?;
+         }
++        if output.next(false).map_err(failed)?.is_some() {
++            return Err(S::Error::custom("inconsistent history length"));
++        }
++        seq.end()
++    }
++}
+ 
+-        if status == 429 {
+-            return ModelError::rate_limited(Self::parse_retry_after(headers));
++struct AssistantBlocks<'a>(&'a ModelResponse);
++
 +impl Serialize for AssistantBlocks<'_> {
 +    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 +        let mut seq = serializer.serialize_seq(None)?;
@@ -7891,56 +7979,96 @@ index 0d35170..ea04fbc 100644
 +        seq.end()
 +    }
 +}
-+
-+struct JoinedText<I>(I);
  
--        if status == 429 {
--            return ModelError::rate_limited(Self::parse_retry_after(headers));
-+impl<'a, I: Iterator<Item = &'a str> + Clone> std::fmt::Display for JoinedText<I> {
+-        ModelError::http(status, body)
++/// serde_json's collect_str escapes each write directly into the bounded upload.
++/// A read error is reported after formatting, never as a formatting or EOF error.
++struct JoinedText<'a> {
++    output: RefCell<&'a mut Parts>,
++    count: usize,
++    system: bool,
++    failure: &'a RefCell<Option<SourceError>>,
++}
++
++impl std::fmt::Display for JoinedText<'_> {
 +    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-+        for (index, text) in self.0.clone().enumerate() {
-+            if index != 0 {
-+                f.write_str("\n\n")?;
++        let mut output = self.output.borrow_mut();
++        for index in 0..self.count {
++            let text = output.next(self.system).and_then(|part| match part {
++                Some(ModelRequestPart::SystemPrompt(system)) => Ok(system.content.as_str()),
++                part => part
++                    .and_then(user_text)
++                    .ok_or_else(|| SourceError("inconsistent text history".into())),
++            });
++            match text {
++                Ok(text) => {
++                    if index > 0 {
++                        f.write_str("\n\n")?;
++                    }
++                    f.write_str(text)?;
++                }
++                Err(error) => {
++                    self.failure.replace(Some(error));
++                    break;
++                }
 +            }
-+            f.write_str(text)?;
-         }
++        }
 +        Ok(())
 +    }
 +}
- 
--        ModelError::http(status, body)
-+impl<'a, I: Iterator<Item = &'a str> + Clone> Serialize for JoinedText<I> {
++
++impl Serialize for JoinedText<'_> {
 +    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-+        serializer.collect_str(self)
++        let result = serializer.collect_str(self)?;
++        if self.failure.borrow().is_some() {
++            return Err(S::Error::custom("history read failed"));
++        }
++        Ok(result)
 +    }
 +}
 +
-+struct UserRun<'a, I> {
-+    model: &'a AnthropicModel,
-+    parts: I,
++#[derive(serde::Serialize)]
++#[serde(untagged)]
++enum SystemRun<'a> {
++    Text(JoinedText<'a>),
++    Cached([ContentBlock<JoinedText<'a>>; 1]),
 +}
 +
-+impl<'a, I: Iterator<Item = &'a ModelRequestPart> + Clone> Serialize for UserRun<'_, I> {
++struct UserRun<'a> {
++    model: &'a AnthropicModel,
++    leading: usize,
++    blocks: usize,
++    output: RefCell<&'a mut Parts>,
++    failure: &'a RefCell<Option<SourceError>>,
++}
++
++impl Serialize for UserRun<'_> {
 +    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-+        // Adjacent text is joined until the first block forces array form. Any
-+        // text after that point becomes a distinct block, even when empty.
-+        let mut parts = self.parts.clone().peekable();
-+        let mut leading = 0;
-+        while parts.next_if(|part| user_text(part).is_some()).is_some() {
-+            leading += 1;
-+        }
-+        let text = JoinedText(self.parts.clone().take(leading).filter_map(user_text));
-+        if parts.peek().is_none() {
++        let mut output = self.output.borrow_mut();
++        let text = JoinedText {
++            output: RefCell::new(&mut *output),
++            count: self.leading,
++            system: false,
++            failure: self.failure,
++        };
++        if self.blocks == 0 {
 +            return text.serialize(serializer);
 +        }
 +        let mut seq = serializer.serialize_seq(None)?;
-+        if leading > 0 {
++        if self.leading > 0 {
 +            seq.serialize_element(&ContentBlock::Text {
 +                text,
 +                cache_control: None,
 +            })?;
 +        }
-+        for part in parts {
++        for _ in 0..self.blocks {
++            let part = output
++                .next(false)
++                .map_err(|error| {
++                    self.failure.replace(Some(error));
++                    S::Error::custom("history read failed")
++                })?
++                .ok_or_else(|| S::Error::custom("inconsistent user history"))?;
 +            match part {
 +                ModelRequestPart::UserPrompt(user) => match &user.content {
 +                    UserContent::Text(text) => seq.serialize_element(&ContentBlock::Text {
@@ -7966,7 +8094,7 @@ index 0d35170..ea04fbc 100644
 +                    seq.serialize_element(&AnthropicModel::builtin_tool_result(builtin))?
 +                }
 +                ModelRequestPart::ModelResponse(_) | ModelRequestPart::SystemPrompt(_) => {
-+                    unreachable!("user run")
++                    return Err(S::Error::custom("inconsistent user history"))
 +                }
 +            }
 +        }
@@ -7974,7 +8102,7 @@ index 0d35170..ea04fbc 100644
      }
  }
  
-@@ -603,41 +753,24 @@ impl Model for AnthropicModel {
+@@ -603,41 +882,34 @@ impl Model for AnthropicModel {
          settings: &ModelSettings,
          params: &ModelRequestParameters,
      ) -> Result<ModelResponse, ModelError> {
@@ -7994,23 +8122,32 @@ index 0d35170..ea04fbc 100644
 -        if self.enable_thinking {
 -            request = request.header("anthropic-beta", "interleaved-thinking-2025-05-14");
 -        }
--
--        // Add beta header for prompt caching
--        if self.enable_caching {
--            request = request.header("anthropic-beta", "prompt-caching-2024-07-31");
--        }
 +        self.request_shared(&SharedHistory::copied_from(messages), settings, params)
 +            .await
 +    }
  
--        let response = request.json(&body).send().await?;
+-        // Add beta header for prompt caching
+-        if self.enable_caching {
+-            request = request.header("anthropic-beta", "prompt-caching-2024-07-31");
+-        }
 +    async fn request_shared(
 +        &self,
 +        history: &SharedHistory,
 +        settings: &ModelSettings,
 +        params: &ModelRequestParameters,
 +    ) -> Result<ModelResponse, ModelError> {
-+        let response = self.post_body(history, settings, params, false).await?;
++        self.request_records(Arc::new(history.lease()), settings, params)
++            .await
++    }
+ 
+-        let response = request.json(&body).send().await?;
++    async fn request_records(
++        &self,
++        feed: Arc<dyn RecordFeed>,
++        settings: &ModelSettings,
++        params: &ModelRequestParameters,
++    ) -> Result<ModelResponse, ModelError> {
++        let response = self.post_body(feed, settings, params, false).await?;
  
 -        let status = response.status().as_u16();
          if !response.status().is_success() {
@@ -8029,7 +8166,7 @@ index 0d35170..ea04fbc 100644
  
          self.parse_response(resp)
      }
-@@ -648,8 +781,39 @@ impl Model for AnthropicModel {
+@@ -648,8 +920,40 @@ impl Model for AnthropicModel {
          settings: &ModelSettings,
          params: &ModelRequestParameters,
      ) -> Result<StreamedResponse, ModelError> {
@@ -8044,8 +8181,10 @@ index 0d35170..ea04fbc 100644
 +        settings: &ModelSettings,
 +        params: &ModelRequestParameters,
 +    ) -> Result<StreamedResponse, ModelError> {
-+        let response = self.post_body(history, settings, params, true).await?;
-+
++        let response = self
++            .post_body(Arc::new(history.lease()), settings, params, true)
++            .await?;
+ 
 +        if !response.status().is_success() {
 +            let detail = crate::response::transport_detail(response).await?;
 +            return Err(crate::response::status_transport_error(detail));
@@ -8057,12 +8196,11 @@ index 0d35170..ea04fbc 100644
 +        Ok(Box::pin(parser))
 +    }
 +}
- 
++
 +impl AnthropicModel {
-+    /// POST the request body, written in one pass from a lease on `history`.
 +    async fn post_body(
 +        &self,
-+        history: &SharedHistory,
++        feed: Arc<dyn RecordFeed>,
 +        settings: &ModelSettings,
 +        params: &ModelRequestParameters,
 +        stream: bool,
@@ -8070,7 +8208,7 @@ index 0d35170..ea04fbc 100644
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
          let mut request = self
-@@ -660,27 +824,30 @@ impl Model for AnthropicModel {
+@@ -660,27 +964,67 @@ impl Model for AnthropicModel {
              .header("Content-Type", "application/json")
              .timeout(timeout);
  
@@ -8099,13 +8237,50 @@ index 0d35170..ea04fbc 100644
 -        Ok(Box::pin(parser))
 +        let upload = {
 +            let model = self.clone();
-+            let history = history.lease();
 +            let settings = settings.clone();
 +            let params = params.clone();
 +            Upload::start(move |writer| {
-+                let body = model.build_request(&history, &settings, &params, stream);
++                let feed = writer.records(feed);
++                let mut count = 0;
++                let mut checkpoint = false;
++                let mut scan = feed.open()?;
++                while scan.advance()? {
++                    for system in scan.current().system_prompts() {
++                        count += 1;
++                        checkpoint |= system.dynamic_ref.as_deref() == Some("context-checkpoint");
++                    }
++                }
++                drop(scan);
++                let messages = AnthropicMessages::open(&model, &feed)?;
++                let failure = RefCell::default();
++                let mut parts;
++                let system = if count == 0 {
++                    None
++                } else {
++                    parts = Parts::open(&feed)?.into_inner();
++                    let text = JoinedText {
++                        output: RefCell::new(&mut parts),
++                        count,
++                        system: true,
++                        failure: &failure,
++                    };
++                    Some(if model.enable_caching && (count == 1 || checkpoint) {
++                        SystemRun::Cached([ContentBlock::Text {
++                            text,
++                            cache_control: Some(CacheControl::ephemeral()),
++                        }])
++                    } else {
++                        SystemRun::Text(text)
++                    })
++                };
++                let body = model.fields(messages, system, &settings, &params, stream);
 +                writer.ready();
-+                writer.json(&body)
++                writer.json(&body).map_err(|error| {
++                    failure
++                        .take()
++                        .or_else(|| body.messages.failure.take())
++                        .map_or(error, ModelError::from)
++                })
 +            })
 +        };
 +        let response = upload::post(request, upload).await?;
@@ -8114,7 +8289,7 @@ index 0d35170..ea04fbc 100644
      }
  }
  
-@@ -749,6 +916,28 @@ mod tests {
+@@ -749,6 +1093,28 @@ mod tests {
          assert!(none.is_none());
      }
  
@@ -8143,7 +8318,7 @@ index 0d35170..ea04fbc 100644
      #[test]
      fn test_build_request() {
          let model = AnthropicModel::new("claude-3-5-sonnet-20241022", "key");
-@@ -762,11 +951,37 @@ mod tests {
+@@ -762,11 +1128,37 @@ mod tests {
  
          let request = model.build_request(&messages, &settings, &params, false);
  
@@ -8181,7 +8356,7 @@ index 0d35170..ea04fbc 100644
      }
  
      #[test]
-@@ -789,6 +1004,36 @@ mod tests {
+@@ -789,6 +1181,36 @@ mod tests {
          assert_eq!(thinking.budget_tokens, Some(5000));
      }
  
@@ -8218,7 +8393,7 @@ index 0d35170..ea04fbc 100644
      #[test]
      fn test_merge_consecutive_user_messages() {
          let model = AnthropicModel::new("claude-3-5-sonnet-20241022", "key");
-@@ -822,8 +1067,8 @@ mod tests {
+@@ -822,8 +1244,8 @@ mod tests {
              stop_reason: Some("end_turn".to_string()),
              stop_sequence: None,
              usage: AnthropicUsage {
@@ -8229,7 +8404,7 @@ index 0d35170..ea04fbc 100644
                  cache_creation_input_tokens: None,
                  cache_read_input_tokens: None,
              },
-@@ -868,4 +1113,31 @@ mod tests {
+@@ -868,4 +1290,31 @@ mod tests {
          assert!(matches!(&result.parts[1], ModelResponsePart::ToolCall(_)));
          assert!(matches!(result.finish_reason, Some(FinishReason::ToolCall)));
      }
@@ -8474,7 +8649,7 @@ index 8623d2c..9112c5e 100644
          let mut parser = AnthropicStreamParser::new(stream);
  
 diff --git a/vendor/serdes-ai-models/src/anthropic/types.rs b/vendor/serdes-ai-models/src/anthropic/types.rs
-index 90bb06a..70c3056 100644
+index 90bb06a..5994e64 100644
 --- a/vendor/serdes-ai-models/src/anthropic/types.rs
 +++ b/vendor/serdes-ai-models/src/anthropic/types.rs
 @@ -4,6 +4,7 @@
@@ -8485,12 +8660,12 @@ index 90bb06a..70c3056 100644
  
  // ============================================================================
  // Request Types
-@@ -11,11 +12,11 @@ use serde_json::Value as JsonValue;
+@@ -11,16 +12,16 @@ use serde_json::Value as JsonValue;
  
  /// Messages API request.
  #[derive(Debug, Clone, Serialize)]
 -pub struct MessagesRequest {
-+pub struct MessagesRequest<Messages = Vec<AnthropicMessage>> {
++pub struct MessagesRequest<Messages = Vec<AnthropicMessage>, System = SystemContent> {
      /// Model to use.
      pub model: String,
      /// Conversation messages.
@@ -8499,6 +8674,12 @@ index 90bb06a..70c3056 100644
      /// Maximum tokens to generate.
      pub max_tokens: u64,
      /// System prompt (separate from messages).
+     #[serde(skip_serializing_if = "Option::is_none")]
+-    pub system: Option<SystemContent>,
++    pub system: Option<System>,
+     /// Sampling temperature.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub temperature: Option<f64>,
 @@ -48,6 +49,10 @@ pub struct MessagesRequest {
      /// Extended thinking configuration.
      #[serde(skip_serializing_if = "Option::is_none")]
@@ -14912,10 +15093,10 @@ index 62774e7..d64c2fe 100644
          Self::new("llama-3.1-70b-versatile", api_key)
 diff --git a/vendor/serdes-ai-models/src/history.rs b/vendor/serdes-ai-models/src/history.rs
 new file mode 100644
-index 0000000..f804d55
+index 0000000..e670b84
 --- /dev/null
 +++ b/vendor/serdes-ai-models/src/history.rs
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,216 @@
 +//! Request history owned for one send and shared with a body producer without cloning.
 +//!
 +//! A streamed request body is written by a worker that outlives the future that started
@@ -15057,6 +15238,40 @@ index 0000000..f804d55
 +        if *leases == 0 {
 +            self.gate.released.notify_all();
 +        }
++    }
++}
++
++struct ResidentPass {
++    history: HistoryLease,
++    next: usize,
++}
++
++impl RecordSource for ResidentPass {
++    fn advance(&mut self) -> Result<bool, SourceError> {
++        if self.next == self.history.len() {
++            return Ok(false);
++        }
++        self.next += 1;
++        Ok(true)
++    }
++
++    fn current(&self) -> &ModelRequest {
++        &self.history[self.next - 1]
++    }
++}
++
++impl RecordFeed for HistoryLease {
++    fn open(&self) -> Result<Box<dyn RecordSource>, SourceError> {
++        Ok(Box::new(ResidentPass {
++            history: self.clone(),
++            next: 0,
++        }))
++    }
++}
++
++impl From<SourceError> for crate::ModelError {
++    fn from(error: SourceError) -> Self {
++        Self::History(error.0)
 +    }
 +}
 +
@@ -17509,14 +17724,14 @@ index c1e00c9..34b9981 100644
  
  /// Create a new OpenAI chat model.
 diff --git a/vendor/serdes-ai-models/src/openai/responses.rs b/vendor/serdes-ai-models/src/openai/responses.rs
-index 9384750..ac8c921 100644
+index 9384750..e13ae83 100644
 --- a/vendor/serdes-ai-models/src/openai/responses.rs
 +++ b/vendor/serdes-ai-models/src/openai/responses.rs
-@@ -10,23 +10,27 @@
+@@ -10,23 +10,28 @@
  //! - Different output format with `ResponseOutputItem` variants
  
  use crate::error::ModelError;
-+use crate::history::SharedHistory;
++use crate::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
  use crate::model::{Model, ModelRequestParameters, StreamedResponse};
  use crate::profile::{openai_o1_profile, ModelProfile};
 +use crate::upload::{self, Upload};
@@ -17541,10 +17756,11 @@ index 9384750..ac8c921 100644
  use serdes_ai_tools::ToolDefinition;
 -use std::time::Duration;
 +use std::{borrow::Cow, collections::BTreeSet, time::Duration};
++use std::{cell::RefCell, sync::Arc};
  
  // ============================================================================
  // Responses API Settings
-@@ -58,6 +62,35 @@ pub struct OpenAIResponsesModelSettings {
+@@ -58,6 +63,35 @@ pub struct OpenAIResponsesModelSettings {
  
      /// Previous response ID for continuation
      pub previous_response_id: Option<String>,
@@ -17580,7 +17796,7 @@ index 9384750..ac8c921 100644
  }
  
  /// Reasoning effort level for reasoning models.
-@@ -180,11 +213,13 @@ impl Serialize for TruncationMode {
+@@ -180,11 +214,13 @@ impl Serialize for TruncationMode {
  
  /// Request body for the Responses API.
  #[derive(Debug, Clone, Serialize)]
@@ -17596,7 +17812,7 @@ index 9384750..ac8c921 100644
      /// System instructions (replaces system message).
      #[serde(skip_serializing_if = "Option::is_none")]
      pub instructions: Option<String>,
-@@ -217,14 +252,29 @@ pub struct ResponsesApiRequest {
+@@ -217,14 +253,29 @@ pub struct ResponsesApiRequest {
      /// User identifier for tracking.
      #[serde(skip_serializing_if = "Option::is_none")]
      pub user: Option<String>,
@@ -17604,11 +17820,11 @@ index 9384750..ac8c921 100644
 +    /// Store response for later retrieval. Stateless clients always send `false`.
 +    pub store: bool,
 +    /// Text generation configuration.
-     #[serde(skip_serializing_if = "Option::is_none")]
--    pub store: Option<bool>,
++    #[serde(skip_serializing_if = "Option::is_none")]
 +    pub text: Option<ResponseTextConfig>,
 +    /// Stable prompt-cache identity.
-+    #[serde(skip_serializing_if = "Option::is_none")]
+     #[serde(skip_serializing_if = "Option::is_none")]
+-    pub store: Option<bool>,
 +    pub prompt_cache_key: Option<String>,
 +    /// Prompt-cache retention policy.
 +    #[serde(skip_serializing_if = "Option::is_none")]
@@ -17628,7 +17844,7 @@ index 9384750..ac8c921 100644
  /// Reasoning configuration.
  #[derive(Debug, Clone, Serialize)]
  pub struct ReasoningConfig {
-@@ -246,33 +296,67 @@ pub struct TruncationConfig {
+@@ -246,33 +297,67 @@ pub struct TruncationConfig {
  
  /// Input item for the Responses API.
  #[derive(Debug, Clone, Serialize)]
@@ -17666,16 +17882,16 @@ index 9384750..ac8c921 100644
 +        call_id: Text,
 +        name: Text,
 +        arguments: Text,
-     },
++    },
 +    /// Output that matches a prior assistant function call.
 +    FunctionCallOutput {
 +        #[serde(rename = "type")]
 +        item_type: FunctionCallOutputInputType,
 +        call_id: Text,
 +        output: Text,
-+    },
-+}
-+
+     },
+ }
+ 
 +/// Role for an input message.
 +#[derive(Debug, Clone, Copy, Serialize)]
 +#[serde(rename_all = "lowercase")]
@@ -17700,8 +17916,8 @@ index 9384750..ac8c921 100644
 +    /// Output from a function call.
 +    #[serde(rename = "function_call_output")]
 +    FunctionCallOutput,
- }
- 
++}
++
  /// Content for response input.
  #[derive(Debug, Clone, Serialize)]
  #[serde(untagged)]
@@ -17713,7 +17929,7 @@ index 9384750..ac8c921 100644
      /// Multi-part content.
      Parts(Vec<ResponseInputPart>),
  }
-@@ -476,7 +560,7 @@ pub struct ResponseError {
+@@ -476,7 +561,7 @@ pub struct ResponseError {
  }
  
  /// Output item from the Responses API.
@@ -17722,7 +17938,7 @@ index 9384750..ac8c921 100644
  #[serde(tag = "type")]
  #[allow(missing_docs)]
  pub enum ResponseOutputItem {
-@@ -486,6 +570,9 @@ pub enum ResponseOutputItem {
+@@ -486,6 +571,9 @@ pub enum ResponseOutputItem {
          id: String,
          #[serde(default)]
          summary: Vec<ReasoningSummaryItem>,
@@ -17732,7 +17948,7 @@ index 9384750..ac8c921 100644
          status: Option<String>,
      },
      /// Text message output.
-@@ -494,6 +581,7 @@ pub enum ResponseOutputItem {
+@@ -494,6 +582,7 @@ pub enum ResponseOutputItem {
          id: String,
          role: String,
          content: Vec<MessageContentItem>,
@@ -17740,7 +17956,7 @@ index 9384750..ac8c921 100644
          status: Option<String>,
      },
      /// Function tool call.
-@@ -549,16 +637,20 @@ pub enum ResponseOutputItem {
+@@ -549,16 +638,20 @@ pub enum ResponseOutputItem {
  }
  
  /// Reasoning summary item.
@@ -17764,7 +17980,7 @@ index 9384750..ac8c921 100644
  #[serde(tag = "type")]
  #[allow(missing_docs)]
  pub enum MessageContentItem {
-@@ -573,7 +665,7 @@ pub enum MessageContentItem {
+@@ -573,7 +666,7 @@ pub enum MessageContentItem {
  }
  
  /// Code interpreter result.
@@ -17773,7 +17989,7 @@ index 9384750..ac8c921 100644
  #[serde(tag = "type")]
  #[allow(missing_docs)]
  pub enum CodeInterpreterResult {
-@@ -586,7 +678,7 @@ pub enum CodeInterpreterResult {
+@@ -586,7 +679,7 @@ pub enum CodeInterpreterResult {
  }
  
  /// File search result.
@@ -17782,7 +17998,7 @@ index 9384750..ac8c921 100644
  #[allow(missing_docs)]
  pub struct FileSearchResult {
      pub file_id: String,
-@@ -596,7 +688,7 @@ pub struct FileSearchResult {
+@@ -596,7 +689,7 @@ pub struct FileSearchResult {
  }
  
  /// Image generation result.
@@ -17791,7 +18007,7 @@ index 9384750..ac8c921 100644
  #[allow(missing_docs)]
  pub struct ImageGenerationResult {
      pub image: Option<String>, // base64 or URL
-@@ -647,7 +739,7 @@ pub struct OutputTokensDetails {
+@@ -647,7 +740,7 @@ pub struct OutputTokensDetails {
  ///
  /// let response = model.request(&messages, &settings, &params).await?;
  /// ```
@@ -17800,7 +18016,7 @@ index 9384750..ac8c921 100644
  pub struct OpenAIResponsesModel {
      model_name: String,
      client: Client,
-@@ -660,6 +752,16 @@ pub struct OpenAIResponsesModel {
+@@ -660,6 +753,16 @@ pub struct OpenAIResponsesModel {
      default_settings: OpenAIResponsesModelSettings,
  }
  
@@ -17817,7 +18033,7 @@ index 9384750..ac8c921 100644
  impl OpenAIResponsesModel {
      /// Create a new OpenAI Responses model.
      pub fn new(model_name: impl Into<String>, api_key: impl Into<String>) -> Self {
-@@ -668,7 +770,7 @@ impl OpenAIResponsesModel {
+@@ -668,7 +771,7 @@ impl OpenAIResponsesModel {
  
          Self {
              model_name,
@@ -17826,7 +18042,7 @@ index 9384750..ac8c921 100644
              api_key: api_key.into(),
              base_url: "https://api.openai.com/v1".to_string(),
              organization: None,
-@@ -729,13 +831,6 @@ impl OpenAIResponsesModel {
+@@ -729,13 +832,6 @@ impl OpenAIResponsesModel {
          self
      }
  
@@ -17840,7 +18056,7 @@ index 9384750..ac8c921 100644
      /// Set the default timeout.
      #[must_use]
      pub fn with_timeout(mut self, timeout: Duration) -> Self {
-@@ -761,77 +856,77 @@ impl OpenAIResponsesModel {
+@@ -761,77 +857,82 @@ impl OpenAIResponsesModel {
          }
      }
  
@@ -17851,40 +18067,51 @@ index 9384750..ac8c921 100644
 -        _settings: &OpenAIResponsesModelSettings,
 -    ) -> (Vec<ResponseInput>, Option<String>) {
 -        let mut inputs = Vec::new();
-+    fn validate_history(messages: &[ModelRequest]) -> Result<Option<String>, ModelError> {
++    fn validate_history(messages: &mut dyn RecordSource) -> Result<Option<String>, ModelError> {
          let mut instructions = None;
 -
 -        for req in messages {
 -            for part in &req.parts {
--                match part {
++        let mut calls = BTreeSet::new();
++        let mut completed = BTreeSet::new();
++        while messages.advance()? {
++            for part in &messages.current().parts {
+                 match part {
 -                    ModelRequestPart::SystemPrompt(sys) => {
 -                        // System prompts become instructions in Responses API
 -                        instructions = Some(sys.content.clone());
--                    }
--                    ModelRequestPart::UserPrompt(user) => {
++                    ModelRequestPart::SystemPrompt(system) => {
++                        instructions = Some(system.content.clone())
+                     }
+                     ModelRequestPart::UserPrompt(user) => {
 -                        inputs.push(self.convert_user_prompt(user));
 -                    }
 -                    ModelRequestPart::ToolReturn(tool_ret) => {
 -                        inputs.push(self.convert_tool_return(tool_ret));
--                    }
++                        if let UserContent::Parts(parts) = &user.content {
++                            if parts.iter().any(|part| {
++                                !matches!(
++                                    part,
++                                    UserContentPart::Text { .. } | UserContentPart::Image { .. }
++                                )
++                            }) {
++                                return Err(ModelError::api(
++                                    "unsupported user content in Responses request",
++                                ));
++                            }
++                        }
+                     }
 -                    ModelRequestPart::RetryPrompt(retry) => {
 -                        inputs.push(self.convert_retry_prompt(retry));
-+        let mut calls = BTreeSet::new();
-+        let mut completed = BTreeSet::new();
-+        for part in messages.iter().flat_map(|request| &request.parts) {
-+            match part {
-+                ModelRequestPart::SystemPrompt(system) => instructions = Some(&system.content),
-+                ModelRequestPart::UserPrompt(user) => {
-+                    if let UserContent::Parts(parts) = &user.content {
-+                        if parts.iter().any(|part| {
-+                            !matches!(
-+                                part,
-+                                UserContentPart::Text { .. } | UserContentPart::Image { .. }
-+                            )
-+                        }) {
++                    ModelRequestPart::ToolReturn(ret) => {
++                        let id = required_call_id(ret.tool_call_id.as_deref())?;
++                        if !calls.contains(id) {
 +                            return Err(ModelError::api(
-+                                "unsupported user content in Responses request",
++                                "tool output does not match a prior function call",
 +                            ));
++                        }
++                        if !completed.insert(id.to_owned()) {
++                            return Err(ModelError::api("duplicate function call output"));
 +                        }
                      }
 -                    ModelRequestPart::BuiltinToolReturn(builtin) => {
@@ -17895,21 +18122,17 @@ index 9384750..ac8c921 100644
 -                            tool_call_id: builtin.tool_call_id.clone(),
 -                            content: content_str,
 -                        });
-+                }
-+                ModelRequestPart::ToolReturn(ret) => {
-+                    let id = required_call_id(ret.tool_call_id.as_deref())?;
-+                    if !calls.contains(id) {
++                    ModelRequestPart::RetryPrompt(_) => {}
++                    ModelRequestPart::BuiltinToolReturn(_) => {
 +                        return Err(ModelError::api(
-+                            "tool output does not match a prior function call",
++                            "built-in tool output is unsupported by this Responses transport",
 +                        ));
                      }
--                    ModelRequestPart::ModelResponse(response) => {
+                     ModelRequestPart::ModelResponse(response) => {
 -                        // Add the assistant response to inputs for proper alternation
 -                        inputs.push(self.convert_response_to_input(response));
-+                    if !completed.insert(id) {
-+                        return Err(ModelError::api("duplicate function call output"));
-                     }
-                 }
+-                    }
+-                }
 -            }
 -        }
 -
@@ -17932,33 +18155,28 @@ index 9384750..ac8c921 100644
 -                if converted.len() == 1 {
 -                    if let ResponseInputPart::Text { text } = &converted[0] {
 -                        return ResponseInputContent::Text(text.clone());
-+                ModelRequestPart::RetryPrompt(_) => {}
-+                ModelRequestPart::BuiltinToolReturn(_) => {
-+                    return Err(ModelError::api(
-+                        "built-in tool output is unsupported by this Responses transport",
-+                    ));
-+                }
-+                ModelRequestPart::ModelResponse(response) => {
-+                    for part in &response.parts {
-+                        match part {
-+                            ModelResponsePart::Text(_) => {}
-+                            ModelResponsePart::ToolCall(call) => {
-+                                let id = required_call_id(call.tool_call_id.as_deref())?;
-+                                if !calls.insert(id) {
++                        for part in &response.parts {
++                            match part {
++                                ModelResponsePart::Text(_) => {}
++                                ModelResponsePart::ToolCall(call) => {
++                                    let id = required_call_id(call.tool_call_id.as_deref())?;
++                                    if !calls.insert(id.to_owned()) {
++                                        return Err(ModelError::api(
++                                            "duplicate function call identifier",
++                                        ));
++                                    }
++                                }
++                                ModelResponsePart::Thinking(thinking) => {
++                                    reasoning_item(thinking).ok_or_else(|| {
++                                        ModelError::api("missing original Responses reasoning item")
++                                    })?;
++                                }
++                                ModelResponsePart::File(_)
++                                | ModelResponsePart::BuiltinToolCall(_) => {
 +                                    return Err(ModelError::api(
-+                                        "duplicate function call identifier",
++                                        "unsupported assistant output in Responses transcript",
 +                                    ));
 +                                }
-+                            }
-+                            ModelResponsePart::Thinking(thinking) => {
-+                                reasoning_item(thinking).ok_or_else(|| {
-+                                    ModelError::api("missing original Responses reasoning item")
-+                                })?;
-+                            }
-+                            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => {
-+                                return Err(ModelError::api(
-+                                    "unsupported assistant output in Responses transcript",
-+                                ));
 +                            }
 +                        }
                      }
@@ -17966,7 +18184,7 @@ index 9384750..ac8c921 100644
 -                ResponseInputContent::Parts(converted)
              }
          }
-+        Ok(instructions.cloned())
++        Ok(instructions)
      }
  
 -    fn convert_content_part(&self, part: &UserContentPart) -> Option<ResponseInputPart> {
@@ -17977,7 +18195,7 @@ index 9384750..ac8c921 100644
              UserContentPart::Image { image } => {
                  let url = match image {
                      ImageContent::Url(u) => u.url.clone(),
-@@ -843,61 +938,12 @@ impl OpenAIResponsesModel {
+@@ -843,61 +944,12 @@ impl OpenAIResponsesModel {
                          )
                      }
                  };
@@ -18041,27 +18259,27 @@ index 9384750..ac8c921 100644
          }
      }
  
-@@ -920,14 +966,15 @@ impl OpenAIResponsesModel {
-     }
- 
+@@ -922,12 +974,16 @@ impl OpenAIResponsesModel {
      /// Build the request body.
--    fn build_request(
-+    fn build_request<'a>(
+     fn build_request(
          &self,
 -        messages: &[ModelRequest],
-+        messages: &'a [ModelRequest],
++        messages: &dyn RecordFeed,
          settings: &ModelSettings,
          params: &ModelRequestParameters,
          stream: bool,
 -    ) -> ResponsesApiRequest {
 -        let (input, instructions) = self.map_messages(messages, &self.default_settings);
-+    ) -> Result<ResponsesApiRequest<ResponsesInputs<'a>>, ModelError> {
-+        let instructions = Self::validate_history(messages)?;
-+        let input = ResponsesInputs(messages);
++    ) -> Result<ResponsesApiRequest<ResponsesInputs>, ModelError> {
++        let instructions = Self::validate_history(messages.open()?.as_mut())?;
++        let input = ResponsesInputs {
++            source: RefCell::new(messages.open()?),
++            failure: RefCell::default(),
++        };
  
          let tools = if params.tools.is_empty() {
              None
-@@ -951,7 +998,8 @@ impl OpenAIResponsesModel {
+@@ -951,7 +1007,8 @@ impl OpenAIResponsesModel {
              .truncation
              .map(|t| TruncationConfig { truncation_type: t });
  
@@ -18071,7 +18289,7 @@ index 9384750..ac8c921 100644
              model: self.model_name.clone(),
              input,
              instructions,
-@@ -965,55 +1013,117 @@ impl OpenAIResponsesModel {
+@@ -965,55 +1022,117 @@ impl OpenAIResponsesModel {
              service_tier: self.default_settings.service_tier,
              truncation,
              user: None,
@@ -18208,7 +18426,7 @@ index 9384750..ac8c921 100644
                              }
                          }
                      }
-@@ -1022,32 +1132,39 @@ impl OpenAIResponsesModel {
+@@ -1022,32 +1141,39 @@ impl OpenAIResponsesModel {
                      call_id,
                      name,
                      arguments,
@@ -18258,7 +18476,7 @@ index 9384750..ac8c921 100644
          };
  
          let usage = resp.usage.map(|u| RequestUsage {
-@@ -1076,31 +1193,117 @@ impl OpenAIResponsesModel {
+@@ -1076,31 +1202,138 @@ impl OpenAIResponsesModel {
              kind: "response".to_string(),
          })
      }
@@ -18269,7 +18487,10 @@ index 9384750..ac8c921 100644
 -        // Try to parse as OpenAI error
 -        if let Ok(err) = serde_json::from_str::<super::types::OpenAIError>(body) {
 -            let code = err.error.code.clone();
--
++fn reasoning_item(thinking: &ThinkingPart) -> Option<&JsonValue> {
++    thinking.provider_details.as_ref()?.get("reasoning_item")
++}
+ 
 -            if status == 401 {
 -                return ModelError::auth(err.error.message);
 -            }
@@ -18279,100 +18500,118 @@ index 9384750..ac8c921 100644
 -            if status == 404 {
 -                return ModelError::NotFound(err.error.message);
 -            }
-+fn reasoning_item(thinking: &ThinkingPart) -> Option<&JsonValue> {
-+    thinking.provider_details.as_ref()?.get("reasoning_item")
-+}
++type WireInput<'a> = ResponseInput<&'a JsonValue, Cow<'a, str>, ResponseInputContent<&'a str>>;
  
 -            return ModelError::Api {
 -                message: err.error.message,
 -                code,
-+type WireInput<'a> = ResponseInput<&'a JsonValue, Cow<'a, str>, ResponseInputContent<&'a str>>;
+-            };
++struct ResponsesInputs {
++    source: RefCell<Box<dyn RecordSource>>,
++    failure: RefCell<Option<SourceError>>,
++}
 +
-+#[derive(Debug)]
-+struct ResponsesInputs<'a>(&'a [ModelRequest]);
++impl std::fmt::Debug for ResponsesInputs {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("ResponsesInputs")
++    }
++}
 +
-+impl Serialize for ResponsesInputs<'_> {
++impl Serialize for ResponsesInputs {
 +    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 +        use serdes_ai_core::messages::ToolReturnContent;
 +        let mut seq = serializer.serialize_seq(None)?;
-+        for part in self.0.iter().flat_map(|request| &request.parts) {
-+            let item: WireInput<'_> = match part {
-+                ModelRequestPart::SystemPrompt(_) => continue,
-+                ModelRequestPart::UserPrompt(user) => ResponseInput::Message {
-+                    phase: None,
-+                    role: ResponseInputRole::User,
-+                    content: match &user.content {
-+                        UserContent::Text(text) => ResponseInputContent::Text(text),
-+                        UserContent::Parts(parts) => match parts.as_slice() {
-+                            [UserContentPart::Text { text }] => ResponseInputContent::Text(text),
-+                            parts => ResponseInputContent::Parts(
-+                                parts
-+                                    .iter()
-+                                    .map(OpenAIResponsesModel::convert_content_part)
-+                                    .collect(),
-+                            ),
++        let mut source = self.source.borrow_mut();
++        while source.advance().map_err(|error| {
++            self.failure.replace(Some(error));
++            S::Error::custom("history read failed")
++        })? {
++            for part in &source.current().parts {
++                let item: WireInput<'_> = match part {
++                    ModelRequestPart::SystemPrompt(_) => continue,
++                    ModelRequestPart::UserPrompt(user) => ResponseInput::Message {
++                        phase: None,
++                        role: ResponseInputRole::User,
++                        content: match &user.content {
++                            UserContent::Text(text) => ResponseInputContent::Text(text),
++                            UserContent::Parts(parts) => match parts.as_slice() {
++                                [UserContentPart::Text { text }] => {
++                                    ResponseInputContent::Text(text)
++                                }
++                                parts => ResponseInputContent::Parts(
++                                    parts
++                                        .iter()
++                                        .map(OpenAIResponsesModel::convert_content_part)
++                                        .collect(),
++                                ),
++                            },
 +                        },
 +                    },
-+                },
-+                ModelRequestPart::ToolReturn(ret) => ResponseInput::FunctionCallOutput {
-+                    item_type: FunctionCallOutputInputType::FunctionCallOutput,
-+                    call_id: ret
-+                        .tool_call_id
-+                        .as_deref()
-+                        .expect("validated call id")
-+                        .into(),
-+                    output: match &ret.content {
-+                        ToolReturnContent::Text { content } => content.as_str().into(),
-+                        content => content.to_string_content().into(),
++                    ModelRequestPart::ToolReturn(ret) => ResponseInput::FunctionCallOutput {
++                        item_type: FunctionCallOutputInputType::FunctionCallOutput,
++                        call_id: ret
++                            .tool_call_id
++                            .as_deref()
++                            .ok_or_else(|| S::Error::custom("missing call id"))?
++                            .into(),
++                        output: match &ret.content {
++                            ToolReturnContent::Text { content } => content.as_str().into(),
++                            content => content.to_string_content().into(),
++                        },
 +                    },
-+                },
-+                ModelRequestPart::RetryPrompt(retry) => ResponseInput::Message {
-+                    phase: None,
-+                    role: ResponseInputRole::User,
-+                    content: ResponseInputContent::Text(retry.content.message()),
-+                },
-+                ModelRequestPart::BuiltinToolReturn(_) => unreachable!("validated request part"),
-+                ModelRequestPart::ModelResponse(response) => {
-+                    for part in &response.parts {
-+                        let item: WireInput<'_> = match part {
-+                            ModelResponsePart::Text(text) => ResponseInput::Message {
-+                                role: ResponseInputRole::Assistant,
-+                                content: ResponseInputContent::Text(&text.content),
-+                                phase: text
-+                                    .provider_details
-+                                    .as_ref()
-+                                    .and_then(|d| d.get("phase"))
-+                                    .and_then(JsonValue::as_str)
-+                                    .map(Cow::Borrowed),
-+                            },
-+                            ModelResponsePart::ToolCall(call) => ResponseInput::FunctionCall {
-+                                item_type: FunctionCallInputType::FunctionCall,
-+                                call_id: call
-+                                    .tool_call_id
-+                                    .as_deref()
-+                                    .expect("validated call id")
-+                                    .into(),
-+                                name: call.tool_name.as_str().into(),
-+                                arguments: match &call.args {
-+                                    ToolCallArgs::String(s) => s.as_str().into(),
-+                                    ToolCallArgs::Json(v) => {
-+                                        serde_json::to_string(v).map_err(S::Error::custom)?.into()
-+                                    }
-+                                },
-+                            },
-+                            ModelResponsePart::Thinking(thinking) => ResponseInput::Reasoning(
-+                                reasoning_item(thinking).expect("validated reasoning item"),
-+                            ),
-+                            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => {
-+                                unreachable!("validated response part")
-+                            }
-+                        };
-+                        seq.serialize_element(&item)?;
++                    ModelRequestPart::RetryPrompt(retry) => ResponseInput::Message {
++                        phase: None,
++                        role: ResponseInputRole::User,
++                        content: ResponseInputContent::Text(retry.content.message()),
++                    },
++                    ModelRequestPart::BuiltinToolReturn(_) => {
++                        return Err(S::Error::custom("unsupported request part"))
 +                    }
-+                    continue;
-+                }
-             };
-+            seq.serialize_element(&item)?;
++                    ModelRequestPart::ModelResponse(response) => {
++                        for part in &response.parts {
++                            let item: WireInput<'_> = match part {
++                                ModelResponsePart::Text(text) => ResponseInput::Message {
++                                    role: ResponseInputRole::Assistant,
++                                    content: ResponseInputContent::Text(&text.content),
++                                    phase: text
++                                        .provider_details
++                                        .as_ref()
++                                        .and_then(|d| d.get("phase"))
++                                        .and_then(JsonValue::as_str)
++                                        .map(Cow::Borrowed),
++                                },
++                                ModelResponsePart::ToolCall(call) => ResponseInput::FunctionCall {
++                                    item_type: FunctionCallInputType::FunctionCall,
++                                    call_id: call
++                                        .tool_call_id
++                                        .as_deref()
++                                        .ok_or_else(|| S::Error::custom("missing call id"))?
++                                        .into(),
++                                    name: call.tool_name.as_str().into(),
++                                    arguments: match &call.args {
++                                        ToolCallArgs::String(s) => s.as_str().into(),
++                                        ToolCallArgs::Json(v) => serde_json::to_string(v)
++                                            .map_err(S::Error::custom)?
++                                            .into(),
++                                    },
++                                },
++                                ModelResponsePart::Thinking(thinking) => {
++                                    ResponseInput::Reasoning(reasoning_item(thinking).ok_or_else(
++                                        || S::Error::custom("missing reasoning item"),
++                                    )?)
++                                }
++                                ModelResponsePart::File(_)
++                                | ModelResponsePart::BuiltinToolCall(_) => {
++                                    return Err(S::Error::custom("unsupported response part"))
++                                }
++                            };
++                            seq.serialize_element(&item)?;
++                        }
++                        continue;
++                    }
++                };
++                seq.serialize_element(&item)?;
++            }
          }
 +        seq.end()
 +    }
@@ -18395,7 +18634,7 @@ index 9384750..ac8c921 100644
  }
  
  #[async_trait]
-@@ -1123,8 +1326,16 @@ impl Model for OpenAIResponsesModel {
+@@ -1123,8 +1356,26 @@ impl Model for OpenAIResponsesModel {
          settings: &ModelSettings,
          params: &ModelRequestParameters,
      ) -> Result<ModelResponse, ModelError> {
@@ -18403,17 +18642,27 @@ index 9384750..ac8c921 100644
 +        self.request_shared(&SharedHistory::copied_from(messages), settings, params)
 +            .await
 +    }
- 
++
 +    async fn request_shared(
 +        &self,
 +        history: &SharedHistory,
 +        settings: &ModelSettings,
 +        params: &ModelRequestParameters,
 +    ) -> Result<ModelResponse, ModelError> {
++        self.request_records(Arc::new(history.lease()), settings, params)
++            .await
++    }
+ 
++    async fn request_records(
++        &self,
++        feed: Arc<dyn RecordFeed>,
++        settings: &ModelSettings,
++        params: &ModelRequestParameters,
++    ) -> Result<ModelResponse, ModelError> {
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
          let mut request = self
-@@ -1141,18 +1352,28 @@ impl Model for OpenAIResponsesModel {
+@@ -1141,18 +1392,29 @@ impl Model for OpenAIResponsesModel {
              request = request.header("OpenAI-Project", project);
          }
  
@@ -18422,13 +18671,14 @@ index 9384750..ac8c921 100644
 +        // the provider cannot represent opens no connection.
 +        let upload = {
 +            let model = self.clone();
-+            let history = history.lease();
 +            let settings = settings.clone();
 +            let params = params.clone();
 +            Upload::start(move |writer| {
-+                let body = model.build_request(&history, &settings, &params, false)?;
++                let body = model.build_request(&writer.records(feed), &settings, &params, false)?;
 +                writer.ready();
-+                writer.json(&body)
++                writer
++                    .json(&body)
++                    .map_err(|error| body.input.failure.take().map_or(error, ModelError::from))
 +            })
 +        };
 +        let response = upload::post(request, upload).await?;
@@ -18450,7 +18700,7 @@ index 9384750..ac8c921 100644
  
          self.process_response(resp)
      }
-@@ -1162,10 +1383,20 @@ impl Model for OpenAIResponsesModel {
+@@ -1162,10 +1424,20 @@ impl Model for OpenAIResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -18472,7 +18722,7 @@ index 9384750..ac8c921 100644
  
          // Convert to a single-event stream
          let events: Vec<Result<serdes_ai_core::messages::ModelResponseStreamEvent, ModelError>> =
-@@ -1266,22 +1497,206 @@ mod tests {
+@@ -1266,22 +1538,211 @@ mod tests {
  
      #[test]
      fn test_response_input_serialization() {
@@ -18543,7 +18793,7 @@ index 9384750..ac8c921 100644
 +        );
 +        let request = model
 +            .build_request(
-+                &history,
++                &SharedHistory::new(history).lease(),
 +                &ModelSettings::default(),
 +                &ModelRequestParameters::default(),
 +                false,
@@ -18578,7 +18828,7 @@ index 9384750..ac8c921 100644
 +        ])];
 +        let error = OpenAIResponsesModel::new("o3-mini", "key")
 +            .build_request(
-+                &unmatched,
++                &SharedHistory::new(unmatched).lease(),
 +                &ModelSettings::default(),
 +                &ModelRequestParameters::default(),
 +                false,
@@ -18675,7 +18925,12 @@ index 9384750..ac8c921 100644
 +            };
 +            let wire = serde_json::to_value(
 +                model
-+                    .build_request(&[], &settings, &Default::default(), false)
++                    .build_request(
++                        &SharedHistory::new(vec![]).lease(),
++                        &settings,
++                        &Default::default(),
++                        false,
++                    )
 +                    .unwrap(),
 +            )
 +            .unwrap();
@@ -19911,10 +20166,10 @@ index 0000000..ea04afb
 +}
 diff --git a/vendor/serdes-ai-models/src/upload.rs b/vendor/serdes-ai-models/src/upload.rs
 new file mode 100644
-index 0000000..35ee4ad
+index 0000000..26d4557
 --- /dev/null
 +++ b/vendor/serdes-ai-models/src/upload.rs
-@@ -0,0 +1,660 @@
+@@ -0,0 +1,692 @@
 +//! One-pass streamed request bodies.
 +//!
 +//! A body plan runs on a blocking worker and writes compact JSON into a [`BodyWriter`].
@@ -20053,6 +20308,38 @@ index 0000000..35ee4ad
 +    chunk: Vec<u8>,
 +    hasher: Sha256,
 +    bytes: u64,
++}
++
++/// A validation or lookahead pass can traverse many records between writes.
++/// Check cancellation at the same boundary even when no chunk is queued yet.
++#[cfg(any(feature = "anthropic", feature = "openai"))]
++mod records {
++    use super::*;
++    use crate::history::{RecordFeed, RecordSource, SourceError};
++    struct Feed(Arc<dyn RecordFeed>, Arc<Shared>);
++    struct Pass(Box<dyn RecordSource>, Arc<Shared>);
++
++    impl BodyWriter {
++        pub(crate) fn records(&self, feed: Arc<dyn RecordFeed>) -> impl RecordFeed {
++            Feed(feed, Arc::clone(&self.shared))
++        }
++    }
++    impl RecordFeed for Feed {
++        fn open(&self) -> Result<Box<dyn RecordSource>, SourceError> {
++            Ok(Box::new(Pass(self.0.open()?, Arc::clone(&self.1))))
++        }
++    }
++    impl RecordSource for Pass {
++        fn advance(&mut self) -> Result<bool, SourceError> {
++            if self.1.cancelled.load(Ordering::Acquire) {
++                return Err(SourceError("upload cancelled".into()));
++            }
++            self.0.advance()
++        }
++        fn current(&self) -> &serdes_ai_core::ModelRequest {
++            self.0.current()
++        }
++    }
 +}
 +
 +impl BodyWriter {
@@ -29696,7 +29983,7 @@ index 0000000..45d03c3
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/client/mod.rs b/vendor/serdes-ai-responses/src/client/mod.rs
-index f90cc22..1f58f6d 100644
+index f90cc22..07ff657 100644
 --- a/vendor/serdes-ai-responses/src/client/mod.rs
 +++ b/vendor/serdes-ai-responses/src/client/mod.rs
 @@ -6,20 +6,32 @@
@@ -29769,7 +30056,14 @@ index f90cc22..1f58f6d 100644
  /// Transport used to reach the endpoint.
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
  pub enum Transport {
-@@ -88,8 +127,10 @@ struct Inner {
+@@ -82,14 +121,17 @@ struct Session {
+     socket: Option<WebSocketStream>,
+     previous_response_id: Option<String>,
+     sent_requests: usize,
++    scope: Option<String>,
+ }
+ 
+ struct Inner {
      model_name: String,
      endpoint: String,
      transport: Transport,
@@ -29780,7 +30074,7 @@ index f90cc22..1f58f6d 100644
      http: reqwest::Client,
      profile: ModelProfile,
      session: Mutex<Session>,
-@@ -168,9 +209,14 @@ impl OpenResponsesModel {
+@@ -168,19 +210,31 @@ impl OpenResponsesModel {
                  model_name,
                  endpoint,
                  transport,
@@ -29796,7 +30090,11 @@ index f90cc22..1f58f6d 100644
                  profile: openai_gpt4o_profile(),
                  session: Mutex::new(Session {
                      socket: None,
-@@ -181,6 +227,12 @@ impl OpenResponsesModel {
+                     previous_response_id: None,
+                     sent_requests: 0,
++                    scope: None,
+                 }),
+             }),
          }
      }
  
@@ -29809,7 +30107,7 @@ index f90cc22..1f58f6d 100644
      /// Override the transport inferred from the URL scheme.
      ///
      /// Builder methods must be called before the model is shared (used to
-@@ -193,6 +245,19 @@ impl OpenResponsesModel {
+@@ -193,6 +247,19 @@ impl OpenResponsesModel {
          self
      }
  
@@ -29829,7 +30127,7 @@ index f90cc22..1f58f6d 100644
      /// Authenticate with a bearer token (HTTP `Authorization` header, or the
      /// same header on the websocket handshake).
      #[must_use]
-@@ -214,6 +279,15 @@ impl OpenResponsesModel {
+@@ -214,6 +281,15 @@ impl OpenResponsesModel {
          self
      }
  
@@ -29845,7 +30143,22 @@ index f90cc22..1f58f6d 100644
      /// Configure reasoning (effort/summary) for every turn.
      #[must_use]
      pub fn with_reasoning(mut self, reasoning: ReasoningSettings) -> Self {
-@@ -288,6 +362,7 @@ async fn run_ws_turn(
+@@ -284,10 +360,22 @@ async fn run_ws_turn(
+     sink: &mut dyn EventSink,
+ ) -> Result<ResponseObject, ModelError> {
+     let mut session = inner.session.lock().await;
++    let scope = settings
++        .extra
++        .as_ref()
++        .and_then(|extra| extra.get("continuation_scope"))
++        .and_then(serde_json::Value::as_str);
++    if session.scope.as_deref() != scope {
++        session.socket = None;
++        session.previous_response_id = None;
++        session.sent_requests = 0;
++        session.scope = scope.map(str::to_owned);
++    }
+     let mut streamed_any = false;
      let mut last_cause: Option<String> = None;
  
      for _attempt in 0..MAX_ATTEMPTS {
@@ -29853,7 +30166,7 @@ index f90cc22..1f58f6d 100644
          // Reconnect if needed. A fresh socket means a fresh server-side
          // session, so continuation state from the old socket is void.
          if session.socket.is_none() {
-@@ -314,10 +389,12 @@ async fn run_ws_turn(
+@@ -314,10 +402,12 @@ async fn run_ws_turn(
              kind: "response.create",
              response: &request,
          };
@@ -29868,7 +30181,7 @@ index f90cc22..1f58f6d 100644
              Ok(()) => None,
              Err(e) => Some(if streamed_any {
                  AttemptOutcome::Failed(ModelError::Connection(e.to_string()))
-@@ -333,6 +410,14 @@ async fn run_ws_turn(
+@@ -333,6 +423,14 @@ async fn run_ws_turn(
  
          match outcome.expect("outcome set") {
              AttemptOutcome::Finished(response, _reason) => {
@@ -29883,7 +30196,7 @@ index f90cc22..1f58f6d 100644
                  session.previous_response_id = Some(response.id.clone());
                  session.sent_requests = messages.len();
                  return Ok(*response);
-@@ -346,7 +431,12 @@ async fn run_ws_turn(
+@@ -346,7 +444,12 @@ async fn run_ws_turn(
                  session.socket = None;
                  continue;
              }
@@ -29897,7 +30210,7 @@ index f90cc22..1f58f6d 100644
          }
      }
  
-@@ -366,6 +456,7 @@ async fn read_ws_events(
+@@ -366,6 +469,7 @@ async fn read_ws_events(
      sink: &mut dyn EventSink,
      streamed_any: &mut bool,
  ) -> AttemptOutcome {
@@ -29905,7 +30218,7 @@ index f90cc22..1f58f6d 100644
      loop {
          let message = match socket.next_message().await {
              Some(Ok(message)) => message,
-@@ -393,7 +484,12 @@ async fn read_ws_events(
+@@ -393,7 +497,12 @@ async fn read_ws_events(
              }
          };
          let text = match message {
@@ -29919,7 +30232,7 @@ index f90cc22..1f58f6d 100644
              WsStreamMessage::Close => {
                  if !*streamed_any {
                      tracing::warn!("close frame before any event; reconnecting");
-@@ -429,6 +525,11 @@ async fn read_ws_events(
+@@ -429,6 +538,11 @@ async fn read_ws_events(
              },
          };
  
@@ -29931,7 +30244,7 @@ index f90cc22..1f58f6d 100644
          // Capture the terminal response object before translation consumes
          // the event; the terminal model event must be the last one sent.
          let mut terminal: Option<(ResponseObject, FinishReason)> = None;
-@@ -445,7 +546,11 @@ async fn read_ws_events(
+@@ -445,7 +559,11 @@ async fn read_ws_events(
              _ => {}
          }
  
@@ -29944,7 +30257,7 @@ index f90cc22..1f58f6d 100644
              match translated {
                  Ok(event) => {
                      if sink.send(event).await.is_err() {
-@@ -472,7 +577,33 @@ fn build_request(
+@@ -472,7 +590,33 @@ fn build_request(
      previous_response_id: Option<String>,
      store: bool,
  ) -> Result<CreateResponseRequest, ModelError> {
@@ -29978,7 +30291,7 @@ index f90cc22..1f58f6d 100644
      let tools: Option<Vec<_>> = if params.tools.is_empty() {
          None
      } else {
-@@ -484,19 +615,35 @@ fn build_request(
+@@ -484,19 +628,35 @@ fn build_request(
                  .collect(),
          )
      };
@@ -30021,7 +30334,7 @@ index f90cc22..1f58f6d 100644
          stream: None,
          background: None,
          store: Some(store),
-@@ -506,41 +653,29 @@ fn build_request(
+@@ -506,41 +666,29 @@ fn build_request(
          metadata: None,
          user: None,
          truncation: None,
@@ -30075,7 +30388,7 @@ index f90cc22..1f58f6d 100644
      }
  }
  
-@@ -559,19 +694,46 @@ impl Model for OpenResponsesModel {
+@@ -559,19 +707,46 @@ impl Model for OpenResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -30124,7 +30437,7 @@ index f90cc22..1f58f6d 100644
          }
      }
  
-@@ -580,33 +742,51 @@ impl Model for OpenResponsesModel {
+@@ -580,33 +755,51 @@ impl Model for OpenResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -30184,7 +30497,7 @@ index f90cc22..1f58f6d 100644
      }
  
      fn profile(&self) -> &ModelProfile {
-@@ -620,7 +800,7 @@ fn response_from_events(
+@@ -620,7 +813,7 @@ fn response_from_events(
      model_name: &str,
      response_id: &str,
  ) -> ModelResponse {
@@ -30193,7 +30506,7 @@ index f90cc22..1f58f6d 100644
  
      let mut parts: Vec<serdes_ai_core::messages::ModelResponsePart> = Vec::new();
      let mut finish_reason = None;
-@@ -654,8 +834,8 @@ fn response_from_events(
+@@ -654,8 +847,8 @@ fn response_from_events(
                      request_tokens: complete.input_tokens,
                      response_tokens: complete.output_tokens,
                      total_tokens: match (complete.input_tokens, complete.output_tokens) {
@@ -30204,7 +30517,7 @@ index f90cc22..1f58f6d 100644
                      },
                      cache_creation_tokens: complete.cache_creation_tokens,
                      cache_read_tokens: complete.cache_read_tokens,
-@@ -665,6 +845,40 @@ fn response_from_events(
+@@ -665,6 +858,40 @@ fn response_from_events(
          }
      }
  
@@ -30245,7 +30558,7 @@ index f90cc22..1f58f6d 100644
      ModelResponse {
          parts,
          model_name: Some(model_name.to_string()),
-@@ -677,15 +891,271 @@ fn response_from_events(
+@@ -677,15 +904,271 @@ fn response_from_events(
      }
  }
  
@@ -30519,7 +30832,7 @@ index f90cc22..1f58f6d 100644
          let mut session = inner.session.lock().await;
  
          for _attempt in 0..MAX_ATTEMPTS {
-@@ -696,23 +1166,36 @@ impl OpenResponsesModel {
+@@ -696,23 +1179,36 @@ impl OpenResponsesModel {
                  0
              };
              let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
@@ -30567,7 +30880,7 @@ index f90cc22..1f58f6d 100644
                      .ok()
                      .map(|envelope| envelope.error.code)
                      .unwrap_or_default();
-@@ -721,13 +1204,16 @@ impl OpenResponsesModel {
+@@ -721,13 +1217,16 @@ impl OpenResponsesModel {
                      session.sent_requests = 0;
                      continue;
                  }
@@ -30589,7 +30902,7 @@ index f90cc22..1f58f6d 100644
              session.previous_response_id = Some(object.id.clone());
              session.sent_requests = messages.len();
              return Ok(ModelResponse {
-@@ -744,7 +1230,9 @@ impl OpenResponsesModel {
+@@ -744,7 +1243,9 @@ impl OpenResponsesModel {
                      response_tokens: usage.output_tokens,
                      total_tokens: usage.total_tokens,
                      cache_creation_tokens: None,
@@ -30600,7 +30913,7 @@ index f90cc22..1f58f6d 100644
                      details: None,
                  }),
                  vendor_id: Some(object.id),
-@@ -759,22 +1247,44 @@ impl OpenResponsesModel {
+@@ -759,22 +1260,44 @@ impl OpenResponsesModel {
      }
  }
  
@@ -30653,7 +30966,7 @@ index f90cc22..1f58f6d 100644
      let mut session = inner.session.lock().await;
  
      let response = loop {
-@@ -785,23 +1295,25 @@ async fn run_http_stream(
+@@ -785,23 +1308,25 @@ async fn run_http_stream(
              0
          };
          let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
@@ -30693,7 +31006,7 @@ index f90cc22..1f58f6d 100644
              .ok()
              .map(|envelope| envelope.error.code)
              .unwrap_or_default();
-@@ -810,32 +1322,113 @@ async fn run_http_stream(
+@@ -810,32 +1335,113 @@ async fn run_http_stream(
              session.sent_requests = 0;
              continue;
          }
@@ -30822,7 +31135,7 @@ index f90cc22..1f58f6d 100644
                  match translated {
                      Ok(event) => {
                          tx.send(Ok(event))
-@@ -846,14 +1439,196 @@ async fn run_http_stream(
+@@ -846,14 +1452,196 @@ async fn run_http_stream(
                          // Error delivered as a stream item; returning Ok
                          // avoids the task re-sending it.
                          let _ = tx.send(Err(error)).await;
@@ -35678,10 +35991,10 @@ index 0000000..b5d2764
 +}
 diff --git a/vendor/serdes-ai-responses/tests/client_ws.rs b/vendor/serdes-ai-responses/tests/client_ws.rs
 new file mode 100644
-index 0000000..f24cce5
+index 0000000..c9dd24b
 --- /dev/null
 +++ b/vendor/serdes-ai-responses/tests/client_ws.rs
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,537 @@
 +//! Scripted WebSocket tests retained from the live-tested Responses client.
 +
 +use futures::{SinkExt, StreamExt};
@@ -36187,6 +36500,37 @@ index 0000000..f24cce5
 +        );
 +        server.await.unwrap();
 +    }
++}
++
++#[tokio::test]
++async fn changed_scope_reconnects_without_previous_response() {
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    let server = tokio::spawn(async move {
++        let mut ws = accept_ws(&listener).await;
++        let first = read_turn(&mut ws).await;
++        send_completed_turn(&mut ws, "previous", &first).await;
++        let mut fresh = tokio::select! {
++            connection = accept_ws(&listener) => connection,
++            message = ws.next() => {
++                assert!(!matches!(message,Some(Ok(Message::Text(_)))), "reused old scope");
++                accept_ws(&listener).await
++            }
++        };
++        let second = read_turn(&mut fresh).await;
++        assert!(second.previous_response_id.is_none());
++        send_completed_turn(&mut fresh, "fresh", &second).await;
++    });
++    let client = OpenResponsesModel::new("test-model", format!("ws://{addr}/v1/responses"));
++    for scope in ["old", "new"] {
++        let mut settings = settings();
++        settings.extra = Some(serde_json::json!({"continuation_scope":scope}));
++        client
++            .request(&[user_turn(scope)], &settings, &params())
++            .await
++            .unwrap();
++    }
++    server.await.unwrap();
 +}
 diff --git a/vendor/serdes-ai-responses/tests/codex_redirect.rs b/vendor/serdes-ai-responses/tests/codex_redirect.rs
 new file mode 100644

@@ -453,6 +453,7 @@ fn u32_max_turn_state_cannot_panic() {
     let cwd = new_cwd();
     let _root = shared_root();
     let state = SessionState {
+        first_turn: 1,
         provider_epoch: 0,
         tool_entry_count: 0,
         round_count_total: 1,
@@ -497,6 +498,7 @@ fn child_of_failed_parent_is_corrupt() {
         b
     };
     let state = SessionState {
+        first_turn: 1,
         provider_epoch: 0,
         tool_entry_count: 0,
         round_count_total: 3,
@@ -535,6 +537,7 @@ fn turn1_child_of_turn2_parent_is_corrupt() {
         b
     };
     let st: SessionState = SessionState {
+        first_turn: 1,
         provider_epoch: 0,
         tool_entry_count: 0,
         round_count_total: 1,
@@ -600,13 +603,28 @@ fn secure_modes() {
             .any(|entry| entry.file_name().to_string_lossy().starts_with("segment-")),
         "segment artifact exists"
     );
+    // Format 13 keeps encrypted ledger pages in one private subdirectory. Every other
+    // artifact is a regular file, and nothing below the session is group/world visible.
     for artifact in artifacts {
-        assert!(
-            artifact.file_type().unwrap().is_file(),
-            "persisted artifact must be a file"
-        );
+        let kind = artifact.file_type().unwrap();
         let mode = artifact.metadata().unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "persisted artifact must be 0600");
+        if kind.is_dir() {
+            assert_eq!(
+                artifact.file_name(),
+                "journal-pages",
+                "unexpected directory"
+            );
+            assert_eq!(mode, 0o700, "journal-pages must be 0700");
+            for page in std::fs::read_dir(artifact.path()).unwrap() {
+                let page = page.unwrap();
+                assert!(page.file_type().unwrap().is_file(), "page must be a file");
+                let mode = page.metadata().unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "journal page must be 0600");
+            }
+        } else {
+            assert!(kind.is_file(), "persisted artifact must be a file");
+            assert_eq!(mode, 0o600, "persisted artifact must be 0600");
+        }
     }
 }
 

@@ -77,9 +77,45 @@ impl SessionStore {
         cwd: &Path,
         identity: (u64, u64),
     ) -> Result<ReservedRequest, StoreError> {
-        let mut state = self.prepare_request_state(prompt, cwd, identity)?;
+        let (mut state, root) = self.prepare_request_state(prompt, cwd, identity)?;
+        let mut cursor = branch.or(root.latest.as_deref()).map(str::to_owned);
+        while let Some(id) = cursor {
+            let row = root
+                .get(&self.dir, &id)?
+                .ok_or_else(|| StoreError::Invalid(format!("unknown branch {id}")))?;
+            if state.branches.len() >= root.count {
+                return Err(pages::corrupt());
+            }
+            cursor = row.branch.parent_branch.clone();
+            state.branches.push(row.branch);
+        }
+        state.branches.reverse();
         let current = Self::select_current(&state, branch)?;
         let target = Self::request_target(&state, current, requested_turn)?;
+        let parent = state
+            .branches
+            .iter()
+            .find(|b| b.turn.checked_add(1) == Some(target))
+            .map(|b| b.branch_id.as_str());
+        if let Some(id) = root.matching(&self.dir, parent, target, prompt)? {
+            if !state.branches.iter().any(|b| b.branch_id == id) {
+                state
+                    .branches
+                    .push(root.get(&self.dir, &id)?.ok_or_else(pages::corrupt)?.branch);
+            }
+        }
+        for b in &state.branches {
+            if b.turn < target || (b.turn == target && b.prompt == prompt) {
+                let row = root
+                    .get(&self.dir, &b.branch_id)?
+                    .ok_or_else(pages::corrupt)?;
+                log::round_archive::audit_branch(
+                    &self.dir,
+                    row.frontier.branch,
+                    &row.frontier.rounds,
+                )?;
+            }
+        }
         let now = now_secs();
         let lease = RequestLease {
             owner: new_owner(),
@@ -97,13 +133,15 @@ impl SessionStore {
         prompt: &str,
         cwd: &Path,
         identity: (u64, u64),
-    ) -> Result<SessionState, StoreError> {
+    ) -> Result<(SessionState, directory::Root), StoreError> {
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err(StoreError::Invalid(format!(
                 "prompt exceeds the {MAX_PROMPT_BYTES} byte limit"
             )));
         }
-        let mut state = self.read()?;
+        let (mut state, root) = self.with_loaded(|loaded| {
+            Ok((loaded.state.clone(), loaded.sidecar_frontier.root.clone()))
+        })?;
         if state.session_id != self.session_id {
             return Err(StoreError::Corrupt(format!(
                 "state session_id {:?} does not match {:?}",
@@ -129,7 +167,7 @@ impl SessionStore {
             }
             Some(_) => {}
         }
-        Ok(state)
+        Ok((state, root))
     }
 
     fn request_target(
@@ -142,7 +180,7 @@ impl SessionStore {
             return Ok(turn);
         }
         match current {
-            None => Ok(1),
+            None => Ok(state.first_turn),
             Some(index) => state.branches[index]
                 .turn
                 .checked_add(1)
@@ -157,6 +195,9 @@ impl SessionStore {
     ) -> Result<(), StoreError> {
         if requested == 0 {
             return Err(StoreError::Invalid("turn numbers are 1-based".to_string()));
+        }
+        if requested < state.first_turn {
+            return Err(StoreError::Invalid("turn predates active journal".into()));
         }
         let Some(index) = current else {
             return Ok(());
@@ -381,19 +422,10 @@ impl SessionStore {
             .ok_or_else(|| StoreError::Invalid("branch sequence overflow".to_string()))?;
         state.next_branch_seq = seq;
         let branch_id = format!("b{seq}");
-        let attempt = state
-            .branches
-            .iter()
-            .filter(|branch| branch.turn == input.target)
-            .map(|branch| branch.attempt)
-            .max()
-            .map(|attempt| {
-                attempt
-                    .checked_add(1)
-                    .ok_or_else(|| StoreError::Invalid("attempt overflow".to_string()))
-            })
-            .transpose()?
-            .unwrap_or(1);
+        let attempt = self
+            .with_loaded(|l| l.sidecar_frontier.root.attempt(&self.dir, input.target))?
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Invalid("attempt overflow".into()))?;
         let branch = BranchRecord {
             telemetry: None,
             branch_id: branch_id.clone(),

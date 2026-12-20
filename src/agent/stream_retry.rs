@@ -20,7 +20,8 @@ impl Turn<'_> {
                 .seal(store, reserved, trigger)
                 .map_err(RoundFailure::RetryStore)?;
             self.checkpoint_pending.set(None);
-            self.backend.set_context_epoch(epoch);
+            self.backend
+                .set_context_epoch(epoch.saturating_add(store.generation()));
             let feed = history.feed();
             return self.send_attempts(&SendView::Saved(&feed), tools, context, (epoch, trigger));
         }
@@ -29,7 +30,8 @@ impl Turn<'_> {
             .record_request_prefix(reserved, requests, trigger)
             .map_err(RoundFailure::RetryStore)?;
         self.checkpoint_pending.set(None);
-        self.backend.set_context_epoch(epoch);
+        self.backend
+            .set_context_epoch(epoch.saturating_add(store.generation()));
         let projection = super::send_projection::SendProjection::new(requests);
         self.send_attempts(
             &SendView::Resident(projection.history()),

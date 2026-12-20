@@ -1,5 +1,6 @@
 //! Session-root allocation for AES-GCM seals. Nothing in a recoverable generation owns this frontier.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::Write as _;
 use std::ops::Range;
@@ -127,9 +128,51 @@ fn initialize_empty(dir: &openat::Dir) -> Result<(), StoreError> {
     publish_artifact(dir, MARK, &encode(&mark_key(&root), 0), open_regular_at).map_err(io_error)
 }
 
+/// A session directory and vault key; nonce ranges never move between frontiers.
+type Frontier = (libc::dev_t, libc::ino_t, [u8; 32]);
+
+/// Counters a store handle has durably reserved but not yet used, per frontier. A range
+/// is owned by exactly one `Reserved` or one allocating [`NonceReservation`] at a time.
+#[derive(Default)]
+pub(super) struct Reserved(Vec<(Frontier, Range<u64>)>);
+
+impl Reserved {
+    fn take(&mut self, frontier: &Frontier) -> Range<u64> {
+        let index = self.0.iter().position(|(f, _)| f == frontier);
+        index.map_or(0..0, |index| self.0.swap_remove(index).1)
+    }
+
+    fn put(&mut self, frontier: Frontier, range: Range<u64>) {
+        if !range.is_empty() {
+            self.0.push((frontier, range));
+        }
+    }
+}
+
+thread_local! {
+    static LENT: RefCell<Option<Reserved>> = const { RefCell::new(None) };
+}
+
+/// Lends a handle's unused reservations to every seal of one locked operation and
+/// takes back what remains, also when `f` unwinds. A nested operation on another
+/// handle lends that handle's ranges and restores these when it ends.
+pub(super) fn lend<T>(reserved: &mut Reserved, f: impl FnOnce() -> T) -> T {
+    struct Return<'a>(&'a mut Reserved, Option<Reserved>);
+    impl Drop for Return<'_> {
+        fn drop(&mut self) {
+            let lent = LENT.with(|slot| slot.replace(self.1.take()));
+            *self.0 = lent.expect("lent nonce reservations are returned once");
+        }
+    }
+    let outer = LENT.with(|slot| slot.replace(Some(std::mem::take(reserved))));
+    let _return = Return(reserved, outer);
+    f()
+}
+
 pub(super) struct NonceReservation {
     dir: openat::Dir,
     root: [u8; 32],
+    frontier: Frontier,
     mac_key: [u8; 32],
     remaining: Range<u64>,
 }
@@ -137,28 +180,45 @@ pub(super) struct NonceReservation {
 impl NonceReservation {
     pub(super) fn open(dir: &openat::Dir, root: [u8; 32]) -> Result<Self, StoreError> {
         let dir = dir.sub_dir(".").map_err(io_error)?;
+        let stat = *dir.self_metadata().map_err(io_error)?.stat();
         Ok(Self {
             dir,
             root,
+            frontier: (stat.st_dev, stat.st_ino, root),
             mac_key: mark_key(&root),
             remaining: 0..0,
         })
     }
 
+    /// Inside [`lend`] the counter comes from the lent range for this frontier, and the
+    /// rest of that range moves back to the lender: this reservation keeps no copy, so a
+    /// later call outside the operation reserves its own range instead of reusing it.
     pub(super) fn next_nonce(&mut self) -> Result<[u8; 12], StoreError> {
-        let result = self.allocate();
-        if result.is_err() {
-            self.remaining.start = self.remaining.end;
-        }
-        result.map(|counter| {
-            let mut nonce = [0; 12];
-            nonce[..4].copy_from_slice(b"V11\0");
-            nonce[4..].copy_from_slice(&counter.to_be_bytes());
-            nonce
-        })
+        let counter = LENT.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(lent) => {
+                self.remaining = lent.take(&self.frontier);
+                let counter = self.allocate();
+                lent.put(self.frontier, std::mem::take(&mut self.remaining));
+                counter
+            }
+            None => self.allocate(),
+        })?;
+        let mut nonce = [0; 12];
+        nonce[..4].copy_from_slice(b"V11\0");
+        nonce[4..].copy_from_slice(&counter.to_be_bytes());
+        Ok(nonce)
     }
 
+    /// A failed allocation discards the rest of its range: counters are never reused.
     fn allocate(&mut self) -> Result<u64, StoreError> {
+        let counter = self.allocate_locked();
+        if counter.is_err() {
+            self.remaining.start = self.remaining.end;
+        }
+        counter
+    }
+
+    fn allocate_locked(&mut self) -> Result<u64, StoreError> {
         // The lock is acquired last, and must never be replaced or acquired by a reader.
         let _lock = lock(&self.dir, false)?;
         if !keyed_digest::constant_time_eq(&existing_root(&self.dir)?, &self.root) {

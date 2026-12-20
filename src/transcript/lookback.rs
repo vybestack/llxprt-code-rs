@@ -46,6 +46,10 @@ pub struct Options {
     /// Maximum bytes displayed per result in human output only; never changes storage.
     #[arg(long, default_value_t = 4096)]
     pub max_bytes: usize,
+    /// Read an older journal of this session by its ID. Without it only the active
+    /// journal is read.
+    #[arg(long)]
+    pub journal: Option<String>,
 }
 
 impl Options {
@@ -59,8 +63,10 @@ impl Options {
     fn render_at(&self, root: &Path) -> Result<String, Error> {
         let session =
             SessionId::parse(&self.session).map_err(|e| Error::new(Code::Usage, "session", e))?;
-        let state = SessionStore::read_transcript_at(&session, root)
-            .map_err(|e| Error::new(Code::Session, "transcript", e.to_string()))?;
+        let read =
+            SessionStore::read_journal_transcript_at(&session, root, self.journal.as_deref())
+                .map_err(|e| Error::new(Code::Session, "transcript", e.to_string()))?;
+        let state = &read.state;
         let selected: Vec<_> = state
             .branches
             .iter()
@@ -95,24 +101,16 @@ impl Options {
                 })
                 .collect(),
         );
-        let session_dir = root.join("code-rs-sessions").join(&session.id);
         let cancellations: Vec<_> = branches
             .iter()
             .map(|(branch, _)| {
-                crate::session::interruption::read(&session_dir, branch).map_err(|error| {
+                crate::session::interruption::read(&read.dir, branch).map_err(|error| {
                     Error::new(Code::Session, "cancellation-record", error.to_string())
                 })
             })
             .collect::<Result<_, _>>()?;
         if self.json {
-            return render_json(
-                &state.session_id,
-                &branches,
-                &cancellations,
-                &session,
-                root,
-                &cursor,
-            );
+            return render_json(&read, &branches, &cancellations, &session, root, &cursor);
         }
         let mut output = String::new();
         for (branch_index, ((branch, round_count), cancellation)) in
@@ -121,7 +119,7 @@ impl Options {
             render_branch_heading(&mut output, branch, cancellation.as_ref());
             for index in 0..round_count {
                 let round = cursor
-                    .read_round_at(&session, root, branch_index, index)
+                    .read_round_at(&session, root, &read.journal_id, branch_index, index)
                     .map_err(|error| Error::new(Code::Session, "transcript", error.to_string()))?;
                 render_round(&mut output, &round, index, self.max_bytes);
             }
@@ -204,15 +202,19 @@ fn append_json<T: Serialize>(output: &mut String, value: &T) {
 }
 
 fn render_json(
-    session_id: &str,
+    read: &crate::session::JournalTranscript,
     branches: &[(&BranchRecord, usize)],
     cancellations: &[Option<crate::session::interruption::Cancellation>],
     session: &SessionId,
     root: &Path,
     cursor: &HistoryCursor,
 ) -> Result<String, Error> {
-    let mut output = String::from("{\"session_id\":");
-    append_json(&mut output, &session_id);
+    let mut output = String::from("{\"generation\":");
+    append_json(&mut output, &read.generation);
+    output.push_str(",\"journal_id\":");
+    append_json(&mut output, &read.journal_id);
+    output.push_str(",\"session_id\":");
+    append_json(&mut output, &read.state.session_id);
     output.push_str(",\"turns\":[");
     for (branch_index, ((branch, round_count), cancellation)) in
         branches.iter().zip(cancellations).enumerate()
@@ -250,7 +252,7 @@ fn render_json(
                 output.push(',');
             }
             let round = cursor
-                .read_round_at(session, root, branch_index, ordinal)
+                .read_round_at(session, root, &read.journal_id, branch_index, ordinal)
                 .map_err(|error| Error::new(Code::Session, "transcript", error.to_string()))?;
             let calls: Vec<_> = round
                 .calls
@@ -346,6 +348,7 @@ mod tests {
                 turn: None,
                 json: json_mode,
                 max_bytes: 4096,
+                journal: None,
             }
             .render_at(root.path())
             .unwrap_or_else(|error| panic!("{}", error.message));

@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serdes_ai::core::ModelRequest;
-use serdes_ai::models::history::SharedHistory;
+use serdes_ai::models::history::{RecordFeed, SharedHistory};
 use serdes_ai::models::Model as _;
 use serdes_ai::ModelSettings;
+use std::sync::Arc;
 
 use crate::adapter::{schema_for, BackendError, ChatBackend, LlmResult};
 use crate::model::SerdeAiParams;
@@ -36,7 +37,7 @@ impl AnthropicBackend {
 
     async fn request_async(
         &self,
-        history: &SharedHistory,
+        feed: Arc<dyn RecordFeed>,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, BackendError> {
         let params = SerdeAiParams {
@@ -46,8 +47,8 @@ impl AnthropicBackend {
         let started = std::time::Instant::now();
         let response = self
             .model
-            .request_shared(
-                history,
+            .request_records(
+                feed,
                 &self.model_settings,
                 &params.to_model_request_parameters(),
             )
@@ -85,9 +86,21 @@ impl ChatBackend for AnthropicBackend {
         history: &'a SharedHistory,
         tools: &'a [crate::tools::ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
+        self.request_records(Arc::new(history.lease()), tools)
+    }
+
+    fn streams_history(&self) -> bool {
+        true
+    }
+
+    fn request_records<'a>(
+        &'a self,
+        feed: Arc<dyn RecordFeed>,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.request_async(history, tools).await
+            self.request_async(feed, tools).await
         })
     }
 

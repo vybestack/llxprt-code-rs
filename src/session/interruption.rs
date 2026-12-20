@@ -111,8 +111,9 @@ fn owned<T>(
     operation: impl FnOnce() -> std::io::Result<T>,
 ) -> Result<T, StoreError> {
     store.locked(|| {
-        let state = store.read()?;
-        store.live_branch(&state, reserved)?;
+        store.with_branch(reserved, |state| {
+            store.live_branch(state, reserved).map(|_| ())
+        })?;
         operation().map_err(|error| StoreError::Io(error.to_string()))
     })
 }

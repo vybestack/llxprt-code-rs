@@ -137,8 +137,7 @@ pub fn legal_requests(requests: &[ModelRequest]) -> Result<(), super::GatewayErr
     legal_requests_from(&mut SliceSource::new(requests))
 }
 
-/// Distinct tool-call identities one history may carry.
-pub const LEGAL_IDS_MAX: usize = 65_536;
+pub use crate::limits::LEGAL_IDS_MAX;
 
 /// [`legal_requests`] over a fallible source. Pending calls and seen identities carry
 /// across record boundaries; the tables hold at most [`LEGAL_IDS_MAX`] identities of at

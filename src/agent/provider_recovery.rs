@@ -12,14 +12,7 @@ impl Turn<'_> {
         let mut recovered = match store.recover_provider_turns(reserved) {
             Ok(recovered) => recovered,
             Err(error) => {
-                let mut rounds = Vec::with_capacity(reserved.round_count);
-                for ordinal in 0..reserved.round_count {
-                    rounds.push(
-                        store
-                            .read_archived_round(&reserved.branch_id, ordinal)
-                            .map_err(AgentError::from_store)?,
-                    );
-                }
+                let rounds = archived_rounds(store, reserved, reserved.round_count)?;
                 return Err(self.dead_coded(
                     store,
                     reserved,
@@ -30,12 +23,14 @@ impl Turn<'_> {
                 ));
             }
         };
-        if recovered.rounds.is_empty() && recovered.replies.is_empty() {
+        let carried = store.seed_progress(reserved).map_or(0, |p| p.0);
+        if carried == 0 && recovered.rounds.is_empty() && recovered.replies.is_empty() {
             return self.begin_attempt(store, reserved, requests, tools);
         }
         let final_reply = restore_responses(&mut recovered)?;
-        let rounds = recovered.rounds;
-        for round in &rounds {
+        let mut rounds = archived_rounds(store, reserved, carried)?;
+        rounds.extend(recovered.rounds);
+        for round in &rounds[carried..] {
             for request in persisted_round_requests(round) {
                 requests.push(request);
             }
@@ -44,23 +39,7 @@ impl Turn<'_> {
             .iter()
             .flat_map(|r| r.calls.iter().map(|c| c.id.clone()))
             .collect();
-        let usage = TurnUsage {
-            assistant_bytes: rounds
-                .iter()
-                .map(|r| r.assistant.len().saturating_add(r.thinking.len()))
-                .sum(),
-            args_bytes: rounds
-                .iter()
-                .flat_map(|r| &r.calls)
-                .map(|c| c.args.len())
-                .sum(),
-            output_bytes: rounds
-                .iter()
-                .flat_map(|r| &r.calls)
-                .map(|c| c.result.len())
-                .sum(),
-            total_calls: rounds.iter().map(|r| r.calls.len()).sum(),
-        };
+        let usage = recovered_usage(&rounds);
         let mut attempt = AttemptState {
             requests,
             rounds,
@@ -73,6 +52,42 @@ impl Turn<'_> {
             self.request_next_round(store, reserved, tools, &mut attempt)?;
         }
         Ok(attempt)
+    }
+}
+
+fn archived_rounds(
+    store: &SessionStore,
+    reserved: &ReservedRequest,
+    count: usize,
+) -> Result<Vec<RoundRecord>, AgentError> {
+    let mut rounds = Vec::with_capacity(count);
+    for ordinal in 0..count {
+        rounds.push(
+            store
+                .read_archived_round(&reserved.branch_id, ordinal)
+                .map_err(AgentError::from_store)?,
+        );
+    }
+    Ok(rounds)
+}
+
+fn recovered_usage(rounds: &[RoundRecord]) -> TurnUsage {
+    TurnUsage {
+        assistant_bytes: rounds
+            .iter()
+            .map(|r| r.assistant.len().saturating_add(r.thinking.len()))
+            .sum(),
+        args_bytes: rounds
+            .iter()
+            .flat_map(|r| &r.calls)
+            .map(|c| c.args.len())
+            .sum(),
+        output_bytes: rounds
+            .iter()
+            .flat_map(|r| &r.calls)
+            .map(|c| c.result.len())
+            .sum(),
+        total_calls: rounds.iter().map(|r| r.calls.len()).sum(),
     }
 }
 

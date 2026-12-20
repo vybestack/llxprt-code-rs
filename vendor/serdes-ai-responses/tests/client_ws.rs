@@ -504,3 +504,34 @@ async fn live_codex_wire_contradictions_still_fail_over_ws_without_replay() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn changed_scope_reconnects_without_previous_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        let first = read_turn(&mut ws).await;
+        send_completed_turn(&mut ws, "previous", &first).await;
+        let mut fresh = tokio::select! {
+            connection = accept_ws(&listener) => connection,
+            message = ws.next() => {
+                assert!(!matches!(message,Some(Ok(Message::Text(_)))), "reused old scope");
+                accept_ws(&listener).await
+            }
+        };
+        let second = read_turn(&mut fresh).await;
+        assert!(second.previous_response_id.is_none());
+        send_completed_turn(&mut fresh, "fresh", &second).await;
+    });
+    let client = OpenResponsesModel::new("test-model", format!("ws://{addr}/v1/responses"));
+    for scope in ["old", "new"] {
+        let mut settings = settings();
+        settings.extra = Some(serde_json::json!({"continuation_scope":scope}));
+        client
+            .request(&[user_turn(scope)], &settings, &params())
+            .await
+            .unwrap();
+    }
+    server.await.unwrap();
+}

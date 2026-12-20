@@ -2,12 +2,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serdes_ai::core::ModelRequest;
 use serdes_ai::models::history::{RecordFeed, SharedHistory};
-use serdes_ai::models::Model as _;
 use serdes_ai::ModelSettings;
 use serdes_ai_responses::client::OpenResponsesModel;
 
 use crate::adapter::{schema_for, BackendError, ChatBackend, LlmResult};
 use crate::model::SerdeAiParams;
+
+enum Input<'a> {
+    Resident(&'a SharedHistory),
+    Feed(std::sync::Arc<dyn RecordFeed>),
+}
 
 enum ResponsesModel {
     Codex(OpenResponsesModel),
@@ -18,6 +22,7 @@ pub(crate) struct ResponsesBackend {
     model: ResponsesModel,
     model_settings: ModelSettings,
     context_epoch: std::cell::Cell<u64>,
+    continuation_scope: std::cell::RefCell<Option<String>>,
     calls: AtomicUsize,
     secrets: Vec<String>,
     interrupted: std::cell::Cell<Option<usize>>,
@@ -40,6 +45,7 @@ impl ResponsesBackend {
             model,
             model_settings,
             context_epoch: Default::default(),
+            continuation_scope: Default::default(),
             calls: AtomicUsize::new(0),
             secrets: Vec::new(),
             interrupted: std::cell::Cell::new(None),
@@ -51,37 +57,9 @@ impl ResponsesBackend {
         self
     }
 
-    /// The streamed codex HTTP send: the history is read from `feed` as the body is written.
-    async fn request_records_async(
-        &self,
-        feed: std::sync::Arc<dyn RecordFeed>,
-        tools: &[crate::tools::ToolSpec],
-    ) -> Result<LlmResult, BackendError> {
-        let ResponsesModel::Codex(model) = &self.model else {
-            unreachable!("streams_history is only true for the Codex HTTP route")
-        };
-        let params = SerdeAiParams {
-            tools: std::sync::Arc::new(tools.iter().map(schema_for).collect()),
-        };
-        let request_parameters = params.to_model_request_parameters();
-        let mut settings = self.model_settings.clone();
-        settings.extra.get_or_insert_with(|| serde_json::json!({}))["context_epoch"] =
-            serde_json::json!(self.context_epoch.get());
-        let response = model
-            .request_records(feed, &settings, &request_parameters)
-            .await
-            .map_err(|error| {
-                if let serdes_ai::models::ModelError::StreamInterrupted { events } = &error {
-                    self.interrupted.set(Some(*events));
-                }
-                BackendError::from_model(error)
-            })?;
-        Ok(LlmResult::from_response(&response, &self.secrets))
-    }
-
     async fn request_async(
         &self,
-        history: &SharedHistory,
+        input: Input<'_>,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, BackendError> {
         let params = SerdeAiParams {
@@ -91,15 +69,23 @@ impl ResponsesBackend {
         let mut settings = self.model_settings.clone();
         settings.extra.get_or_insert_with(|| serde_json::json!({}))["context_epoch"] =
             serde_json::json!(self.context_epoch.get());
-        let response = match &self.model {
-            ResponsesModel::Codex(model) => {
+        if let Some(scope) = &*self.continuation_scope.borrow() {
+            settings.extra.get_or_insert_with(|| serde_json::json!({}))["continuation_scope"] =
+                serde_json::json!(scope);
+        }
+        let model: &dyn serdes_ai::models::Model = match &self.model {
+            ResponsesModel::Codex(model) => model,
+            ResponsesModel::OpenAi(model) => model.as_ref(),
+        };
+        let response = match input {
+            Input::Resident(history) => {
                 model
                     .request_shared(history, &settings, &request_parameters)
                     .await
             }
-            ResponsesModel::OpenAi(model) => {
+            Input::Feed(feed) => {
                 model
-                    .request_shared(history, &settings, &request_parameters)
+                    .request_records(feed, &settings, &request_parameters)
                     .await
             }
         }
@@ -125,10 +111,16 @@ impl ChatBackend for ResponsesBackend {
     fn set_context_epoch(&self, epoch: u64) {
         self.context_epoch.set(epoch);
     }
+    fn needs_resident_frame(&self) -> bool {
+        !self.streams_history()
+    }
+    fn set_continuation_scope(&self, scope: &str) {
+        self.continuation_scope.replace(Some(scope.to_owned()));
+    }
     fn streams_history(&self) -> bool {
         match &self.model {
             ResponsesModel::Codex(model) => model.uses_http(),
-            ResponsesModel::OpenAi(_) => false,
+            ResponsesModel::OpenAi(_) => true,
         }
     }
     fn request_records<'a>(
@@ -139,7 +131,7 @@ impl ChatBackend for ResponsesBackend {
         Box::pin(async move {
             self.interrupted.set(None);
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.request_records_async(feed, tools).await
+            self.request_async(Input::Feed(feed), tools).await
         })
     }
     fn streams_response(&self) -> bool {
@@ -182,11 +174,15 @@ impl ChatBackend for ResponsesBackend {
                 _ => None,
             };
             match host_timer {
-                Some(limit) => tokio::time::timeout(limit, self.request_async(history, tools))
-                    .await
-                    .map_err(|_| BackendError::from_model(serdes_ai::models::ModelError::Timeout))
-                    .and_then(|result| result),
-                None => self.request_async(history, tools).await,
+                Some(limit) => {
+                    tokio::time::timeout(limit, self.request_async(Input::Resident(history), tools))
+                        .await
+                        .map_err(|_| {
+                            BackendError::from_model(serdes_ai::models::ModelError::Timeout)
+                        })
+                        .and_then(|result| result)
+                }
+                None => self.request_async(Input::Resident(history), tools).await,
             }
         })
     }

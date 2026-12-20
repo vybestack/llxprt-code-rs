@@ -532,6 +532,17 @@
           "minimum": 0,
           "type": "integer"
         },
+        "object_read_bytes": {
+          "description": "Content-addressed journal objects and round archive segments.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "object_written_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "segment_read_bytes": {
           "format": "uint64",
           "minimum": 0,
@@ -559,7 +570,9 @@
         "segment_read_bytes",
         "segment_written_bytes",
         "manifest_read_bytes",
-        "manifest_written_bytes"
+        "manifest_written_bytes",
+        "object_read_bytes",
+        "object_written_bytes"
       ],
       "type": "object"
     },
@@ -662,8 +675,8 @@
         },
         "version": {
           "format": "uint8",
-          "maximum": 2,
-          "minimum": 2,
+          "maximum": 3,
+          "minimum": 3,
           "type": "integer"
         }
       },

@@ -61,6 +61,11 @@ fn compaction_does_not_refund_live_output_usage_under_backpressure() {
             });
     let run = agent.run(&store, &reserved).unwrap();
     assert_eq!(run.tool_count, 4);
+    let active =
+        SessionStore::load(&SessionId::parse("compaction-output-backpressure").unwrap()).unwrap();
+    assert_ne!(active.journal_id(), store.journal_id());
+    assert_eq!(active.generation(), 1);
+    let store = active;
     let state = store.snapshot().unwrap();
     let last = &store
         .read_archived_round(&state.branches[0].branch_id, 3)

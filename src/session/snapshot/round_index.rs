@@ -4,7 +4,7 @@
 //! atomic copy-on-write publication; the head advances only after its page is durable.
 use super::*;
 
-const INDEX_ARTIFACT_CAP: usize = 64 * 1024;
+const INDEX_ARTIFACT_CAP: usize = 16 * 1024;
 
 pub(crate) fn read_index_artifact(
     dir: &openat::Dir,

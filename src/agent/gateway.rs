@@ -14,10 +14,52 @@ impl Turn<'_> {
         epoch: u64,
     ) -> Result<LlmResult, RoundFailure> {
         let (store, reserved) = context;
+        let publication = self.render_publication(tools)?;
+        let (feed, frame, projected);
+        let requests = match (requests, self.backend.replay_target()) {
+            (SendView::Saved(raw), Some(target)) => {
+                let scope = gateway::digest(
+                    format!(
+                        "{}:{}:{}:{}:{}:{}",
+                        store.session_id,
+                        store.journal_id(),
+                        store.generation(),
+                        reserved.branch_id,
+                        epoch,
+                        target.binding()
+                    )
+                    .as_bytes(),
+                );
+                self.backend.set_continuation_scope(&scope);
+                feed = raw
+                    .project(target, context, &publication.contract_hash)
+                    .map_err(RoundFailure::RetryStore)?;
+                projected = if self.backend.needs_resident_frame() {
+                    frame = feed.frame().map_err(RoundFailure::RetryStore)?;
+                    SendView::Resident(&frame)
+                } else {
+                    SendView::Saved(&feed)
+                };
+                &projected
+            }
+            _ => requests,
+        };
+        self.dispatch_projection(requests, tools, reattempt, context, epoch, publication)
+    }
+
+    fn dispatch_projection(
+        &self,
+        requests: &SendView<'_>,
+        tools: &[crate::tools::ToolSpec],
+        reattempt: bool,
+        context: (&SessionStore, &ReservedRequest),
+        epoch: u64,
+        publication: RenderPublication,
+    ) -> Result<LlmResult, RoundFailure> {
+        let (store, reserved) = context;
         self.check_environment_projection(requests, tools)?;
         gateway::legal_requests_from(&mut *requests.source())
             .map_err(|e| RoundFailure::Model(e.to_string()))?;
-        let publication = self.render_publication(tools)?;
         let changed = store
             .publish_render_contract(reserved, publication.clone())
             .map_err(RoundFailure::RetryStore)?;

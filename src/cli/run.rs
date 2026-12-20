@@ -102,7 +102,7 @@ pub fn run_profiled(
     let run = publish_telemetry(telemetry_output, result)?;
     Ok(RunOutcome {
         session: session_id,
-        session_dir: store.session_dir().to_path_buf(),
+        session_dir: store.session_root().to_path_buf(),
         run,
         output_caps,
     })

@@ -1,4 +1,4 @@
-//! Durable outgoing-request prefix authority. Records stay encrypted in the format 12
+//! Durable outgoing-request prefix authority. Records stay encrypted in the format 13
 //! packs, not in policy telemetry or plaintext transcript artifacts.
 use crate::context_policy::cache::{CheckpointCut, CutTrigger, EpochError};
 use crate::session::prefix::{
@@ -197,6 +197,32 @@ impl SessionStore {
         requests: &[ModelRequest],
         trigger: Option<CutTrigger>,
     ) -> Result<u64, StoreError> {
+        self.record_prefix(reserved, requests, trigger, None)
+    }
+
+    /// Records a rollover seed as the child journal's first checkpoint. The child has no
+    /// prior head, so the source journal's array length measures what the cut reclaimed.
+    pub(super) fn record_seed_prefix(
+        &self,
+        reserved: &ReservedRequest,
+        requests: &[ModelRequest],
+        source_bytes: u64,
+    ) -> Result<u64, StoreError> {
+        self.record_prefix(
+            reserved,
+            requests,
+            Some(CutTrigger::BudgetPressure),
+            Some(source_bytes),
+        )
+    }
+
+    fn record_prefix(
+        &self,
+        reserved: &ReservedRequest,
+        requests: &[ModelRequest],
+        trigger: Option<CutTrigger>,
+        source_bytes: Option<u64>,
+    ) -> Result<u64, StoreError> {
         let mut guard = self.open_context()?;
         let state = guard
             .as_mut()
@@ -216,7 +242,9 @@ impl SessionStore {
         let prior = saved.as_ref().map(|pinned| pinned.head().clone());
         let epoch = if let Some(trigger) = trigger {
             // The old array length comes from the authenticated head, not a reload.
-            let old_bytes = prior.as_ref().map_or(0, |head| head.array_len);
+            let old_bytes = source_bytes
+                .or_else(|| prior.as_ref().map(|head| head.array_len))
+                .unwrap_or(0);
             state
                 .policy
                 .checkpoint(CheckpointCut {

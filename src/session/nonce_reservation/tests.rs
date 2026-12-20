@@ -98,6 +98,133 @@ fn invalid_high_water_refuses_reservations() {
     assert!(path.is_symlink());
 }
 
+fn session() -> (tempfile::TempDir, openat::Dir, [u8; 32]) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = openat::Dir::open(temp.path()).unwrap();
+    initialize(&dir).unwrap();
+    let root = existing_root(&dir).unwrap();
+    (temp, dir, root)
+}
+
+fn issue(dir: &openat::Dir, root: [u8; 32]) -> u64 {
+    counter(
+        NonceReservation::open(dir, root)
+            .unwrap()
+            .next_nonce()
+            .unwrap(),
+    )
+}
+
+fn mark(dir: &openat::Dir, root: &[u8; 32]) -> u64 {
+    read_mark(dir, &mark_key(root)).unwrap()
+}
+
+#[test]
+fn lent_ranges_are_shared_returned_and_revalidated() {
+    let (temp, dir, root) = session();
+    let initial = std::fs::read(temp.path().join(MARK)).unwrap();
+    let mut reserved = Reserved::default();
+    let first = lend(&mut reserved, || {
+        let mut a = NonceReservation::open(&dir, root).unwrap();
+        let mut b = NonceReservation::open(&dir, root).unwrap();
+        [a.next_nonce(), b.next_nonce(), a.next_nonce()].map(|n| counter(n.unwrap()))
+    });
+    assert_eq!(first, [0, 1, 2]);
+    assert_eq!(mark(&dir, &root), BATCH);
+    // An unlent writer publishes its own range past the lent one.
+    assert_eq!(issue(&dir, root), BATCH);
+    assert_eq!(lend(&mut reserved, || issue(&dir, root)), 3);
+    assert_eq!(mark(&dir, &root), 2 * BATCH);
+    // A frontier restored below a lent range is refused, not reused.
+    std::fs::write(temp.path().join(MARK), initial).unwrap();
+    let refused = lend(&mut reserved, || {
+        NonceReservation::open(&dir, root).unwrap().next_nonce()
+    });
+    assert!(matches!(refused, Err(StoreError::Corrupt(_))));
+}
+
+#[test]
+fn two_handles_on_one_session_never_share_counters() {
+    let (_temp, dir, root) = session();
+    let (mut a, mut b) = (Reserved::default(), Reserved::default());
+    let mut seen = std::collections::BTreeSet::new();
+    for round in 0..3 * BATCH {
+        let handle = if round % 3 == 0 { &mut b } else { &mut a };
+        let counters = lend(handle, || [issue(&dir, root), issue(&dir, root)]);
+        for counter in counters {
+            assert!(seen.insert(counter), "counter {counter} issued twice");
+        }
+    }
+    // Every issued counter lies below the durable frontier.
+    assert!(seen.last().unwrap() < &mark(&dir, &root));
+}
+
+#[test]
+fn a_reservation_used_in_and_out_of_a_lend_keeps_no_lent_copy() {
+    let (_temp, dir, root) = session();
+    let mut reserved = Reserved::default();
+    // Like the context vault's reservation, this one outlives the locked operation.
+    let mut long_lived = NonceReservation::open(&dir, root).unwrap();
+    let inside = lend(&mut reserved, || counter(long_lived.next_nonce().unwrap()));
+    assert_eq!(inside, 0);
+    // Outside the lend it must not continue the range the handle took back.
+    assert_eq!(counter(long_lived.next_nonce().unwrap()), BATCH);
+    assert_eq!(counter(long_lived.next_nonce().unwrap()), BATCH + 1);
+    assert_eq!(lend(&mut reserved, || issue(&dir, root)), 1);
+    // Back inside a lend it discards its own range for the lent one.
+    let back = lend(&mut reserved, || counter(long_lived.next_nonce().unwrap()));
+    assert_eq!(back, 2);
+    assert_eq!(mark(&dir, &root), 2 * BATCH);
+}
+
+#[test]
+fn nested_lends_restore_each_handles_ranges_even_on_panic() {
+    let (_temp, dir, root) = session();
+    let (mut outer, mut inner) = (Reserved::default(), Reserved::default());
+    let issued = lend(&mut outer, || {
+        let before = issue(&dir, root);
+        let nested = lend(&mut inner, || issue(&dir, root));
+        [before, nested, issue(&dir, root)]
+    });
+    assert_eq!(issued, [0, BATCH, 1]);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lend(&mut inner, || {
+            assert_eq!(issue(&dir, root), BATCH + 1);
+            panic!("operation failed after a seal");
+        })
+    }));
+    assert!(unwound.is_err());
+    assert!(LENT.with(|slot| slot.borrow().is_none()));
+    assert_eq!(lend(&mut inner, || issue(&dir, root)), BATCH + 2);
+    assert_eq!(lend(&mut outer, || issue(&dir, root)), 2);
+}
+
+#[test]
+fn reopening_after_an_abandoned_lent_range_never_reuses_counters() {
+    let (temp, _dir, root) = session();
+    let mut crashed = Reserved::default();
+    let dir = openat::Dir::open(temp.path()).unwrap();
+    assert_eq!(lend(&mut crashed, || issue(&dir, root)), 0);
+    // The handle dies holding 1..BATCH; a fresh process starts at the durable frontier.
+    drop(crashed);
+    let reopened = openat::Dir::open(temp.path()).unwrap();
+    let mut fresh = Reserved::default();
+    assert_eq!(lend(&mut fresh, || issue(&reopened, root)), BATCH);
+    assert_eq!(mark(&reopened, &root), 2 * BATCH);
+}
+
+#[test]
+fn ranges_never_cross_session_directories() {
+    let (_a_temp, a, a_root) = session();
+    let (_b_temp, b, b_root) = session();
+    let mut reserved = Reserved::default();
+    let issued = lend(&mut reserved, || {
+        [issue(&a, a_root), issue(&b, b_root), issue(&a, a_root)]
+    });
+    assert_eq!(issued, [0, 0, 1]);
+    assert_eq!((mark(&a, &a_root), mark(&b, &b_root)), (BATCH, BATCH));
+}
+
 const PROCESS_TEST: &str =
     "session::nonce_reservation::tests::cold_processes_reserve_disjoint_ranges";
 const PROCESS_ROOT: &str = "LLXPRT_TEST_RESERVATION_ROOT";

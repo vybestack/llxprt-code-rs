@@ -3,10 +3,15 @@
 use super::*;
 mod read_only;
 pub(in crate::session) mod recovery;
+pub(super) mod transaction;
 use log::{ReplayCursor, ReplayError, ReplayScan};
 use provider_turn::ledger;
 pub(crate) use read_only::persisted_version;
-pub(super) use read_only::read_transcript;
+pub(super) use read_only::read_transcript as selected_transcript;
+#[cfg(test)]
+fn read_transcript(session: &SessionId, root: &Path) -> Result<SessionState, StoreError> {
+    selected_transcript(session, root, None).map(|read| read.state)
+}
 use records::{LedgerFrontier, SidecarFrontier};
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
@@ -15,10 +20,7 @@ pub(crate) mod round_index;
 
 const MANIFEST: &str = "session.manifest.json";
 const MANIFEST_TEMP: &str = ".session.manifest.tmp";
-const MAX_SNAPSHOT_BYTES: usize = MAX_SESSION_BYTES
-    + 4096
-    + 4 * 1024 * 1024
-    + crate::session::MAX_TOOL_ENTRIES * (6 * crate::limits::MAX_TOOL_CALL_ID_BYTES + 3);
+const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SnapshotFile {
@@ -48,6 +50,7 @@ struct RecoverySet {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Manifest {
+    authentication: Option<pages::Id>,
     format_version: u32,
     generation: u64,
     current: RecoverySet,
@@ -60,6 +63,7 @@ pub(super) struct LoadedStore {
     pub cursor: ReplayCursor,
     pub sidecar_frontier: crate::session::records::SidecarFrontier,
     segment_identity: (u64, u64),
+    ledger_identity: Option<(u64, u64)>,
     pub repaired_tail: bool,
 }
 
@@ -77,6 +81,9 @@ pub(super) fn load_state(dir: &openat::Dir, session_id: &str) -> Result<LoadedSt
         None => {
             let (state, frontier) = preflight_unpublished(dir, session_id)?;
             super::nonce_reservation::initialize(dir)?;
+            if open_regular_at(dir, ".lock", libc::O_RDONLY, 0).is_ok() {
+                journal::initialize(dir, session_id)?;
+            }
             let manifest = initial_manifest(dir, &state, &frontier, 0, [0; 16], None)?;
             let candidate =
                 load_candidate(dir, &manifest, &manifest.current, true, Some(session_id))
@@ -172,8 +179,27 @@ pub(super) fn replace_materialized(
     let loaded = load_state(dir, &state.session_id)?;
     state.validate()?;
     check_logical_write(state)?;
-    let mut frontier = remap_frontier(&loaded.state, state, &loaded.sidecar_frontier)?;
-    let manifest = rotate(dir, &loaded, state, &mut frontier)?;
+    let (prior, ends) = loaded.materialize(dir)?;
+    let mut frontier = remap_frontier(&prior, state, &ends)?;
+    let mut header = state.clone();
+    let provider = std::mem::take(&mut frontier.root.provider);
+    frontier.root = directory::Root {
+        provider,
+        ..Default::default()
+    };
+    frontier.root.rebuild(
+        dir,
+        header
+            .branches
+            .drain(..)
+            .zip(frontier.branches.drain(..))
+            .map(|(branch, frontier)| directory::Row { branch, frontier }),
+    )?;
+    header.tool_entry_count = 0;
+    header.round_count_total = 0;
+    frontier.root.check_size(&header)?;
+    frontier.root.control = Some(pages::seal(dir, &header, 128 * 1024)?);
+    let manifest = rotate(dir, &loaded, &header, &mut frontier)?;
     finish_current(
         dir,
         load_candidate(
@@ -190,6 +216,11 @@ pub(super) fn replace_materialized(
 pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<(), StoreError> {
     let manifest = read_manifest(dir)?
         .ok_or_else(|| StoreError::Corrupt("session manifest disappeared".into()))?;
+    if ledger::identity(dir, &loaded.sidecar_frontier.ledger)? != loaded.ledger_identity {
+        return Err(StoreError::Corrupt(
+            "provider ledger file identity changed".into(),
+        ));
+    }
     if manifest != loaded.manifest {
         *loaded = load_state(dir, &loaded.state.session_id)?;
         return Ok(());
@@ -241,6 +272,7 @@ pub(super) fn catch_up(dir: &openat::Dir, loaded: &mut LoadedStore) -> Result<()
     }
     let repaired = plan.apply(dir)?;
     loaded.state = state;
+    loaded.ledger_identity = ledger::identity(dir, &proved.ledger)?;
     loaded.sidecar_frontier = proved;
     loaded.cursor = scan.cursor;
     loaded.repaired_tail |= repaired;
@@ -267,30 +299,19 @@ fn append_inner(
         .seq
         .checked_add(1)
         .ok_or_else(|| StoreError::Corrupt("session sequence overflow".into()))?;
-    let previous_digest = loaded.cursor.digest;
-    let provider_epoch = loaded.state.provider_epoch;
-    let logical_frame = log::encode_frame(seq, previous_digest, &events)?;
-    replay::apply_batch(&mut loaded.state, &logical_frame.batch)?;
-    check_logical_write(&loaded.state)?;
-    let (stored_events, round_references) =
-        bind_round_references(dir, &loaded.sidecar_frontier, seq, previous_digest, &events)?;
-    let (stored_events, provider_reference) = bind_provider_ledger_reference(
-        dir,
-        &loaded.sidecar_frontier.ledger,
-        provider_epoch,
-        seq,
-        previous_digest,
-        &stored_events,
-    )?;
-    loaded.sidecar_frontier.sync_branches(&loaded.state)?;
-    if let Some(reference) = &provider_reference {
-        crate::session::records::advance_ledger_frontier(
-            &mut loaded.sidecar_frontier.ledger,
-            reference,
-        )?;
+    const RESERVE: u64 = 16 * 1024;
+    if loaded.cursor.offset > log::SEGMENT_BYTE_THRESHOLD - RESERVE
+        || loaded.cursor.events >= log::EVENT_THRESHOLD
+    {
+        compact(dir, loaded)?;
     }
-    advance_rounds(&mut loaded.sidecar_frontier, &events, &round_references)?;
-    let frame = log::encode_frame(seq, previous_digest, &stored_events)?;
+    let (frame, round_references, provider_reference) =
+        transaction::prepare(dir, loaded, &events, seq)?;
+    if frame.bytes.len() as u64 > RESERVE {
+        return Err(StoreError::Invalid(
+            "journal transaction metadata exceeds limit".into(),
+        ));
+    }
     commit_frame(dir, loaded, &frame, seq)?;
     for reference in &round_references {
         log::round_archive::publish_staged_round(
@@ -306,6 +327,8 @@ fn append_inner(
         })?;
     }
     if let Some(reference) = &provider_reference {
+        loaded.ledger_identity = ledger::identity(dir, &loaded.sidecar_frontier.ledger)
+            .map_err(|error| StoreError::CommittedMaintenance(error.to_string()))?;
         provider_turn::ledger::publish_staged(dir, reference).map_err(|error| {
             StoreError::CommittedMaintenance(format!(
                 "provider ledger manifest publication failed after log commit: {error}"
@@ -386,17 +409,9 @@ fn commit_frame(
 fn bind_round_references(
     dir: &openat::Dir,
     frontier: &SidecarFrontier,
-    sequence: u64,
-    previous_digest: [u8; log::DIGEST_LEN],
-    events: &[log::Event],
-) -> Result<(Vec<log::Event>, Vec<log::RoundReference>), StoreError> {
-    if events.len() != 1 {
-        return Err(StoreError::Corrupt(
-            "a transaction must contain exactly one logical event".into(),
-        ));
-    }
-    let mut event = events[0].clone();
-    let (branch_id, rounds) = match &mut event {
+    event: &log::Event,
+) -> Result<Vec<log::RoundReference>, StoreError> {
+    let (branch_id, rounds) = match event {
         log::Event::Checkpoint {
             branch_id, rounds, ..
         }
@@ -406,12 +421,7 @@ fn bind_round_references(
         | log::Event::BranchFailed {
             branch_id, rounds, ..
         } => (branch_id.clone(), rounds),
-        log::Event::IndexedHistory { .. } | log::Event::IndexedProvider { .. } => {
-            return Err(StoreError::Corrupt(
-                "indexed event cannot be nested in a logical event".into(),
-            ));
-        }
-        _ => return Ok((vec![event], Vec::new())),
+        _ => return Ok(Vec::new()),
     };
     let branch = log::round_archive::branch_handle(&branch_id);
     let checked = frontier
@@ -420,6 +430,9 @@ fn bind_round_references(
         .find(|entry| entry.branch == branch)
         .ok_or_else(|| StoreError::Corrupt("round event names unknown branch".into()))?;
     log::round_archive::check_staging_head(dir, branch, &checked.rounds)?;
+    if !rounds.is_empty() {
+        recovery::mark_round_stage(dir, &branch_id)?;
+    }
     let mut references = Vec::with_capacity(rounds.len());
     let first = checked.rounds.round_count;
     for (offset, round) in rounds.iter().enumerate() {
@@ -442,16 +455,7 @@ fn bind_round_references(
             location,
         });
     }
-    rounds.clear();
-    Ok((
-        vec![log::Event::IndexedHistory {
-            sequence,
-            previous_digest,
-            round_references: references.clone(),
-            event: Box::new(event),
-        }],
-        references,
-    ))
+    Ok(references)
 }
 
 fn bind_provider_ledger_reference(
@@ -460,27 +464,15 @@ fn bind_provider_ledger_reference(
     provider_epoch: u64,
     sequence: u64,
     previous_digest: [u8; log::DIGEST_LEN],
-    events: &[log::Event],
-) -> Result<
-    (
-        Vec<log::Event>,
-        Option<provider_turn::ledger::LedgerReference>,
-    ),
-    StoreError,
-> {
-    if events.len() != 1 {
-        return Err(StoreError::Corrupt(
-            "a transaction must contain exactly one logical event".into(),
-        ));
-    }
-    let event = events[0].clone();
+    event: &log::Event,
+) -> Result<Option<ledger::LedgerReference>, StoreError> {
     let log::Event::Provider {
         branch_id,
         owner,
         command,
-    } = &event
+    } = event
     else {
-        return Ok((vec![event], None));
+        return Ok(None);
     };
     let epoch = match command {
         crate::context_gateway::Command::Intent(intent) => intent.epoch,
@@ -503,19 +495,17 @@ fn bind_provider_ledger_reference(
         branch: branch_id.clone(),
         owner: owner.clone(),
         epoch,
-        command: command.clone(),
+        command: match command {
+            crate::context_gateway::Command::Stage { identity, .. } => {
+                crate::context_gateway::Command::Stage {
+                    identity: identity.clone(),
+                    bytes: Vec::new(),
+                }
+            }
+            _ => command.clone(),
+        },
     };
-    let reference = provider_turn::ledger::stage(dir, &entry, expected)?;
-    Ok((
-        vec![log::Event::IndexedProvider {
-            sequence,
-            previous_digest,
-            ledger_reference: reference.clone(),
-            branch_id: branch_id.clone(),
-            owner: owner.clone(),
-        }],
-        Some(reference),
-    ))
+    ledger::stage(dir, &entry, expected).map(Some)
 }
 
 mod sets;
@@ -528,3 +518,14 @@ use artifacts::*;
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn write_object(dir: &openat::Dir, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+    write_temp_rename(dir, ".page.tmp", name, bytes)
+}
+
+#[cfg(test)]
+pub(super) fn test_max_generation(dir: &openat::Dir) -> Result<(), StoreError> {
+    let mut manifest = read_manifest(dir)?.unwrap();
+    manifest.generation = u64::MAX;
+    publish_manifest(dir, &manifest)
+}

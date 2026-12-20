@@ -3,7 +3,8 @@
 //! The session writer lock serializes callers. A small atomic manifest is the
 //! ledger commit point; bytes past its cursor are uncommitted and ignored by replay.
 use super::super::*;
-use crate::context_gateway::{self as gateway, Command, TurnRecord};
+use crate::context_gateway::{Command, TurnRecord};
+use crate::session::pages::Lookup as _;
 use crate::session::payload_crypto::{PayloadKey, PayloadWriter, NONCE_LEN, TAG_LEN};
 use crate::session::records::LedgerFrontier;
 use crate::session::snapshot::recovery::{inspect_file, FileEvidence, Truncation};
@@ -150,6 +151,7 @@ pub(in crate::session) fn stage(
         .map_err(|_| StoreError::Io("seek provider ledger failed".into()))?;
     file.write_all(&encoded.bytes)
         .map_err(|_| StoreError::Io("append provider ledger transaction failed".into()))?;
+    crate::telemetry::store_io::artifact(LOG_NAME, encoded.bytes.len(), true);
     file.sync_all()
         .map_err(|_| StoreError::Io("sync provider ledger transaction failed".into()))?;
     let installed = open_log(dir, generation, libc::O_RDONLY)?;
@@ -214,6 +216,7 @@ pub(in crate::session) fn read_reference(
         .map_err(|_| StoreError::Io("seek referenced provider ledger frame failed".into()))?;
     file.read_exact(&mut frame)
         .map_err(|_| StoreError::Corrupt("referenced provider ledger frame is torn".into()))?;
+    crate::telemetry::store_io::artifact(LOG_NAME, frame.len(), false);
     let payload_len = u32_at(&frame, 12) as usize;
     if payload_len > MAX_PAYLOAD
         || TRANSITION_OVERHEAD + payload_len != frame.len()
@@ -367,11 +370,8 @@ pub(in crate::session) fn inspect_frontier(
             "provider ledger manifest or length disagrees with its proved frontier".into(),
         ));
     }
-    if base.generation != 0 && installed != base {
-        check_base_frame(dir, &file, base)?;
-    }
     if installed.sequence != 0 {
-        check_head_frame(dir, &file, &manifest, installed, installed == base)?;
+        check_head_frame(&file, &manifest, installed)?;
     }
     let tail = (!retained && observed.len > proved.end_offset).then_some(Truncation {
         name,
@@ -381,105 +381,44 @@ pub(in crate::session) fn inspect_frontier(
     Ok((installed.sequence, tail))
 }
 
-fn check_head_frame(
+pub(in crate::session) fn identity(
     dir: &openat::Dir,
+    end: &LedgerFrontier,
+) -> Result<Option<(u64, u64)>, StoreError> {
+    if end.sequence == 0 {
+        return Ok(None);
+    }
+    let file = open_log(dir, end.generation, libc::O_RDONLY)?;
+    log::identity(&file).map(Some)
+}
+
+fn check_head_frame(
     file: &std::fs::File,
     manifest: &LedgerManifest,
     end: &LedgerFrontier,
-    check_body: bool,
 ) -> Result<(), StoreError> {
-    let frame_len = end.head_frame_len as usize;
+    let length = end.head_frame_len as usize;
     let offset = end
         .end_offset
         .checked_sub(u64::from(end.head_frame_len))
-        .filter(|offset| {
-            frame_len >= TRANSITION_OVERHEAD
-                && (is_base_position(end.generation, *offset)
-                    || frame_len <= TRANSITION_OVERHEAD + MAX_PAYLOAD)
-        })
-        .ok_or_else(|| {
-            StoreError::Corrupt("provider ledger head frame length is invalid".into())
-        })?;
+        .ok_or_else(pages::corrupt)?;
     let mut header = [0; HEADER_LEN];
     let mut trailer = [0; DIGEST_LEN];
+    if !(TRANSITION_OVERHEAD..=TRANSITION_OVERHEAD + MAX_PAYLOAD).contains(&length) {
+        return Err(pages::corrupt());
+    }
     file.read_exact_at(&mut header, offset)
         .and_then(|()| file.read_exact_at(&mut trailer, end.end_offset - DIGEST_LEN as u64))
-        .map_err(|e| {
-            if e.kind() == ErrorKind::UnexpectedEof {
-                StoreError::Corrupt("provider ledger head frame is short".into())
-            } else {
-                StoreError::Io(format!("read provider ledger head frame: {e}"))
-            }
-        })?;
-    let ids = if is_base_position(end.generation, offset) {
-        (None, None)
-    } else {
-        (manifest.transaction_id, manifest.lease_id)
-    };
-    let is_base = is_base_position(end.generation, offset);
+        .map_err(|_| pages::corrupt())?;
     if !valid_header(&header, end.generation, offset)
-        || u32_at(&header, 12) as usize
-            != frame_len
-                - if is_base {
-                    HEADER_LEN + DIGEST_LEN
-                } else {
-                    TRANSITION_OVERHEAD
-                }
+        || u32_at(&header, 12) as usize != length - TRANSITION_OVERHEAD
         || u64_at(&header, 16) != end.sequence
         || trailer != end.head_digest
-        || ids != (manifest.transaction_id, manifest.lease_id)
-        || header[24..40] != ids.0.map_or([0; 16], |id| id.0)
-        || header[40..56] != ids.1.map_or([0; 16], |id| id.0)
-        || (ids.0.is_none() && header[56..72] != [0; DIGEST_LEN])
+        || header[24..40] != manifest.transaction_id.ok_or_else(pages::corrupt)?.0
+        || header[40..56] != manifest.lease_id.ok_or_else(pages::corrupt)?.0
     {
         return Err(StoreError::Corrupt(
-            "provider ledger head frame disagrees with its manifest or proof".into(),
-        ));
-    }
-    if is_base {
-        check_base_frame(dir, file, end)?;
-    } else if check_body {
-        check_transition_head(dir, file, offset, end)?;
-    }
-    Ok(())
-}
-
-fn check_transition_head(
-    dir: &openat::Dir,
-    file: &std::fs::File,
-    offset: u64,
-    end: &LedgerFrontier,
-) -> Result<(), StoreError> {
-    let key = PayloadKey::open_existing(dir, LEDGER_PURPOSE)?;
-    let mut frame = vec![0; end.head_frame_len as usize];
-    file.read_exact_at(&mut frame, offset)
-        .map_err(|error| StoreError::Io(format!("read provider ledger head: {error}")))?;
-    let (_, digest) = decode_transition(&key, &mut frame)?;
-    if digest != end.head_digest {
-        return Err(StoreError::Corrupt(
-            "provider ledger head disagrees with its proof".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn check_base_frame(
-    dir: &openat::Dir,
-    mut file: &std::fs::File,
-    base: &LedgerFrontier,
-) -> Result<(), StoreError> {
-    let key = PayloadKey::open_existing(dir, LEDGER_PURPOSE)?;
-    let mut header = [0; HEADER_LEN];
-    file.seek(std::io::SeekFrom::Start(0))
-        .and_then(|_| file.read_exact(&mut header))
-        .map_err(|e| StoreError::Io(format!("read provider ledger base header: {e}")))?;
-    if !valid_header(&header, base.generation, 0)
-        || u64_at(&header, 16) != base.sequence
-        || u64::from(u32_at(&header, 12)) + (HEADER_LEN + DIGEST_LEN) as u64 != base.end_offset
-        || rotation::verify_base(file, &key, &header)? != base.head_digest
-    {
-        return Err(StoreError::Corrupt(
-            "provider ledger base disagrees with its proved digest".into(),
+            "provider ledger head disagrees with proof".into(),
         ));
     }
     Ok(())
@@ -633,11 +572,75 @@ fn is_committed_retry(
 mod replay;
 #[cfg(test)]
 pub(crate) use replay::replay;
-pub(crate) use replay::{replay_from, ReplayCursor};
+pub(in crate::session) use replay::replay_from;
+#[cfg(test)]
+pub(crate) use replay::ReplayCursor;
 
-mod rotation;
-pub(in crate::session) use rotation::{audit, inspect_obsolete, remove_obsolete, stage_generation};
-use rotation::{is_base_position, read_base};
+pub(in crate::session) fn audit(
+    dir: &openat::Dir,
+    end: &LedgerFrontier,
+    index: &pages::Index,
+) -> Result<Vec<TurnRecord>, StoreError> {
+    audit_through(dir, end, index, None)
+}
+
+/// A shared reader must verify the committed suffix without installing a
+/// lagging sidecar manifest. Only the authenticated log supplies references.
+pub(in crate::session) fn audit_through(
+    dir: &openat::Dir,
+    end: &LedgerFrontier,
+    index: &pages::Index,
+    scan: Option<&log::ReplayScan>,
+) -> Result<Vec<TurnRecord>, StoreError> {
+    let mut turns = Vec::new();
+    let mut cursor = replay_from(
+        dir,
+        end.generation,
+        Default::default(),
+        &mut turns,
+        &mut super::apply_ledger_entry,
+    )?;
+    if let Some(scan) = scan {
+        for advance in scan.frames.iter().flat_map(|f| &f.advances) {
+            if let log::SidecarAdvance::Ledger {
+                before,
+                after,
+                reference,
+            } = advance
+            {
+                if after.sequence <= cursor.sequence {
+                    continue;
+                }
+                if (cursor.sequence, cursor.offset, cursor.previous)
+                    != (before.sequence, before.end_offset, before.head_digest)
+                {
+                    return Err(pages::corrupt());
+                }
+                super::apply_ledger_entry(&mut turns, &read_reference(dir, reference)?)?;
+                cursor.sequence = after.sequence;
+                cursor.offset = after.end_offset;
+                cursor.previous = after.head_digest;
+            }
+        }
+    }
+    if (cursor.sequence, cursor.offset, cursor.previous)
+        != (end.sequence, end.end_offset, end.head_digest)
+    {
+        return Err(pages::corrupt());
+    }
+    for turn in &mut turns {
+        let fact: super::index::Fact = index
+            .get(dir, ("intent", &turn.intent.identity))?
+            .ok_or_else(pages::corrupt)?;
+        if fact.intent != turn.intent || fact.status != turn.status {
+            return Err(pages::corrupt());
+        }
+        if turn.response.is_some() {
+            turn.response = Some(fact.reply(dir)?);
+        }
+    }
+    Ok(turns)
+}
 
 fn initialize(dir: &openat::Dir) -> Result<LedgerManifest, StoreError> {
     match crate::session::open_regular_at(dir, LOG_NAME, libc::O_RDWR, 0) {

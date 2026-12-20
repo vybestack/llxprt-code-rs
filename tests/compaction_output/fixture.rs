@@ -1,0 +1,174 @@
+//! Compiled CLI workload at the unchanged 300000-token byte guard.
+//! Real registered reads, edit and shell test; the loopback source scripts model replies.
+
+use super::compaction_output;
+use super::loopback;
+use serde_json::{json, Value};
+use std::io::{BufRead, Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
+
+pub(super) struct Fixture {
+    pub(super) root: tempfile::TempDir,
+    pub(super) server: loopback::Server<Vec<Vec<u8>>>,
+    address: std::net::SocketAddr,
+}
+
+fn tool(id: &str, name: &str, args: Value) -> Value {
+    json!({"role":"assistant","content":"Inspecting and implementing the bounded task",
+        "tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
+}
+
+fn replies() -> Vec<Value> {
+    let mut messages = Vec::new();
+    for i in 1..=3 {
+        messages.push(tool(
+            &format!("read-{i}"),
+            "read_file",
+            json!({
+                "path":"evidence.txt", "offset":0, "limit":310000, "max_output_bytes":312000,
+            }),
+        ));
+    }
+    messages.push(tool("edit", "replace", json!({
+        "path":"task.py", "old_string":"return a - b", "new_string":"return a + b", "expected":1,
+    })));
+    messages.push(tool(
+        "test",
+        "run_shell_command",
+        json!({
+            "command":"python3 test_task.py", "timeout_seconds":10,
+        }),
+    ));
+    messages
+        .push(json!({"role":"assistant","content":"Fixed addition; the native tool test passed."}));
+    messages.push(tool(
+        "restored-read",
+        "read_file",
+        json!({"path":"task.py","max_output_bytes":512}),
+    ));
+    messages.push(json!({"role":"assistant","content":"Restored session verified the addition implementation."}));
+    messages
+}
+
+fn serve(listener: loopback::Listener, script: Vec<Value>) -> Vec<Vec<u8>> {
+    let mut bodies = Vec::new();
+    for (round, message) in script.into_iter().enumerate() {
+        let mut socket = listener.accept().unwrap().0;
+
+        let mut reader = std::io::BufReader::new(&mut socket);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                length = Some(n.trim().parse::<usize>().unwrap());
+            }
+        }
+        let length = length.unwrap();
+        assert!(
+            length <= 900_000,
+            "native wire body exceeded guard: {length}"
+        );
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).unwrap();
+        bodies.push(bytes);
+        let finish = if message.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let response = json!({"id":format!("reply-{round}"),"object":"chat.completion","created":1,"model":"fixture",
+            "choices":[{"index":0,"finish_reason":finish,"message":message}],
+            "usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,
+                "prompt_tokens_details":{"cached_tokens":20}}}).to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
+    }
+    // A request beyond the script is a real failure, not a reply the test forgot.
+    listener.expect_no_more_requests();
+    bodies
+}
+
+impl Fixture {
+    /// Script both turns of the workload.
+    pub(super) fn new() -> Self {
+        Self::scripted(replies().len())
+    }
+
+    /// Script only the first `count` replies, for tests that stop early.
+    pub(super) fn scripted(count: usize) -> Self {
+        let mut script = replies();
+        assert!(count <= script.len(), "only {} replies exist", script.len());
+        script.truncate(count);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("task.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .unwrap();
+        // The test tool counts its own executions so replay can prove it never re-dispatches.
+        std::fs::write(root.path().join("test_task.py"), "import pathlib\nfrom task import add\nassert add(7, 4) == 11\nassert add(-2, 2) == 0\ncounter = pathlib.Path(__file__).with_name('counter')\ncounter.write_text(str(int(counter.read_text()) + 1) if counter.exists() else '1')\nprint('task tests passed')\n").unwrap();
+        // Controlled public evidence, not a historical/private session payload.
+        std::fs::write(
+            root.path().join("evidence.txt"),
+            "record: bounded public evidence\n".repeat(10_000),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = loopback::spawn(listener, move |listener| serve(listener, script));
+        Self {
+            root,
+            server,
+            address,
+        }
+    }
+
+    pub(super) fn run(&self, turn: &str, prompt: &str) -> Value {
+        let profile = self.root.path().join("loopback.json");
+        std::fs::write(&profile, json!({"provider":"openai","model":"fixture","ephemeralSettings":{
+            "base-url":format!("http://{}/v1", self.address),"auth-key":"public-loopback-marker","context-limit":300000,
+        }}).to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"))
+            .env("LLXPRT_CONFIG_HOME", self.root.path())
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .arg("--profile-load")
+            .arg(profile)
+            .args(["--session", "effective-native", "--turn", turn, "--cwd"])
+            .arg(self.root.path())
+            .arg("--cache-observations")
+            .arg(self.root.path().join(format!("cache-{turn}.jsonl")))
+            .args(["--emit", "text", "--emit", "results"])
+            .args([
+                "--allow-shell",
+                "--max-tool-calls",
+                "8",
+                "--turn-time",
+                "0",
+                "-p",
+                prompt,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["status"], "ok");
+        assert_eq!(envelope["replayed"], false);
+        compaction_output::assert_streams(self.root.path(), turn, &output.stderr, &envelope);
+        envelope
+    }
+}

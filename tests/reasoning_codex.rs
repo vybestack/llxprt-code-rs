@@ -213,4 +213,42 @@ fn codex_completed_items_keep_encryption_ids_order_and_phase_across_restart() {
                 .any(|v| v["phase"] == "final_answer"));
         }
     }
+    switch_to_chat(root.path());
+}
+
+fn switch_to_chat(root: &std::path::Path) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::fs::create_dir_all(root.join("profiles")).unwrap();
+    std::fs::write(root.join("profiles/chat.json"), json!({"provider":"openai","model":"fixture","ephemeralSettings":{"base-url":format!("http://{addr}/v1"),"auth-key":"fixture"}}).to_string()).unwrap();
+    let peer = loopback::spawn(listener, |listener| {
+        let (mut socket, body) = request(&listener);
+        let reply = json!({"id":"r","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}}]}).to_string();
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).unwrap();
+        body.to_string()
+    });
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"))
+        .env("LLXPRT_CONFIG_HOME", root)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args(["--profile", "chat", "--session", "codex-state", "--cwd"])
+        .arg(root)
+        .args(["-p", "switch"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let sent = peer.join().unwrap();
+    assert!(sent.contains("evidence") && sent.contains("quoted_data"));
+    for secret in [
+        "codex-readable-",
+        "codex-encrypted-",
+        "final_answer",
+        "call-0",
+        "rs-0",
+    ] {
+        assert!(!sent.contains(secret), "leaked {secret}");
+    }
 }

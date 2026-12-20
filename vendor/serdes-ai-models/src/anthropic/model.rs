@@ -3,13 +3,14 @@
 use super::stream::AnthropicStreamParser;
 use super::types::*;
 use crate::error::ModelError;
-use crate::history::SharedHistory;
+use crate::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
 use crate::model::{Model, ModelRequestParameters, StreamedResponse, ToolChoice};
 use crate::profile::{anthropic_claude_profile, ModelProfile};
 use crate::upload::{self, Upload};
 use async_trait::async_trait;
 use base64::Engine;
 use reqwest::Client;
+use serde::ser::Error as _;
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serdes_ai_core::messages::{
     DocumentContent, ImageContent, RetryPromptPart, TextPart, ThinkingPart, ToolCallArgs,
@@ -22,6 +23,7 @@ use serdes_ai_core::{
 use serdes_ai_tools::ToolDefinition;
 use std::collections::BTreeMap;
 use std::time::Duration;
+use std::{cell::RefCell, sync::Arc};
 
 /// Anthropic Claude model.
 #[derive(Clone)]
@@ -234,6 +236,7 @@ impl AnthropicModel {
         (self.system_content(requests), api_messages)
     }
 
+    #[cfg(test)]
     fn system_content(&self, requests: &[ModelRequest]) -> Option<SystemContent> {
         let mut system_parts = Vec::new();
         let mut checkpoint = false;
@@ -446,6 +449,7 @@ impl AnthropicModel {
     }
 
     /// Build the request body.
+    #[cfg(test)]
     fn build_request<'a>(
         &'a self,
         messages: &'a [ModelRequest],
@@ -453,8 +457,24 @@ impl AnthropicModel {
         params: &ModelRequestParameters,
         stream: bool,
     ) -> MessagesRequest<AnthropicMessages<'a>> {
-        let system = self.system_content(messages);
+        let lease = SharedHistory::copied_from(messages).lease();
+        self.fields(
+            AnthropicMessages::open(self, &lease).unwrap(),
+            self.system_content(messages),
+            settings,
+            params,
+            stream,
+        )
+    }
 
+    fn fields<M, S>(
+        &self,
+        messages: M,
+        system: Option<S>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+        stream: bool,
+    ) -> MessagesRequest<M, S> {
         let tools = if params.tools.is_empty() {
             None
         } else {
@@ -477,10 +497,7 @@ impl AnthropicModel {
 
         MessagesRequest {
             model: self.model_name.clone(),
-            messages: AnthropicMessages {
-                model: self,
-                requests: messages,
-            },
+            messages,
             // Use profile max_tokens as default, or 16384 if not set
             max_tokens: settings
                 .max_tokens
@@ -574,7 +591,59 @@ impl AnthropicModel {
 
 struct AnthropicMessages<'a> {
     model: &'a AnthropicModel,
-    requests: &'a [ModelRequest],
+    lookahead: RefCell<Parts>,
+    output: RefCell<Parts>,
+    failure: RefCell<Option<SourceError>>,
+}
+
+impl<'a> AnthropicMessages<'a> {
+    fn open(model: &'a AnthropicModel, feed: &dyn RecordFeed) -> Result<Self, SourceError> {
+        Ok(Self {
+            model,
+            lookahead: Parts::open(feed)?,
+            output: Parts::open(feed)?,
+            failure: RefCell::default(),
+        })
+    }
+}
+
+/// An independent read head. Skips non-emitting parts without keeping a run in memory.
+struct Parts {
+    source: Box<dyn RecordSource>,
+    next: Option<usize>,
+    ended: bool,
+}
+
+impl Parts {
+    fn open(feed: &dyn RecordFeed) -> Result<RefCell<Self>, SourceError> {
+        Ok(RefCell::new(Self {
+            source: feed.open()?,
+            next: None,
+            ended: false,
+        }))
+    }
+
+    fn next(&mut self, system: bool) -> Result<Option<&ModelRequestPart>, SourceError> {
+        while !self.ended {
+            if let Some(index) = self.next {
+                if let Some(part) = self.source.current().parts.get(index) {
+                    self.next = Some(index + 1);
+                    let selected = if system {
+                        matches!(part, ModelRequestPart::SystemPrompt(_))
+                    } else {
+                        emits_message(part)
+                    };
+                    if selected {
+                        return Ok(Some(&self.source.current().parts[index]));
+                    }
+                    continue;
+                }
+            }
+            self.ended = !self.source.advance()?;
+            self.next = Some(0);
+        }
+        Ok(None)
+    }
 }
 
 fn user_text(part: &ModelRequestPart) -> Option<&str> {
@@ -602,36 +671,54 @@ fn emits_message(part: &ModelRequestPart) -> bool {
 impl Serialize for AnthropicMessages<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
-        let mut parts = self
-            .requests
-            .iter()
-            .flat_map(|request| &request.parts)
-            .filter(|part| emits_message(part))
-            .peekable();
-        while let Some(first) = parts.next() {
-            if let ModelRequestPart::ModelResponse(response) = first {
+        let failed = |error| {
+            self.failure.replace(Some(error));
+            S::Error::custom("history read failed")
+        };
+        let mut ahead = self.lookahead.borrow_mut();
+        let mut output = self.output.borrow_mut();
+        let mut next = ahead.next(false).map_err(failed)?;
+        while let Some(first) = next {
+            if matches!(first, ModelRequestPart::ModelResponse(_)) {
+                let Some(ModelRequestPart::ModelResponse(response)) =
+                    output.next(false).map_err(failed)?
+                else {
+                    return Err(S::Error::custom("inconsistent assistant history"));
+                };
                 seq.serialize_element(&AnthropicMessage {
                     role: "assistant".into(),
                     content: AssistantBlocks(response),
                 })?;
+                next = ahead.next(false).map_err(failed)?;
                 continue;
             }
-
-            let tail = parts.clone();
-            let mut count = 0;
-            while parts
-                .next_if(|part| !matches!(part, ModelRequestPart::ModelResponse(_)))
-                .is_some()
-            {
-                count += 1;
+            // The first non-text part determines whether the entire run needs array form.
+            let mut leading = 0;
+            let mut blocks = 0;
+            while let Some(part) = next {
+                if matches!(part, ModelRequestPart::ModelResponse(_)) {
+                    break;
+                }
+                if blocks == 0 && user_text(part).is_some() {
+                    leading += 1;
+                } else {
+                    blocks += 1;
+                }
+                next = ahead.next(false).map_err(failed)?;
             }
             seq.serialize_element(&AnthropicMessage {
                 role: "user".into(),
                 content: UserRun {
                     model: self.model,
-                    parts: std::iter::once(first).chain(tail.take(count)),
+                    leading,
+                    blocks,
+                    output: RefCell::new(&mut *output),
+                    failure: &self.failure,
                 },
             })?;
+        }
+        if output.next(false).map_err(failed)?.is_some() {
+            return Err(S::Error::custom("inconsistent history length"));
         }
         seq.end()
     }
@@ -654,52 +741,94 @@ impl Serialize for AssistantBlocks<'_> {
     }
 }
 
-struct JoinedText<I>(I);
+/// serde_json's collect_str escapes each write directly into the bounded upload.
+/// A read error is reported after formatting, never as a formatting or EOF error.
+struct JoinedText<'a> {
+    output: RefCell<&'a mut Parts>,
+    count: usize,
+    system: bool,
+    failure: &'a RefCell<Option<SourceError>>,
+}
 
-impl<'a, I: Iterator<Item = &'a str> + Clone> std::fmt::Display for JoinedText<I> {
+impl std::fmt::Display for JoinedText<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (index, text) in self.0.clone().enumerate() {
-            if index != 0 {
-                f.write_str("\n\n")?;
+        let mut output = self.output.borrow_mut();
+        for index in 0..self.count {
+            let text = output.next(self.system).and_then(|part| match part {
+                Some(ModelRequestPart::SystemPrompt(system)) => Ok(system.content.as_str()),
+                part => part
+                    .and_then(user_text)
+                    .ok_or_else(|| SourceError("inconsistent text history".into())),
+            });
+            match text {
+                Ok(text) => {
+                    if index > 0 {
+                        f.write_str("\n\n")?;
+                    }
+                    f.write_str(text)?;
+                }
+                Err(error) => {
+                    self.failure.replace(Some(error));
+                    break;
+                }
             }
-            f.write_str(text)?;
         }
         Ok(())
     }
 }
 
-impl<'a, I: Iterator<Item = &'a str> + Clone> Serialize for JoinedText<I> {
+impl Serialize for JoinedText<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
+        let result = serializer.collect_str(self)?;
+        if self.failure.borrow().is_some() {
+            return Err(S::Error::custom("history read failed"));
+        }
+        Ok(result)
     }
 }
 
-struct UserRun<'a, I> {
-    model: &'a AnthropicModel,
-    parts: I,
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum SystemRun<'a> {
+    Text(JoinedText<'a>),
+    Cached([ContentBlock<JoinedText<'a>>; 1]),
 }
 
-impl<'a, I: Iterator<Item = &'a ModelRequestPart> + Clone> Serialize for UserRun<'_, I> {
+struct UserRun<'a> {
+    model: &'a AnthropicModel,
+    leading: usize,
+    blocks: usize,
+    output: RefCell<&'a mut Parts>,
+    failure: &'a RefCell<Option<SourceError>>,
+}
+
+impl Serialize for UserRun<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Adjacent text is joined until the first block forces array form. Any
-        // text after that point becomes a distinct block, even when empty.
-        let mut parts = self.parts.clone().peekable();
-        let mut leading = 0;
-        while parts.next_if(|part| user_text(part).is_some()).is_some() {
-            leading += 1;
-        }
-        let text = JoinedText(self.parts.clone().take(leading).filter_map(user_text));
-        if parts.peek().is_none() {
+        let mut output = self.output.borrow_mut();
+        let text = JoinedText {
+            output: RefCell::new(&mut *output),
+            count: self.leading,
+            system: false,
+            failure: self.failure,
+        };
+        if self.blocks == 0 {
             return text.serialize(serializer);
         }
         let mut seq = serializer.serialize_seq(None)?;
-        if leading > 0 {
+        if self.leading > 0 {
             seq.serialize_element(&ContentBlock::Text {
                 text,
                 cache_control: None,
             })?;
         }
-        for part in parts {
+        for _ in 0..self.blocks {
+            let part = output
+                .next(false)
+                .map_err(|error| {
+                    self.failure.replace(Some(error));
+                    S::Error::custom("history read failed")
+                })?
+                .ok_or_else(|| S::Error::custom("inconsistent user history"))?;
             match part {
                 ModelRequestPart::UserPrompt(user) => match &user.content {
                     UserContent::Text(text) => seq.serialize_element(&ContentBlock::Text {
@@ -725,7 +854,7 @@ impl<'a, I: Iterator<Item = &'a ModelRequestPart> + Clone> Serialize for UserRun
                     seq.serialize_element(&AnthropicModel::builtin_tool_result(builtin))?
                 }
                 ModelRequestPart::ModelResponse(_) | ModelRequestPart::SystemPrompt(_) => {
-                    unreachable!("user run")
+                    return Err(S::Error::custom("inconsistent user history"))
                 }
             }
         }
@@ -763,7 +892,17 @@ impl Model for AnthropicModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
-        let response = self.post_body(history, settings, params, false).await?;
+        self.request_records(Arc::new(history.lease()), settings, params)
+            .await
+    }
+
+    async fn request_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
+        let response = self.post_body(feed, settings, params, false).await?;
 
         if !response.status().is_success() {
             let detail = crate::response::transport_detail(response).await?;
@@ -791,7 +930,9 @@ impl Model for AnthropicModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<StreamedResponse, ModelError> {
-        let response = self.post_body(history, settings, params, true).await?;
+        let response = self
+            .post_body(Arc::new(history.lease()), settings, params, true)
+            .await?;
 
         if !response.status().is_success() {
             let detail = crate::response::transport_detail(response).await?;
@@ -806,10 +947,9 @@ impl Model for AnthropicModel {
 }
 
 impl AnthropicModel {
-    /// POST the request body, written in one pass from a lease on `history`.
     async fn post_body(
         &self,
-        history: &SharedHistory,
+        feed: Arc<dyn RecordFeed>,
         settings: &ModelSettings,
         params: &ModelRequestParameters,
         stream: bool,
@@ -836,13 +976,50 @@ impl AnthropicModel {
 
         let upload = {
             let model = self.clone();
-            let history = history.lease();
             let settings = settings.clone();
             let params = params.clone();
             Upload::start(move |writer| {
-                let body = model.build_request(&history, &settings, &params, stream);
+                let feed = writer.records(feed);
+                let mut count = 0;
+                let mut checkpoint = false;
+                let mut scan = feed.open()?;
+                while scan.advance()? {
+                    for system in scan.current().system_prompts() {
+                        count += 1;
+                        checkpoint |= system.dynamic_ref.as_deref() == Some("context-checkpoint");
+                    }
+                }
+                drop(scan);
+                let messages = AnthropicMessages::open(&model, &feed)?;
+                let failure = RefCell::default();
+                let mut parts;
+                let system = if count == 0 {
+                    None
+                } else {
+                    parts = Parts::open(&feed)?.into_inner();
+                    let text = JoinedText {
+                        output: RefCell::new(&mut parts),
+                        count,
+                        system: true,
+                        failure: &failure,
+                    };
+                    Some(if model.enable_caching && (count == 1 || checkpoint) {
+                        SystemRun::Cached([ContentBlock::Text {
+                            text,
+                            cache_control: Some(CacheControl::ephemeral()),
+                        }])
+                    } else {
+                        SystemRun::Text(text)
+                    })
+                };
+                let body = model.fields(messages, system, &settings, &params, stream);
                 writer.ready();
-                writer.json(&body)
+                writer.json(&body).map_err(|error| {
+                    failure
+                        .take()
+                        .or_else(|| body.messages.failure.take())
+                        .map_or(error, ModelError::from)
+                })
             })
         };
         let response = upload::post(request, upload).await?;

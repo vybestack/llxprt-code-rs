@@ -128,6 +128,18 @@ pub type ModelFuture<'a> =
 
 /// The model-facing backend: one request, one round.
 pub trait ChatBackend {
+    /// The gateway uses this identity before sizing, hashing or dispatch.
+    fn replay_target(&self) -> Option<crate::request_source::ReplayTarget> {
+        None
+    }
+
+    /// A server cursor belongs to exactly one pinned conversation scope.
+    fn set_continuation_scope(&self, _scope: &str) {}
+
+    fn needs_resident_frame(&self) -> bool {
+        false
+    }
+
     /// Delivery posture is explicit. No provider idempotency is inferred from HTTP.
     fn provider_class(&self) -> crate::context_gateway::ProviderClass {
         crate::context_gateway::ProviderClass::AtMostOneAttempt
@@ -564,6 +576,13 @@ pub fn user_request(prompt: &str) -> ModelRequest {
     req
 }
 
+fn replay_arguments(raw: &str) -> ToolCallArgs {
+    match serde_json::from_str(raw) {
+        Ok(json) => ToolCallArgs::Json(json),
+        Err(_) => ToolCallArgs::String(raw.to_owned()),
+    }
+}
+
 /// Replay one persisted round as an assistant response with its tool calls (raw args and
 /// call ids preserved), followed by a matching tool-return request per call.
 pub fn persisted_round_requests(round: &RoundRecord) -> Vec<ModelRequest> {
@@ -579,10 +598,9 @@ pub fn persisted_round_requests(round: &RoundRecord) -> Vec<ModelRequest> {
             )));
     }
     for call in round.calls.iter().filter(|_| round.continuation.is_none()) {
-        let args: serde_json::Value =
-            serde_json::from_str(&call.args).unwrap_or(serde_json::json!({}));
+        let args = replay_arguments(&call.args);
         resp.parts.push(ModelResponsePart::ToolCall(
-            serdes_ai::core::ToolCallPart::new(call.name.clone(), ToolCallArgs::Json(args))
+            serdes_ai::core::ToolCallPart::new(call.name.clone(), args)
                 .with_tool_call_id(call.id.clone()),
         ));
     }
@@ -640,10 +658,9 @@ pub fn assistant_request(result: &LlmResult) -> ModelRequest {
         .iter()
         .filter(|_| result.continuation.is_none())
     {
-        let args: serde_json::Value =
-            serde_json::from_str(&call.args_json).unwrap_or(serde_json::json!({}));
+        let args = replay_arguments(&call.args_json);
         resp.parts.push(ModelResponsePart::ToolCall(
-            serdes_ai::core::ToolCallPart::new(call.name.clone(), ToolCallArgs::Json(args))
+            serdes_ai::core::ToolCallPart::new(call.name.clone(), args)
                 .with_tool_call_id(call.id.clone()),
         ));
     }

@@ -90,7 +90,6 @@ pub(super) struct RepairPlan<'a> {
     publications: Vec<(log::ReplayCursor, Publication<'a>)>,
     branches: Vec<round_archive::BranchRepair>,
     ledger_tail: Option<Truncation>,
-    obsolete_ledger: Vec<(String, FileEvidence)>,
 }
 
 impl RepairPlan<'_> {
@@ -116,7 +115,6 @@ impl RepairPlan<'_> {
             round_archive::reconcile_branch(dir, branch)?;
         }
         ledger::reconcile_tail(dir, self.ledger_tail)?;
-        ledger::remove_obsolete(dir, self.obsolete_ledger)?;
         Ok(repaired_tail)
     }
 }
@@ -127,7 +125,7 @@ pub(super) fn preflight<'a>(
     proved: &SidecarFrontier,
     scan: &'a ReplayScan,
     active: Option<(&str, (u64, u64))>,
-    manifest: Option<&Manifest>,
+    _manifest: Option<&Manifest>,
     retained: bool,
 ) -> Result<RepairPlan<'a>, StoreError> {
     let boundaries = ReplayBoundaries::collect(scan);
@@ -138,25 +136,11 @@ pub(super) fn preflight<'a>(
         &boundaries.ledger,
         retained,
     )?;
-    let previous = manifest
-        .and_then(|manifest| manifest.previous.as_ref())
-        .map(|set| &set.ledger);
-    if !retained {
-        if let Some(previous) =
-            previous.filter(|previous| previous.generation != proved.ledger.generation)
-        {
-            ledger::inspect_frontier(dir, previous, previous, &[], true)?;
+    for (after, reference) in &boundaries.ledger {
+        if after.sequence > installed_ledger {
+            ledger::read_reference(dir, reference)?;
         }
     }
-    let obsolete_ledger = if active.is_some() {
-        ledger::inspect_obsolete(
-            dir,
-            proved.ledger.generation,
-            previous.map(|end| end.generation),
-        )?
-    } else {
-        Vec::new()
-    };
     let (branches, publish_round) =
         inspect_rounds(dir, base, proved, &boundaries.rounds, retained)?;
     let publications = pending_publications(scan, installed_ledger, publish_round);
@@ -182,7 +166,6 @@ pub(super) fn preflight<'a>(
         publications,
         branches,
         ledger_tail,
-        obsolete_ledger,
     })
 }
 
@@ -234,41 +217,37 @@ fn inspect_rounds(
     round_boundaries: &HashMap<records::RecordHandle, Vec<&RoundFrontier>>,
     retained: bool,
 ) -> Result<(Vec<round_archive::BranchRepair>, RoundPublications), StoreError> {
-    let mut inventory = round_archive::inventory(dir)?;
     let mut branches = Vec::new();
-    let mut inspection = round_archive::BranchInspection::new(dir, retained);
     let mut publish_round = HashMap::new();
-    let base_rounds = (!std::ptr::eq(base, proved)).then(|| {
-        base.branches
-            .iter()
-            .map(|entry| (entry.branch, &entry.rounds))
-            .collect::<HashMap<_, _>>()
-    });
-    let empty = RoundFrontier::default();
-    for entry in &proved.branches {
-        let floor = match &base_rounds {
-            Some(rounds) => rounds.get(&entry.branch).copied().unwrap_or(&empty),
-            None => &entry.rounds,
-        };
-        let boundaries = round_boundaries
-            .get(&entry.branch)
-            .map_or(&[][..], Vec::as_slice);
-        let (advance, repair) = inspection.inspect_branch(
-            entry.branch,
-            floor,
-            &entry.rounds,
-            boundaries,
-            inventory.remove(&entry.branch).unwrap_or_default(),
-        )?;
-        if let Some(repair) = repair {
-            if advance {
-                publish_round.insert((entry.branch, entry.rounds.round_count), repair);
-            } else {
-                branches.push(repair);
-            }
+    let Some(bytes) = read_optional(dir, STAGE, 1024)? else {
+        if !round_boundaries.is_empty() {
+            return Err(pages::corrupt());
+        }
+        return Ok((branches, publish_round));
+    };
+    let (id, tag): (String, pages::Id) =
+        serde_json::from_slice(&bytes).map_err(|_| pages::corrupt())?;
+    if !keyed_digest::constant_time_eq(&tag, &pages::authenticate(dir, STAGE.as_bytes(), &id)?) {
+        return Err(pages::corrupt());
+    }
+    let branch = round_archive::branch_handle(&id);
+    let end = proved.root.rounds(dir, &id)?;
+    let bounds = round_boundaries.get(&branch).map_or(&[][..], Vec::as_slice);
+    let floor = if bounds.is_empty() {
+        end.clone()
+    } else {
+        base.root.rounds(dir, &id)?
+    };
+    let mut inspection = round_archive::BranchInspection::new(dir, retained);
+    let artifacts = round_archive::stage_artifacts(dir, branch, &end)?;
+    let (advance, repair) = inspection.inspect_branch(branch, &floor, &end, bounds, artifacts)?;
+    if let Some(repair) = repair {
+        if advance {
+            publish_round.insert((branch, end.round_count), repair);
+        } else {
+            branches.push(repair);
         }
     }
-    round_archive::check_unproved_heads(dir, inventory)?;
     Ok((branches, publish_round))
 }
 
@@ -299,4 +278,10 @@ fn pending_publications(
         }
     }
     publications
+}
+
+const STAGE: &str = "journal-round-stage.json";
+pub(super) fn mark_round_stage(dir: &openat::Dir, id: &str) -> Result<(), StoreError> {
+    let tag = pages::authenticate(dir, STAGE.as_bytes(), &id)?;
+    write_temp_rename(dir, ".round-stage.tmp", STAGE, &pages::encode(&(id, tag))?)
 }

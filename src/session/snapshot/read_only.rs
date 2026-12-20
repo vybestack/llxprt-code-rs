@@ -4,7 +4,8 @@ use super::*;
 pub(in crate::session) fn read_transcript(
     session: &SessionId,
     root: &Path,
-) -> Result<SessionState, StoreError> {
+    id: Option<&str>,
+) -> Result<JournalTranscript, StoreError> {
     let config = crate::tools::open_root(root).map_err(StoreError::Io)?;
     let sessions = config
         .sub_dir("code-rs-sessions")
@@ -27,6 +28,7 @@ pub(in crate::session) fn read_transcript(
         }
     }
     let _guard = SessionFileLock(&file);
+    let (head, dir) = journal::select(&dir, &session.id, id)?;
     let manifest = read_manifest(&dir)?
         .ok_or_else(|| StoreError::Corrupt("session manifest is missing".into()))?;
     let loaded = match load_candidate(&dir, &manifest, &manifest.current, true, Some(&session.id)) {
@@ -40,6 +42,13 @@ pub(in crate::session) fn read_transcript(
                 Some(&manifest),
                 false,
             )?;
+            let frontier = &candidate.loaded.sidecar_frontier;
+            ledger::audit_through(
+                &dir,
+                &frontier.ledger,
+                &frontier.root.provider,
+                Some(&candidate.scan),
+            )?;
             candidate.loaded
         }
         Err(ReplayError::Candidate(current_error)) => {
@@ -50,7 +59,18 @@ pub(in crate::session) fn read_transcript(
         }
         Err(ReplayError::Sidecar(error)) => return Err(error),
     };
-    Ok(loaded.state)
+    let (state, frontier) = loaded.materialize(&dir)?;
+    validate_frontier(&state, &frontier)?;
+    for row in &frontier.branches {
+        log::round_archive::audit_branch(&dir, row.branch, &row.rounds)?;
+    }
+    let dir = head.path(&root.join("code-rs-sessions").join(&session.id));
+    Ok(JournalTranscript {
+        state,
+        journal_id: head.id,
+        generation: head.generation,
+        dir,
+    })
 }
 
 /// Identify an already-published current-format snapshot for an error envelope.
@@ -62,6 +82,7 @@ pub(crate) fn persisted_version(session_id: &str) -> Option<u32> {
     let config = crate::tools::open_root(&root).ok()?;
     let sessions = config.sub_dir("code-rs-sessions").ok()?;
     let dir = sessions.sub_dir(&session.id).ok()?;
+    let (_, dir) = journal::select(&dir, &session.id, None).ok()?;
     let manifest = read_manifest(&dir).ok()??;
     let bytes = read_artifact(&dir, &manifest.current.snapshot, MAX_SNAPSHOT_BYTES).ok()?;
     if log::full_digest(&bytes) != manifest.current.snapshot_digest {
