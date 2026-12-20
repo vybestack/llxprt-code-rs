@@ -85,3 +85,40 @@ fn suffix_is_physical_and_in_append_order() {
         Err(LogError::ReadOnly)
     ));
 }
+
+#[test]
+fn damaged_length_before_a_short_append_is_not_a_torn_frame() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("a.0001.log");
+    let mut log = LogFile::create(root, "a", 1).unwrap();
+    log.append(None, RecordKind::Head, b"head").unwrap();
+    let pos = log.append(None, RecordKind::Reply, b"result").unwrap();
+    drop(log);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[pos.get() as usize] ^= 128;
+    bytes.push(1);
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(LogFile::open(root, "a", 1), Err(LogError::Length)));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn recovery_finds_a_trailer_across_a_block_boundary() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut log = LogFile::create(root, "a", 1).unwrap();
+    let first = log.append(None, RecordKind::Head, b"head").unwrap();
+    let second = log
+        .append(None, RecordKind::Reply, &vec![1; 65536])
+        .unwrap();
+    drop(log);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("a.0001.log"))
+        .unwrap();
+    file.set_len(second.get() + 65540).unwrap();
+    let log = LogFile::open(root, "a", 1).unwrap();
+    assert_eq!(log.last().unwrap().unwrap().offset, first);
+    assert_eq!(file.metadata().unwrap().len(), second.get());
+}

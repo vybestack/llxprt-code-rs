@@ -139,3 +139,18 @@ fn verify_does_not_repair_tails_or_trust_interior_links() {
     assert_eq!(offset, at.get());
     assert_eq!(file.metadata().unwrap().len(), at.get() + 1);
 }
+
+#[test]
+fn headless_successor_cannot_prune_the_only_complete_generation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut log = LogFile::create(root, "a", 1).unwrap();
+    log.append(None, RecordKind::Head, b"complete").unwrap();
+    let next = create_next(&log).unwrap();
+    drop(log);
+    assert!(matches!(
+        create_next(&next),
+        Err(LogError::IncompleteRollover(2))
+    ));
+    assert_eq!(discover(root, "a").unwrap(), [1, 2]);
+}

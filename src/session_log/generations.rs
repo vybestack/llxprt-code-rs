@@ -63,6 +63,9 @@ pub fn create_next(prev: &LogFile) -> Result<LogFile, LogError> {
     let next = n.checked_add(1).ok_or(LogError::Generation)?;
     ownership::revalidate(dir, &log_name(name, n)?, &prev.file)?;
     if let Some(old) = older {
+        if prev.scan_back_to(RecordKind::Head)?.found.is_none() {
+            return Err(LogError::IncompleteRollover(n));
+        }
         let path = log_name(name, old)?;
         let file = ownership::acquire(dir, &path, false)?;
         remove_locked(dir, &path, &file)?;

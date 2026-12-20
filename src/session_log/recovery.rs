@@ -85,17 +85,10 @@ impl LogFile {
                     Err(LogError::Io(e)) => return Err(e.into()),
                     _ => continue,
                 };
-                match self.read_record(start, Some(end)) {
-                    Ok((_, tag)) => return Ok((end, tag)),
-                    Err(
-                        LogError::Length
-                        | LogError::UnknownKind(_)
-                        | LogError::Reserved
-                        | LogError::Offset
-                        | LogError::TooLarge(_),
-                    ) => continue,
-                    Err(err) => return Err(err),
-                }
+                // A plausible complete frame before a tear must authenticate. Skipping
+                // it could mistake a damaged leading length for an unfinished write.
+                let (_, tag) = self.read_record(start, Some(end))?;
+                return Ok((end, tag));
             }
             high = low + TRAILER_SIZE as u64 - 1;
         }
