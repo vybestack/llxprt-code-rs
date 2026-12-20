@@ -36,26 +36,15 @@ pub(crate) fn is_safe_tool_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-/// Safety margin subtracted from the session lease when validating a request timeout.
-pub const TIMEOUT_LEASE_MARGIN_SECONDS: u64 = 60;
+/// Exclusive request timeout limit, independent of session ownership.
+pub const REQUEST_TIMEOUT_LIMIT_SECONDS: u64 = 3540;
 
-/// Bounded reservation lease, in seconds: the single policy value used both by session
-/// reservation/renewal and by request-timeout validation. A pending reservation whose lease
-/// has expired may be reclaimed. Keeping this value here lets both consumers depend on the
-/// same leaf without either owning a second copy of the policy.
-pub const TIMEOUT_LEASE_SECONDS: u64 = 3600;
-
-/// Validate a request timeout against the session lease, preferring a request that always fits
-/// inside one lease: without an independent heartbeat a request of `lease` seconds could outlive
-/// its own lease, so a value at or above the lease minus [`TIMEOUT_LEASE_MARGIN_SECONDS`]
-/// is refused up front.
 pub fn validate_timeout(timeout: Option<std::time::Duration>) -> Result<(), String> {
-    let lease = TIMEOUT_LEASE_SECONDS;
-    let max = lease.saturating_sub(TIMEOUT_LEASE_MARGIN_SECONDS);
+    let max = REQUEST_TIMEOUT_LIMIT_SECONDS;
     if let Some(timeout) = timeout {
         if timeout.as_secs() >= max {
             return Err(format!(
-                "request timeout {}s must be below the session lease ({lease}s minus a {TIMEOUT_LEASE_MARGIN_SECONDS}s margin)",
+                "request timeout {}s must be below {max}s",
                 timeout.as_secs()
             ));
         }

@@ -46,7 +46,7 @@ pub use crate::adapter::chat_route;
 pub use crate::limits::{
     prompt_digest, validate_timeout, MAX_RESPONSE_BYTES, MAX_TOOL_CALL_ID_BYTES,
     MAX_TOOL_NAME_BYTES, MAX_TURN_ARGS_BYTES, MAX_TURN_ASSISTANT_BYTES, MAX_TURN_OUTPUT_BYTES,
-    MAX_TURN_ROUNDS, TIMEOUT_LEASE_MARGIN_SECONDS,
+    MAX_TURN_ROUNDS, REQUEST_TIMEOUT_LIMIT_SECONDS,
 };
 /// Bounded framing overhead (bytes) folded into the conservative preflight estimate for
 /// the **complete** outgoing request on top of the message parts. The value stays

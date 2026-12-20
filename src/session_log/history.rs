@@ -8,11 +8,13 @@ use super::{
 pub struct History<'a> {
     log: &'a LogFile,
     offsets: Vec<Offset>,
+    encoded_bytes: usize,
 }
 impl Store {
     pub fn history(&self, request: &Request) -> Result<History<'_>> {
         let tip = self.history_tip(request)?;
         let mut offsets = Vec::new();
+        let mut encoded_bytes = 0usize;
         let mut next = Some(tip);
         let mut expected_start = Some(request.start);
         while let Some(pos) = next {
@@ -33,7 +35,10 @@ impl Store {
                         return Err(StoreError::Corrupt);
                     }
                 }
-                RecordKind::Message => offsets.push(pos),
+                RecordKind::Message => {
+                    encoded_bytes = encoded_bytes.saturating_add(frame.body.len());
+                    offsets.push(pos)
+                }
                 RecordKind::Head => return Err(StoreError::Corrupt),
                 _ => (),
             }
@@ -46,6 +51,7 @@ impl Store {
         Ok(History {
             log: &self.log,
             offsets,
+            encoded_bytes,
         })
     }
     fn history_tip(&self, r: &Request) -> Result<Offset> {
@@ -87,6 +93,9 @@ impl History<'_> {
             tail_digest: hash.finalize().into(),
         })
     }
+    pub(crate) fn into_pin(self) -> (Vec<Offset>, usize) {
+        (self.offsets, self.encoded_bytes)
+    }
     pub fn offsets(&self) -> &[Offset] {
         &self.offsets
     }
@@ -113,5 +122,14 @@ impl Iterator for HistoryCursor<'_> {
             .and_then(|frame| Ok(Message::decode(&frame)?));
         self.remaining = if entry.is_ok() { rest } else { &[] };
         Some(entry)
+    }
+}
+
+impl Store {
+    pub(crate) fn pinned_message(&self, generation: u64, offset: Offset) -> Result<Message> {
+        if self.generation() != generation {
+            return Err(StoreError::Stale);
+        }
+        Ok(Message::decode(&self.log.read_at(offset)?)?)
     }
 }

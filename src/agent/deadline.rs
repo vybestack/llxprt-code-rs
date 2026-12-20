@@ -17,7 +17,7 @@ const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_mi
 pub(super) struct Turn<'a> {
     agent: &'a CodingAgent,
     /// The child journal and reservation after a pressure rollover in this turn.
-    pub(super) promoted: std::cell::RefCell<Option<std::rc::Rc<(SessionStore, ReservedRequest)>>>,
+    pub(super) promoted: std::cell::RefCell<Option<ReservedRequest>>,
     pub(super) checkpoint_pending:
         std::cell::Cell<Option<crate::context_policy::cache::CutTrigger>>,
     /// A committed compaction in this turn already cleared eligible narration,

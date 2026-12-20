@@ -17,7 +17,7 @@ impl Turn<'_> {
             // Save first, then send from the saved prefix: nothing of the history stays
             // in memory while the body is written, and every reissue reads the same pin.
             let epoch = history
-                .seal(store, reserved, trigger)
+                .seal(store, reserved)
                 .map_err(RoundFailure::RetryStore)?;
             self.checkpoint_pending.set(None);
             self.backend
@@ -27,7 +27,7 @@ impl Turn<'_> {
         }
         let requests = history.requests().map_err(RoundFailure::RetryStore)?;
         let epoch = store
-            .record_request_prefix(reserved, requests, trigger)
+            .seal_messages(reserved, requests.len())
             .map_err(RoundFailure::RetryStore)?;
         self.checkpoint_pending.set(None);
         self.backend
@@ -54,9 +54,8 @@ impl Turn<'_> {
         for retry in 0..=super::rate_limit::MAX_RETRIES {
             let result = self.gateway_round(requests, tools, retry > 0, (store, reserved), epoch);
             if result.is_ok() {
-                self.observe_retry_epoch(store, epoch, trigger)?;
+                self.observe_retry_epoch(store, reserved, epoch, trigger)?;
             }
-            self.persist_observations(store, reserved)?;
             if retried_unsent {
                 return result;
             }
@@ -72,10 +71,9 @@ impl Turn<'_> {
                 {
                     retried_unsent = failure.connection_refused_before_send();
                     let started = std::time::Instant::now();
-                    let result = self.rate_limit_delay(store, reserved, failure.clone(), retry);
+                    let result = self.rate_limit_delay(failure.clone(), retry);
                     if !matches!(result, Err(RoundFailure::TransportRetryStopped { .. })) {
                         self.observed_retry(Some(&failure), started.elapsed());
-                        self.persist_observations(store, reserved)?;
                     }
                     result?;
                     continue;
@@ -89,10 +87,7 @@ impl Turn<'_> {
                 events,
             };
             // Persistence is required even with live emission disabled. Never store
-            // provider prose or partial text/args. Renew the existing owner lease.
-            store
-                .renew_lease(reserved)
-                .map_err(RoundFailure::RetryStore)?;
+            // provider prose or partial text/args.
             store
                 .record_stream_retry(reserved, record.clone())
                 .map_err(RoundFailure::RetryStore)?;
@@ -104,7 +99,6 @@ impl Turn<'_> {
             let started = std::time::Instant::now();
             let result = self.retry_delay(std::time::Duration::from_millis(record.delay_ms));
             self.observed_retry(None, started.elapsed());
-            self.persist_observations(store, reserved)?;
             result?;
         }
         unreachable!("last attempt returns its result")
@@ -113,12 +107,14 @@ impl Turn<'_> {
     fn observe_retry_epoch(
         &self,
         store: &SessionStore,
+        reserved: &ReservedRequest,
         epoch: u64,
         trigger: Option<crate::context_policy::cache::CutTrigger>,
     ) -> Result<(), RoundFailure> {
         if let Some(call) = self.observations.borrow().rounds.last() {
             store
                 .observe_epoch_usage(
+                    reserved,
                     epoch,
                     call.input_tokens,
                     call.cached_input_tokens,

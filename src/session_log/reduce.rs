@@ -190,6 +190,7 @@ impl Turn {
         let message = Message::decode(frame)?;
         self.phase = match (self.phase, message.parts.as_slice()) {
             (Phase::Prompt, [UserPrompt(_)]) => Phase::Ready,
+            (Phase::Ready | Phase::Final, [UserPrompt(_)]) if self.retry.is_none() => Phase::Ready,
             (Phase::Assistant, [ModelResponse(_)]) if self.planned.is_empty() => Phase::Final,
             (Phase::Assistant, [ModelResponse(_)]) => Phase::Starting,
             (Phase::ResultMessage, [ToolReturn(_)]) if self.pending.is_empty() => Phase::Ready,

@@ -71,6 +71,24 @@ impl Store {
         executions: Vec<ExecutionIntent>,
         input_tokens: Option<u64>,
     ) -> Result<()> {
+        self.admit_projected_reply(
+            r,
+            identity,
+            result,
+            executions,
+            input_tokens,
+            assistant_request(result),
+        )
+    }
+    pub(crate) fn admit_projected_reply(
+        &mut self,
+        r: &Request,
+        identity: &str,
+        result: &LlmResult,
+        executions: Vec<ExecutionIntent>,
+        input_tokens: Option<u64>,
+        message: Message,
+    ) -> Result<()> {
         let turn = self.current(r)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));
         let reply = Reply {
@@ -81,7 +99,7 @@ impl Store {
             executions,
         };
         batch.push(&reply)?;
-        batch.push(&assistant_request(result))?;
+        batch.push(&message)?;
         for call in &reply.executions {
             batch.push(&ToolStart::from(call))?;
         }
@@ -171,5 +189,16 @@ impl Store {
         self.head = head;
         self.active = None;
         Ok(())
+    }
+}
+
+impl Store {
+    /// Host instructions (forced summary or corrective reissue) are new neutral
+    /// messages, not edits to the input of an earlier send.
+    pub(crate) fn follow_up(&mut self, r: &Request, message: &Message) -> Result<()> {
+        let turn = self.current(r)?;
+        let mut batch = Batch::new(&self.log, Some(turn.tip));
+        batch.push(message)?;
+        self.commit_turn(turn.clone(), batch, 0, false)
     }
 }

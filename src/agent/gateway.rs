@@ -119,7 +119,7 @@ impl Turn<'_> {
         finish_check(&reply).map_err(RoundFailure::FinishReason)?;
         validate_calls(&mut std::collections::HashSet::new(), &reply)
             .map_err(RoundFailure::InvalidToolCall)?;
-        self.admit_reply(store, reserved, &admitted.identity, &reply)?;
+        self.admit_reply(store, reserved, &admitted, &reply, requests.len())?;
         self.accept_reply(&basis, requests.len());
         Ok(reply)
     }
@@ -162,8 +162,9 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        identity: &str,
+        send: &SendIntent,
         reply: &LlmResult,
+        ordinal: usize,
     ) -> Result<(), RoundFailure> {
         let executions = reply
             .calls
@@ -182,13 +183,22 @@ impl Turn<'_> {
                 completion: None,
             })
             .collect();
+        let mut message = assistant_request(reply);
+        if self.backend.streams_history() {
+            if reply.calls.is_empty() && !reply.text.trim().is_empty() {
+                send_projection::tag_parent(&mut message, &send.contract_hash);
+            } else if let Some(target) = self.backend.replay_target() {
+                send_projection::Origin::new(target, reserved).tag_batch(&mut message, ordinal);
+            }
+        }
         store
             .admit_provider_response(
                 reserved,
-                identity,
+                &send.identity,
                 reply,
                 executions,
                 self.latest_usage.get().input,
+                message,
             )
             .map_err(RoundFailure::RetryStore)?;
         Ok(())

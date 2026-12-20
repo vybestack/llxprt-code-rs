@@ -38,10 +38,11 @@ impl SessionStore {
         reply: &crate::adapter::LlmResult,
         executions: Vec<ExecutionIntent>,
         input: Option<u64>,
+        message: session_log::records::Message,
     ) -> Result<(), StoreError> {
         Ok(self
             .log()?
-            .admit_measured_reply(&r.request, identity, reply, executions, input)?)
+            .admit_projected_reply(&r.request, identity, reply, executions, input, message)?)
     }
     pub(crate) fn calibration_pairs(&self) -> Result<Vec<CalibrationPair>, StoreError> {
         Ok(self.log()?.calibration_pairs()?)

@@ -68,3 +68,38 @@ impl SessionStore {
             .fail(&r.request, error, Some(terminal(telemetry)?))?)
     }
 }
+
+impl SessionStore {
+    pub(crate) fn recover_provider_turns(
+        &self,
+        r: &ReservedRequest,
+    ) -> Result<session_log::Recovery, StoreError> {
+        Ok(self.log()?.recovery(&r.request)?)
+    }
+    pub fn record_stream_retry(
+        &self,
+        r: &ReservedRequest,
+        record: StreamRetryRecord,
+    ) -> Result<(), StoreError> {
+        Ok(self.log()?.record_stream_retry(&r.request, record)?)
+    }
+    pub(crate) fn observe_epoch_usage(
+        &self,
+        r: &ReservedRequest,
+        epoch: u64,
+        input: Option<u64>,
+        cached: Option<u64>,
+        armed: bool,
+    ) -> Result<(), StoreError> {
+        Ok(self
+            .log()?
+            .observe_epoch_usage(&r.request, epoch, input, cached, armed)?)
+    }
+    pub(crate) fn follow_up(
+        &self,
+        r: &ReservedRequest,
+        message: &session_log::records::Message,
+    ) -> Result<(), StoreError> {
+        Ok(self.log()?.follow_up(&r.request, message)?)
+    }
+}

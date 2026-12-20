@@ -3,7 +3,7 @@ use crate::session_log::{self, LogError, Store};
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 pub const STORE_VERSION: u32 = 14;
@@ -13,6 +13,7 @@ pub const MAX_TOOL_ENTRIES: usize = 20_000;
 
 mod gateway;
 pub(crate) mod keyed_digest;
+pub(crate) mod messages;
 mod output_ownership;
 mod paths;
 pub(crate) mod records;
@@ -205,7 +206,7 @@ pub(crate) struct StoreMetrics {
 pub struct SessionStore {
     pub session_dir: PathBuf,
     pub session_id: String,
-    inner: Mutex<Store>,
+    inner: Arc<Mutex<Store>>,
     observations: Mutex<telemetry::Observations>,
 }
 
@@ -286,7 +287,7 @@ impl SessionStore {
         Ok(Self {
             session_dir: root.join(&session.id),
             session_id: session.id.clone(),
-            inner: Mutex::new(inner),
+            inner: Arc::new(Mutex::new(inner)),
             observations: Default::default(),
         })
     }

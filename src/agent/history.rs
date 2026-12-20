@@ -9,7 +9,7 @@
 use super::*;
 use crate::request_source::ReplayTarget;
 use crate::request_source::{RequestSource, SliceSource};
-use crate::session::prefix::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
+use crate::session::messages::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
 use crate::session::StoreError;
 use serdes_ai::core::ModelRequestPart;
 use serdes_ai::models::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
@@ -134,8 +134,6 @@ pub(super) fn through_history<T>(
 
 pub(super) struct History {
     target: Arc<OnceLock<send_projection::Origin>>,
-    /// The newest pin, which appends continue from.
-    base: Option<PinnedPrefix>,
     /// The prefix the attempt started from. A send reads it from disk and verifies it.
     origin: Option<PinnedPrefix>,
     /// Requests sealed since `origin`, kept as built. A saved record cannot say whether a
@@ -150,7 +148,6 @@ impl History {
     pub(super) fn resident(requests: Vec<ModelRequest>) -> Self {
         let shape = Shape::of(&requests);
         Self {
-            base: None,
             origin: None,
             target: Arc::default(),
             kept: Arc::default(),
@@ -171,8 +168,7 @@ impl History {
             shape.push(request);
         }
         Ok(Self {
-            origin: Some(base.clone()),
-            base: Some(base),
+            origin: Some(base),
             target: Arc::default(),
             kept: Arc::default(),
             pending: tail,
@@ -224,7 +220,7 @@ impl History {
     /// All requests as one vector, collected under the bounded adapter limit. The saved
     /// prefix is released: the history is resident from here on.
     pub(super) fn requests(&mut self) -> Result<&mut Vec<ModelRequest>, StoreError> {
-        if self.base.take().is_some() {
+        if self.origin.is_some() || !self.kept.is_empty() {
             let mut all = match self.origin.take() {
                 Some(origin) => collect_bounded(&origin, COLLECT_BUDGET)?,
                 None => Vec::new(),
@@ -238,50 +234,24 @@ impl History {
 
     /// Recomputes the sizes after the vector from [`Self::requests`] was edited.
     pub(super) fn reindex(&mut self) {
-        debug_assert!(self.base.is_none(), "only a resident history is edited");
+        debug_assert!(self.origin.is_none(), "only a resident history is edited");
         self.shape = Shape::of(&self.pending);
     }
 
-    /// Saves everything the attempt holds as the branch's prefix and keeps only a pin on it.
-    ///
-    /// A checkpoint, or a history that is resident because it was collected, proves its
-    /// bytes against the saved prefix and seals from the first change. Otherwise only the
-    /// requests added since the pin are sealed.
+    /// Reply and result boundaries have already recorded every message. Keep the
+    /// live suffix for raw argument variants; retries borrow this same feed.
     pub(super) fn seal(
         &mut self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        trigger: Option<crate::context_policy::cache::CutTrigger>,
     ) -> Result<u64, StoreError> {
-        if self.origin.is_some() && self.kept.is_empty() {
-            send_projection::tag_parent(&mut self.pending, store, reserved)?;
-        }
-        let epoch = if trigger.is_some() || self.base.is_none() {
-            let epoch = store.record_request_prefix(reserved, &self.pending, trigger)?;
-            self.base = Some(
-                store
-                    .pin_current_prefix(&reserved.branch_id)?
-                    .expect("a saved prefix has a head"),
-            );
-            self.origin = None;
-            self.kept = Arc::new(std::mem::take(&mut self.pending));
-            epoch
-        } else {
-            let (epoch, pinned) =
-                store.append_request_prefix(reserved, self.base.as_ref(), &self.pending)?;
-            self.base = Some(pinned);
-            Arc::make_mut(&mut self.kept).append(&mut self.pending);
-            epoch
-        };
+        let epoch = store.seal_messages(reserved, self.shape.len())?;
+        Arc::make_mut(&mut self.kept).append(&mut self.pending);
         Ok(epoch)
     }
 
     /// The saved prefix as a feed of quoted requests, for routes that stream their body.
     pub(super) fn feed(&self) -> Arc<SavedFeed> {
-        assert!(
-            self.base.is_some(),
-            "the history was sealed before it was sent"
-        );
         debug_assert!(self.pending.is_empty());
         Arc::new(SavedFeed {
             target: Arc::clone(&self.target),

@@ -64,7 +64,11 @@ impl Turn<'_> {
         attempt: &mut AttemptState,
     ) -> Result<String, AgentError> {
         self.enforce_usage(store, reserved, &attempt.rounds, &attempt.usage)?;
-        attempt.requests.push(final_summary_request());
+        let prompt = final_summary_request();
+        store
+            .follow_up(reserved, &prompt)
+            .map_err(AgentError::from_store)?;
+        attempt.requests.push(prompt);
         self.recover_request_budget(
             store,
             reserved,
@@ -91,7 +95,7 @@ impl Turn<'_> {
     }
 
     /// Final calls share provider recovery, the original turn clock, exact live
-    /// usage and typed publication errors. Lease renewals still bracket finalize.
+    /// usage and typed publication errors.
     fn run_final_round(
         &self,
         store: &SessionStore,
@@ -99,18 +103,13 @@ impl Turn<'_> {
         tools: &[crate::tools::ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<LlmResult, AgentError> {
-        self.renew(store, reserved)?;
-        let reply = self.provider_round_with_recovery(
+        self.provider_round_with_recovery(
             store,
             reserved,
             tools,
             attempt,
             ("forced_summary_before", "forced_summary_after"),
-        )?;
-        let active = self.active(store, reserved);
-        let (store, reserved) = active.pair();
-        self.renew(store, reserved)?;
-        Ok(reply)
+        )
     }
 
     fn validate_forced_summary(

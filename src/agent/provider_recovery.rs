@@ -6,7 +6,7 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        mut requests: History,
+        requests: History,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
         let mut recovered = match store.recover_provider_turns(reserved) {
@@ -30,11 +30,6 @@ impl Turn<'_> {
         let final_reply = restore_responses(&mut recovered)?;
         let mut rounds = archived_rounds(store, reserved, carried)?;
         rounds.extend(recovered.rounds);
-        for round in &rounds[carried..] {
-            for request in persisted_round_requests(round) {
-                requests.push(request);
-            }
-        }
         let ids = rounds
             .iter()
             .flat_map(|r| r.calls.iter().map(|c| c.id.clone()))
@@ -60,14 +55,14 @@ fn archived_rounds(
     reserved: &ReservedRequest,
     count: usize,
 ) -> Result<Vec<RoundRecord>, AgentError> {
-    let mut rounds = Vec::with_capacity(count);
-    for ordinal in 0..count {
-        rounds.push(
-            store
-                .read_archived_round(&reserved.branch_id, ordinal)
-                .map_err(AgentError::from_store)?,
-        );
+    if count == 0 {
+        return Ok(Vec::new());
     }
+    let mut rounds = store.rounds(reserved).map_err(AgentError::from_store)?;
+    if rounds.len() < count {
+        return Err(AgentError::from_store(crate::session::StoreError::Stale));
+    }
+    rounds.truncate(count);
     Ok(rounds)
 }
 
@@ -92,7 +87,7 @@ fn recovered_usage(rounds: &[RoundRecord]) -> TurnUsage {
 }
 
 fn restore_responses(
-    recovered: &mut crate::session::provider_turn::Recovery,
+    recovered: &mut crate::session_log::Recovery,
 ) -> Result<Option<LlmResult>, AgentError> {
     let mut final_reply = None;
     for bytes in &recovered.replies {

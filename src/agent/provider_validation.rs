@@ -100,17 +100,22 @@ impl super::Turn<'_> {
             Err(RoundFailure::ToolCallRefusal(message)) => message,
             other => return other,
         };
-        requests.push(crate::adapter::user_request(
+        let correction = crate::adapter::user_request(
             "Your previous tool-call reply was refused: a function name was invalid or exceeded \
              the 64-byte cap. None of that reply's tools ran. Use only the exact registered \
              tool names, or provide your final plain-text summary.",
-        ));
+        );
+        requests.push(correction.clone());
         if requests.over_budget(tools, self.context_limit) {
             requests.pop_pending();
             return Err(RoundFailure::ToolCallRefusal(format!(
                 "{first}; corrective reissue refused by request budget"
             )));
         }
+        context
+            .0
+            .follow_up(context.1, &correction)
+            .map_err(RoundFailure::RetryStore)?;
         match self.retry_stream(requests, tools, context) {
             Err(RoundFailure::ToolCallRefusal(second)) => Err(RoundFailure::ToolCallRefusal(
                 format!("{first}; one corrective reissue exhausted: {second}"),
