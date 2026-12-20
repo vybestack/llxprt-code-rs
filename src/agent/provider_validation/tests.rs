@@ -186,6 +186,30 @@ fn repeated_refusal_keeps_completed_round_and_allows_explicit_retry() {
     assert!(agent.run(&store, &retry).is_ok());
 }
 
+struct Expiring(std::sync::atomic::AtomicUsize);
+impl crate::adapter::ChatBackend for Expiring {
+    fn request<'a>(
+        &'a self,
+        _: &'a [serdes_ai::core::ModelRequest],
+        _: &'a [crate::tools::ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
+            let index = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if index == 0 {
+                // Spend part of the original budget before requesting correction.
+                tokio::time::advance(std::time::Duration::from_millis(20)).await;
+                Ok(reply(vec![call("bad", &"x".repeat(65))]))
+            } else {
+                std::future::pending().await
+            }
+        })
+    }
+
+    fn request_calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 #[test]
 fn correction_obeys_request_budget_and_original_turn_deadline() {
     let cwd = tempfile::tempdir().unwrap();
@@ -202,6 +226,13 @@ fn correction_obeys_request_budget_and_original_turn_deadline() {
     let store =
         SessionStore::load_at(&SessionId::parse("retry-budget").unwrap(), cwd.path()).unwrap();
     let reserved = store.start_request(None, None, "P", cwd.path()).unwrap();
+    // Isolate the correction budget from the first-binding size check.
+    let publication = turn
+        .render_publication(&[])
+        .unwrap_or_else(|_| panic!("fixture publication"));
+    store
+        .publish_render_contract(&reserved, publication)
+        .unwrap();
     let Err(RoundFailure::ToolCallRefusal(message)) = turn.round(
         &mut crate::agent::history::History::resident(vec![crate::adapter::user_request("P")]),
         &[],
@@ -212,29 +243,10 @@ fn correction_obeys_request_budget_and_original_turn_deadline() {
     assert!(message.contains("request budget"));
     assert_eq!(agent.model_calls(), 1);
 
-    struct Expiring(std::sync::atomic::AtomicUsize);
-    impl crate::adapter::ChatBackend for Expiring {
-        fn request<'a>(
-            &'a self,
-            _: &'a [serdes_ai::core::ModelRequest],
-            _: &'a [crate::tools::ToolSpec],
-        ) -> crate::adapter::ModelFuture<'a> {
-            Box::pin(async move {
-                let index = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if index == 0 {
-                    // Spend part of the original budget before requesting correction.
-                    tokio::time::advance(std::time::Duration::from_millis(20)).await;
-                    Ok(reply(vec![call("bad", &"x".repeat(65))]))
-                } else {
-                    std::future::pending().await
-                }
-            })
-        }
-
-        fn request_calls(&self) -> usize {
-            self.0.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
+    store
+        .fail(&reserved, "budget", &Default::default())
+        .unwrap();
+    let reserved = store.start_request(None, None, "P", cwd.path()).unwrap();
     let agent = CodingAgent::with_backend(
         Box::new(Expiring(std::sync::atomic::AtomicUsize::new(0))),
         cwd.path().into(),
