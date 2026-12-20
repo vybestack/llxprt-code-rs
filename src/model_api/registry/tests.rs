@@ -434,7 +434,7 @@ fn codex_settings_forward_the_profile_output_bound() {
     assert_eq!(settings.top_p, profile.model_params.top_p);
     assert_eq!(settings.timeout, Some(std::time::Duration::from_secs(900)));
     crate::limits::validate_timeout(settings.timeout)
-        .expect("900s Codex timeout must clear the lease bound");
+        .expect("900s Codex timeout must fit the request limit");
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn request_timeout_codex_consumes_provider_timeout_data() {
     let settings = codex_model_settings(&profile);
     assert_eq!(settings.timeout, Some(std::time::Duration::from_secs(120)));
     crate::limits::validate_timeout(settings.timeout)
-        .expect("120s Codex timeout must clear the lease bound");
+        .expect("120s Codex timeout must fit the request limit");
 }
 
 #[test]

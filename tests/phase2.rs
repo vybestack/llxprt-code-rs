@@ -1,4 +1,4 @@
-//! Phase 2 tests: versioned session storage, branch/turn/replay/lease/concurrency
+//! Phase 2 tests: versioned session storage, branch/turn/replay/locking/concurrency
 //! semantics, full independent-process history continuation, and agent protocol
 //! validation, all driven through a mock [`ChatBackend`] — no network.
 //!
@@ -353,7 +353,7 @@ fn changed_prompt_creates_branch_and_branch_continuation_excludes_sibling() {
 }
 
 #[test]
-fn active_pending_reservation_cannot_be_executed_and_stale_lease_reclaims() {
+fn pending_reservation_excludes_other_writers_until_drop() {
     let cwd = new_cwd();
     // Two independent stores = two processes.
     let st1 = store("s5a");
@@ -367,17 +367,17 @@ fn active_pending_reservation_cannot_be_executed_and_stale_lease_reclaims() {
     let a = agent(Box::new(MockBackend::new(vec![result("done")])), &cwd);
     a.run(&st1, &r1).expect("finish turn1");
 
-    // Process 1 open a *pending* turn 2, then its lease goes stale.
+    // Process 1 drops the store with turn 2 still pending.
     let r2 = reserved(&st1, Some(2), None, "P2", &cwd).unwrap();
     assert!(!r2.replay);
     drop(st1);
     let st2 = store("s5a");
 
-    // Process 2 reclaims the stale pending turn 2: it is not a replay.
+    // Process 2 retries the interrupted turn 2: it is not a replay.
     let reclaim = reserved(&st2, Some(2), None, "P2", &cwd).unwrap();
     assert!(
         !reclaim.replay,
-        "stale pending must be resumed, not replayed"
+        "interrupted turn must be retried, not replayed"
     );
     let a = agent(Box::new(MockBackend::new(vec![result("redone")])), &cwd);
     a.run(&st2, &reclaim).expect("reclaimed turn runs again");

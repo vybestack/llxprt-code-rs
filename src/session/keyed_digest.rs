@@ -1,17 +1,10 @@
-//! HMAC-SHA256 (RFC 2104) for digests of sealed content that are stored in
-//! plaintext metadata. An unkeyed hash of a sealed segment lets anyone who can
-//! read the metadata test whether two branches stored the same content, or
-//! confirm a guessed short segment. Keying the digest with a key derived from
-//! the session vault key removes both without changing what the digest proves
-//! to the session itself.
+//! HMAC-SHA256 (RFC 2104) for the session log HKDF extract and expand steps.
 
 use sha2::{Digest as _, Sha256};
-use std::io;
 
 const BLOCK: usize = 64;
 
 /// Incremental HMAC-SHA256.
-#[derive(Clone)]
 pub(crate) struct Hmac {
     inner: Sha256,
     outer_pad: [u8; BLOCK],
@@ -46,17 +39,6 @@ impl Hmac {
         outer.update(self.outer_pad);
         outer.update(inner);
         outer.finalize().into()
-    }
-}
-
-impl io::Write for Hmac {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.update(buffer);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -114,10 +96,9 @@ mod tests {
 
     #[test]
     fn streaming_matches_one_shot() {
-        use std::io::Write as _;
         let mut hmac = Hmac::new(b"key");
-        hmac.write_all(b"split ").unwrap();
-        hmac.write_all(b"input").unwrap();
+        hmac.update(b"split ");
+        hmac.update(b"input");
         assert_eq!(hmac.finalize(), mac(b"key", b"split input"));
     }
 }

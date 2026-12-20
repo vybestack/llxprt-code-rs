@@ -431,10 +431,6 @@ impl ReservedRequest {
     }
 }
 
-pub fn load_session_store(session: &SessionId) -> Result<SessionStore, String> {
-    SessionStore::load(session).map_err(|e| e.to_string())
-}
-
 /// Why a digest-size-floor application failed: a tightening the registry refused (an
 /// actionable configuration refusal) or a failure recovering the durable context state
 /// this store was opened from. The arms surface differently at the CLI boundary.
@@ -443,10 +439,9 @@ pub enum DigestFloorError {
     /// The resolved floor is below the session's active floor: name both numbers and the
     /// remediation so the operator can raise the flag or start a new session.
     Refused { requested: usize, active: usize },
-    /// The durable `context/` artifacts could not be recovered.
+    /// The store could not be accessed to read the current floor.
     Recovery(String),
-    /// The raise was applied in memory but durable publication failed; the in-memory
-    /// rules were rolled back so the session continues at its previous floor.
+    /// The floor could not be staged for the next turn.
     Publish(String),
 }
 

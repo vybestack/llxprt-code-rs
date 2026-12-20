@@ -47,7 +47,7 @@ pub struct ToolCallRecord {
     /// usage reconstruction have consumed it. Store-side transcript clones
     /// release it before checkpoint/finalize/fail publication; a reloaded
     /// record reads it back as the empty string (the compact `result` stays the
-    /// only persisted form).
+    /// only representation in this record).
     #[serde(default, skip_serializing)]
     pub result_live: String,
 }
@@ -145,7 +145,7 @@ pub struct SessionState {
     #[serde(default)]
     pub tool_entry_count: usize,
     /// In-memory cross-check for branch round counts; reconstructed from branch metadata
-    /// when a snapshot is loaded and never serialized.
+    /// from the transcript and never serialized.
     #[serde(skip)]
     pub round_count_total: usize,
     pub render_contracts: Vec<crate::context_gateway::RenderPublication>,

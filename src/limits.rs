@@ -17,8 +17,7 @@ pub const MAX_TURN_ROUNDS: usize = usize::MAX;
 /// Hard cap on one model reply (bytes). A reply over this bound is refused by the
 /// agent's model-call path as a typed `model` failure rather than ever becoming an
 /// unbounded assistant round, so it can never be counted toward the aggregate turn caps or
-/// touch session-persist. The error path persists the failure (owner cleared, lease
-/// released) with a scrubbed bounded diagnostic.
+/// enter history. The error path persists a scrubbed, bounded diagnostic.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum UTF-8 byte length of one provider-supplied tool-call identifier.
 pub const MAX_TOOL_CALL_ID_BYTES: usize = 256;

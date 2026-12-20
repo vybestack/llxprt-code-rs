@@ -190,7 +190,7 @@ fn refusal_to_persist_retry_stops_before_any_reissue() {
         ),
         Err(RoundFailure::RetryStore(_))
     ));
-    // Gateway checks durability and the live lease BEFORE the initial send.
+    // Gateway checks durability and the active reservation BEFORE the initial send.
     assert_eq!(agent.model_calls(), 0);
     assert!(store.snapshot().unwrap().branches[0]
         .stream_retries

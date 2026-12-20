@@ -186,10 +186,7 @@ struct AttemptState {
 }
 
 impl CodingAgent {
-    /// Build an agent over the real SerdesAI adapter. The timeout is validated against the
-    /// session lease first: a single request must always fit inside one lease, so a value at or
-    /// above the lease minus the margin is rejected here rather than risk a stale lease
-    /// mid-request.
+    /// Validate the per-request timeout before constructing the SerdesAI adapter.
     pub fn new(
         config: &ModelConfig,
         cwd: &std::path::Path,

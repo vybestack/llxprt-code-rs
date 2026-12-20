@@ -1,8 +1,7 @@
 //! Encrypted vault port for quarantined plaintext (issue #39).
 //!
-//! AES-256-GCM with a caller-supplied key: the runtime derives key material from the
-//! platform keychain in a later phase, and tests pass a fixed key. Erasure replaces the
-//! ciphertext with a tombstone, after which the plaintext is unreachable through the port.
+//! The standalone vault uses a caller-supplied AES-256-GCM key. Erasure replaces
+//! the ciphertext with a tombstone. Session logs never store quarantined bytes.
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -12,17 +11,17 @@ use std::collections::HashMap;
 /// Vault key material (32 bytes for AES-256-GCM).
 pub type VaultKey = Key<Aes256Gcm>;
 
-pub(crate) struct PayloadCipher(Aes256Gcm);
+struct PayloadCipher(Aes256Gcm);
 
 impl PayloadCipher {
-    pub(crate) fn seal(&self, nonce: &[u8; 12], aad: &[u8], bytes: &mut [u8]) -> [u8; 16] {
+    fn seal(&self, nonce: &[u8; 12], aad: &[u8], bytes: &mut [u8]) -> [u8; 16] {
         self.0
             .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, bytes)
             .expect("bounded AES-GCM payload")
             .into()
     }
 
-    pub(crate) fn open(
+    fn open(
         &self,
         nonce: &[u8; 12],
         aad: &[u8],
@@ -63,11 +62,8 @@ enum Slot {
 /// The read is exactly 8 bytes, and any failure - a missing device, a short
 /// read, an I/O error - is a hard failure (a panic, matching the fail-fast
 /// style of this plane) rather than a degraded source such as a hashed counter
-/// or a per-thread `RandomState` seed. The nonce prefix and the session's
-/// vault key are derived from this, so the entropy behind a 256-bit AES key
-/// must be the OS's own and not one 128-bit seed stretched by a hasher that
-/// carries no CSPRNG contract (issue 120).
-pub(crate) fn os_entropy_u64() -> u64 {
+/// or a per-thread `RandomState` seed.
+fn os_entropy_u64() -> u64 {
     use std::io::Read as _;
 
     const WORD: usize = 8;
@@ -85,9 +81,6 @@ pub struct Vault {
     slots: HashMap<String, Slot>,
     next: u64,
     nonce_prefix: u32,
-    /// In-memory change counter, never persisted: bumped by every mutation so a
-    /// publisher can tell that the vault matches the snapshot it last wrote.
-    revision: u64,
 }
 
 impl Vault {
@@ -103,7 +96,6 @@ impl Vault {
             slots: HashMap::new(),
             next: 0,
             nonce_prefix,
-            revision: 0,
         }
     }
 
@@ -132,7 +124,6 @@ impl Vault {
                 ciphertext,
             },
         );
-        self.revision += 1;
         Ok(handle)
     }
 
@@ -164,7 +155,6 @@ impl Vault {
             None => Err(VaultError::UnknownHandle),
             Some(slot) => {
                 *slot = Slot::Tombstone;
-                self.revision += 1;
                 Ok(())
             }
         }
@@ -214,80 +204,10 @@ impl Vault {
         }
     }
 
-    /// Small metadata projection used by the generation manifest.
-    pub fn manifest(&self) -> VaultManifest {
-        let mut slots: Vec<_> = self
-            .slots
-            .iter()
-            .map(|(handle, slot)| VaultManifestSlot {
-                handle: handle.clone(),
-                erased: matches!(slot, Slot::Tombstone),
-            })
-            .collect();
-        slots.sort_by(|left, right| left.handle.cmp(&right.handle));
-        VaultManifest {
-            nonce_prefix: self.nonce_prefix,
-            next: self.next,
-            slots,
-        }
-    }
-
-    /// Raw nonce and ciphertext for one live slot, without a hex or JSON copy.
-    pub fn slot_file(&self, handle: &str) -> Option<Vec<u8>> {
-        match self.slots.get(handle)? {
-            Slot::Live { nonce, ciphertext } => {
-                let mut bytes = Vec::with_capacity(nonce.len() + ciphertext.len());
-                bytes.extend_from_slice(nonce);
-                bytes.extend_from_slice(ciphertext);
-                Some(bytes)
-            }
-            Slot::Tombstone => None,
-        }
-    }
-
-    /// Restores a manifest and its individually bounded live-slot payloads.
-    pub fn restore_files(
-        &mut self,
-        manifest: VaultManifest,
-        files: HashMap<String, Vec<u8>>,
-    ) -> Result<(), VaultError> {
-        let mut slots = HashMap::new();
-        let mut floor = 0u64;
-        for item in &manifest.slots {
-            let number = valid_handle_slot(&item.handle).ok_or(VaultError::InvalidHandle)?;
-            if slots.contains_key(&item.handle) || number >= manifest.next {
-                return Err(VaultError::Unavailable);
-            }
-            floor = floor.max(number.saturating_add(1));
-            let restored = if item.erased {
-                Slot::Tombstone
-            } else {
-                let bytes = files.get(&item.handle).ok_or(VaultError::CorruptSlot)?;
-                if bytes.len() < NONCE_LEN + 16 {
-                    return Err(VaultError::CorruptSlot);
-                }
-                Slot::Live {
-                    nonce: bytes[..NONCE_LEN].to_vec(),
-                    ciphertext: bytes[NONCE_LEN..].to_vec(),
-                }
-            };
-            slots.insert(item.handle.clone(), restored);
-        }
-        if files.len() != manifest.slots.iter().filter(|slot| !slot.erased).count() {
-            return Err(VaultError::Unavailable);
-        }
-        self.slots = slots;
-        self.next = manifest.next.max(floor);
-        self.nonce_prefix = os_entropy_u64() as u32;
-        self.revision = 0;
-        Ok(())
-    }
-
     /// Restores a vault from its durable snapshot: live slots re-open under
     /// their recorded ciphertext and nonces (refused unless every nonce has
     /// the length the AEAD in use requires), the slot counter advances past
-    /// every recorded handle. Standalone vaults refresh their in-memory prefix;
-    /// session vaults retain their independent reservation source.
+    /// every recorded handle.
     pub fn restore(&mut self, snapshot: VaultSnapshot) -> Result<(), VaultError> {
         let mut slots = HashMap::new();
         // Floor the slot counter at one past the highest embedded slot
@@ -336,13 +256,7 @@ impl Vault {
         // process, and resuming it under the same key would reuse a nonce.
         // Drawn from the OS entropy pool, never from a hashed counter seed.
         self.nonce_prefix = os_entropy_u64() as u32;
-        self.revision += 1;
         Ok(())
-    }
-
-    /// In-memory change counter; equal values mean an identical snapshot.
-    pub fn revision(&self) -> u64 {
-        self.revision
     }
 }
 
@@ -355,19 +269,6 @@ fn embedded_slot_number(handle: &str) -> Option<u64> {
     let rest = handle.strip_prefix("vault-")?;
     let slot = rest.rsplit_once('-')?.1;
     slot.parse().ok()
-}
-
-pub fn validate_handle(handle: &str) -> bool {
-    valid_handle_slot(handle).is_some()
-}
-
-pub fn slot_file_name(handle: &str) -> String {
-    let mut name = String::with_capacity(handle.len() * 2);
-    for byte in handle.bytes() {
-        use std::fmt::Write as _;
-        write!(&mut name, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    name
 }
 
 fn valid_handle_slot(handle: &str) -> Option<u64> {
@@ -419,19 +320,6 @@ pub struct VaultSnapshot {
     pub nonce_prefix: u32,
     pub next: u64,
     pub slots: Vec<VaultSlotSnapshot>,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultManifest {
-    pub nonce_prefix: u32,
-    pub next: u64,
-    pub slots: Vec<VaultManifestSlot>,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultManifestSlot {
-    pub handle: String,
-    pub erased: bool,
 }
 
 /// Lowercase hex encoding without an external codec dependency.

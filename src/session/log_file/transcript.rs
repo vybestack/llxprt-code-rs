@@ -33,8 +33,8 @@ pub enum TranscriptLifecycle {
     Interrupted,
 }
 
-/// The fields used by lookback's heading and JSON renderers, without lease,
-/// owner or cursor state. Telemetry is the terminal observation, not a retry.
+/// The fields used by lookback's heading and JSON renderers, without cursor
+/// state. Telemetry is the terminal observation, not a retry.
 pub struct TranscriptBranch {
     pub branch_id: String,
     pub parent_branch: Option<String>,

@@ -1,7 +1,7 @@
 //! The store facade: modes, retrieval index, checkpoints, and the quiesce contract.
 
 use crate::context_ingress::ingress::SpinePlacement;
-use crate::context_store::spine::{Spine, SpineError, SpineFrame, SpineLoadError};
+use crate::context_store::spine::{Spine, SpineError, SpineFrame};
 use crate::context_store::vault::{Vault, VaultError, VaultKey};
 use std::ops::Range;
 
@@ -228,15 +228,6 @@ impl ContextStore {
         self.spine.encode()
     }
 
-    /// Read-only view of the spine itself.
-    ///
-    /// Durable checkpoint lines are digested over a record prefix, so the
-    /// publication seam needs the spine's own record list, not just its
-    /// encoding.
-    pub fn spine_ref(&self) -> &crate::context_store::spine::Spine {
-        &self.spine
-    }
-
     /// Replaces the spine from encoded bytes, rebuilding the index.
     ///
     /// Returns the corrupt-tail count of the loaded spine.
@@ -246,55 +237,13 @@ impl ContextStore {
         self.spine.recovered_tail_records()
     }
 
-    /// Typed replacement of the spine from encoded bytes: a corrupt frame is
-    /// an integrity failure, never a silent truncation (issue #102).
-    pub fn load_spine_typed(&mut self, encoded: &[u8]) -> Result<(), SpineLoadError> {
-        let spine = Spine::load_typed(encoded)?;
-        self.install_verified_spine(spine);
-        Ok(())
-    }
-
-    pub(crate) fn install_verified_spine(&mut self, spine: Spine) {
-        self.spine = spine;
-        self.rebuild_index();
-    }
-
     /// Corrupt-tail count of the loaded spine.
     pub fn recovered_tail_records(&self) -> usize {
         self.spine.recovered_tail_records()
     }
 
-    /// Deterministic serialized vault state for durable artifacts.
-    /// In-memory vault change counter (see [`crate::context_store::vault::Vault::revision`]).
-    pub fn vault_revision(&self) -> u64 {
-        self.vault.revision()
-    }
-
     pub fn vault_snapshot(&self) -> crate::context_store::vault::VaultSnapshot {
         self.vault.snapshot()
-    }
-
-    pub fn vault_manifest(&self) -> crate::context_store::vault::VaultManifest {
-        self.vault.manifest()
-    }
-
-    /// Number of live (non-erased) vault slots.
-    pub fn vault_live_slots(&self) -> usize {
-        self.vault.live_slots()
-    }
-
-    pub fn vault_slot_file(&self, handle: &str) -> Option<Vec<u8>> {
-        self.vault.slot_file(handle)
-    }
-
-    pub fn restore_vault_files(
-        &mut self,
-        manifest: crate::context_store::vault::VaultManifest,
-        files: std::collections::HashMap<String, Vec<u8>>,
-    ) -> Result<(), StoreError> {
-        self.vault
-            .restore_files(manifest, files)
-            .map_err(StoreError::Vault)
     }
 
     /// Restores a vault from its durable snapshot: live slots re-open under
