@@ -94,10 +94,11 @@ impl super::Turn<'_> {
         if !retryable(&[], &first) {
             return Ok(first);
         }
-        requests.push(nudge_request());
+        let nudge = nudge_request();
+        requests.push(nudge.clone());
         self.check_request_budget(store, reserved, requests, tools, &[])?;
         store
-            .follow_up(reserved, &nudge_request())
+            .follow_up(reserved, &nudge)
             .map_err(AgentError::from_store)?;
         let second = self
             .opening_round(requests, tools, &usage, (store, reserved, 1))

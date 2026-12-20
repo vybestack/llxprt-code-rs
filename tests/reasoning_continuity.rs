@@ -235,7 +235,8 @@ fn assert_prior(provider: &str, request: &Value, prior: usize) {
 }
 
 fn assert_lookback(root: &Path, turn: usize) {
-    let dir = root.join("code-rs-sessions/reasoning");
+    let dir = root.join("code-rs-sessions");
+    assert!(dir.join("reasoning.0001.log").is_file());
     let before = files(&dir);
     for json in [true, false] {
         let mut cmd = cli(root);

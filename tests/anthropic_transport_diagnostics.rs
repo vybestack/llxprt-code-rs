@@ -156,7 +156,7 @@ fn accepted_loss(head: &'static [u8], origin: &str, cause: &str, session_id: &st
     );
     // Diagnostics persist on the same production path without source strings or headers.
     let session = root.path().join("code-rs-sessions").join(session_id);
-    assert!(session.exists());
+    assert!(session.with_extension("0001.log").is_file());
     let state = llxprt_code_rs::session::SessionStore::read_transcript_at(
         &llxprt_code_rs::session::SessionId::parse(session_id).unwrap(),
         root.path(),

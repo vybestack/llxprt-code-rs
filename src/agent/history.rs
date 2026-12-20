@@ -525,6 +525,13 @@ mod tests {
     fn a_feed_regenerates_the_same_requests_and_stops_at_a_damaged_record() {
         let (_cwd, store, reserved) = crate::agent::over_limit_tests::recovery_store("feed-damage");
         use crate::log_fixture::Fixture;
+        store
+            .log()
+            .unwrap()
+            .bind_root_system(&reserved.request, || {
+                crate::adapter::system_request("instructions")
+            })
+            .unwrap();
         let round = super::super::over_limit_tests::compactable_round();
         store.publish(&reserved, &[round]).unwrap();
         let base = store.pin_messages(&reserved).unwrap();

@@ -356,6 +356,12 @@ impl SessionStore {
                     "workspace identity changed before reservation".into(),
                 ));
             }
+            let pinned = &log.head().workspace;
+            if Path::new(&pinned.cwd) == cwd && (pinned.dev, pinned.ino) != current.identity() {
+                return Err(StoreError::Invalid(
+                    "session workspace identity changed".into(),
+                ));
+            }
             let request = log.start_request(turn, branch, prompt, cwd)?;
             let history = log.prior_turns(&request)?;
             Ok(ReservedRequest::new(request, history))

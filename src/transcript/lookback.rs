@@ -372,7 +372,7 @@ mod tests {
         }
         assert_eq!(files(root.path()), before);
         let state = SessionStore::read_transcript_at(&session, root.path()).unwrap();
-        assert_eq!(state.branches[0].lifecycle, Lifecycle::Pending);
+        assert_eq!(state.branches[0].lifecycle, Lifecycle::Interrupted);
         assert_eq!(state.branches[0].round_count, 1);
     }
 }

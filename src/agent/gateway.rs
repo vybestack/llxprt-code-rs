@@ -106,12 +106,21 @@ impl Turn<'_> {
             Err(error) => {
                 // A scheduled SSE retry records its own rejection with the schedule.
                 if !matches!(error, RoundFailure::StreamInterrupted(_)) {
-                    Self::reject_send(store, reserved, admitted.identity)?;
+                    let retryable = matches!(&error, RoundFailure::ModelTransport(failure) if failure.permits_replay());
+                    store
+                        .reject_send(reserved, &admitted.identity, retryable)
+                        .map_err(RoundFailure::RetryStore)?;
                 }
                 return Err(error);
             }
         };
-        if is_output_truncation(&reply) {
+        // The caller still classifies these refusals, but none may become
+        // an admitted reply or authorize tool starts.
+        if is_output_truncation(&reply)
+            || self.telemetry_round.get() > self.max_rounds
+            || malformed_tool_call::classify(&reply.text, reply.calls.len(), self.allow_shell)
+                .is_some()
+        {
             Self::reject_send(store, reserved, admitted.identity)?;
             return Ok(reply);
         }
@@ -137,7 +146,7 @@ impl Turn<'_> {
         identity: String,
     ) -> Result<(), RoundFailure> {
         store
-            .reject_send(reserved, &identity)
+            .reject_send(reserved, &identity, false)
             .map_err(RoundFailure::RetryStore)
     }
     fn check_environment_projection(

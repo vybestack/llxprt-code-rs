@@ -45,8 +45,9 @@ impl SessionStore {
         &self,
         r: &ReservedRequest,
         identity: &str,
+        retryable: bool,
     ) -> Result<(), StoreError> {
-        Ok(self.log()?.reject_send(&r.request, identity)?)
+        Ok(self.log()?.reject_send(&r.request, identity, retryable)?)
     }
     pub(crate) fn admit_provider_response(
         &self,

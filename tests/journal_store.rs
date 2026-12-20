@@ -128,7 +128,7 @@ fn assert_refused_unchanged(root: &std::path::Path, id: &SessionId, dir: &std::p
 
 #[test]
 fn format_12_refusal_leaves_tree_unchanged() {
-    assert_eq!(STORE_VERSION, 13);
+    assert_eq!(STORE_VERSION, 14);
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::fresh();
     let dir = format_12_session(root.path(), &id, 0);

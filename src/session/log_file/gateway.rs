@@ -170,10 +170,17 @@ impl Store {
         );
         self.send_intent(r, intent)
     }
-    pub(crate) fn reject_send(&mut self, r: &Request, identity: &str) -> Result<()> {
+    pub(crate) fn reject_send(
+        &mut self,
+        r: &Request,
+        identity: &str,
+        retryable: bool,
+    ) -> Result<()> {
         let turn = self.current(r)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));
-        batch.push(&Telemetry(serde_json::json!({"rejected_send":identity})))?;
+        batch.push(&Telemetry(
+            serde_json::json!({"rejected_send":identity, "retryable_transport":retryable}),
+        ))?;
         self.commit_turn(turn.clone(), batch, 0, false)
     }
 }

@@ -29,9 +29,9 @@ fn open(root: &Path) -> Result<SessionStore, StoreError> {
 }
 /// Turn 1 sends six requests: three reads, edit, test and the final text.
 const TURN_ONE: usize = 6;
-fn pressure(f: Fixture) -> (Fixture, SessionStore, String) {
+fn pressure(f: Fixture) -> (Fixture, std::path::PathBuf, String) {
     let root = f.root.path();
-    let old = open(root).unwrap();
+    let old = root.join("code-rs-sessions/effective-native.0001.log");
     let first = f.run(
         "1",
         "Inspect bounded evidence, repair add, run its test. Current instructions verbatim.",
@@ -41,17 +41,17 @@ fn pressure(f: Fixture) -> (Fixture, SessionStore, String) {
     assert_eq!(state["generation"], 1);
     let id = state["journal_id"].as_str().unwrap().to_owned();
     assert_eq!(state["turns"][0]["rounds"].as_array().unwrap().len(), 6);
+    assert!(old.is_file());
+    assert!(root
+        .join("code-rs-sessions/effective-native.0002.log")
+        .is_file());
     (f, old, id)
 }
 #[test]
 fn pressure_publishes_portable_seed_only() {
     let (f, old, id) = pressure(Fixture::new());
     let root = f.root.path();
-    fs::rename(
-        old.session_dir().join("journal-pages"),
-        old.session_dir().join("unavailable"),
-    )
-    .unwrap();
+    fs::rename(old, root.join("unavailable")).unwrap();
     f.run(
         "2",
         "Verify restored task.py; preserve session permissions.",
@@ -63,12 +63,17 @@ fn pressure_publishes_portable_seed_only() {
     assert!(String::from_utf8_lossy(&bodies[6]).contains("Context checkpoint:"));
 }
 #[test]
-fn stale_owner_cannot_promote_or_advance() {
-    let (f, old, _) = pressure(Fixture::scripted(TURN_ONE));
-    assert!(matches!(
-        old.start_request(None, None, "late", f.root.path()),
-        Err(StoreError::Stale)
-    ));
+fn successor_lock_excludes_another_owner() {
+    let (f, _, id) = pressure(Fixture::scripted(TURN_ONE));
+    let root = f.root.path();
+    let owner = open(root).unwrap();
+    let active = root.join("code-rs-sessions/effective-native.0002.log");
+    let before = fs::read(&active).unwrap();
+    assert!(matches!(open(root), Err(StoreError::Busy)));
+    assert_eq!(transcript(root, &[], 4)["error"]["message"], "session busy");
+    assert_eq!(fs::read(active).unwrap(), before);
+    drop(owner);
+    assert_eq!(open(root).unwrap().journal_id(), id);
 }
 #[test]
 fn completed_tools_are_not_dispatched_again() {
@@ -108,14 +113,20 @@ fn older_transcripts_require_journal_id() {
 fn publication_fault_matrix() {
     let (f, old, _) = pressure(Fixture::scripted(TURN_ONE));
     let root = f.root.path();
-    let locator = old.session_dir().join("journal-locator");
-    let bytes = fs::read(&locator).unwrap();
-    fs::write(&locator, &bytes[..bytes.len() - 1]).unwrap();
-    transcript(root, &[], 4);
-    assert!(open(root).is_err());
-    fs::write(&locator, bytes).unwrap();
-    let active = open(root).unwrap();
-    fs::rename(active.session_dir(), old.session_dir().join("lost-child")).unwrap();
-    transcript(root, &[], 4);
-    assert!(open(root).is_err());
+    let active = root.join("code-rs-sessions/effective-native.0002.log");
+    // Damage the successor header and the retained predecessor link separately.
+    for (file, index) in [
+        (&active, 0),
+        (&old, fs::metadata(&old).unwrap().len() as usize - 1),
+    ] {
+        let bytes = fs::read(file).unwrap();
+        let mut bad = bytes.clone();
+        bad[index] ^= 1;
+        fs::write(file, &bad).unwrap();
+        transcript(root, &[], 4);
+        assert!(open(root).is_err());
+        assert_eq!(fs::read(file).unwrap(), bad);
+        fs::write(file, bytes).unwrap();
+        assert_eq!(open(root).unwrap().generation(), 1);
+    }
 }

@@ -256,7 +256,5 @@ fn external_aliased_output_and_absent_config_with_explicit_profile_complete_norm
     assert_eq!(events[0]["cached_input_tokens"], 60);
     assert_eq!(events[1]["usage"]["calls"], 1);
     assert_eq!(events[1]["usage"]["hit_ratio"], 0.6);
-    assert!(config
-        .join("code-rs-sessions/probe/session.manifest.json")
-        .exists());
+    assert!(config.join("code-rs-sessions/probe.0001.log").exists());
 }

@@ -219,6 +219,16 @@ impl Turn {
             if value.as_str() != Some(&sent.identity) {
                 return Err(StoreError::Transition);
             }
+            // Transport backoff and stream loss share one reissue ordinal.
+            // A subsequent send must match the same pinned input in both cases.
+            if telemetry
+                .0
+                .get("retryable_transport")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                self.retry = Some(sent);
+            }
             self.phase = Phase::Ready;
         } else if let Some(value) = telemetry.0.get("stream_retry") {
             let record: crate::session::StreamRetryRecord =

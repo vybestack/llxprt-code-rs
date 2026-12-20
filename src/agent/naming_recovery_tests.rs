@@ -177,6 +177,7 @@ fn socket_name_corrects_to_shell_in_same_turn_with_matching_history() {
         std::fs::read_to_string(cwd.path().join("corrected")).unwrap(),
         "corrected"
     );
+    drop(store);
     let recovered = SessionStore::load(&id).unwrap();
     let state = recovered.snapshot().unwrap();
     let first_round = recovered
@@ -198,6 +199,7 @@ fn socket_name_corrects_to_shell_in_same_turn_with_matching_history() {
         semantic_requests(live),
         semantic_requests(&crate::context_kernel::security::quote_requests(&recorded))
     );
+    let store = recovered;
     let replay = store.start_request(Some(1), None, "P", cwd.path()).unwrap();
     assert!(replay.replay);
     assert_eq!(agent.run(&store, &replay).unwrap().tool_count, 2);
@@ -289,14 +291,9 @@ fn naming_failures_obey_existing_round_and_time_limits() {
     let entered = runtime.enter();
     let tools = crate::tools::tool_specs(false);
     let config = agent.tools_config(false).unwrap();
-    let requests = agent.materialize_requests(&store, &reserved).unwrap();
+    let requests = turn.preflight_recovery(&store, &reserved).unwrap();
     let mut attempt = turn
-        .begin_attempt(
-            &store,
-            &reserved,
-            crate::agent::history::History::resident(requests),
-            &tools,
-        )
+        .begin_attempt(&store, &reserved, requests, &tools)
         .unwrap();
     turn.execute_tool_round(&store, &reserved, &config, &mut attempt)
         .unwrap();

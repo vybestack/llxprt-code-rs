@@ -170,9 +170,19 @@ impl Store {
         })
     }
     fn branch_end(&self, label: &str) -> Result<Offset> {
-        self.branch_bounds(label)?
-            .1
-            .ok_or(StoreError::Invalid("branch did not complete"))
+        let (start, end) = self.branch_bounds(label)?;
+        let end = end.ok_or(StoreError::Invalid("branch did not complete"))?;
+        // Explicit selection must authenticate the requested turn before a new
+        // reservation can append. Never read the payloads of sibling turns.
+        let mut pos = end;
+        while pos != start {
+            let back = self.log.read_at(pos)?.back.ok_or(StoreError::Corrupt)?;
+            if back < start || back >= pos {
+                return Err(StoreError::Corrupt);
+            }
+            pos = back;
+        }
+        Ok(end)
     }
     // Only explicit selection scans physical headers. Authenticate candidate starts
     // and the selected end, never decode unrelated reply or message bodies.

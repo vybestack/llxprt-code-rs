@@ -4,12 +4,14 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[test]
-fn cross_process_session_lock_times_out_without_mutating_slots() {
+fn cross_process_session_lock_is_immediately_busy_without_mutation() {
     let temp = tempfile::tempdir().unwrap();
     let profiles = temp.path().join("profiles");
     let session_dir = temp.path().join("code-rs-sessions/lock-contention");
     std::fs::create_dir_all(&profiles).unwrap();
-    std::fs::create_dir_all(&session_dir).unwrap();
+    use llxprt_code_rs::session::{SessionId, SessionStore};
+    let id = SessionId::parse("lock-contention").unwrap();
+    drop(SessionStore::load_at(&id, temp.path()).unwrap());
     std::fs::write(
         profiles.join("lock.json"),
         serde_json::json!({
@@ -24,7 +26,8 @@ fn cross_process_session_lock_times_out_without_mutating_slots() {
     )
     .unwrap();
 
-    let lock_path = session_dir.join(".lock");
+    let lock_path = session_dir.with_extension("0001.log");
+    let before = std::fs::read(&lock_path).unwrap();
     let ready = temp.path().join("holder-ready");
     let script = "import fcntl, pathlib, sys, time\n\
                   f = open(sys.argv[1], 'a+b')\n\
@@ -84,11 +87,13 @@ fn cross_process_session_lock_times_out_without_mutating_slots() {
     holder.kill().unwrap();
     holder.wait().unwrap();
     assert!(!output.status.success());
-    assert!(started.elapsed() >= Duration::from_secs(5));
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(4));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(std::fs::read(&lock_path).unwrap(), before);
+    assert!(!session_dir.exists());
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["status"], "error");
-    assert!(response.to_string().contains("session lock timed out"));
+    assert_eq!(response["error"]["message"], "session busy");
     assert!(!session_dir.join("session.json").exists());
     assert!(!session_dir.join("session.alt.json").exists());
     let file = std::fs::OpenOptions::new()

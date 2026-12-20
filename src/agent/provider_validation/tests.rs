@@ -203,7 +203,7 @@ fn correction_obeys_request_budget_and_original_turn_deadline() {
         SessionStore::load_at(&SessionId::parse("retry-budget").unwrap(), cwd.path()).unwrap();
     let reserved = store.start_request(None, None, "P", cwd.path()).unwrap();
     let Err(RoundFailure::ToolCallRefusal(message)) = turn.round(
-        &mut crate::agent::history::History::resident(Vec::new()),
+        &mut crate::agent::history::History::resident(vec![crate::adapter::user_request("P")]),
         &[],
         (&store, &reserved, 1),
     ) else {
@@ -254,7 +254,7 @@ fn correction_obeys_request_budget_and_original_turn_deadline() {
     let _entered = runtime.enter();
     assert!(matches!(
         turn.round(
-            &mut crate::agent::history::History::resident(Vec::new()),
+            &mut crate::agent::history::History::resident(vec![crate::adapter::user_request("P")]),
             &[],
             (&store, &reserved, 1)
         ),

@@ -448,19 +448,40 @@ impl SessionStore {
         r: &super::ReservedRequest,
         completed: bool,
     ) -> Result<(), StoreError> {
-        let Some(mut runtime) = self
+        let runtime = self
             .ingress
             .lock()
             .map_err(|_| StoreError::Lock("ingress".into()))?
-            .take()
-        else {
-            return Ok(());
-        };
-        runtime.policy.finish_session_window();
+            .take();
         if !completed {
             return Ok(());
         }
         let mut log = self.log()?;
+        // Text-only turns have no bulk ingress, but still need a wrap-up verdict.
+        let mut runtime = match runtime {
+            Some(runtime) => runtime,
+            None => {
+                let Some(active) = log.current_request()? else {
+                    return Ok(());
+                };
+                if active.replay || active.branch_id != r.branch_id {
+                    return Ok(());
+                }
+                let mut runtime = Runtime::default();
+                let context = log.context();
+                runtime
+                    .policy
+                    .restore_history(
+                        vec![],
+                        context.epochs.clone(),
+                        context.checkpoint.logical_time,
+                    )
+                    .map_err(|_| StoreError::Corrupt("invalid epoch history".into()))?;
+                runtime.policy.begin_session_window();
+                runtime
+            }
+        };
+        runtime.policy.finish_session_window();
         let mut checkpoint = log.context().checkpoint.clone();
         let room = ADMISSION_REGION_BUDGET.saturating_sub(checkpoint.region_admitted);
         runtime

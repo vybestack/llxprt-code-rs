@@ -286,7 +286,7 @@ fn sigterm_interrupts_retry_after_immediately() {
     f.no_more_requests();
     assert_eq!(
         f.state().snapshot().unwrap().branches[0].lifecycle,
-        Lifecycle::Pending
+        Lifecycle::Interrupted
     );
 }
 

@@ -235,6 +235,16 @@ mod tests {
                 &reserved,
             )
             .unwrap_err();
+        // The driver owns the terminal append, including failure telemetry.
+        let error = agent
+            .close_run(
+                &store,
+                &reserved,
+                Err(error),
+                turn.snapshot_observations(&store),
+                None,
+            )
+            .unwrap_err();
         assert_eq!(error.key, "invalid-tool-call");
         assert_eq!(
             std::fs::read(cwd.path().join("written.txt")).unwrap(),

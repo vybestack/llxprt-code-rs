@@ -168,13 +168,14 @@ impl Store {
     fn close(&mut self, r: &Request, outcome: Outcome, telemetry: Option<Telemetry>) -> Result<()> {
         if self.active.is_none() {
             self.idle()?;
-            if !r.replay
-                && self.file_salt()? == r.file_salt
-                && self
-                    .last_end()?
-                    .is_some_and(|end| end.start == r.start && end.outcome == outcome)
-            {
-                return Ok(());
+            if !r.replay && self.file_salt()? == r.file_salt {
+                if let Some(end) = self.last_end()?.filter(|end| end.start == r.start) {
+                    return if end.outcome == outcome {
+                        Ok(())
+                    } else {
+                        Err(StoreError::Invalid("conflicting terminal operation"))
+                    };
+                }
             }
             return Err(StoreError::Stale);
         }

@@ -84,6 +84,7 @@ fn run(
     let _entered = rt.enter();
     let result = turn.run_reserved(&store, &reserved);
     let calls = agent.model_calls();
+    drop(store);
     // Reopen through the read-only path to prove retry evidence survives process state.
     let state =
         SessionStore::read_transcript_at(&SessionId::parse("retry").unwrap(), root.path()).unwrap();
