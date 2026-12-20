@@ -39,18 +39,8 @@ pub fn run_guarded(
     let cwd = resolve_cwd(&args)?;
     // Lock an existing generation before stdin or provider setup. New sessions
     // still wait for successful configuration before creating any files.
-    let root = config_home.as_path().join("code-rs-sessions");
-    if root.exists()
-        && !crate::session::log_file::discover(&root, &session_id.id)
-            .map_err(crate::session::log_file::StoreError::from)
-            .map_err(|e| session_error(e.into()))?
-            .is_empty()
-    {
-        guard.0 = Some(
-            SessionStore::open_in(&session_id, config_home.as_path(), Some(&cwd), false)
-                .map_err(session_error)?,
-        );
-    }
+    guard.0 = SessionStore::open_existing(&session_id, config_home.as_path(), &cwd)
+        .map_err(session_error)?;
     let cache_output = open_cache_output(&args, &config_home)?;
     let telemetry_output = open_telemetry_output(&args, &config_home)?;
     // Issue 88: install the cancellation handlers before anything else so a `kill -TERM` on this

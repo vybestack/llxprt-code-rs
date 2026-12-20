@@ -68,16 +68,8 @@ impl Store {
             }
             selected = parent.map(|pos| self.completed(pos)).transpose()?;
         }
-        if let Some(admitted) = self.admitted.take() {
-            if admitted.parent == parent
-                && admitted.request.turn == target
-                && admitted.request.prompt == prompt
-            {
-                let request = admitted.request.clone();
-                self.active = Some(admitted);
-                return Ok(request);
-            }
-            self.close_recovered(admitted, None)?;
+        if let Some(request) = self.resume_answer(parent, target, prompt)? {
+            return Ok(request);
         }
         let last = self
             .head
@@ -102,6 +94,26 @@ impl Store {
             parent,
         };
         self.reserve_turn(start)
+    }
+
+    fn resume_answer(
+        &mut self,
+        parent: Option<Offset>,
+        target: u32,
+        prompt: &str,
+    ) -> Result<Option<Request>> {
+        if let Some(admitted) = self.admitted.take() {
+            if admitted.parent == parent
+                && admitted.request.turn == target
+                && admitted.request.prompt == prompt
+            {
+                let request = admitted.request.clone();
+                self.active = Some(admitted);
+                return Ok(Some(request));
+            }
+            self.close_recovered(admitted, None)?;
+        }
+        Ok(None)
     }
 
     fn reserve_turn(&mut self, start: TurnStart) -> Result<Request> {

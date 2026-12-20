@@ -196,3 +196,26 @@ fn seed_rounds_survive_a_cut_but_are_not_recovered_twice() {
     assert_eq!(s.inspect().unwrap()[0].status, Status::Admitted);
 }
 mod transcript;
+
+#[test]
+fn admitted_answer_is_only_available_to_the_matching_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let original = start(&mut s, root);
+    let mut answer = reply(&[]);
+    answer.finish_reason = Some(serdes_ai::core::messages::FinishReason::Stop);
+    send(&mut s, &original, "answer", &answer);
+    drop(s);
+    let mut s = open(root);
+    let other = s.start_request(None, None, "different", root).unwrap();
+    assert_ne!(original.branch_id, other.branch_id);
+    assert!(s.recovery(&other).unwrap().replies.is_empty());
+    assert_eq!(
+        s.last_end().unwrap().unwrap().outcome,
+        Outcome::Interrupted { reason: None }
+    );
+    finish(&mut s, &other);
+    drop(s);
+    assert_eq!(open(root).head().turn_count, 2);
+}

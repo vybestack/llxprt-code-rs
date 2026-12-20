@@ -55,7 +55,7 @@ impl Store {
     /// The open turn, or the last interrupted attempt after a restart. This
     /// handle permits inspection only; it does not reopen a closed turn.
     pub fn current_request(&self) -> Result<Option<Request>> {
-        if let Some(turn) = &self.active {
+        if let Some(turn) = self.active.as_ref().or(self.admitted.as_ref()) {
             return Ok(Some(turn.request.clone()));
         }
         let Some(end) = self.last_end()? else {
@@ -149,7 +149,7 @@ impl Store {
     }
 
     fn latest_start(&self) -> Result<Option<Offset>> {
-        if let Some(turn) = &self.active {
+        if let Some(turn) = self.active.as_ref().or(self.admitted.as_ref()) {
             return Ok(Some(turn.request.start));
         }
         Ok(self.last_end()?.map(|end| end.start))

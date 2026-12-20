@@ -34,7 +34,15 @@ impl Turn<'_> {
             .iter()
             .flat_map(|r| r.calls.iter().map(|c| c.id.clone()))
             .collect();
-        let usage = recovered_usage(&rounds);
+        let mut usage = recovered_usage(&rounds);
+        if let Some(reply) = &final_reply {
+            self.check_finish(store, reserved, reply, &rounds)?;
+            usage.assistant_bytes = usage
+                .assistant_bytes
+                .saturating_add(reply.assistant_bytes());
+            self.enforce_usage(store, reserved, &rounds, &usage)?;
+            self.emit_response(store, reserved, &rounds, reply)?;
+        }
         let mut attempt = AttemptState {
             requests,
             rounds,

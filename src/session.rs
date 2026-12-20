@@ -284,6 +284,23 @@ impl SessionStore {
     pub fn load_at(session: &SessionId, config: &Path) -> Result<Self, StoreError> {
         Self::open_in(session, config, None, false)
     }
+    pub(crate) fn open_existing(
+        session: &SessionId,
+        config: &Path,
+        cwd: &Path,
+    ) -> Result<Option<Self>, StoreError> {
+        let root = config.join("code-rs-sessions");
+        if !root
+            .try_exists()
+            .map_err(|e| StoreError::Io(e.to_string()))?
+            || log_file::discover(&root, &session.id)
+                .map_err(log_file::StoreError::from)?
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        Self::open_in(session, config, Some(cwd), false).map(Some)
+    }
     pub(crate) fn open_in(
         session: &SessionId,
         config: &Path,
