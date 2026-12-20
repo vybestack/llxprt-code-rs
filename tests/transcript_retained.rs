@@ -24,7 +24,7 @@ fn last_complete_turn_is_selected_without_tail_repair() {
         )
         .unwrap();
     let path = store.session_dir().with_extension("0001.log");
-    let dir = store.session_root().to_owned();
+    let dir = store.session_dir().parent().unwrap().to_owned();
     drop(store);
     use std::io::Write;
     std::fs::OpenOptions::new()

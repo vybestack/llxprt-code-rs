@@ -9,7 +9,7 @@ fn neither_reader_nor_writer_follows_log_or_key_links() {
         let root = tempfile::tempdir().unwrap();
         let id = SessionId::parse("confined").unwrap();
         let store = SessionStore::load_at(&id, root.path()).unwrap();
-        let path = store.session_root().join(name);
+        let path = store.session_dir().parent().unwrap().join(name);
         drop(store);
         let outside = root.path().join("outside");
         fs::rename(&path, &outside).unwrap();

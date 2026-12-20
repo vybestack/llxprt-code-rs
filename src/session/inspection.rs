@@ -5,6 +5,9 @@ use session_log::{TranscriptBranch, TranscriptLifecycle, TranscriptSelection};
 use sha2::{Digest, Sha256};
 
 impl SessionStore {
+    pub fn context_state(&self) -> Result<session_log::ContextState, StoreError> {
+        Ok(self.log()?.context().clone())
+    }
     pub fn context_checkpoint(&self) -> Result<session_log::ContextCheckpoint, StoreError> {
         Ok(self.log()?.context().checkpoint.clone())
     }

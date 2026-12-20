@@ -548,7 +548,7 @@ fn secure_modes() {
     let _ = reserved(&st, None, None, "P1", &cwd).unwrap();
     assert!(!st.session_dir.exists());
     assert_eq!(
-        std::fs::metadata(st.session_root())
+        std::fs::metadata(st.session_dir().parent().unwrap())
             .unwrap()
             .permissions()
             .mode()
@@ -556,7 +556,7 @@ fn secure_modes() {
         0o700
     );
     for name in [".key", "s10.0001.log"] {
-        let m = std::fs::symlink_metadata(st.session_root().join(name)).unwrap();
+        let m = std::fs::symlink_metadata(st.session_dir().parent().unwrap().join(name)).unwrap();
         assert!(m.is_file());
         assert_eq!(m.permissions().mode() & 0o777, 0o600);
     }
@@ -1457,7 +1457,7 @@ fn admitted_live_bytes_are_digest_only_after_authenticated_reopen() {
     // (NOT the context/ artifacts, which legitimately retain the admitted bytes) must never
     // carry the result_live key nor the raw fixture bytes.
     let mut durable = Vec::new();
-    for entry in std::fs::read_dir(st2.session_root()).unwrap() {
+    for entry in std::fs::read_dir(st2.session_dir().parent().unwrap()).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
         if !entry.file_type().unwrap().is_file() {
