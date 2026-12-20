@@ -162,7 +162,13 @@ impl Turn {
     }
     fn telemetry(&mut self, frame: &Record) -> Result<()> {
         let telemetry = Telemetry::decode(frame)?;
-        if let Some(value) = telemetry.0.get("stream_retry") {
+        if let Some(value) = telemetry.0.get("rejected_send") {
+            let sent = self.sent.take().ok_or(StoreError::Transition)?;
+            if value.as_str() != Some(&sent.identity) {
+                return Err(StoreError::Transition);
+            }
+            self.phase = Phase::Ready;
+        } else if let Some(value) = telemetry.0.get("stream_retry") {
             let record: crate::session::StreamRetryRecord =
                 serde_json::from_value(value.clone()).map_err(|_| StoreError::Transition)?;
             let sent = self.sent.take().ok_or(StoreError::Transition)?;

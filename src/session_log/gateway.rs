@@ -130,3 +130,50 @@ impl Store {
         self.commit_turn(turn.clone(), batch, 0, false)
     }
 }
+
+impl Store {
+    pub(crate) fn publish_render_contract(
+        &mut self,
+        r: &Request,
+        contract: &crate::context_gateway::RenderPublication,
+    ) -> Result<bool> {
+        let turn = self.current(r)?;
+        let value = serde_json::to_value(contract)
+            .map_err(|_| super::StoreError::Invalid("render contract"))?;
+        if turn.policy.as_ref().unwrap_or(&self.head.policy).0 == value {
+            return Ok(false);
+        }
+        let mut batch = Batch::new(&self.log, Some(turn.tip));
+        batch.push(&super::policy::Delta::Binding(Policy(value)))?;
+        self.commit_turn(turn.clone(), batch, 0, false)?;
+        Ok(true)
+    }
+    pub(crate) fn conversation_send(
+        &mut self,
+        r: &Request,
+        mut intent: SendIntent,
+    ) -> Result<super::SendPermit> {
+        let turn = self.current(r)?;
+        let policy = turn.policy.as_ref().unwrap_or(&self.head.policy);
+        if policy.0.get("contract_hash").and_then(|v| v.as_str())
+            != Some(intent.contract_hash.as_str())
+            || intent.kind != TurnKind::Conversation
+        {
+            return Err(super::StoreError::Transition);
+        }
+        intent.identity = format!(
+            "{}:{}:{}:{}",
+            self.log.name,
+            self.journal_id(),
+            r.branch_id,
+            turn.sends.len() + 1
+        );
+        self.send_intent(r, intent)
+    }
+    pub(crate) fn reject_send(&mut self, r: &Request, identity: &str) -> Result<()> {
+        let turn = self.current(r)?;
+        let mut batch = Batch::new(&self.log, Some(turn.tip));
+        batch.push(&Telemetry(serde_json::json!({"rejected_send":identity})))?;
+        self.commit_turn(turn.clone(), batch, 0, false)
+    }
+}

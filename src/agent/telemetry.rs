@@ -186,16 +186,6 @@ impl Turn<'_> {
         }
     }
 
-    pub(super) fn persist_observations(
-        &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-    ) -> Result<(), RoundFailure> {
-        store
-            .record_telemetry(reserved, &self.snapshot_observations(store))
-            .map_err(RoundFailure::RetryStore)
-    }
-
     pub(super) fn snapshot_observations(&self, store: &SessionStore) -> Telemetry {
         let mut telemetry = self.observations.borrow().clone();
         telemetry.turn_wall_ms = millis(self.started.elapsed());

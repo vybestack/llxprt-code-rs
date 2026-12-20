@@ -11,11 +11,14 @@ pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
 pub const MAX_BRANCHES: usize = 4096;
 pub const MAX_TOOL_ENTRIES: usize = 20_000;
 
+mod gateway;
 pub(crate) mod keyed_digest;
 mod output_ownership;
 mod paths;
 pub(crate) mod records;
 mod telemetry;
+mod turn;
+pub use turn::ToolResultProjection;
 mod version;
 pub(crate) use output_ownership::validate_diagnostic_destination;
 pub use paths::is_safe_component;

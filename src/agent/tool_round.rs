@@ -68,9 +68,6 @@ impl super::Turn<'_> {
                 })?;
         }
         self.enforce_usage(store, reserved, &attempt.rounds, &attempt.usage)?;
-        store
-            .checkpoint(reserved, &attempt.rounds)
-            .map_err(AgentError::from_store)?;
         self.update_profile_usage(&attempt.usage);
         self.profile_store(store, "session_written", attempt.rounds.len(), None)?;
         Ok(truncated)
@@ -84,7 +81,6 @@ impl super::Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<(), AgentError> {
-        let session = (store, reserved);
         for (index, call) in calls.iter().enumerate() {
             let position = (index, calls.len());
             self.update_profile_usage(&attempt.usage);
@@ -97,27 +93,8 @@ impl super::Turn<'_> {
                     ..Default::default()
                 },
             )?;
-            let outcome = store
-                .with_tool_lease(reserved, || {
-                    self.execute_one_call(config, session, attempt, round, call, position)
-                })
-                .unwrap_or_else(|error| Err(ToolCallFailure::Session(error)));
-            let outcome = in_flight::finish(store, reserved, outcome);
+            let outcome = self.execute_one_call(config, store, attempt, round, call, position);
             if let Err(failure) = outcome {
-                // Calls enter the round only after execution and result admission.
-                // Publish that prefix on failure too, never the unexecuted suffix.
-                // SessionStore::fail strips live projections from its durable copy.
-                if !round.calls.is_empty()
-                    || round.continuation.is_some()
-                    || !round.thinking.is_empty()
-                {
-                    attempt.rounds.push(RoundRecord {
-                        thinking: std::mem::take(&mut round.thinking),
-                        continuation: round.continuation.take(),
-                        assistant: std::mem::take(&mut round.assistant),
-                        calls: std::mem::take(&mut round.calls),
-                    });
-                }
                 return Err(self.tool_failure(store, reserved, failure, &attempt.rounds));
             }
             store
@@ -128,12 +105,6 @@ impl super::Turn<'_> {
                 round_index,
                 round.calls.last().expect("admitted call record"),
             ) {
-                attempt.rounds.push(RoundRecord {
-                    thinking: std::mem::take(&mut round.thinking),
-                    continuation: round.continuation.take(),
-                    assistant: std::mem::take(&mut round.assistant),
-                    calls: std::mem::take(&mut round.calls),
-                });
                 return Err(self.dead(store, reserved, "transcript", &error, &attempt.rounds));
             }
             self.update_profile_usage(&attempt.usage);
@@ -165,14 +136,7 @@ impl super::Turn<'_> {
         rounds: &[RoundRecord],
     ) -> AgentError {
         match failure {
-            ToolCallFailure::Session(error) => self.dead_coded(
-                store,
-                reserved,
-                crate::envelope::Code::Session,
-                "session",
-                &error.to_string(),
-                rounds,
-            ),
+            ToolCallFailure::Session(error) => AgentError::from_store(error),
             ToolCallFailure::Invalid(error) => {
                 self.dead(store, reserved, "invalid-tool-call", &error, rounds)
             }

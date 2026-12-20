@@ -155,7 +155,7 @@ impl Store {
         let end = turn.end(outcome)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));
         if let Some(value) = telemetry {
-            if value.0.get("stream_retry").is_some() {
+            if value.0.get("stream_retry").is_some() || value.0.get("rejected_send").is_some() {
                 return Err(StoreError::Invalid("reserved telemetry tag"));
             }
             batch.push(&value)?;

@@ -1,8 +1,8 @@
 //! The only agent-to-provider dispatch boundary, for every transport attempt.
 use super::*;
-use crate::context_gateway::{
-    self as gateway, Capability, Command, RenderPublication, SendIntent, TurnKind,
-};
+use crate::context_gateway::{self as gateway, Capability, RenderPublication, TurnKind};
+
+use crate::session_log::records::SendIntent;
 
 impl Turn<'_> {
     pub(super) fn gateway_round(
@@ -72,14 +72,20 @@ impl Turn<'_> {
             contract_hash: &publication.contract_hash,
         };
         self.restore_baseline(store, reserved, requests, &basis)?;
-        store
-            .record_provider_boundary()
-            .map_err(RoundFailure::RetryStore)?;
+        let admission = self.admission(&requests.shape(), tools, &basis);
         let intent = SendIntent {
             identity: String::new(),
             branch: reserved.branch_id.clone(),
-            owner: reserved.owner.clone(),
-            epoch,
+            attempt: reserved.attempt,
+            // The protocol uses a nonzero fence. Projection and cache coordinates
+            // continue to use the generation-local, zero-based context version.
+            epoch: epoch
+                .checked_add(1)
+                .ok_or_else(|| RoundFailure::Model("epoch overflow".into()))?,
+            size: admission.neutral_bytes as u64,
+            estimated_input: admission.estimate.tokens,
+            retry: 0,
+            prefix: None,
             context_version: epoch,
             request_hash: publication
                 .request_hash_from(&mut *requests.source(), epoch)
@@ -94,15 +100,14 @@ impl Turn<'_> {
         let permit = store
             .provider_intent(reserved, intent)
             .map_err(RoundFailure::RetryStore)?;
-        let admitted = store
-            .admit_send(reserved, permit)
-            .map_err(RoundFailure::RetryStore)?;
-        crate::context_kernel::security::legal_quotes_from(&mut *requests.source())
-            .map_err(|e| RoundFailure::Model(e.to_string()))?;
+        let admitted = permit.consume();
         let reply = match self.round_once(requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
-                Self::reject_send(store, reserved, admitted.identity)?;
+                // A scheduled SSE retry records its own rejection with the schedule.
+                if !matches!(error, RoundFailure::StreamInterrupted(_)) {
+                    Self::reject_send(store, reserved, admitted.identity)?;
+                }
                 return Err(error);
             }
         };
@@ -114,8 +119,6 @@ impl Turn<'_> {
         finish_check(&reply).map_err(RoundFailure::FinishReason)?;
         validate_calls(&mut std::collections::HashSet::new(), &reply)
             .map_err(RoundFailure::InvalidToolCall)?;
-        // This live lease check suppresses a response from an old owner before any
-        // response bytes, execution intent, transcript, or world effect are released.
         self.admit_reply(store, reserved, &admitted.identity, &reply)?;
         self.accept_reply(&basis, requests.len());
         Ok(reply)
@@ -126,7 +129,7 @@ impl Turn<'_> {
         identity: String,
     ) -> Result<(), RoundFailure> {
         store
-            .provider_command(reserved, Command::Reject { identity })
+            .reject_send(reserved, &identity)
             .map_err(RoundFailure::RetryStore)
     }
     fn check_environment_projection(
@@ -162,7 +165,6 @@ impl Turn<'_> {
         identity: &str,
         reply: &LlmResult,
     ) -> Result<(), RoundFailure> {
-        let bytes = serde_json::to_vec(&reply).map_err(|e| RoundFailure::Model(e.to_string()))?;
         let executions = reply
             .calls
             .iter()
@@ -181,7 +183,13 @@ impl Turn<'_> {
             })
             .collect();
         store
-            .admit_provider_response(reserved, identity, bytes, executions)
+            .admit_provider_response(
+                reserved,
+                identity,
+                reply,
+                executions,
+                self.latest_usage.get().input,
+            )
             .map_err(RoundFailure::RetryStore)?;
         Ok(())
     }

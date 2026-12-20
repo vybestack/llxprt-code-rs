@@ -378,10 +378,7 @@ impl CodingAgent {
     ) -> Result<CompletedRun, AgentError> {
         let mut tool_count = 0usize;
         let mut zero_call_tail = 0u64;
-        for ordinal in 0..reserved.round_count {
-            let round = store
-                .read_archived_round(&reserved.branch_id, ordinal)
-                .map_err(AgentError::from_store)?;
+        for round in store.rounds(reserved).map_err(AgentError::from_store)? {
             tool_count += round.calls.iter().filter(|call| !call.refused).count();
             if round.calls.is_empty() {
                 zero_call_tail = zero_call_tail.saturating_add(1);
@@ -439,39 +436,63 @@ impl CodingAgent {
             run.telemetry = Some(Box::new(telemetry));
             return Ok(run);
         }
-        if self.unattended && !self.backend.provider_class().unattended() {
-            return Err(AgentError::new(
+        let turn = if self.unattended && !self.backend.provider_class().unattended() {
+            Err(AgentError::new(
                 crate::envelope::Code::Config,
                 "provider-class",
                 "provider class does not support unattended operation",
-            ));
-        }
-        match Turn::new(self) {
+            ))
+        } else {
+            Turn::new(self)
+        };
+        match turn {
             Ok(turn) => {
                 turn.observations.borrow_mut().materialized_history_bytes =
                     estimate_history_bytes(&reserved.history) as u64;
-                let mut result = turn.run_reserved(store, reserved);
-                let active = turn.active(store, reserved);
-                let (store, reserved) = active.pair();
-                let telemetry = turn.snapshot_observations(store);
-                if let Err(error) = store.record_telemetry(reserved, &telemetry) {
-                    result = Err(AgentError::from_store(error));
-                }
-                match &mut result {
-                    Ok(run) => run.telemetry = Some(Box::new(telemetry)),
-                    Err(error) => error.telemetry = Some(Box::new(telemetry)),
-                }
-                result
+                turn.run_reserved(store, reserved)
             }
             Err(error) => {
-                let mut error =
-                    self.dead_coded(store, reserved, error.code, error.key, &error.message, &[]);
                 let mut telemetry = crate::telemetry::Telemetry::default();
                 store.observe_store(&mut telemetry);
-                error.telemetry = Some(Box::new(telemetry));
-                Err(error)
+                self.close_run(store, reserved, Err(error), telemetry, None)
             }
         }
+    }
+
+    fn close_run(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        mut result: Result<CompletedRun, AgentError>,
+        telemetry: crate::telemetry::Telemetry,
+        elapsed: Option<std::time::Duration>,
+    ) -> Result<CompletedRun, AgentError> {
+        // No further append is legal on a poisoned log, even a failure close.
+        let close = match &result {
+            Ok(run) => store.finalize(reserved, &run.summary, &telemetry),
+            Err(e) if e.envelope_code == Some("session-append-durability-unknown") => Ok(()),
+            Err(e) => store.fail(
+                reserved,
+                &crate::redact::scrub_and_bound(&e.message, &self.secrets),
+                &telemetry,
+            ),
+        };
+        match close {
+            Err(e) => result = Err(AgentError::from_store(e)),
+            Ok(()) if result.is_ok() => {
+                if let Err(error) =
+                    self.profile_store(store, "session_written", telemetry.rounds.len(), elapsed)
+                {
+                    result = Err(error);
+                }
+            }
+            Ok(()) => (),
+        }
+        match &mut result {
+            Ok(run) => run.telemetry = Some(Box::new(telemetry)),
+            Err(e) => e.telemetry = Some(Box::new(telemetry)),
+        }
+        result
     }
 }
 impl Turn<'_> {
@@ -480,10 +501,19 @@ impl Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<CompletedRun, AgentError> {
-        self.run_live(store, reserved).map_err(|mut error| {
+        let result = self.run_live(store, reserved).map_err(|mut error| {
             error.retry_attempts = Some(self.retry_attempts.get());
             error
-        })
+        });
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
+        self.close_run(
+            store,
+            reserved,
+            result,
+            self.snapshot_observations(store),
+            Some(self.started.elapsed()),
+        )
     }
 
     fn run_live(
@@ -535,14 +565,12 @@ impl Turn<'_> {
         mut requests: History,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
-        self.renew(store, reserved)?;
         self.check_request_budget(store, reserved, &requests, tools, &[])?;
         // A first completion cut by the output cap is re-issued once here, before any
         // round exists: the truncated bytes never join the request list or the transcript.
         let current = self.first_completion(store, reserved, &mut requests, tools)?;
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
-        self.renew(store, reserved)?;
         self.check_finish(store, reserved, &current, &[])?;
         let usage = TurnUsage {
             assistant_bytes: current.assistant_bytes(),
@@ -593,7 +621,7 @@ impl Turn<'_> {
     fn execute_one_call(
         &self,
         config: &crate::tools::ToolConfig,
-        session: (&SessionStore, &ReservedRequest),
+        store: &SessionStore,
         attempt: &mut AttemptState,
         round: &mut RoundRecord,
         call: &ToolCall,
@@ -602,7 +630,6 @@ impl Turn<'_> {
         // `position` is `(index, total)` packed into one argument so the call site and
         // the signature stay inside clippy's argument budget now that the session store
         // handle is threaded in for pre-entry compaction.
-        let (store, reserved) = session;
         let (index, total) = position;
         let remaining_output = self
             .output_caps
@@ -629,13 +656,7 @@ impl Turn<'_> {
             remaining_output.saturating_sub(notice.len().saturating_add(2))
         };
         let tool_started = std::time::Instant::now();
-        let (ok, raw_text) = self.dispatch_recorded(
-            config,
-            (store, reserved, attempt.rounds.len() + 1),
-            call,
-            parsed,
-            body_budget,
-        )?;
+        let (ok, raw_text) = self.dispatch_recorded(config, call, parsed, body_budget);
         self.observe_tool(
             attempt.rounds.len() + 1,
             call,
@@ -659,7 +680,7 @@ impl Turn<'_> {
         // representation the round and checkpoint keep.
         let projection = store
             .compact_tool_result(&call.name, &text)
-            .map_err(|error| ToolCallFailure::Invalid(error.to_string()))?;
+            .map_err(ToolCallFailure::Session)?;
         attempt.usage.output_bytes = attempt
             .usage
             .output_bytes
@@ -690,7 +711,6 @@ impl Turn<'_> {
         )?;
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
-        self.renew(store, reserved)?;
         let current = self.provider_round_with_recovery(
             store,
             reserved,
@@ -700,7 +720,6 @@ impl Turn<'_> {
         )?;
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
-        self.renew(store, reserved)?;
         attempt.usage.assistant_bytes = attempt
             .usage
             .assistant_bytes
@@ -734,16 +753,7 @@ impl Turn<'_> {
             assistant: summary.clone(),
             calls: Vec::new(),
         });
-        store
-            .finalize(reserved, &summary, &attempt.rounds)
-            .map_err(AgentError::from_store)?;
         self.update_profile_usage(&attempt.usage);
-        self.profile_store(
-            store,
-            "session_written",
-            attempt.rounds.len(),
-            Some(self.started.elapsed()),
-        )?;
         Ok(CompletedRun {
             telemetry: None,
             turn: reserved.turn,
@@ -764,15 +774,6 @@ impl Turn<'_> {
             replayed: false,
             retry_attempts: self.retry_attempts.get(),
         })
-    }
-
-    /// The `finished` round, e.g. the final summary request, is also a model request: renew
-    /// around it too.
-    fn renew(&self, store: &SessionStore, reserved: &ReservedRequest) -> Result<(), AgentError> {
-        store
-            .renew_lease(reserved)
-            .map_err(AgentError::from_store)?;
-        self.profile_store(store, "session_written", 0, None)
     }
 }
 

@@ -281,7 +281,13 @@ impl Projection {
             RecordKind::ToolResult => self.complete(ToolResult::decode(frame)?)?,
             RecordKind::Telemetry => {
                 let mut telemetry = Telemetry::decode(frame)?;
-                if let Some(value) = telemetry.0.get_mut("stream_retry") {
+                if let Some(value) = telemetry.0.get("rejected_send") {
+                    let send = self.intent()?;
+                    if value.as_str() != Some(&send.identity) {
+                        return Err(StoreError::Corrupt);
+                    }
+                    send.status = Status::Rejected;
+                } else if let Some(value) = telemetry.0.get_mut("stream_retry") {
                     self.intent()?.status = Status::Rejected;
                     self.retries.push(
                         serde_json::from_value(value.take()).map_err(|_| StoreError::Corrupt)?,

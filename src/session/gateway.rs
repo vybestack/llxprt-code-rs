@@ -1,0 +1,62 @@
+use super::*;
+use crate::context_gateway::{ExecutionIntent, RenderPublication};
+use session_log::{
+    records::SendIntent, AdmittedCall, CalibrationPair, InheritedPrefix, SendPermit,
+};
+
+impl SessionStore {
+    pub(crate) fn publish_render_contract(
+        &self,
+        r: &ReservedRequest,
+        publication: RenderPublication,
+    ) -> Result<bool, StoreError> {
+        publication
+            .validate()
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        Ok(self
+            .log()?
+            .publish_render_contract(&r.request, &publication)?)
+    }
+    pub(crate) fn provider_intent(
+        &self,
+        r: &ReservedRequest,
+        intent: SendIntent,
+    ) -> Result<SendPermit, StoreError> {
+        Ok(self.log()?.conversation_send(&r.request, intent)?)
+    }
+    pub(crate) fn reject_send(
+        &self,
+        r: &ReservedRequest,
+        identity: &str,
+    ) -> Result<(), StoreError> {
+        Ok(self.log()?.reject_send(&r.request, identity)?)
+    }
+    pub(crate) fn admit_provider_response(
+        &self,
+        r: &ReservedRequest,
+        identity: &str,
+        reply: &crate::adapter::LlmResult,
+        executions: Vec<ExecutionIntent>,
+        input: Option<u64>,
+    ) -> Result<(), StoreError> {
+        Ok(self
+            .log()?
+            .admit_measured_reply(&r.request, identity, reply, executions, input)?)
+    }
+    pub(crate) fn calibration_pairs(&self) -> Result<Vec<CalibrationPair>, StoreError> {
+        Ok(self.log()?.calibration_pairs()?)
+    }
+    pub(crate) fn inherited_prefix(
+        &self,
+        branch: &str,
+        parent: &str,
+    ) -> Result<Option<InheritedPrefix>, StoreError> {
+        Ok(self.log()?.inherited_prefix(branch, parent)?)
+    }
+    pub(crate) fn last_admitted_call(
+        &self,
+        branch: &str,
+    ) -> Result<Option<AdmittedCall>, StoreError> {
+        Ok(self.log()?.last_admitted_call(branch)?)
+    }
+}
