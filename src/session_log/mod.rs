@@ -72,3 +72,7 @@ pub enum LogError {
     #[error("log changed or write failed; reopen before appending")]
     Stale,
 }
+
+#[cfg(test)]
+mod payload_tests;
+pub mod records;

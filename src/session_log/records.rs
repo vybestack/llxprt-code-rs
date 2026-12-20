@@ -1,0 +1,238 @@
+//! Bodies are JSON inside the authenticated frame. The kind lives only in the frame.
+use super::{Offset, Record, RecordKind, MAX_BODY_SIZE};
+use crate::{
+    adapter::LlmUsage,
+    context_gateway::{ExecutionIntent, ProviderClass, TurnKind},
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::io::{self, Write};
+
+impl Serialize for Offset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.get())
+    }
+}
+impl<'de> Deserialize<'de> for Offset {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(u64::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PayloadError {
+    #[error("unexpected record kind")]
+    Kind,
+    #[error("{0:?} exceeds its encoded size limit")]
+    Limit(RecordKind),
+    #[error("invalid {0:?} payload")]
+    Json(RecordKind),
+}
+
+struct Bounded {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+impl Write for Bounded {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub trait Payload: Serialize + DeserializeOwned {
+    const KIND: RecordKind;
+    const LIMIT: usize;
+    fn encode(&self) -> Result<Vec<u8>, PayloadError> {
+        let mut out = Bounded {
+            bytes: Vec::new(),
+            limit: Self::LIMIT,
+        };
+        serde_json::to_writer(&mut out, self).map_err(|err| {
+            if err.is_io() {
+                PayloadError::Limit(Self::KIND)
+            } else {
+                PayloadError::Json(Self::KIND)
+            }
+        })?;
+        Ok(out.bytes)
+    }
+    fn decode(frame: &Record) -> Result<Self, PayloadError> {
+        if frame.kind != Self::KIND {
+            return Err(PayloadError::Kind);
+        }
+        if frame.body.len() > Self::LIMIT {
+            return Err(PayloadError::Limit(Self::KIND));
+        }
+        serde_json::from_slice(&frame.body).map_err(|_| PayloadError::Json(Self::KIND))
+    }
+}
+
+impl Payload for TurnStart {
+    const KIND: RecordKind = RecordKind::TurnStart;
+    const LIMIT: usize = 4 * 1024 * 1024;
+}
+impl Payload for Message {
+    const KIND: RecordKind = RecordKind::Message;
+    const LIMIT: usize = MAX_BODY_SIZE;
+}
+impl Payload for SendIntent {
+    const KIND: RecordKind = RecordKind::SendIntent;
+    const LIMIT: usize = 8192;
+}
+impl Payload for Reply {
+    const KIND: RecordKind = RecordKind::Reply;
+    const LIMIT: usize = MAX_BODY_SIZE;
+}
+impl Payload for ToolStart {
+    const KIND: RecordKind = RecordKind::ToolStart;
+    const LIMIT: usize = 4096;
+}
+impl Payload for ToolResult {
+    const KIND: RecordKind = RecordKind::ToolResult;
+    const LIMIT: usize = MAX_BODY_SIZE;
+}
+impl Payload for Policy {
+    const KIND: RecordKind = RecordKind::Policy;
+    const LIMIT: usize = 64 * 1024;
+}
+impl Payload for Telemetry {
+    const KIND: RecordKind = RecordKind::Telemetry;
+    const LIMIT: usize = 1024 * 1024;
+}
+impl Payload for TurnEnd {
+    const KIND: RecordKind = RecordKind::TurnEnd;
+    const LIMIT: usize = 8 * 1024 * 1024;
+}
+impl Payload for Head {
+    const KIND: RecordKind = RecordKind::Head;
+    const LIMIT: usize = 256 * 1024;
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub cwd: String,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TurnStart {
+    pub turn: u32,
+    pub attempt: u32,
+    pub branch: String,
+    pub prompt: String,
+    pub prompt_digest: String,
+    pub workspace: Workspace,
+    pub settings_digest: [u8; 32],
+    pub parent: Option<Offset>,
+}
+
+pub type Message = serdes_ai::core::ModelRequest;
+
+/// Logical transport coordinates, independent of the file location and process.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SendIntent {
+    pub identity: String,
+    pub branch: String,
+    pub epoch: u64,
+    pub context_version: u64,
+    pub allowance: usize,
+    pub class: ProviderClass,
+    pub kind: TurnKind,
+    pub attempt: u32,
+    pub request_hash: String,
+    pub contract_hash: String,
+    pub size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Reply {
+    pub identity: String,
+    /// Exact UTF-8 JSON bytes of the validated adapter LlmResult.
+    pub response: String,
+    pub usage: LlmUsage,
+    pub executions: Vec<ExecutionIntent>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolStart {
+    pub id: String,
+    pub name: String,
+    pub argument_digest: [u8; 32],
+    pub read_only: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ToolResult {
+    pub id: String,
+    pub ok: bool,
+    pub refused: bool,
+    pub compact: String,
+    /// Admitted, sanitized output only. Never persist quarantined bytes.
+    pub live: Option<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Policy(pub serde_json::Value);
+#[derive(Serialize, Deserialize)]
+pub struct Telemetry(pub serde_json::Value);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Totals {
+    pub rounds: usize,
+    pub tool_entries: usize,
+    pub assistant_bytes: usize,
+    pub argument_bytes: usize,
+    pub result_bytes: usize,
+    pub request_bytes: u64,
+    pub reply_bytes: u64,
+    pub request_tokens: u64,
+    pub response_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Interruption {
+    SendIntent(String),
+    ToolStart(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    Completed { summary: String },
+    Failed { error: String },
+    Interrupted { reason: Option<Interruption> },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEnd {
+    pub start: Offset,
+    pub outcome: Outcome,
+    pub totals: Totals,
+}
+
+/// Keep retry metadata here so reservation need not open the failed branch.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LastAttempt {
+    pub turn: u32,
+    pub attempt: u32,
+    pub parent: Option<Offset>,
+    pub prompt_hash: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Head {
+    pub active_tip: Option<Offset>,
+    pub latest_completed: Option<Offset>,
+    pub next_branch_seq: u64,
+    pub first_turn: u32,
+    pub turn_count: u64,
+    pub totals: Totals,
+    pub policy: Policy,
+    pub workspace: Workspace,
+    pub last_attempt: Option<LastAttempt>,
+}
