@@ -1,0 +1,167 @@
+use super::{
+    format::{RecordHeader, OVERHEAD},
+    reader,
+    records::*,
+    store::{Batch, Result},
+    Offset, Record, RecordKind, Request, Store, StoreError,
+};
+use crate::{adapter::user_request, limits::prompt_digest, session::MAX_PROMPT_BYTES};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+struct Completed {
+    offset: Offset,
+    end: TurnEnd,
+    start: TurnStart,
+}
+
+impl Store {
+    pub fn start_request(
+        &mut self,
+        turn: Option<u32>,
+        branch: Option<&str>,
+        prompt: &str,
+        cwd: &Path,
+    ) -> Result<Request> {
+        self.idle()?;
+        if prompt.len() > MAX_PROMPT_BYTES || Workspace::resolve(cwd)? != self.head.workspace {
+            return Err(StoreError::Invalid("prompt size or workspace identity"));
+        }
+        let tip = match branch {
+            Some(label) => Some(self.branch_end(label)?),
+            None => self.head.latest_completed,
+        };
+        let mut selected = tip.map(|pos| self.completed(pos)).transpose()?;
+        let next = match &selected {
+            Some(c) => c.start.turn.checked_add(1).ok_or(StoreError::Limit)?,
+            None => self.head.first_turn,
+        };
+        let target = turn.unwrap_or(next);
+        if target < self.head.first_turn || (selected.is_some() && target > next) {
+            return Err(StoreError::Invalid("turn outside selected lineage"));
+        }
+        let mut parent = tip;
+        let mut previous = 0;
+        while let Some(c) = selected {
+            if c.start.turn < target {
+                break;
+            }
+            parent = c.start.parent;
+            if c.start.turn == target {
+                if c.start.prompt == prompt {
+                    return self.replay(c);
+                }
+                previous = c.start.attempt;
+                break;
+            }
+            selected = parent.map(|pos| self.completed(pos)).transpose()?;
+        }
+        let last = self
+            .head
+            .last_attempt
+            .as_ref()
+            .filter(|a| a.turn == target && a.parent == parent);
+        let retry = self.head.active_tip != self.head.latest_completed
+            && last.is_some_and(|a| a.prompt_hash == <[u8; 32]>::from(Sha256::digest(prompt)));
+        let attempt = previous
+            .max(last.map_or(0, |a| a.attempt))
+            .checked_add(1)
+            .ok_or(StoreError::Limit)?;
+        let start = TurnStart {
+            turn: target,
+            attempt,
+            branch: format!("b{}", self.head.next_branch_seq),
+            prompt: prompt.into(),
+            prompt_digest: prompt_digest(prompt),
+            workspace: self.head.workspace.clone(),
+            settings_digest: self.settings_digest,
+            parent,
+        };
+        let mut batch = Batch::new(&self.log, parent);
+        batch.push(&start)?;
+        batch.push(&user_request(prompt))?;
+        if let Some(policy) = &self.pending_policy {
+            batch.push(policy)?;
+        }
+        let mut active = self.begin(&batch.frames[0])?;
+        active.request.retry = retry;
+        let request = active.request.clone();
+        self.commit_turn(active, batch, 1, false)?;
+        self.pending_policy = None;
+        Ok(request)
+    }
+
+    fn completed(&self, pos: Offset) -> Result<Completed> {
+        let end = TurnEnd::decode(&self.log.read_at(pos)?)?;
+        if !matches!(end.outcome, Outcome::Completed { .. }) {
+            return Err(StoreError::Invalid("branch did not complete"));
+        }
+        if end.start >= pos {
+            return Err(StoreError::Corrupt);
+        }
+        let frame = self.log.read_at(end.start)?;
+        let start = self.read_start(&frame)?;
+        Ok(Completed {
+            offset: pos,
+            end,
+            start,
+        })
+    }
+    pub(super) fn read_start(&self, frame: &Record) -> Result<TurnStart> {
+        let start = TurnStart::decode(frame)?;
+        if start.parent != frame.back
+            || start.turn < self.head.first_turn
+            || start.attempt == 0
+            || start.prompt.len() > MAX_PROMPT_BYTES
+            || start.prompt_digest != prompt_digest(&start.prompt)
+            || start.workspace != self.head.workspace
+        {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(start)
+    }
+    fn replay(&self, c: Completed) -> Result<Request> {
+        let Outcome::Completed { summary } = c.end.outcome else {
+            return Err(StoreError::Corrupt);
+        };
+        Ok(Request {
+            branch_id: c.start.branch,
+            turn: c.start.turn,
+            attempt: c.start.attempt,
+            replay: true,
+            retry: false,
+            round_count: c.end.totals.rounds,
+            summary,
+            prompt: c.start.prompt,
+            start: c.end.start,
+            end: Some(c.offset),
+            file_salt: self.file_salt()?,
+        })
+    }
+    // Only explicit selection scans physical headers. Authenticate candidate starts
+    // and the selected end, never decode unrelated reply or message bodies.
+    fn branch_end(&self, label: &str) -> Result<Offset> {
+        let mut pos = Offset::FIRST.get();
+        let mut selected = None;
+        while pos < self.log.end {
+            let header = RecordHeader::decode(reader::read(&self.log.file, pos)?)?;
+            let offset = Offset::new(pos)?;
+            if header.kind == RecordKind::TurnStart {
+                if selected.is_some() {
+                    return Err(StoreError::Corrupt);
+                }
+                if self.read_start(&self.log.read_at(offset)?)?.branch == label {
+                    selected = Some(offset);
+                }
+            } else if header.kind == RecordKind::TurnEnd && selected.is_some() {
+                let frame = self.log.read_at(offset)?;
+                if Some(TurnEnd::decode(&frame)?.start) != selected {
+                    return Err(StoreError::Corrupt);
+                }
+                return Ok(offset);
+            }
+            pos += (OVERHEAD + header.body_len()) as u64;
+        }
+        Err(StoreError::Invalid("unknown branch"))
+    }
+}

@@ -1,0 +1,66 @@
+use super::{
+    records::*,
+    store::{Batch, Result},
+    Record, RecordKind, Store, StoreError,
+};
+
+impl Store {
+    pub(super) fn recover(&mut self) -> Result<()> {
+        let scan = self.log.scan_back_to(RecordKind::Head)?;
+        if let Some(frame) = scan.found {
+            let head = Head::decode(&frame)?;
+            if head.workspace != self.head.workspace {
+                return Err(StoreError::Invalid("workspace identity"));
+            }
+            if head.active_tip != frame.back
+                || head.next_branch_seq == 0
+                || head.first_turn == 0
+                || head.latest_completed.is_some_and(|p| p >= frame.offset)
+            {
+                return Err(StoreError::Corrupt);
+            }
+            self.head = head;
+        }
+        if let Some((start, rest)) = scan.suffix.split_first() {
+            self.restore_turn(start, rest)?;
+        }
+        Ok(())
+    }
+    fn restore_turn(&mut self, start: &Record, rest: &[Record]) -> Result<()> {
+        let mut turn = self.begin(start)?;
+        let (closing, events) = match rest.split_last() {
+            Some((frame, events)) if frame.kind == RecordKind::TurnEnd => (Some(frame), events),
+            _ => (None, rest),
+        };
+        for frame in events {
+            turn.apply(frame).map_err(|_| StoreError::Corrupt)?;
+        }
+        let mut batch = Batch::new(
+            &self.log,
+            closing.map_or(Some(turn.tip), |f| Some(f.offset)),
+        );
+        let (pos, end) = if let Some(frame) = closing {
+            let end = TurnEnd::decode(frame)?;
+            if frame.back != Some(turn.tip) || turn.end(end.outcome.clone())? != end {
+                return Err(StoreError::Corrupt);
+            }
+            (frame.offset, end)
+        } else {
+            let end = turn.end(turn.interruption())?;
+            (batch.push(&end)?, end)
+        };
+        let head = turn.advance(
+            &self.head,
+            pos,
+            matches!(end.outcome, Outcome::Completed { .. }),
+        )?;
+        batch.push(&head)?;
+        if self.log.writable {
+            self.write(batch, true)?;
+        } else {
+            self.preview = Some(end);
+        }
+        self.head = head;
+        Ok(())
+    }
+}

@@ -76,3 +76,12 @@ pub enum LogError {
 #[cfg(test)]
 mod payload_tests;
 pub mod records;
+mod recover;
+mod reduce;
+mod reserve;
+mod store;
+#[cfg(test)]
+mod store_tests;
+mod turn;
+pub use store::{Request, Store, StoreError};
+pub use turn::SendPermit;
