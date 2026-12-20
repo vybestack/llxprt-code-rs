@@ -11,6 +11,9 @@ struct Script {
     inputs: std::rc::Rc<RefCell<Vec<String>>>,
 }
 impl ChatBackend for Script {
+    fn provider_class(&self) -> crate::context_gateway::ProviderClass {
+        crate::context_gateway::ProviderClass::StatelessAttested
+    }
     fn stream_interruption(&self) -> Option<usize> {
         self.interruption.get()
     }

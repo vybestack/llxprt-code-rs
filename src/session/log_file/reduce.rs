@@ -360,7 +360,7 @@ impl Turn {
             sent.prefix.clone().ok_or(StoreError::Corrupt)?,
         );
         let t = &mut self.totals;
-        t.rounds += 1;
+        t.rounds += usize::from(result.has_round_content());
         t.reply_bytes += reply.response.len() as u64;
         t.assistant_bytes += result.assistant_bytes();
         t.request_tokens += u128::from(reply.usage.request_tokens.unwrap_or_default());

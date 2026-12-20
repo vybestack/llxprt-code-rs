@@ -104,13 +104,7 @@ impl Turn<'_> {
         let reply = match self.round_once(requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
-                // A scheduled SSE retry records its own rejection with the schedule.
-                if !matches!(error, RoundFailure::StreamInterrupted(_)) {
-                    let retryable = matches!(&error, RoundFailure::ModelTransport(failure) if failure.permits_replay());
-                    store
-                        .reject_send(reserved, &admitted.identity, retryable)
-                        .map_err(RoundFailure::RetryStore)?;
-                }
+                Self::reject_failure(store, reserved, &admitted, &error)?;
                 return Err(error);
             }
         };
@@ -140,6 +134,25 @@ impl Turn<'_> {
         self.accept_reply(&basis, requests.len());
         Ok(reply)
     }
+    fn reject_failure(
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        admitted: &SendIntent,
+        error: &RoundFailure,
+    ) -> Result<(), RoundFailure> {
+        // A scheduled SSE retry records its own rejection with the schedule.
+        if !matches!(error, RoundFailure::StreamInterrupted(_)) {
+            let retryable = match error {
+                RoundFailure::ModelTransport(failure) => failure.permits_replay(),
+                _ => false,
+            };
+            store
+                .reject_send(reserved, &admitted.identity, retryable)
+                .map_err(RoundFailure::RetryStore)?;
+        }
+        Ok(())
+    }
+
     fn reject_send(
         store: &SessionStore,
         reserved: &ReservedRequest,
@@ -220,7 +233,7 @@ impl Turn<'_> {
             .map_err(RoundFailure::RetryStore)?;
         Ok(())
     }
-    fn render_publication(
+    pub(super) fn render_publication(
         &self,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<RenderPublication, RoundFailure> {

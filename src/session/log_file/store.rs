@@ -143,6 +143,11 @@ impl Store {
         store.recover()?;
         Ok(store)
     }
+    pub(crate) fn branch_count(&self) -> Option<u64> {
+        self.head
+            .turn_count
+            .checked_add(u64::from(self.active.is_some()))
+    }
     pub fn head(&self) -> &Head {
         &self.head
     }

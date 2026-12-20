@@ -459,7 +459,10 @@ impl SessionStore {
         let mut log = self.log()?;
         // Text-only turns have no bulk ingress, but still need a wrap-up verdict.
         let mut runtime = match runtime {
-            Some(runtime) => runtime,
+            Some(mut runtime) => {
+                runtime.policy.finish_session_window();
+                runtime
+            }
             None => {
                 let Some(active) = log.current_request()? else {
                     return Ok(());
@@ -477,11 +480,9 @@ impl SessionStore {
                         context.checkpoint.logical_time,
                     )
                     .map_err(|_| StoreError::Corrupt("invalid epoch history".into()))?;
-                runtime.policy.begin_session_window();
                 runtime
             }
         };
-        runtime.policy.finish_session_window();
         let mut checkpoint = log.context().checkpoint.clone();
         let room = ADMISSION_REGION_BUDGET.saturating_sub(checkpoint.region_admitted);
         runtime

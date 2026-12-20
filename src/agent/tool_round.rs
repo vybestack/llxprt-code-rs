@@ -206,19 +206,7 @@ mod tests {
             args_json: "[".into(),
         };
         admit_fixture(&store, &reserved, &write);
-        let mut attempt = AttemptState {
-            requests: crate::agent::history::History::resident(Vec::new()),
-            rounds: Vec::new(),
-            current: Some(fixture_reply()),
-            ids: Default::default(),
-            usage: TurnUsage {
-                assistant_bytes: 0,
-                args_bytes: 0,
-                output_bytes: 0,
-                total_calls: 0,
-            },
-            budget_exhausted: false,
-        };
+        let mut attempt = fixture_attempt();
         let mut round = RoundRecord {
             thinking: String::new(),
             continuation: None,
@@ -274,6 +262,22 @@ mod tests {
         reply.calls = vec![write.clone()];
         store.admit(reserved, &reply).unwrap();
     }
+    fn fixture_attempt() -> AttemptState {
+        AttemptState {
+            requests: crate::agent::history::History::resident(Vec::new()),
+            rounds: Vec::new(),
+            current: Some(fixture_reply()),
+            ids: Default::default(),
+            usage: TurnUsage {
+                assistant_bytes: 0,
+                args_bytes: 0,
+                output_bytes: 0,
+                total_calls: 0,
+            },
+            budget_exhausted: false,
+        }
+    }
+
     fn fixture_reply() -> LlmResult {
         LlmResult {
             continuation: None,

@@ -544,7 +544,6 @@ mod tests {
             .len();
         assert!(count >= 3);
         let mut history = History::saved(base, prompts(5 - count)).unwrap();
-        history.reindex();
         Arc::make_mut(&mut history.kept).append(&mut history.pending);
         let feed = history.feed();
 

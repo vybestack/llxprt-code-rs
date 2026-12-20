@@ -387,7 +387,7 @@ impl SessionStore {
             .to_owned()
     }
     pub fn profile_branch_count(&self) -> Option<u64> {
-        Some(self.log().ok()?.head().turn_count)
+        self.log().ok()?.branch_count()
     }
     pub(crate) fn seed_progress(&self, r: &ReservedRequest) -> Option<(usize, usize)> {
         self.inner

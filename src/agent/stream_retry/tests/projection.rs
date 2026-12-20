@@ -25,6 +25,9 @@ enum First {
 }
 
 impl ChatBackend for Wire {
+    fn provider_class(&self) -> crate::context_gateway::ProviderClass {
+        crate::context_gateway::ProviderClass::StatelessAttested
+    }
     fn stream_interruption(&self) -> Option<usize> {
         self.interrupted.get().then_some(4)
     }
@@ -117,6 +120,7 @@ fn prompt_ptr(requests: &[ModelRequest]) -> usize {
 fn setup(name: &str) -> (tempfile::TempDir, SessionStore, ReservedRequest) {
     let root = tempfile::tempdir().unwrap();
     let store = SessionStore::load_at(&SessionId::parse(name).unwrap(), root.path()).unwrap();
+    store.log().unwrap().system_message = Some(system_request("fixture instructions"));
     let reserved = store.start_request(None, None, "P", root.path()).unwrap();
     (root, store, reserved)
 }
@@ -169,6 +173,7 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
         let _entered = rt.enter();
         let evidence = "raw \"evidence\"\n\t\0".repeat(if recover { 48 } else { 1 });
         let mut requests = requests(&evidence);
+        record_durable_read(&turn, &store, &reserved, evidence.clone());
         let raw = serde_json::to_vec(&requests).unwrap();
         if recover {
             requests = recover_bound(&turn, &store, &reserved, requests, evidence);
@@ -177,7 +182,7 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
                 crate::agent::history::through_history(&mut requests, |h| turn.retry_stream(
                     h,
                     &[],
-                    (&store, &reserved, 1)
+                    (&store, &reserved, 2)
                 ))
                 .is_ok()
             );
@@ -200,7 +205,10 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
             assert_eq!(retry[0].branch, owner.branch_id);
             vec![source.pop().unwrap(), retry.pop().unwrap()]
         } else {
-            store.log().unwrap().inspect().unwrap()
+            let mut sends = store.log().unwrap().inspect().unwrap();
+            assert_eq!(sends.len(), 3);
+            assert_eq!(sends.remove(0).executions, ["read"]);
+            sends
         };
         assert_eq!(records.len(), 2);
         assert!(matches!(
@@ -228,7 +236,6 @@ fn recover_bound(
     evidence: String,
 ) -> Vec<ModelRequest> {
     let mut attempt = bound_attempt(requests, evidence);
-    record_durable_read(store, reserved, &attempt);
     turn.provider_round_with_recovery(
         store,
         reserved,
@@ -282,7 +289,19 @@ fn bound_attempt(requests: Vec<ModelRequest>, evidence: String) -> AttemptState 
     }
 }
 
-fn record_durable_read(store: &SessionStore, reserved: &ReservedRequest, attempt: &AttemptState) {
+fn record_durable_read(
+    turn: &Turn<'_>,
+    store: &SessionStore,
+    reserved: &ReservedRequest,
+    evidence: String,
+) {
+    let publication = turn
+        .render_publication(&[])
+        .unwrap_or_else(|_| panic!("invalid fixture publication"));
+    store
+        .publish_render_contract(reserved, publication)
+        .unwrap();
+    let attempt = bound_attempt(Vec::new(), evidence);
     use crate::log_fixture::Fixture;
     store.publish(reserved, &attempt.rounds[..1]).unwrap();
 }
@@ -355,6 +374,10 @@ fn send_borrows_history_and_budget_scratch_is_request_local() {
     let turn = Turn::new(&agent).unwrap();
     let mut requests = requests(&"x".repeat(8192));
     requests.extend((0..24).map(|_| user_request(&"y".repeat(8192))));
+    record_durable_read(&turn, &store, &reserved, "x".repeat(8192));
+    for prompt in &requests[4..] {
+        store.follow_up(&reserved, prompt).unwrap();
+    }
     let addresses = (requests.as_ptr() as usize, prompt_ptr(&requests));
     let mut total = 0;
     let scratch = crate::allocation_counters::test_peak(|| {
@@ -405,6 +428,10 @@ fn cancellation_and_pre_admission_refusal_restore_the_raw_prefix() {
             turn.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(10));
         }
         let mut requests = requests("tool result");
+        record_durable_read(&turn, &store, &reserved, "tool result".into());
+        let before = store.log().unwrap().inspect().unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].executions, ["read"]);
         let raw = serde_json::to_vec(&requests).unwrap();
         let result = crate::agent::history::through_history(&mut requests, |h| {
             turn.retry_stream(h, &[], (&store, &reserved, 1))
@@ -418,9 +445,20 @@ fn cancellation_and_pre_admission_refusal_restore_the_raw_prefix() {
                 Err(RoundFailure::RequestBound { limit: 1 })
             ));
             assert!(seen.borrow().is_empty());
-            assert!(store.log().unwrap().inspect().unwrap().is_empty());
+            let after = store.log().unwrap().inspect().unwrap();
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after[0].identity, before[0].identity);
+            assert_eq!(after[0].status, before[0].status);
         }
         assert_eq!(serde_json::to_vec(&requests).unwrap(), raw);
-        assert_eq!(store.snapshot().unwrap().branches[0].round_count, 0);
+        assert_eq!(store.snapshot().unwrap().branches[0].round_count, 1);
+        assert_eq!(
+            store
+                .read_archived_round(&reserved.branch_id, 0)
+                .unwrap()
+                .calls[0]
+                .id,
+            "read"
+        );
     }
 }

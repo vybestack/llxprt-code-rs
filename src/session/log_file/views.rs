@@ -344,6 +344,9 @@ impl Projection {
             serde_json::from_str(&reply.response).map_err(|_| StoreError::Corrupt)?;
         send.status = Status::Admitted;
         send.executions = reply.executions.iter().map(|c| c.id.clone()).collect();
+        if !result.has_round_content() {
+            return Ok(());
+        }
         if recover && send.kind == TurnKind::Conversation {
             self.replies
                 .push((self.rounds.len(), reply.response.into_bytes()));

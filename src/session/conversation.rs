@@ -40,6 +40,15 @@ pub struct LlmResult {
 }
 
 impl LlmResult {
+    /// A blank completion requests a forced summary. It stays in the send
+    /// history for replay but has no round content of its own.
+    pub(crate) fn has_round_content(&self) -> bool {
+        !self.calls.is_empty()
+            || !self.text.trim().is_empty()
+            || !self.thinking.is_empty()
+            || self.continuation.is_some()
+    }
+
     /// Shared assistant accounting includes the private transport representation.
     pub fn assistant_bytes(&self) -> usize {
         self.text
