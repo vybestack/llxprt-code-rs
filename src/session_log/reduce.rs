@@ -218,6 +218,11 @@ impl Turn {
         use serdes_ai::core::ModelRequestPart::*;
         let message = Message::decode(frame)?;
         self.phase = match (self.phase, message.parts.as_slice()) {
+            (Phase::Prompt, [SystemPrompt(_)])
+                if self.parent.is_none() && self.tip == self.request.start =>
+            {
+                Phase::Prompt
+            }
             (Phase::Prompt, [UserPrompt(_)]) => Phase::Ready,
             (Phase::Ready | Phase::Final, [UserPrompt(_)]) if self.retry.is_none() => Phase::Ready,
             (Phase::Assistant, [ModelResponse(_)]) if self.planned.is_empty() => Phase::Final,

@@ -91,6 +91,7 @@ pub fn run_guarded(
         .map_err(session_error)?
         .configure(Sha256::digest(settings_bytes).into(), None)
         .map_err(|e| session_error(e.into()))?;
+    store.log().map_err(session_error)?.system_message = Some(agent.system_message());
     profile_event(&profiler, "session_store_opened", Default::default())?;
     // Issue 125: the resolved digest admission floor rides onto the session store so
     // the filter registry and every CTXDIGEST record agree on what a re-fetch window

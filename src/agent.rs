@@ -330,17 +330,21 @@ impl CodingAgent {
         self.backend.request_calls()
     }
 
+    pub(crate) fn system_message(&self) -> ModelRequest {
+        system_request(&coding_system_prompt(
+            &self.cwd,
+            self.prompt_notes.as_deref().unwrap_or(""),
+            self.allow_shell,
+            self.max_tool_calls,
+        ))
+    }
+
     fn materialize_requests(
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<Vec<ModelRequest>, crate::session::StoreError> {
-        let mut requests = vec![system_request(&coding_system_prompt(
-            &self.cwd,
-            self.prompt_notes.as_deref().unwrap_or(""),
-            self.allow_shell,
-            self.max_tool_calls,
-        ))];
+        let mut requests = vec![self.system_message()];
         for (turn_index, history) in reserved.history.iter().enumerate() {
             requests.push(user_request(&history.prompt));
             let mut summary_in_round = false;

@@ -83,6 +83,11 @@ impl Store {
         };
         let mut batch = Batch::new(&self.log, parent);
         batch.push(&start)?;
+        if parent.is_none() {
+            if let Some(system) = &self.system_message {
+                batch.push(system)?;
+            }
+        }
         batch.push(&user_request(prompt))?;
         if let Some(policy) = &self.pending_policy {
             batch.push(&super::policy::Delta::Binding(policy.clone()))?;
