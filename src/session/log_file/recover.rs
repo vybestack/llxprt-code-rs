@@ -44,6 +44,20 @@ impl Store {
         for frame in events {
             turn.apply(frame).map_err(|_| StoreError::Corrupt)?;
         }
+        // A terminal conversation reply and its Message need only local finalization.
+        // Keep the original attempt until selection, never a send permit.
+        if closing.is_none() && self.log.writable && turn.has_admitted_answer() {
+            self.admitted = Some(turn);
+            return Ok(());
+        }
+        self.close_recovered(turn, closing)
+    }
+
+    pub(super) fn close_recovered(
+        &mut self,
+        turn: super::reduce::Turn,
+        closing: Option<&Record>,
+    ) -> Result<()> {
         let mut batch = Batch::new(
             &self.log,
             closing.map_or(Some(turn.tip), |f| Some(f.offset)),

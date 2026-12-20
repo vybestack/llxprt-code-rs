@@ -56,7 +56,7 @@ impl SessionStore {
         reply: &crate::session::conversation::LlmResult,
         executions: Vec<ExecutionIntent>,
         input: Option<u64>,
-        message: log_file::records::Message,
+        message: &log_file::records::Message,
     ) -> Result<(), StoreError> {
         Ok(self
             .log()?

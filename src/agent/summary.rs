@@ -43,7 +43,11 @@ impl Turn<'_> {
                 return Ok(text);
             }
             // Ordinary empty no-tool replies have not yet joined the outgoing requests.
-            attempt.requests.push(assistant_request(&current));
+            attempt.requests.push(
+                self.admitted_message
+                    .take()
+                    .unwrap_or_else(|| assistant_request(&current)),
+            );
             if current.continuation.is_some() || !current.thinking.is_empty() {
                 attempt.rounds.push(RoundRecord {
                     thinking: current.thinking,

@@ -35,6 +35,7 @@ pub(super) struct Turn {
     pub policy: Option<Policy>,
     pub context: super::ContextState,
     telemetry: bool,
+    stopped: bool,
     pub(super) bare_root: bool,
     pub sends: BTreeSet<String>,
     pub ids: BTreeSet<String>,
@@ -78,6 +79,7 @@ impl Store {
             policy: None,
             context: self.head.context.clone(),
             telemetry: false,
+            stopped: false,
             bare_root: false,
             sends: BTreeSet::new(),
             ids: BTreeSet::new(),
@@ -102,6 +104,9 @@ impl From<&ExecutionIntent> for ToolStart {
 }
 
 impl Turn {
+    pub fn has_admitted_answer(&self) -> bool {
+        self.phase == Phase::Final && self.stopped && !self.telemetry
+    }
     pub fn can_cut(&self) -> bool {
         self.phase == Phase::Ready && self.retry.is_none()
     }
@@ -365,6 +370,13 @@ impl Turn {
         t.assistant_bytes += result.assistant_bytes();
         t.request_tokens += u128::from(reply.usage.request_tokens.unwrap_or_default());
         t.response_tokens += u128::from(reply.usage.response_tokens.unwrap_or_default());
+        self.stopped = sent.kind == crate::context_gateway::TurnKind::Conversation
+            && result.calls.is_empty()
+            && !result.text.trim().is_empty()
+            && matches!(
+                result.finish_reason,
+                Some(serdes_ai::core::messages::FinishReason::Stop)
+            );
         self.answer_hash = Sha256::digest(&result.text).into();
         self.phase = Phase::Assistant;
         Ok(())

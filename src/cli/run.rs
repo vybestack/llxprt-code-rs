@@ -34,14 +34,29 @@ pub fn run_guarded(
 ) -> Result<RunOutcome, AppError> {
     let config_home = crate::config::ConfigHomeRoot::discover()
         .map_err(|error| AppError::new(Code::Config, "config-home", error))?;
+    let session_id =
+        SessionId::parse(&args.session).map_err(|m| AppError::new(Code::Usage, "session", m))?;
+    let cwd = resolve_cwd(&args)?;
+    // Lock an existing generation before stdin or provider setup. New sessions
+    // still wait for successful configuration before creating any files.
+    let root = config_home.as_path().join("code-rs-sessions");
+    if root.exists()
+        && !crate::session::log_file::discover(&root, &session_id.id)
+            .map_err(crate::session::log_file::StoreError::from)
+            .map_err(|e| session_error(e.into()))?
+            .is_empty()
+    {
+        guard.0 = Some(
+            SessionStore::open_in(&session_id, config_home.as_path(), Some(&cwd), false)
+                .map_err(session_error)?,
+        );
+    }
     let cache_output = open_cache_output(&args, &config_home)?;
     let telemetry_output = open_telemetry_output(&args, &config_home)?;
     // Issue 88: install the cancellation handlers before anything else so a `kill -TERM` on this
     // worker takes the active tool's process group with it. Best-effort; a platform that rejects
     // the registration still runs the turn.
     let _ = crate::process::install_cancellation_signal_handlers();
-    let session_id =
-        SessionId::parse(&args.session).map_err(|m| AppError::new(Code::Usage, "session", m))?;
     let prompt = match args.prompt.clone() {
         Some(prompt) => prompt,
         None => read_stdin_prompt()?,
@@ -52,7 +67,6 @@ pub fn run_guarded(
     let mut profile = resolve_run_profile(&args, settings.paths.config_root.value.as_path())?;
     apply_runtime_settings(&mut profile, &settings)?;
     profile_event(&profiler, "profile_parsed", Default::default())?;
-    let cwd = resolve_cwd(&args)?;
     let constructed = construct_backend(
         &profile,
         &session_id,
@@ -112,6 +126,10 @@ pub fn run_guarded(
     })
 }
 
+fn session_error(e: crate::session::StoreError) -> AppError {
+    AppError::new(Code::Session, "session-store", e.to_string())
+}
+
 fn open_session<'a>(
     guard: &'a mut RunGuard,
     session_id: &SessionId,
@@ -121,18 +139,18 @@ fn open_session<'a>(
     agent: &CodingAgent,
 ) -> Result<&'a SessionStore, AppError> {
     use sha2::{Digest, Sha256};
-    let session_error = |e: crate::session::StoreError| {
-        AppError::new(Code::Session, "session-store", e.to_string())
-    };
-    let store = guard.0.insert(
-        SessionStore::open_in(
-            session_id,
-            dependencies.config_home().as_path(),
-            Some(cwd),
-            false,
-        )
-        .map_err(session_error)?,
-    );
+    if guard.0.is_none() {
+        guard.0 = Some(
+            SessionStore::open_in(
+                session_id,
+                dependencies.config_home().as_path(),
+                Some(cwd),
+                false,
+            )
+            .map_err(session_error)?,
+        );
+    }
+    let store = guard.0.as_ref().expect("session opened");
     let settings_bytes = serde_json::to_vec(settings)
         .map_err(|e| AppError::new(Code::Config, "settings-json", e.to_string()))?;
     store

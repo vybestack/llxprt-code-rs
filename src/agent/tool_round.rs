@@ -23,7 +23,9 @@ impl super::Turn<'_> {
                 &attempt.rounds,
             )
         })?;
-        attempt.requests.push(assistant_request(&current));
+        attempt
+            .requests
+            .push(self.admitted_message.take().expect("admitted tool reply"));
         // Enforce the tool-call budget by executing only what fits: the model
         // gets explicit refusals for the rest, and the turn resolves through a
         // forced summary instead of dying mid-work.
@@ -59,9 +61,10 @@ impl super::Turn<'_> {
         let emitted_prefix = calls.len();
         attempt.rounds.push(round);
         for call in &attempt.rounds.last().expect("recorded round").calls[emitted_prefix..] {
-            store
-                .complete_provider_tool(reserved, call, None)
+            let message = store
+                .complete_tool_message(reserved, call, None)
                 .map_err(AgentError::from_store)?;
+            attempt.requests.push(message);
             self.emit_result(reserved.turn, attempt.rounds.len(), call)
                 .map_err(|error| {
                     self.dead(store, reserved, "transcript", &error, &attempt.rounds)
@@ -96,13 +99,14 @@ impl super::Turn<'_> {
             let outcome = self.execute_one_call(config, store, attempt, round, call, position);
             let admission = outcome
                 .map_err(|failure| self.tool_failure(store, reserved, failure, &attempt.rounds))?;
-            store
-                .complete_provider_tool(
+            let message = store
+                .complete_tool_message(
                     reserved,
                     round.calls.last().expect("admitted call record"),
                     admission,
                 )
                 .map_err(AgentError::from_store)?;
+            attempt.requests.push(message);
             if let Err(error) = self.emit_result(
                 reserved.turn,
                 round_index,

@@ -121,7 +121,7 @@ impl Store {
     }
 
     fn display(&self, mut view: Projection) -> Result<TranscriptBranch> {
-        let cancellation = view.cancellation();
+        let cancellation = view.cancellation(&[]);
         // ToolStart is interruption evidence, not a completed tool round.
         // Keep the round when an earlier call in this batch did finish.
         if cancellation.as_ref().is_some_and(|c| !c.tools.is_empty())

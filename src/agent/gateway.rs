@@ -228,9 +228,12 @@ impl Turn<'_> {
                 reply,
                 executions,
                 self.latest_usage.get().input,
-                message,
+                &message,
             )
             .map_err(RoundFailure::RetryStore)?;
+        if !reply.calls.is_empty() || reply.text.trim().is_empty() {
+            self.admitted_message.replace(Some(message));
+        }
         Ok(())
     }
     pub(super) fn render_publication(

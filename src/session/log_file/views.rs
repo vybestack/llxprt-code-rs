@@ -127,10 +127,15 @@ impl Store {
     }
 
     pub fn in_flight(&self) -> Result<Option<Cancellation>> {
+        self.in_flight_with_secrets(&[])
+    }
+
+    /// Borrow the caller's redactions for this display only. Never persist credentials.
+    pub fn in_flight_with_secrets(&self, secrets: &[String]) -> Result<Option<Cancellation>> {
         let Some(start) = self.latest_start()? else {
             return Ok(None);
         };
-        Ok(self.project(start, false)?.cancellation())
+        Ok(self.project(start, false)?.cancellation(secrets))
     }
 
     /// Only SendIntent records in this generation have a recoverable status.
@@ -403,7 +408,7 @@ impl Projection {
             .filter(|p| matches!(p.status, Status::Intent | Status::Indeterminate))
             .map(|p| p.identity.as_str())
     }
-    pub fn cancellation(&self) -> Option<Cancellation> {
+    pub fn cancellation(&self, secrets: &[String]) -> Option<Cancellation> {
         let send = self.pending_send().map(String::from);
         let reason = match &self.outcome {
             Some(Outcome::Interrupted { reason }) => reason.clone(),
@@ -422,7 +427,7 @@ impl Projection {
                 round: self.rounds.len(),
                 position: completed + index,
                 args: crate::redact::truncate_utf8(
-                    crate::redact::scrub_secrets(&c.args, &[]),
+                    crate::redact::scrub_secrets(&c.args, secrets),
                     MAX_ARGS_BYTES,
                 ),
             })

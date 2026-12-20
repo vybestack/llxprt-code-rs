@@ -68,6 +68,17 @@ impl Store {
             }
             selected = parent.map(|pos| self.completed(pos)).transpose()?;
         }
+        if let Some(admitted) = self.admitted.take() {
+            if admitted.parent == parent
+                && admitted.request.turn == target
+                && admitted.request.prompt == prompt
+            {
+                let request = admitted.request.clone();
+                self.active = Some(admitted);
+                return Ok(request);
+            }
+            self.close_recovered(admitted, None)?;
+        }
         let last = self
             .head
             .last_attempt

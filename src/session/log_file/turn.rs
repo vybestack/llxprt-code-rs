@@ -77,7 +77,7 @@ impl Store {
             result,
             executions,
             input_tokens,
-            assistant_request(result),
+            &assistant_request(result),
         )
     }
     pub(crate) fn admit_projected_reply(
@@ -87,7 +87,7 @@ impl Store {
         result: &LlmResult,
         executions: Vec<ExecutionIntent>,
         input_tokens: Option<u64>,
-        message: Message,
+        message: &Message,
     ) -> Result<()> {
         let turn = self.current(r)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));
@@ -99,7 +99,7 @@ impl Store {
             executions,
         };
         batch.push(&reply)?;
-        batch.push(&message)?;
+        batch.push(message)?;
         for call in &reply.executions {
             batch.push(&ToolStart::from(call))?;
         }
@@ -108,14 +108,14 @@ impl Store {
     }
     /// Supply only the sanitized output admitted by ingress, never raw tool bytes.
     pub fn complete_tool(&mut self, r: &Request, call: &ToolCallRecord) -> Result<()> {
-        self.complete_admitted_tool(r, call, None)
+        self.complete_admitted_tool(r, call, None).map(drop)
     }
     pub(crate) fn complete_admitted_tool(
         &mut self,
         r: &Request,
         call: &ToolCallRecord,
         admission: Option<Admission>,
-    ) -> Result<()> {
+    ) -> Result<Message> {
         let turn = self.current(r)?;
         let next = turn.pending.front().ok_or(StoreError::Transition)?;
         if next.id != call.id
@@ -134,13 +134,10 @@ impl Store {
             live: (call.result_live != call.result).then(|| call.result_live.clone()),
         };
         batch.push(&result)?;
-        batch.push(&tool_return_request(
-            &call.name,
-            &call.id,
-            call.ok,
-            &call.result_live,
-        ))?;
-        self.commit_turn(turn.clone(), batch, 0, true)
+        let message = tool_return_request(&call.name, &call.id, call.ok, &call.result_live);
+        batch.push(&message)?;
+        self.commit_turn(turn.clone(), batch, 0, true)?;
+        Ok(message)
     }
     pub fn finalize(
         &mut self,

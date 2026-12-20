@@ -16,7 +16,7 @@ fn arguments_are_scrubbed_before_utf8_bounding() {
     let flight = store
         .log()
         .unwrap()
-        .in_flight()
+        .in_flight_with_secrets(&["configured-secret".into()])
         .unwrap()
         .unwrap()
         .tools

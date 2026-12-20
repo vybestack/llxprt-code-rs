@@ -46,6 +46,14 @@ impl SessionStore {
         call: &ToolCallRecord,
         admission: Option<log_file::records::Admission>,
     ) -> Result<(), StoreError> {
+        self.complete_tool_message(r, call, admission).map(drop)
+    }
+    pub(crate) fn complete_tool_message(
+        &self,
+        r: &ReservedRequest,
+        call: &ToolCallRecord,
+        admission: Option<log_file::records::Admission>,
+    ) -> Result<log_file::records::Message, StoreError> {
         Ok(self
             .log()?
             .complete_admitted_tool(&r.request, call, admission)?)

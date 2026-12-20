@@ -104,9 +104,6 @@ pub(super) fn refuse_over_budget(
     for call in skipped {
         let notice = budget_notice(budget, attempt.usage.total_calls);
         let text = format!("tool call refused: tool-call budget exhausted\n\n{notice}");
-        attempt.requests.push(super::tool_return_request(
-            &call.name, &call.id, false, &text,
-        ));
         round.calls.push(refused_call_record(call, text));
     }
 }
