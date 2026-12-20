@@ -332,6 +332,12 @@ fn profile_event(
 #[derive(Default)]
 pub struct RunGuard(Option<SessionStore>);
 impl RunGuard {
+    pub fn profile_sample(&self) -> crate::memory_profile::EventData {
+        crate::memory_profile::EventData {
+            journal_io: self.0.as_ref().map(SessionStore::io),
+            ..Default::default()
+        }
+    }
     pub fn json(
         &self,
         outcome: &Result<RunOutcome, AppError>,

@@ -16,6 +16,11 @@ pub(super) fn read<const N: usize>(file: &File, pos: u64) -> Result<[u8; N], Log
 }
 
 impl LogFile {
+    pub(super) fn read_metadata<const N: usize>(&self, pos: u64) -> Result<[u8; N], LogError> {
+        let bytes = read(&self.file, pos)?;
+        self.count(|io| io.metadata_read_bytes += N as u64);
+        Ok(bytes)
+    }
     /// Verify this record against its physical predecessor, regardless of the logical link.
     pub fn read_at(&self, offset: Offset) -> Result<Record, LogError> {
         self.read_record(offset, None).map(|(record, _)| record)
@@ -38,7 +43,7 @@ impl LogFile {
         if end < Offset::FIRST.get() + OVERHEAD as u64 {
             return Err(LogError::Length);
         }
-        let len = trailer_len(read(&self.file, end - TRAILER_SIZE as u64)?)?;
+        let len = trailer_len(self.read_metadata(end - TRAILER_SIZE as u64)?)?;
         let start = end
             .checked_sub((len + OVERHEAD) as u64)
             .ok_or(LogError::Length)?;
@@ -51,13 +56,13 @@ impl LogFile {
         expected_end: Option<u64>,
     ) -> Result<(Record, [u8; TAG_SIZE]), LogError> {
         let pos = offset.get();
-        let header = RecordHeader::decode(read(&self.file, pos)?)?;
+        let header = RecordHeader::decode(self.read_metadata(pos)?)?;
         let end = pos + header.frame_len() as u64;
         if end > i64::MAX as u64 || expected_end.is_some_and(|e| e != end) {
             return Err(LogError::Length);
         }
         let trailer_pos = end - TRAILER_SIZE as u64;
-        if trailer_len(read(&self.file, trailer_pos)?)? != header.body_len() {
+        if trailer_len(self.read_metadata(trailer_pos)?)? != header.body_len() {
             return Err(LogError::Length);
         }
         self.authenticate(offset, header)
@@ -75,7 +80,7 @@ impl LogFile {
             if pos < Offset::FIRST.get() + OVERHEAD as u64 {
                 return Err(LogError::Offset);
             }
-            read(&self.file, pos - (TRAILER_SIZE + TAG_SIZE) as u64)?
+            self.read_metadata(pos - (TRAILER_SIZE + TAG_SIZE) as u64)?
         };
         self.decrypt_record(offset, header, previous)
     }
@@ -85,10 +90,10 @@ impl LogFile {
         offset: Offset,
         previous: [u8; TAG_SIZE],
     ) -> Result<(Record, [u8; TAG_SIZE]), LogError> {
-        let header = RecordHeader::decode(read(&self.file, offset.get())?)?;
+        let header = RecordHeader::decode(self.read_metadata(offset.get())?)?;
         let end = offset.get() + header.frame_len() as u64;
         if end > self.end
-            || trailer_len(read(&self.file, end - TRAILER_SIZE as u64)?)? != header.body_len()
+            || trailer_len(self.read_metadata(end - TRAILER_SIZE as u64)?)? != header.body_len()
         {
             return Err(LogError::Length);
         }
@@ -103,10 +108,14 @@ impl LogFile {
     ) -> Result<(Record, [u8; TAG_SIZE]), LogError> {
         let pos = offset.get();
         let trailer_pos = pos + (header.frame_len() - TRAILER_SIZE) as u64;
-        let tag = read(&self.file, trailer_pos - TAG_SIZE as u64)?;
+        let tag = self.read_metadata(trailer_pos - TAG_SIZE as u64)?;
         let mut body = vec![0; header.body_len()];
         self.file
             .read_exact_at(&mut body, pos + RECORD_HEADER_SIZE as u64)?;
+        self.count(|io| {
+            io.records_read += 1;
+            io.payload_read_bytes += body.len() as u64;
+        });
         self.codec
             .decrypt(offset, previous, &header, &mut body, tag)?;
         if header.back.is_some_and(|back| back >= offset) {

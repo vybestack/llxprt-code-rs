@@ -96,6 +96,7 @@ impl Store {
             )?;
             old.restore_tail()?;
             seed.check(&old)?;
+            self.log.count(|io| io.include(old.io.get()));
         }
         Ok(())
     }
@@ -202,6 +203,10 @@ impl Store {
         self.syncs += 2;
         self.head = head;
         self.active = Some(turn);
+        next.count(|io| {
+            io.include(self.io());
+            io.rotations += 1;
+        });
         self.log = next;
         self.poisoned = false;
         Ok(request)

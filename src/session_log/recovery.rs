@@ -1,4 +1,4 @@
-use super::{format::*, reader::read, LogError, LogFile, Record};
+use super::{format::*, LogError, LogFile, Record};
 use std::os::unix::fs::FileExt;
 
 pub const MAX_SCAN_BYTES: u64 = 2 * (MAX_BODY_SIZE + OVERHEAD) as u64;
@@ -56,7 +56,12 @@ impl LogFile {
             return Err(LogError::IncompleteTail(Offset::new(boundary)?));
         }
         self.file.set_len(boundary)?;
+        self.count(|io| io.sync_attempts += 1);
         self.file.sync_all()?;
+        self.count(|io| {
+            io.syncs += 1;
+            io.tail_repairs += 1;
+        });
         self.end = boundary;
         self.previous = tag;
         Ok(())
@@ -75,6 +80,7 @@ impl LogFile {
             let low = high.saturating_sub(buf.len() as u64).max(floor);
             let chunk = &mut buf[..(high - low) as usize];
             self.file.read_exact_at(chunk, low)?;
+            self.count(|io| io.metadata_read_bytes += chunk.len() as u64);
             for (index, window) in chunk.windows(TRAILER_SIZE).enumerate().rev() {
                 if window[4..] != TRAILER_MAGIC.to_le_bytes() {
                     continue;
@@ -103,6 +109,7 @@ impl LogFile {
         let mut raw = [0; RECORD_HEADER_SIZE];
         self.file
             .read_exact_at(&mut raw[..size.min(RECORD_HEADER_SIZE)], start)?;
+        self.count(|io| io.metadata_read_bytes += size.min(RECORD_HEADER_SIZE) as u64);
         if size < 5 {
             raw[4] = RecordKind::Seed as u8;
         }
@@ -119,7 +126,7 @@ impl LogFile {
         }
         // A changed leading length must not turn an otherwise complete frame into a tear.
         if size >= OVERHEAD
-            && trailer_len(read(&self.file, self.end - TRAILER_SIZE as u64)?).ok()
+            && trailer_len(self.read_metadata(self.end - TRAILER_SIZE as u64)?).ok()
                 == Some(size - OVERHEAD)
         {
             return Err(LogError::Length);
@@ -129,6 +136,7 @@ impl LogFile {
             let mut trailer = [0; TRAILER_SIZE];
             let prefix = &mut trailer[..size - trailer_at];
             self.file.read_exact_at(prefix, start + trailer_at as u64)?;
+            self.count(|io| io.metadata_read_bytes += prefix.len() as u64);
             if !header.trailer().starts_with(prefix) {
                 return Err(LogError::Length);
             }

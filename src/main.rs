@@ -62,7 +62,7 @@ fn main() {
             .err()
             .is_none_or(|error| error.code != cli::Code::Profiling)
         {
-            let pre_exit = profiler.event("pre_exit", Default::default());
+            let pre_exit = profiler.event("pre_exit", guard.profile_sample());
             let result = pre_exit.and_then(|()| profiler.finalize(outcome_class(&outcome)));
             match result {
                 Ok(done) => summary = Some(done),
@@ -82,13 +82,13 @@ fn main() {
 }
 
 fn render_transcript(args: &cli::Args) -> bool {
-    if let Some(llxprt_code_rs::transcript::Command::Transcript(options)) = &args.command {
+    if let Some(options) = &args.command {
         match options.render() {
             Ok(output) => print!("{output}"),
             Err(error) => {
                 let code = error.code as i32;
                 let error = cli::AppError::new(error.code, error.key, error.message);
-                println!("{}", cli::json(&Err(error), &options.session));
+                println!("{}", cli::json(&Err(error), options.session()));
                 std::process::exit(code);
             }
         }

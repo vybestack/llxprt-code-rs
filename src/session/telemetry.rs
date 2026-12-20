@@ -3,13 +3,27 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Observations {
-    pub operations: Vec<crate::telemetry::StoreOperation>,
-    pub dropped: u64,
-    pub repaired_tail: bool,
+    sampled: StoreMetrics,
     pub reservation: String,
 }
 
 impl SessionStore {
+    pub(crate) fn io(&self) -> crate::telemetry::JournalIo {
+        self.inner.lock().expect("session log").io()
+    }
+    pub(crate) fn take_profile_metrics(&self) -> StoreMetrics {
+        let io = self.io();
+        let current = StoreMetrics {
+            input_bytes: io.read_bytes(),
+            output_bytes: io.total_written_bytes,
+        };
+        let mut obs = self.observations.lock().expect("store observations mutex");
+        let old = std::mem::replace(&mut obs.sampled, current);
+        StoreMetrics {
+            input_bytes: current.input_bytes.saturating_sub(old.input_bytes),
+            output_bytes: current.output_bytes.saturating_sub(old.output_bytes),
+        }
+    }
     pub(super) fn begin_reservation_observation(&self) {
         let mut observations = self.observations.lock().expect("store observations mutex");
         if !observations.reservation.is_empty() {
@@ -18,12 +32,10 @@ impl SessionStore {
     }
 
     pub(crate) fn observe_store(&self, telemetry: &mut crate::telemetry::Telemetry) {
+        let io = self.io();
         let observations = self.observations.lock().expect("store observations mutex");
-        telemetry.store_operations = observations.operations.clone();
-        telemetry.dropped_records = telemetry
-            .dropped_records
-            .saturating_add(observations.dropped);
-        telemetry.repaired_tail = observations.repaired_tail;
+        telemetry.store_operations = vec![io.operation()];
+        telemetry.repaired_tail = io.tail_repairs > 0;
         telemetry.reservation = observations.reservation.clone();
     }
 

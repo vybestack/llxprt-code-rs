@@ -39,6 +39,7 @@ impl std::error::Error for ProfilingError {}
 /// Per-boundary delta values. Omitted values serialize as explicit JSON nulls.
 #[derive(Clone, Default)]
 pub struct EventData {
+    pub journal_io: Option<crate::telemetry::JournalIo>,
     pub round_index: Option<u64>,
     pub call_index: Option<u64>,
     pub request_estimate_bytes: Option<u64>,
@@ -55,6 +56,8 @@ pub struct EventData {
 
 #[derive(Serialize)]
 struct Event<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_io: Option<crate::telemetry::JournalIo>,
     schema_version: u8,
     seq: u64,
     ts_unix_ms: u64,
@@ -97,6 +100,7 @@ struct Event<'a> {
 }
 
 struct State {
+    journal_io: Option<crate::telemetry::JournalIo>,
     sink: sink::Sink,
     seq: u64,
     previous_phase: &'static str,
@@ -147,6 +151,7 @@ impl Profiler {
             branch_count: None,
             round_count: None,
             finalized: false,
+            journal_io: None,
         })));
         profiler.record_sample("startup_observed", EventData::default(), None, initial)?;
         Ok(profiler)
@@ -231,7 +236,11 @@ impl Profiler {
         if let Some(value) = data.round_count {
             state.round_count = Some(value);
         }
+        if data.journal_io.is_some() {
+            state.journal_io = data.journal_io;
+        }
         let event = Event {
+            journal_io: state.journal_io,
             schema_version: 1,
             seq: state.seq,
             ts_unix_ms: now_unix_ms(),

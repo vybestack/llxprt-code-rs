@@ -17,9 +17,8 @@ impl Error {
     }
 }
 
-use crate::session::{
-    BranchRecord, HistoryCursor, HistoryTurn, RoundRecord, SessionId, SessionStore,
-};
+use crate::session::{RoundRecord, SessionId, SessionStore};
+use crate::session_log::{Cancellation, TranscriptBranch, TranscriptSelection, TranscriptView};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::json;
@@ -30,6 +29,11 @@ use std::path::Path;
 pub enum Command {
     /// Read persisted turns and rounds, without creating or repairing session files.
     Transcript(Options),
+    /// Check all frames and retained generation links without repairing files.
+    Verify {
+        #[arg(long)]
+        session: String,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -50,10 +54,16 @@ pub struct Options {
     /// journal is read.
     #[arg(long)]
     pub journal: Option<String>,
+    /// Read the immediately preceding retained generation.
+    #[arg(long, conflicts_with = "journal")]
+    pub previous: bool,
+    /// Display just this attempt in the selected generation.
+    #[arg(long)]
+    pub branch: Option<String>,
 }
 
 impl Options {
-    /// Read the manifest-selected state and render after releasing its read lock.
+    /// Render from a single read-only log handle.
     pub fn render(&self) -> Result<String, Error> {
         let root = crate::config::std_profile_dir()
             .map_err(|e| Error::new(Code::Config, "config-home", e))?;
@@ -63,75 +73,90 @@ impl Options {
     fn render_at(&self, root: &Path) -> Result<String, Error> {
         let session =
             SessionId::parse(&self.session).map_err(|e| Error::new(Code::Usage, "session", e))?;
-        let read =
-            SessionStore::read_journal_transcript_at(&session, root, self.journal.as_deref())
-                .map_err(|e| Error::new(Code::Session, "transcript", e.to_string()))?;
-        let state = &read.state;
-        let selected: Vec<_> = state
-            .branches
-            .iter()
-            .enumerate()
-            .filter(|(_, branch)| self.turn.is_none_or(|turn| turn == branch.turn))
-            .map(|(index, branch)| (index, branch.round_count))
-            .collect();
-        if self.turn.is_some() && selected.is_empty() {
+        let error =
+            |e: crate::session::StoreError| Error::new(Code::Session, "transcript", e.to_string());
+        let store = SessionStore::open_in(&session, root, None, true).map_err(error)?;
+        let log = store.log().map_err(error)?;
+        let selection = self
+            .branch
+            .as_deref()
+            .map_or(TranscriptSelection::All, TranscriptSelection::Branch);
+        let mut read = if self.previous
+            || self
+                .journal
+                .as_deref()
+                .is_some_and(|id| id != log.journal_id())
+        {
+            log.previous_transcript(selection)
+        } else {
+            log.transcript(selection)
+        }
+        .map_err(|e| error(e.into()))?;
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|id| id != &read.journal_id)
+        {
             return Err(Error::new(
                 Code::Session,
                 "transcript",
-                "turn does not exist",
+                "journal not retained",
             ));
         }
-        let branches: Vec<_> = selected
-            .into_iter()
-            .map(|(index, count)| (&state.branches[index], count))
-            .collect();
-        let cursor = HistoryCursor::new(
-            branches
-                .iter()
-                .map(|(branch, count)| HistoryTurn {
-                    turn: branch.turn,
-                    attempt: branch.attempt,
-                    branch_id: branch.branch_id.clone(),
-                    prompt: branch.prompt.clone(),
-                    round_count: *count,
-                    assistant_bytes: branch.assistant_bytes,
-                    argument_bytes: branch.argument_bytes,
-                    result_bytes: branch.result_bytes,
-                    summary: branch.summary.clone(),
-                })
-                .collect(),
-        );
-        let cancellations: Vec<_> = branches
-            .iter()
-            .map(|(branch, _)| {
-                crate::session::interruption::read(&read.dir, branch).map_err(|error| {
-                    Error::new(Code::Session, "cancellation-record", error.to_string())
-                })
-            })
-            .collect::<Result<_, _>>()?;
+        if let Some(turn) = self.turn {
+            read.branches.retain(|b| b.turn == turn);
+            if read.branches.is_empty() {
+                return Err(Error::new(
+                    Code::Session,
+                    "transcript",
+                    "turn does not exist",
+                ));
+            }
+        }
         if self.json {
-            return render_json(&read, &branches, &cancellations, &session, root, &cursor);
+            return render_json(&read);
         }
         let mut output = String::new();
-        for (branch_index, ((branch, round_count), cancellation)) in
-            branches.into_iter().zip(cancellations).enumerate()
-        {
-            render_branch_heading(&mut output, branch, cancellation.as_ref());
-            for index in 0..round_count {
-                let round = cursor
-                    .read_round_at(&session, root, &read.journal_id, branch_index, index)
-                    .map_err(|error| Error::new(Code::Session, "transcript", error.to_string()))?;
-                render_round(&mut output, &round, index, self.max_bytes);
+        for branch in &read.branches {
+            render_branch_heading(&mut output, branch, branch.cancellation.as_ref());
+            for (index, round) in branch.rounds.iter().enumerate() {
+                render_round(&mut output, round, index, self.max_bytes);
             }
         }
         Ok(output)
     }
 }
 
+impl Command {
+    pub fn session(&self) -> &str {
+        match self {
+            Self::Transcript(opts) => &opts.session,
+            Self::Verify { session } => session,
+        }
+    }
+    pub fn render(&self) -> Result<String, Error> {
+        match self {
+            Self::Transcript(opts) => opts.render(),
+            Self::Verify { session } => {
+                let id =
+                    SessionId::parse(session).map_err(|e| Error::new(Code::Usage, "session", e))?;
+                let root = crate::config::std_profile_dir()
+                    .map_err(|e| Error::new(Code::Config, "config-home", e))?;
+                SessionStore::verify_at(&id, &root)
+                    .map_err(|e| Error::new(Code::Session, "verify", e.to_string()))?;
+                Ok(format!(
+                    "{}\n",
+                    json!({"session_id":session,"status":"ok","session_state_version":crate::session::STORE_VERSION})
+                ))
+            }
+        }
+    }
+}
+
 fn render_branch_heading(
     output: &mut String,
-    branch: &BranchRecord,
-    cancellation: Option<&crate::session::interruption::Cancellation>,
+    branch: &TranscriptBranch,
+    cancellation: Option<&Cancellation>,
 ) {
     writeln!(
         output,
@@ -180,17 +205,16 @@ fn render_thinking(output: &mut String, round: &RoundRecord, cap: usize) {
     }
 }
 
-fn render_cancellation(
-    output: &mut String,
-    cancellation: Option<&crate::session::interruption::Cancellation>,
-) {
+fn render_cancellation(output: &mut String, cancellation: Option<&Cancellation>) {
     if let Some(cancellation) = cancellation {
-        writeln!(output, "  cancelled by {}", cancellation.signal).expect("String write");
-        if let Some(call) = &cancellation.in_flight {
+        if cancellation.send.is_some() {
+            writeln!(output, "  Interrupted provider send").expect("String write");
+        }
+        for call in &cancellation.tools {
             writeln!(
                 output,
-                "    In-flight round {}: {} ({}) started {}\n      args: {}",
-                call.round, call.tool, call.id, call.started, call.args
+                "    In-flight round {}: {} ({})\n      args: {}",
+                call.round, call.tool, call.id, call.args
             )
             .expect("String write");
         }
@@ -201,24 +225,15 @@ fn append_json<T: Serialize>(output: &mut String, value: &T) {
     output.push_str(&serde_json::to_string(value).expect("serializable transcript value"));
 }
 
-fn render_json(
-    read: &crate::session::JournalTranscript,
-    branches: &[(&BranchRecord, usize)],
-    cancellations: &[Option<crate::session::interruption::Cancellation>],
-    session: &SessionId,
-    root: &Path,
-    cursor: &HistoryCursor,
-) -> Result<String, Error> {
+fn render_json(read: &TranscriptView) -> Result<String, Error> {
     let mut output = String::from("{\"generation\":");
     append_json(&mut output, &read.generation);
     output.push_str(",\"journal_id\":");
     append_json(&mut output, &read.journal_id);
     output.push_str(",\"session_id\":");
-    append_json(&mut output, &read.state.session_id);
+    append_json(&mut output, &read.session_id);
     output.push_str(",\"turns\":[");
-    for (branch_index, ((branch, round_count), cancellation)) in
-        branches.iter().zip(cancellations).enumerate()
-    {
+    for (branch_index, branch) in read.branches.iter().enumerate() {
         if branch_index != 0 {
             output.push(',');
         }
@@ -227,15 +242,11 @@ fn render_json(
         output.push_str(",\"branch_id\":");
         append_json(&mut output, &branch.branch_id);
         output.push_str(",\"cancellation\":");
-        append_json(&mut output, cancellation);
+        append_json(&mut output, &branch.cancellation);
         output.push_str(",\"error\":");
         append_json(&mut output, &branch.error);
         output.push_str(",\"lifecycle\":");
-        if cancellation.is_some() {
-            append_json(&mut output, &"cancelled");
-        } else {
-            append_json(&mut output, &branch.lifecycle);
-        }
+        append_json(&mut output, &branch.lifecycle);
         output.push_str(",\"model_retries\":");
         append_json(&mut output, &branch.stream_retries);
         output.push_str(",\"parent_attempt\":");
@@ -247,13 +258,10 @@ fn render_json(
         output.push_str(",\"prompt\":");
         append_json(&mut output, &branch.prompt);
         output.push_str(",\"rounds\":[");
-        for ordinal in 0..*round_count {
+        for (ordinal, round) in branch.rounds.iter().enumerate() {
             if ordinal != 0 {
                 output.push(',');
             }
-            let round = cursor
-                .read_round_at(session, root, &read.journal_id, branch_index, ordinal)
-                .map_err(|error| Error::new(Code::Session, "transcript", error.to_string()))?;
             let calls: Vec<_> = round
                 .calls
                 .iter()

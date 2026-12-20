@@ -9,6 +9,7 @@ use std::{
 
 /// The file descriptor owns the exclusive lock until this handle drops.
 pub struct LogFile {
+    pub(super) io: std::cell::Cell<crate::telemetry::JournalIo>,
     pub(super) file: File,
     pub(super) dir: openat::Dir,
     pub(super) name: String,
@@ -61,6 +62,13 @@ impl LogFile {
             name: name.to_owned(),
             generation,
             codec,
+            io: crate::telemetry::JournalIo {
+                total_written_bytes: FILE_HEADER_SIZE as u64,
+                sync_attempts: 1,
+                syncs: 1,
+                ..Default::default()
+            }
+            .into(),
             end: Offset::FIRST.get(),
             writable: true,
             previous: [0; TAG_SIZE],
@@ -103,6 +111,11 @@ impl LogFile {
             name: name.to_owned(),
             generation,
             codec: Codec::new(header, derived),
+            io: crate::telemetry::JournalIo {
+                metadata_read_bytes: FILE_HEADER_SIZE as u64,
+                ..Default::default()
+            }
+            .into(),
             end,
             writable,
             previous: [0; TAG_SIZE],
@@ -139,6 +152,10 @@ impl LogFile {
         let frame = self.codec.seal(at, self.previous, header, body)?;
         self.failed = true;
         self.file.write_all(&frame.bytes)?;
+        self.count(|io| {
+            io.records_written += 1;
+            io.total_written_bytes += frame.bytes.len() as u64;
+        });
         self.end = end;
         self.previous = frame.tag;
         self.failed = false;
@@ -153,7 +170,9 @@ impl LogFile {
             return Err(LogError::Stale);
         }
         self.failed = true;
+        self.count(|io| io.sync_attempts += 1);
         self.file.sync_all()?;
+        self.count(|io| io.syncs += 1);
         self.failed = false;
         Ok(())
     }
@@ -164,5 +183,18 @@ impl Drop for LogFile {
         // A concurrent fork may still hold a copy until exec closes it.
         // Unlock the shared open-file description before closing our descriptor.
         let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+impl LogFile {
+    pub(super) fn count(&self, f: impl FnOnce(&mut crate::telemetry::JournalIo)) {
+        let mut io = self.io.get();
+        f(&mut io);
+        self.io.set(io);
+    }
+}
+impl super::Store {
+    pub(crate) fn io(&self) -> crate::telemetry::JournalIo {
+        self.log.io.get()
     }
 }

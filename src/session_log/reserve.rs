@@ -1,6 +1,5 @@
 use super::{
     format::{RecordHeader, OVERHEAD},
-    reader,
     records::*,
     store::{Batch, Result},
     Offset, Record, RecordKind, Request, Store, StoreError,
@@ -163,7 +162,7 @@ impl Store {
         let mut pos = Offset::FIRST.get();
         let mut selected = None;
         while pos < self.log.end {
-            let header = RecordHeader::decode(reader::read(&self.log.file, pos)?)?;
+            let header = RecordHeader::decode(self.log.read_metadata(pos)?)?;
             let offset = Offset::new(pos)?;
             if matches!(header.kind, RecordKind::TurnStart | RecordKind::Seed) {
                 if selected.is_some() {

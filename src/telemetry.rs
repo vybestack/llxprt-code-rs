@@ -3,6 +3,7 @@
 
 pub mod bounds;
 pub(crate) mod store_io;
+pub use store_io::JournalIo;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -1,58 +1,36 @@
-//! Scoped byte accounting at existing artifact read/write boundaries.
-use super::StoreOperation;
-use std::cell::RefCell;
-thread_local! { static CURRENT: RefCell<Option<StoreOperation>> = const { RefCell::new(None) }; }
-
-pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, StoreOperation) {
-    struct Restore(Option<StoreOperation>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CURRENT.with(|slot| *slot.borrow_mut() = self.0.take());
+//! Cumulative log traffic, including metadata read separately from decoded frames.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct JournalIo {
+    pub metadata_read_bytes: u64,
+    pub payload_read_bytes: u64,
+    pub total_written_bytes: u64,
+    pub records_read: u64,
+    pub records_written: u64,
+    pub sync_attempts: u64,
+    pub syncs: u64,
+    pub rotations: u64,
+    pub tail_repairs: u64,
+}
+impl JournalIo {
+    pub(crate) fn read_bytes(self) -> u64 {
+        self.metadata_read_bytes + self.payload_read_bytes
+    }
+    pub(crate) fn include(&mut self, other: Self) {
+        self.metadata_read_bytes += other.metadata_read_bytes;
+        self.payload_read_bytes += other.payload_read_bytes;
+        self.total_written_bytes += other.total_written_bytes;
+        self.records_read += other.records_read;
+        self.records_written += other.records_written;
+        self.sync_attempts += other.sync_attempts;
+        self.syncs += other.syncs;
+        self.rotations += other.rotations;
+        self.tail_repairs += other.tail_repairs;
+    }
+    pub(crate) fn operation(self) -> super::StoreOperation {
+        super::StoreOperation {
+            segment_read_bytes: self.read_bytes(),
+            segment_written_bytes: self.total_written_bytes,
+            ..Default::default()
         }
     }
-    let restore = Restore(CURRENT.with(|slot| slot.replace(Some(StoreOperation::default()))));
-    let result = f();
-    let operation = CURRENT.with(|slot| slot.borrow_mut().take().unwrap_or_default());
-    drop(restore);
-    (result, operation)
-}
-
-pub(crate) fn artifact(name: &str, bytes: usize, written: bool) {
-    CURRENT.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(operation) = slot.as_mut() else {
-            return;
-        };
-        // Journal objects are named by their ciphertext SHA-256. They and the round
-        // archive have their own counters so segment bytes stay the transaction log.
-        let object = name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
-        let counter = if object || matches!(name, "round-segment" | "journal-object") {
-            if written {
-                &mut operation.object_written_bytes
-            } else {
-                &mut operation.object_read_bytes
-            }
-        } else if name.ends_with(".log") {
-            if written {
-                &mut operation.segment_written_bytes
-            } else {
-                &mut operation.segment_read_bytes
-            }
-        } else if name == "session.manifest.json" {
-            if written {
-                &mut operation.manifest_written_bytes
-            } else {
-                &mut operation.manifest_read_bytes
-            }
-        } else if name.starts_with("snapshot-") && name.ends_with(".json") {
-            if written {
-                &mut operation.snapshot_written_bytes
-            } else {
-                &mut operation.snapshot_read_bytes
-            }
-        } else {
-            return;
-        };
-        *counter = counter.saturating_add(bytes as u64);
-    });
 }

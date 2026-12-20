@@ -265,6 +265,12 @@ impl SessionId {
     }
 }
 impl SessionStore {
+    pub(crate) fn verify_at(session: &SessionId, config: &Path) -> Result<(), StoreError> {
+        let root = config.join("code-rs-sessions");
+        version::refuse_directory(&root, &session.id)?;
+        session_log::verify(&root, &session.id).map_err(session_log::StoreError::from)?;
+        Ok(())
+    }
     pub fn load(session: &SessionId) -> Result<Self, StoreError> {
         Self::load_at(session, &paths::config_root().map_err(StoreError::Io)?)
     }
