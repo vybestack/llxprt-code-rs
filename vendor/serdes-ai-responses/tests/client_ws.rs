@@ -513,13 +513,21 @@ async fn changed_scope_reconnects_without_previous_response() {
         let mut ws = accept_ws(&listener).await;
         let first = read_turn(&mut ws).await;
         send_completed_turn(&mut ws, "previous", &first).await;
-        let mut fresh = tokio::select! {
-            connection = accept_ws(&listener) => connection,
-            message = ws.next() => {
-                assert!(!matches!(message,Some(Ok(Message::Text(_)))), "reused old scope");
-                accept_ws(&listener).await
+        // A turn on the old connection is the failure under test. Watch it apart from the
+        // accept, which must not be cancelled between the TCP accept and the handshake.
+        let mut old = tokio::spawn(async move {
+            while let Some(message) = ws.next().await {
+                assert!(!matches!(message, Ok(Message::Text(_))), "reused old scope");
+            }
+        });
+        let stream = tokio::select! {
+            accepted = listener.accept() => accepted.unwrap().0,
+            closed = &mut old => {
+                closed.unwrap();
+                listener.accept().await.unwrap().0
             }
         };
+        let mut fresh = accept_async(stream).await.unwrap();
         let second = read_turn(&mut fresh).await;
         assert!(second.previous_response_id.is_none());
         send_completed_turn(&mut fresh, "fresh", &second).await;

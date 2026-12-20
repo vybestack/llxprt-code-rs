@@ -5,18 +5,52 @@ use crate::history::{RecordFeed, RecordSource, SourceError};
 use serdes_ai_core::messages::{ToolCallArgs, ToolCallPart};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Set by the peer once it has read the head and one body chunk.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    signal: Condvar,
+}
+
+impl Gate {
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.signal.notify_all();
+    }
+
+    fn wait(&self) {
+        let (open, timeout) = self
+            .signal
+            .wait_timeout_while(self.open.lock().unwrap(), Duration::from_secs(30), |open| {
+                !*open
+            })
+            .unwrap();
+        assert!(
+            *open && !timeout.timed_out(),
+            "peer never read the first chunk"
+        );
+    }
+}
 
 struct VecSource {
     requests: Vec<ModelRequest>,
     next: usize,
     fail_at: Option<usize>,
     failed: bool,
+    gate: Option<Arc<Gate>>,
 }
 
 impl RecordSource for VecSource {
     fn advance(&mut self) -> Result<bool, SourceError> {
         if self.failed || self.fail_at == Some(self.next) {
+            // Fail only after the peer holds earlier bytes, so a reset on close cannot
+            // race the peer's first reads.
+            if let Some(gate) = self.gate.take() {
+                gate.wait();
+            }
             self.failed = true;
             return Err(SourceError(format!("record {} is damaged", self.next)));
         }
@@ -36,6 +70,7 @@ struct VecFeed {
     requests: Vec<ModelRequest>,
     fail_at: Option<usize>,
     refuse: bool,
+    gate: Option<Arc<Gate>>,
 }
 
 impl RecordFeed for VecFeed {
@@ -48,6 +83,7 @@ impl RecordFeed for VecFeed {
             next: 0,
             fail_at: self.fail_at,
             failed: false,
+            gate: self.gate.clone(),
         }))
     }
 }
@@ -90,7 +126,11 @@ struct Peer {
 }
 
 /// Reads one chunked request; reports whether the zero chunk arrived.
-fn serve(listener: TcpListener, reply: bool) -> std::thread::JoinHandle<Peer> {
+fn serve(
+    listener: TcpListener,
+    reply: bool,
+    gate: Option<Arc<Gate>>,
+) -> std::thread::JoinHandle<Peer> {
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -121,6 +161,9 @@ fn serve(listener: TcpListener, reply: bool) -> std::thread::JoinHandle<Peer> {
                 break;
             }
             body.extend_from_slice(&chunk);
+            if let Some(gate) = &gate {
+                gate.open();
+            }
             let mut crlf = [0u8; 2];
             if reader.read_exact(&mut crlf).is_err() {
                 break;
@@ -154,11 +197,12 @@ async fn the_streamed_body_is_the_buffered_body_byte_for_byte() {
     let expected =
         serde_json::to_vec(&model.build_request(&requests, &settings, &params, false)).unwrap();
     assert!(expected.len() > 4 * crate::upload::CHUNK_BYTES);
-    let peer = serve(listener, true);
+    let peer = serve(listener, true, None);
     let feed = Arc::new(VecFeed {
         requests,
         fail_at: None,
         refuse: false,
+        gate: None,
     });
     let reply = model
         .request_records(feed, &settings, &params)
@@ -183,11 +227,13 @@ async fn an_unreadable_record_ends_the_body_unfinished_and_nothing_after_it_is_s
     let params = ModelRequestParameters::default();
     let expected =
         serde_json::to_vec(&model.build_request(&requests, &settings, &params, false)).unwrap();
-    let peer = serve(listener, true);
+    let gate = Arc::new(Gate::default());
+    let peer = serve(listener, true, Some(Arc::clone(&gate)));
     let feed = Arc::new(VecFeed {
         requests,
         fail_at: Some(damaged),
         refuse: false,
+        gate: Some(gate),
     });
     let error = model
         .request_records(feed, &settings, &params)
@@ -223,6 +269,7 @@ async fn a_feed_that_cannot_open_sends_nothing() {
         requests: history(2),
         fail_at: None,
         refuse: true,
+        gate: None,
     });
     let error = model
         .request_records(

@@ -307,12 +307,10 @@ impl Projection {
         for (index, part) in batch.parts.into_iter().enumerate() {
             response.parts.push(match part {
                 PortablePart::Thinking if !compatible => continue,
-                PortablePart::Thinking => {
-                    let part @ ModelResponsePart::Thinking(_) = read(index)? else {
-                        return Err(invalid().into());
-                    };
-                    part
-                }
+                PortablePart::Thinking => match read(index)? {
+                    part @ ModelResponsePart::Thinking(_) => part,
+                    _ => return Err(invalid().into()),
+                },
                 PortablePart::Text { content, metadata } => {
                     let mut text = serdes_ai::core::TextPart::new(content);
                     if compatible && metadata {

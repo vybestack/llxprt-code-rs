@@ -17452,10 +17452,10 @@ index 9471b5b..5014059 100644
  }
 diff --git a/vendor/serdes-ai-models/src/openai/chat/records_tests.rs b/vendor/serdes-ai-models/src/openai/chat/records_tests.rs
 new file mode 100644
-index 0000000..bfd12e1
+index 0000000..a83be16
 --- /dev/null
 +++ b/vendor/serdes-ai-models/src/openai/chat/records_tests.rs
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,287 @@
 +//! The Chat body written from a record feed is the buffered body, byte for byte, and a
 +//! record that cannot be read stops the body without releasing anything derived from it.
 +use super::*;
@@ -17463,18 +17463,52 @@ index 0000000..bfd12e1
 +use serdes_ai_core::messages::{ToolCallArgs, ToolCallPart};
 +use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 +use std::net::TcpListener;
-+use std::sync::Arc;
++use std::sync::{Arc, Condvar, Mutex};
++use std::time::Duration;
++
++/// Set by the peer once it has read the head and one body chunk.
++#[derive(Default)]
++struct Gate {
++    open: Mutex<bool>,
++    signal: Condvar,
++}
++
++impl Gate {
++    fn open(&self) {
++        *self.open.lock().unwrap() = true;
++        self.signal.notify_all();
++    }
++
++    fn wait(&self) {
++        let (open, timeout) = self
++            .signal
++            .wait_timeout_while(self.open.lock().unwrap(), Duration::from_secs(30), |open| {
++                !*open
++            })
++            .unwrap();
++        assert!(
++            *open && !timeout.timed_out(),
++            "peer never read the first chunk"
++        );
++    }
++}
 +
 +struct VecSource {
 +    requests: Vec<ModelRequest>,
 +    next: usize,
 +    fail_at: Option<usize>,
 +    failed: bool,
++    gate: Option<Arc<Gate>>,
 +}
 +
 +impl RecordSource for VecSource {
 +    fn advance(&mut self) -> Result<bool, SourceError> {
 +        if self.failed || self.fail_at == Some(self.next) {
++            // Fail only after the peer holds earlier bytes, so a reset on close cannot
++            // race the peer's first reads.
++            if let Some(gate) = self.gate.take() {
++                gate.wait();
++            }
 +            self.failed = true;
 +            return Err(SourceError(format!("record {} is damaged", self.next)));
 +        }
@@ -17494,6 +17528,7 @@ index 0000000..bfd12e1
 +    requests: Vec<ModelRequest>,
 +    fail_at: Option<usize>,
 +    refuse: bool,
++    gate: Option<Arc<Gate>>,
 +}
 +
 +impl RecordFeed for VecFeed {
@@ -17506,6 +17541,7 @@ index 0000000..bfd12e1
 +            next: 0,
 +            fail_at: self.fail_at,
 +            failed: false,
++            gate: self.gate.clone(),
 +        }))
 +    }
 +}
@@ -17548,7 +17584,11 @@ index 0000000..bfd12e1
 +}
 +
 +/// Reads one chunked request; reports whether the zero chunk arrived.
-+fn serve(listener: TcpListener, reply: bool) -> std::thread::JoinHandle<Peer> {
++fn serve(
++    listener: TcpListener,
++    reply: bool,
++    gate: Option<Arc<Gate>>,
++) -> std::thread::JoinHandle<Peer> {
 +    std::thread::spawn(move || {
 +        let (mut stream, _) = listener.accept().unwrap();
 +        let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -17579,6 +17619,9 @@ index 0000000..bfd12e1
 +                break;
 +            }
 +            body.extend_from_slice(&chunk);
++            if let Some(gate) = &gate {
++                gate.open();
++            }
 +            let mut crlf = [0u8; 2];
 +            if reader.read_exact(&mut crlf).is_err() {
 +                break;
@@ -17612,11 +17655,12 @@ index 0000000..bfd12e1
 +    let expected =
 +        serde_json::to_vec(&model.build_request(&requests, &settings, &params, false)).unwrap();
 +    assert!(expected.len() > 4 * crate::upload::CHUNK_BYTES);
-+    let peer = serve(listener, true);
++    let peer = serve(listener, true, None);
 +    let feed = Arc::new(VecFeed {
 +        requests,
 +        fail_at: None,
 +        refuse: false,
++        gate: None,
 +    });
 +    let reply = model
 +        .request_records(feed, &settings, &params)
@@ -17641,11 +17685,13 @@ index 0000000..bfd12e1
 +    let params = ModelRequestParameters::default();
 +    let expected =
 +        serde_json::to_vec(&model.build_request(&requests, &settings, &params, false)).unwrap();
-+    let peer = serve(listener, true);
++    let gate = Arc::new(Gate::default());
++    let peer = serve(listener, true, Some(Arc::clone(&gate)));
 +    let feed = Arc::new(VecFeed {
 +        requests,
 +        fail_at: Some(damaged),
 +        refuse: false,
++        gate: Some(gate),
 +    });
 +    let error = model
 +        .request_records(feed, &settings, &params)
@@ -17681,6 +17727,7 @@ index 0000000..bfd12e1
 +        requests: history(2),
 +        fail_at: None,
 +        refuse: true,
++        gate: None,
 +    });
 +    let error = model
 +        .request_records(
@@ -35991,10 +36038,10 @@ index 0000000..b5d2764
 +}
 diff --git a/vendor/serdes-ai-responses/tests/client_ws.rs b/vendor/serdes-ai-responses/tests/client_ws.rs
 new file mode 100644
-index 0000000..c9dd24b
+index 0000000..e806764
 --- /dev/null
 +++ b/vendor/serdes-ai-responses/tests/client_ws.rs
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,545 @@
 +//! Scripted WebSocket tests retained from the live-tested Responses client.
 +
 +use futures::{SinkExt, StreamExt};
@@ -36510,13 +36557,21 @@ index 0000000..c9dd24b
 +        let mut ws = accept_ws(&listener).await;
 +        let first = read_turn(&mut ws).await;
 +        send_completed_turn(&mut ws, "previous", &first).await;
-+        let mut fresh = tokio::select! {
-+            connection = accept_ws(&listener) => connection,
-+            message = ws.next() => {
-+                assert!(!matches!(message,Some(Ok(Message::Text(_)))), "reused old scope");
-+                accept_ws(&listener).await
++        // A turn on the old connection is the failure under test. Watch it apart from the
++        // accept, which must not be cancelled between the TCP accept and the handshake.
++        let mut old = tokio::spawn(async move {
++            while let Some(message) = ws.next().await {
++                assert!(!matches!(message, Ok(Message::Text(_))), "reused old scope");
++            }
++        });
++        let stream = tokio::select! {
++            accepted = listener.accept() => accepted.unwrap().0,
++            closed = &mut old => {
++                closed.unwrap();
++                listener.accept().await.unwrap().0
 +            }
 +        };
++        let mut fresh = accept_async(stream).await.unwrap();
 +        let second = read_turn(&mut fresh).await;
 +        assert!(second.previous_response_id.is_none());
 +        send_completed_turn(&mut fresh, "fresh", &second).await;
