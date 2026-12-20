@@ -145,9 +145,14 @@ impl Store {
             file_salt: self.file_salt()?,
         })
     }
+    fn branch_end(&self, label: &str) -> Result<Offset> {
+        self.branch_bounds(label)?
+            .1
+            .ok_or(StoreError::Invalid("branch did not complete"))
+    }
     // Only explicit selection scans physical headers. Authenticate candidate starts
     // and the selected end, never decode unrelated reply or message bodies.
-    fn branch_end(&self, label: &str) -> Result<Offset> {
+    pub(super) fn branch_bounds(&self, label: &str) -> Result<(Offset, Option<Offset>)> {
         let mut pos = Offset::FIRST.get();
         let mut selected = None;
         while pos < self.log.end {
@@ -160,15 +165,17 @@ impl Store {
                 if self.read_start(&self.log.read_at(offset)?)?.branch == label {
                     selected = Some(offset);
                 }
-            } else if header.kind == RecordKind::TurnEnd && selected.is_some() {
+            } else if let (RecordKind::TurnEnd, Some(start)) = (header.kind, selected) {
                 let frame = self.log.read_at(offset)?;
-                if Some(TurnEnd::decode(&frame)?.start) != selected {
+                if TurnEnd::decode(&frame)?.start != start {
                     return Err(StoreError::Corrupt);
                 }
-                return Ok(offset);
+                return Ok((start, Some(offset)));
             }
             pos += (OVERHEAD + header.body_len()) as u64;
         }
-        Err(StoreError::Invalid("unknown branch"))
+        selected
+            .map(|start| (start, None))
+            .ok_or(StoreError::Invalid("unknown branch"))
     }
 }

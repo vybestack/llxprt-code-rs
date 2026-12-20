@@ -93,3 +93,5 @@ mod gateway;
 pub use gateway::{AdmittedCall, CalibrationPair, InheritedPrefix};
 mod history;
 pub use history::{History, HistoryCursor};
+mod views;
+pub use views::{Cancellation, InFlight, ProviderTurn, Recovery};

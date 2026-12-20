@@ -7,9 +7,8 @@ use super::{
     *,
 };
 use crate::{
-    adapter::LlmResult,
     context_policy::cache::{CheckpointCut, CutTrigger, EpochCache},
-    session::{RoundRecord, ToolCallRecord},
+    session::RoundRecord,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -97,61 +96,6 @@ impl Store {
             seed.check(&old)?;
         }
         Ok(())
-    }
-    fn rounds(&self, r: &Request) -> Result<Vec<RoundRecord>> {
-        let mut at = self.current(r)?.tip;
-        let mut events = vec![];
-        while at != r.start {
-            let frame = self.log.read_at(at)?;
-            if matches!(frame.kind, RecordKind::Reply | RecordKind::ToolResult) {
-                events.push(at);
-            }
-            at = frame.back.ok_or(StoreError::Corrupt)?;
-        }
-        let mut rounds = if self.seed_progress(r).is_some() {
-            self.seed_rounds()?
-        } else {
-            vec![]
-        };
-        let mut calls = std::collections::VecDeque::new();
-        for offset in events.into_iter().rev() {
-            let frame = self.log.read_at(offset)?;
-            if frame.kind == RecordKind::Reply {
-                let reply = Reply::decode(&frame)?;
-                let result: LlmResult =
-                    serde_json::from_str(&reply.response).map_err(|_| StoreError::Corrupt)?;
-                calls.extend(reply.executions);
-                rounds.push(RoundRecord {
-                    thinking: String::new(),
-                    continuation: None,
-                    assistant: result.text,
-                    calls: vec![],
-                });
-            } else {
-                let result = ToolResult::decode(&frame)?;
-                let call = calls.pop_front().ok_or(StoreError::Corrupt)?;
-                if result.id != call.id {
-                    return Err(StoreError::Corrupt);
-                }
-                rounds
-                    .last_mut()
-                    .ok_or(StoreError::Corrupt)?
-                    .calls
-                    .push(ToolCallRecord {
-                        id: call.id,
-                        name: call.tool,
-                        args: call.args,
-                        ok: result.ok,
-                        refused: result.refused,
-                        result: result.compact,
-                        result_live: String::new(),
-                    });
-            }
-        }
-        if !calls.is_empty() {
-            return Err(StoreError::Transition);
-        }
-        Ok(rounds)
     }
     pub fn promote(
         &mut self,

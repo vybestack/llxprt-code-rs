@@ -1,0 +1,389 @@
+//! Read one attempt at a time. A branch occupies a contiguous range, except
+//! that the initial publication Head inside a seed is not a logical predecessor.
+use super::{
+    format::OVERHEAD, records::*, store::Result, Offset, Record, RecordKind, Request, Store,
+    StoreError,
+};
+use crate::{
+    adapter::LlmResult,
+    context_gateway::{ExecutionIntent, Status, TurnKind},
+    session::{interruption::MAX_ARGS_BYTES, RoundRecord, StreamRetryRecord, ToolCallRecord},
+};
+use std::collections::VecDeque;
+
+/// Conversation replies after the seed. A no-tool reply is the agent's current
+/// answer, not another completed tool round.
+pub struct Recovery {
+    pub rounds: Vec<RoundRecord>,
+    pub replies: Vec<Vec<u8>>,
+}
+
+/// Diagnostics need the admitted execution IDs, never response or result bodies.
+pub struct ProviderTurn {
+    pub identity: String,
+    pub branch: String,
+    pub kind: TurnKind,
+    pub status: Status,
+    pub executions: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct InFlight {
+    pub tool: String,
+    pub id: String,
+    pub turn: u32,
+    /// One-based round and zero-based position within the original call batch.
+    pub round: usize,
+    pub position: usize,
+    pub args: String,
+}
+
+/// The log contains no signal or wall-clock start time. A batch may leave
+/// several possibly executed calls, even if only the first ran.
+#[derive(serde::Serialize)]
+pub struct Cancellation {
+    pub reason: Option<Interruption>,
+    pub send: Option<String>,
+    pub tools: Vec<InFlight>,
+}
+
+impl Store {
+    /// The open turn, or the last interrupted attempt after a restart. This
+    /// handle permits inspection only; it does not reopen a closed turn.
+    pub fn current_request(&self) -> Result<Option<Request>> {
+        if let Some(turn) = &self.active {
+            return Ok(Some(turn.request.clone()));
+        }
+        let Some(end) = self.last_end()? else {
+            return Ok(None);
+        };
+        if !matches!(end.outcome, Outcome::Interrupted { .. }) {
+            return Ok(None);
+        }
+        let start = self.read_start(&self.log.read_at(end.start)?)?;
+        Ok(Some(Request {
+            branch_id: start.branch,
+            turn: start.turn,
+            attempt: start.attempt,
+            prompt: start.prompt,
+            start: end.start,
+            replay: false,
+            retry: false,
+            round_count: end.totals.rounds,
+            summary: String::new(),
+            end: None,
+            file_salt: self.file_salt()?,
+        }))
+    }
+
+    pub fn rounds(&self, r: &Request) -> Result<Vec<RoundRecord>> {
+        if r.file_salt != self.file_salt()? {
+            return Err(StoreError::Stale);
+        }
+        let view = self.project(r.start, false)?;
+        if view.start.branch != r.branch_id {
+            return Err(StoreError::Stale);
+        }
+        Ok(view.rounds)
+    }
+
+    /// Explicit labels may scan candidate starts. Bulk readers use `rounds`
+    /// with a known start instead of resolving the label for every ordinal.
+    pub fn read_round(&self, branch: &str, ordinal: usize) -> Result<RoundRecord> {
+        let (start, _) = self.branch_bounds(branch)?;
+        self.project(start, false)?
+            .rounds
+            .into_iter()
+            .nth(ordinal)
+            .ok_or(StoreError::Invalid("unknown round"))
+    }
+
+    pub fn recovery(&self, r: &Request) -> Result<Recovery> {
+        let current = self.current_request()?.ok_or(StoreError::Transition)?;
+        if current.file_salt != r.file_salt
+            || current.start != r.start
+            || current.branch_id != r.branch_id
+        {
+            return Err(StoreError::Stale);
+        }
+        let view = self.project(r.start, true)?;
+        if view.pending_send().is_some() {
+            return Err(StoreError::Invalid("indeterminate provider send"));
+        }
+        let mut rounds = Vec::new();
+        let mut replies = Vec::new();
+        for (index, bytes) in view.replies {
+            let round = &view.rounds[index];
+            if !round.calls.is_empty() {
+                rounds.push(round.clone());
+            }
+            replies.push(bytes);
+        }
+        Ok(Recovery { rounds, replies })
+    }
+
+    pub fn in_flight(&self) -> Result<Option<Cancellation>> {
+        let Some(start) = self.latest_start()? else {
+            return Ok(None);
+        };
+        Ok(self.project(start, false)?.cancellation())
+    }
+
+    /// Only SendIntent records in this generation have a recoverable status.
+    /// A seed carries round history, not the predecessor's provider ledger.
+    pub fn inspect(&self) -> Result<Vec<ProviderTurn>> {
+        let mut turns = vec![];
+        for start in self.selected_starts()? {
+            turns.extend(self.project(start, false)?.providers);
+        }
+        Ok(turns)
+    }
+
+    fn latest_start(&self) -> Result<Option<Offset>> {
+        if let Some(turn) = &self.active {
+            return Ok(Some(turn.request.start));
+        }
+        Ok(self.last_end()?.map(|end| end.start))
+    }
+
+    /// Follow parents from the latest attempt (including a crash suffix), not
+    /// the last successful model history, which would hide interruption evidence.
+    pub(super) fn selected_starts(&self) -> Result<Vec<Offset>> {
+        let mut next = self.latest_start()?;
+        let mut starts = vec![];
+        while let Some(pos) = next {
+            starts.push(pos);
+            let start = self.read_start(&self.log.read_at(pos)?)?;
+            next = start
+                .parent
+                .map(|parent| self.parent_start(parent))
+                .transpose()?;
+        }
+        starts.reverse();
+        Ok(starts)
+    }
+
+    pub(super) fn parent_start(&self, pos: Offset) -> Result<Offset> {
+        let end = TurnEnd::decode(&self.log.read_at(pos)?)?;
+        if end.start >= pos || !matches!(end.outcome, Outcome::Completed { .. }) {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(end.start)
+    }
+
+    pub(super) fn project(&self, start: Offset, recover: bool) -> Result<Projection> {
+        let frame = self.log.read_at(start)?;
+        let mut view = Projection::new(self.read_start(&frame)?);
+        let seed = frame.kind == RecordKind::Seed;
+        if seed {
+            view.rounds = self.seed_rounds()?;
+        }
+        let mut tip = start;
+        let mut next = start.get() + (OVERHEAD + frame.body.len()) as u64;
+        drop(frame);
+        while next < self.log.end {
+            let frame = self.log.read_at(Offset::new(next)?)?;
+            if frame.back != Some(tip) {
+                return Err(StoreError::Corrupt);
+            }
+            next += (OVERHEAD + frame.body.len()) as u64;
+            match frame.kind {
+                RecordKind::Head if seed => {
+                    if Head::decode(&frame)?.seed_tip != Some(tip) {
+                        return Err(StoreError::Corrupt);
+                    }
+                    continue;
+                }
+                RecordKind::TurnEnd => {
+                    view.finish(start, TurnEnd::decode(&frame)?)?;
+                    return Ok(view);
+                }
+                _ => view.event(&frame, recover)?,
+            }
+            tip = frame.offset;
+        }
+        if let Some(end) = &self.preview {
+            view.finish(start, end.clone())?;
+        } else if self
+            .active
+            .as_ref()
+            .is_none_or(|t| t.request.start != start || t.tip != tip)
+        {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(view)
+    }
+}
+
+pub(super) struct Projection {
+    pub start: TurnStart,
+    pub rounds: Vec<RoundRecord>,
+    pub outcome: Option<Outcome>,
+    pub retries: Vec<StreamRetryRecord>,
+    pub telemetry: Option<Telemetry>,
+    providers: Vec<ProviderTurn>,
+    replies: Vec<(usize, Vec<u8>)>,
+    planned: VecDeque<ExecutionIntent>,
+    pending: VecDeque<ExecutionIntent>,
+}
+
+impl Projection {
+    fn new(start: TurnStart) -> Self {
+        Self {
+            start,
+            rounds: vec![],
+            outcome: None,
+            retries: vec![],
+            telemetry: None,
+            providers: vec![],
+            replies: vec![],
+            planned: VecDeque::new(),
+            pending: VecDeque::new(),
+        }
+    }
+    fn event(&mut self, frame: &Record, recover: bool) -> Result<()> {
+        match frame.kind {
+            RecordKind::SendIntent => {
+                let send = SendIntent::decode(frame)?;
+                if send.branch != self.start.branch
+                    || self.pending_send().is_some()
+                    || !self.planned.is_empty()
+                    || !self.pending.is_empty()
+                {
+                    return Err(StoreError::Corrupt);
+                }
+                self.providers.push(ProviderTurn {
+                    identity: send.identity,
+                    branch: send.branch,
+                    kind: send.kind,
+                    status: Status::Intent,
+                    executions: vec![],
+                });
+            }
+            RecordKind::Reply => self.admit(Reply::decode(frame)?, recover)?,
+            RecordKind::ToolStart => {
+                let call = self.planned.pop_front().ok_or(StoreError::Corrupt)?;
+                if ToolStart::decode(frame)? != ToolStart::from(&call) {
+                    return Err(StoreError::Corrupt);
+                }
+                self.pending.push_back(call);
+            }
+            RecordKind::ToolResult => self.complete(ToolResult::decode(frame)?)?,
+            RecordKind::Telemetry => {
+                let mut telemetry = Telemetry::decode(frame)?;
+                if let Some(value) = telemetry.0.get_mut("stream_retry") {
+                    self.intent()?.status = Status::Rejected;
+                    self.retries.push(
+                        serde_json::from_value(value.take()).map_err(|_| StoreError::Corrupt)?,
+                    );
+                } else {
+                    self.telemetry = Some(telemetry);
+                }
+            }
+            RecordKind::Message | RecordKind::Policy => (),
+            _ => return Err(StoreError::Corrupt),
+        }
+        Ok(())
+    }
+    fn intent(&mut self) -> Result<&mut ProviderTurn> {
+        self.providers
+            .last_mut()
+            .filter(|p| p.status == Status::Intent)
+            .ok_or(StoreError::Corrupt)
+    }
+    fn admit(&mut self, reply: Reply, recover: bool) -> Result<()> {
+        let send = self.intent()?;
+        if send.identity != reply.identity {
+            return Err(StoreError::Corrupt);
+        }
+        let result: LlmResult =
+            serde_json::from_str(&reply.response).map_err(|_| StoreError::Corrupt)?;
+        send.status = Status::Admitted;
+        send.executions = reply.executions.iter().map(|c| c.id.clone()).collect();
+        if recover && send.kind == TurnKind::Conversation {
+            self.replies
+                .push((self.rounds.len(), reply.response.into_bytes()));
+        }
+        self.planned = reply.executions.into();
+        self.rounds.push(RoundRecord {
+            thinking: result.thinking,
+            continuation: result.continuation,
+            assistant: result.text,
+            calls: vec![],
+        });
+        Ok(())
+    }
+    fn complete(&mut self, result: ToolResult) -> Result<()> {
+        let call = self.pending.pop_front().ok_or(StoreError::Corrupt)?;
+        if call.id != result.id || !self.planned.is_empty() || result.ok && result.refused {
+            return Err(StoreError::Corrupt);
+        }
+        self.rounds
+            .last_mut()
+            .ok_or(StoreError::Corrupt)?
+            .calls
+            .push(ToolCallRecord {
+                id: call.id,
+                name: call.tool,
+                args: call.args,
+                ok: result.ok,
+                refused: result.refused,
+                result: result.compact,
+                result_live: String::new(),
+            });
+        Ok(())
+    }
+    fn finish(&mut self, start: Offset, end: TurnEnd) -> Result<()> {
+        if end.start != start
+            || end.totals.rounds != self.rounds.len()
+            || end.totals.tool_entries != self.rounds.iter().map(|r| r.calls.len()).sum::<usize>()
+        {
+            return Err(StoreError::Corrupt);
+        }
+        if let Some(send) = self
+            .providers
+            .last_mut()
+            .filter(|p| p.status == Status::Intent)
+        {
+            send.status = Status::Indeterminate;
+        }
+        self.outcome = Some(end.outcome);
+        Ok(())
+    }
+    fn pending_send(&self) -> Option<&str> {
+        self.providers
+            .last()
+            .filter(|p| matches!(p.status, Status::Intent | Status::Indeterminate))
+            .map(|p| p.identity.as_str())
+    }
+    pub fn cancellation(&self) -> Option<Cancellation> {
+        let send = self.pending_send().map(String::from);
+        let reason = match &self.outcome {
+            Some(Outcome::Interrupted { reason }) => reason.clone(),
+            _ if self.pending.is_empty() && send.is_none() => return None,
+            _ => None,
+        };
+        let completed = self.rounds.last().map_or(0, |r| r.calls.len());
+        let tools = self
+            .pending
+            .iter()
+            .enumerate()
+            .map(|(index, c)| InFlight {
+                tool: c.tool.clone(),
+                id: c.id.clone(),
+                turn: self.start.turn,
+                round: self.rounds.len(),
+                position: completed + index,
+                args: crate::redact::truncate_utf8(
+                    crate::redact::scrub_secrets(&c.args, &[]),
+                    MAX_ARGS_BYTES,
+                ),
+            })
+            .collect();
+        Some(Cancellation {
+            reason,
+            send,
+            tools,
+        })
+    }
+}
