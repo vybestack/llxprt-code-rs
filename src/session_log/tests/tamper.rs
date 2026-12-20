@@ -22,9 +22,11 @@ fn every_frame_byte_is_checked() {
     file.read_exact_at(&mut original, two.get()).unwrap();
     for (index, byte) in original.into_iter().enumerate() {
         let at = two.get() + index as u64;
-        file.write_all_at(&[byte ^ 1], at).unwrap();
-        assert!(log.read_at(two).is_err(), "byte {index}");
-        assert!(log.last().is_err(), "last: byte {index}");
+        for mask in 1..=u8::MAX {
+            file.write_all_at(&[byte ^ mask], at).unwrap();
+            assert!(log.read_at(two).is_err(), "byte {index}, mask {mask}");
+            assert!(log.last().is_err(), "last: byte {index}, mask {mask}");
+        }
         file.write_all_at(&[byte], at).unwrap();
     }
     assert_eq!(log.read_at(two).unwrap().body, b"xyz");
