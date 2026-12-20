@@ -430,3 +430,30 @@ fn invalid_turn_branch_prompt_and_workspace_do_not_append() {
 mod continuation;
 mod policy;
 mod views;
+
+#[test]
+fn invalid_replies_leave_the_send_and_log_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut store = open(root);
+    let request = start(&mut store, root);
+    let mut send = intent(&request, "current");
+    send.allowance = 1024 * 1024;
+    store.send_intent(&request, send).unwrap().consume();
+    let path = root.join("chat.0001.log");
+    let before = fs::read(&path).unwrap();
+    let long = "x".repeat(crate::limits::MAX_TOOL_CALL_ID_BYTES + 1);
+    for ids in [vec!["id", "id"], vec![""], vec![&long]] {
+        assert!(matches!(
+            admit(&mut store, &request, "current", &ids),
+            Err(StoreError::Invalid("execution intent"))
+        ));
+    }
+    assert!(admit(&mut store, &request, "other", &[]).is_err());
+    assert!(store.finalize(&request, "answer", None).is_err());
+    assert_eq!(before, fs::read(path).unwrap());
+    admit(&mut store, &request, "current", &["id"]).unwrap();
+    assert!(store.complete_tool(&request, &tool("other")).is_err());
+    store.complete_tool(&request, &tool("id")).unwrap();
+    finish(&mut store, &request);
+}

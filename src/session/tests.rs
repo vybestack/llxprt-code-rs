@@ -78,3 +78,113 @@ fn tool_call_record_debug_omits_live_payload_in_embedded_round() {
 }
 
 mod telemetry_roundtrip;
+
+fn completed_view() -> SessionState {
+    use crate::log_fixture::Fixture;
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::load_at(&SessionId::fresh(), root.path()).unwrap();
+    let request = store
+        .start_request(None, None, "inspect", root.path())
+        .unwrap();
+    let answer = RoundRecord {
+        thinking: String::new(),
+        continuation: None,
+        assistant: "done".into(),
+        calls: Vec::new(),
+    };
+    store.finish(&request, "done", &[answer]).unwrap();
+    let state = store.snapshot().unwrap();
+    state.validate().unwrap();
+    state
+}
+
+#[test]
+fn maximum_depth_chain_validates_but_cycles_and_duplicate_ids_do_not() {
+    let mut state = completed_view();
+    let base = state.branches.remove(0);
+    state.next_branch_seq = MAX_BRANCHES as u64;
+    state.round_count_total = MAX_BRANCHES;
+    for index in 0..MAX_BRANCHES {
+        state.branches.push(BranchRecord {
+            branch_id: format!("b{}", index + 1),
+            turn: index as u32 + 1,
+            parent_branch: (index != 0).then(|| format!("b{index}")),
+            parent_turn: index as u32,
+            parent_attempt: u32::from(index != 0),
+            ..base.clone()
+        });
+    }
+    state.validate().unwrap();
+    state.branches[0].parent_branch = Some(format!("b{MAX_BRANCHES}"));
+    assert!(matches!(state.validate(), Err(StoreError::Corrupt(_))));
+    state.branches[0] = base.clone();
+    state.branches.push(base.clone());
+    assert!(state
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("too many branches"));
+    state.branches.remove(MAX_BRANCHES - 1);
+    assert!(state
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate"));
+}
+
+#[test]
+fn inspection_rejects_inconsistent_totals_bounds_and_lifecycle_fields() {
+    let view = completed_view();
+    let reject = |change: fn(&mut BranchRecord)| {
+        let mut state = view.clone();
+        change(&mut state.branches[0]);
+        assert!(matches!(state.validate(), Err(StoreError::Corrupt(_))));
+    };
+    reject(|b| b.tool_entry_count = 1);
+    reject(|b| b.tool_entry_count = MAX_TOOL_ENTRIES + 1);
+    reject(|b| b.round_count += 1);
+    reject(|b| b.attempt = 0);
+    reject(|b| b.turn = 0);
+    reject(|b| b.prompt.push('!'));
+    reject(|b| {
+        b.prompt = "p".repeat(MAX_PROMPT_BYTES + 1);
+        b.digest = crate::limits::prompt_digest(&b.prompt);
+    });
+    reject(|b| b.argument_bytes = crate::limits::MAX_TURN_ARGS_BYTES + 1);
+    reject(|b| b.assistant_bytes = crate::limits::MAX_TURN_ASSISTANT_BYTES + 1);
+    reject(|b| b.result_bytes = crate::limits::MAX_TURN_OUTPUT_BYTES + 1);
+    reject(|b| b.final_round_has_calls = true);
+    reject(|b| b.summary.push('!'));
+    reject(|b| b.error = "failed".into());
+    reject(|b| b.lifecycle = Lifecycle::Pending);
+    reject(|b| b.lifecycle = Lifecycle::Interrupted);
+    reject(|b| b.lifecycle = Lifecycle::Failed);
+    reject(|b| {
+        b.lifecycle = Lifecycle::Failed;
+        b.summary.clear();
+        b.error = "e".repeat(crate::redact::MAX_ERROR_TEXT_BYTES + 1);
+    });
+}
+
+#[test]
+fn stream_retry_records_reject_invalid_shape_and_prior_store_version() {
+    for (round_index, retry, delay_ms) in [(0, 1, 250), (1, 0, 250), (1, 4, 2000), (1, 1, 251)] {
+        let mut state = completed_view();
+        state.branches[0].stream_retries.push(StreamRetryRecord {
+            round: round_index,
+            retry,
+            delay_ms,
+            events: 0,
+        });
+        assert!(state.validate().is_err());
+    }
+    let mut state = completed_view();
+    state.version = 2;
+    assert!(state.validate().is_err());
+    let mut serialized = serde_json::to_value(completed_view()).unwrap();
+    serialized["branches"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("stream_retries");
+    assert!(serde_json::from_value::<SessionState>(serialized).is_err());
+}

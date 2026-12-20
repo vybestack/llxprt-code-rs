@@ -144,3 +144,31 @@ fn large_format_12_snapshot_is_refused_not_reported_corrupt() {
     let dir = format_12_session(root.path(), &id, 4 * 1024 * 1024);
     assert_refused_unchanged(root.path(), &id, &dir);
 }
+
+#[test]
+fn format_13_directory_is_refused_before_key_or_log_creation() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SessionId::fresh();
+    let sessions = root.path().join("code-rs-sessions");
+    let dir = sessions.join(&id.id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(
+        dir.join("session.manifest.json"),
+        br#"{"format_version":13}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("journal-locator"), b"retained").unwrap();
+    let before = inventory(&dir);
+    assert!(matches!(
+        SessionStore::load_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 13 })
+    ));
+    assert!(matches!(
+        SessionStore::read_transcript_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 13 })
+    ));
+    assert_eq!(before, inventory(&dir));
+    assert_eq!(fs::read_dir(sessions).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
