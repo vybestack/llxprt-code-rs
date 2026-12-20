@@ -340,7 +340,7 @@ mod tests {
             .append(true)
             .open(log)
             .unwrap()
-            .write_all(b"torn")
+            .write_all(&[64, 0, 0])
             .unwrap();
         let before = files(root.path());
 

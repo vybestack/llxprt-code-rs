@@ -31,7 +31,7 @@ fn last_complete_turn_is_selected_without_tail_repair() {
         .append(true)
         .open(path)
         .unwrap()
-        .write_all(b"torn")
+        .write_all(&[64, 0, 0])
         .unwrap();
     let before: Vec<_> = std::fs::read_dir(dir)
         .unwrap()

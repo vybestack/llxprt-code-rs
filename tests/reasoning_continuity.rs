@@ -286,7 +286,7 @@ fn retain(root: &Path) {
         .append(true)
         .open(path)
         .unwrap()
-        .write_all(b"torn")
+        .write_all(&[64, 0, 0])
         .unwrap();
     assert_lookback(root, 0);
 }

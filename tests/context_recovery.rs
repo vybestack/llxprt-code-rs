@@ -278,7 +278,7 @@ fn torn_publication_never_yields_a_mixed_generation() {
         .append(true)
         .open(&path)
         .unwrap()
-        .write_all(b"torn")
+        .write_all(&[64, 0, 0])
         .unwrap();
     let torn = std::fs::read(&path).unwrap();
     let state = SessionStore::read_transcript_at(&id, &root()).unwrap();

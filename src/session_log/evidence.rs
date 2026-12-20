@@ -2,9 +2,9 @@
 //! The head points to the newest admission. Each result links to the previous
 //! admission, so range reads need neither unrelated messages nor a disk index.
 use super::{
+    MAX_BODY_SIZE, Offset, RecordKind, Store, StoreError,
     records::{Payload, ToolResult},
     store::{Batch, Result},
-    Offset, RecordKind, Store, StoreError, MAX_BODY_SIZE,
 };
 use crate::context_store::spine::{Page, SpineFrame};
 use std::ops::Range;
@@ -21,6 +21,14 @@ impl Payload for Span {
     const LIMIT: usize = MAX_BODY_SIZE;
 }
 impl Store {
+    pub(super) fn check_evidence_tip(&self) -> Result<()> {
+        let end = self.context().checkpoint.spine_len;
+        match (self.context().evidence_tip, end) {
+            (None, 0) => Ok(()),
+            (Some(pos), _) => self.span(pos, end).map(|_| ()),
+            _ => Err(StoreError::Corrupt),
+        }
+    }
     fn span(&self, pos: Offset, end: u64) -> Result<Span> {
         let frame = self.log.read_at(pos)?;
         let span = match frame.kind {

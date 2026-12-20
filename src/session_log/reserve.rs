@@ -23,6 +23,7 @@ impl Store {
         cwd: &Path,
     ) -> Result<Request> {
         self.idle()?;
+        self.check_evidence_tip()?;
         let workspace = Workspace::resolve(cwd)?;
         if self.head.workspace.cwd.is_empty() && self.log.end == Offset::FIRST.get() {
             self.head.workspace = workspace.clone();

@@ -170,7 +170,7 @@ fn codex_completed_items_keep_encryption_ids_order_and_phase_across_restart() {
                 .append(true)
                 .open(path)
                 .unwrap()
-                .write_all(b"torn")
+                .write_all(&[64, 0, 0])
                 .unwrap();
         }
     }
