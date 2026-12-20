@@ -52,7 +52,7 @@ impl CodingAgent {
 impl super::Turn<'_> {
     pub(super) fn profiled_round(
         &self,
-        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        requests: &mut History,
         tools: &[crate::tools::ToolSpec],
         before: &'static str,
         after: &'static str,
@@ -65,7 +65,7 @@ impl super::Turn<'_> {
         let data = crate::memory_profile::EventData {
             round_index: Some(round_index as u64),
             call_index: Some(call_index as u64),
-            request_estimate_bytes: Some(estimate_request_bytes(requests) as u64),
+            request_estimate_bytes: Some(requests.shape().raw_estimate() as u64),
             tool_schema_estimate_bytes: Some(
                 crate::adapter::estimate_tool_schema_bytes(tools) as u64
             ),
@@ -99,9 +99,6 @@ impl super::Turn<'_> {
         rounds: &[RoundRecord],
     ) -> AgentError {
         match failure {
-            RoundFailure::Calibration(error) => self.dead_coded(
-                store, reserved, crate::envelope::Code::Turn, "request-calibration",
-                &error.to_string(), rounds),
             RoundFailure::RequestBound { limit } => self.dead_coded(
                 store, reserved, crate::envelope::Code::Turn, "request-bound",
                 &format!("calibrated request exceeds context limit {limit}; no request sent"), rounds),
@@ -131,6 +128,11 @@ impl super::Turn<'_> {
             RoundFailure::FinishReason(message) => {
                 self.dead(store, reserved, "finish-reason", &message, rounds)
             }
+            RoundFailure::Model(message) if is_context_limit_error(&message) => self.dead(
+                store, reserved, "context-limit",
+                &format!("provider context-limit: {message}; the request was already admitted, so it is not compacted or resent"),
+                rounds,
+            ),
             RoundFailure::Model(message) => self.dead(store, reserved, "model", &message, rounds),
             RoundFailure::ProtocolUnsupported(message) => {
                 self.dead(store, reserved, "model-protocol-unsupported", &message, rounds)

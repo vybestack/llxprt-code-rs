@@ -92,27 +92,44 @@ fn instructions(messages: &[ModelRequest]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
-pub(crate) struct CodexInputs<'a>(&'a [ModelRequest]);
+/// Input items written one at a time, without building the converted list.
+///
+/// Construction validates every user part that will be emitted, so conversion cannot fail
+/// while the body is being written.
+pub(crate) struct WireInputs<'a> {
+    messages: &'a [ModelRequest],
+    skip: usize,
+}
 
-impl<'a> CodexInputs<'a> {
+impl<'a> WireInputs<'a> {
     pub(crate) fn new(
         messages: &'a [ModelRequest],
+        skip: usize,
     ) -> Result<(Option<String>, Self), ResponsesError> {
-        for part in messages.iter().flat_map(ModelRequest::user_prompts) {
+        for part in messages
+            .iter()
+            .skip(skip)
+            .flat_map(ModelRequest::user_prompts)
+        {
             if let UserContent::Parts(parts) = &part.content {
                 for part in parts {
                     validate_user_part(part)?;
                 }
             }
         }
-        Ok((instructions(messages), Self(messages)))
+        Ok((instructions(messages), Self { messages, skip }))
+    }
+
+    /// Whether no input item would be emitted.
+    pub(crate) fn is_empty(&self) -> bool {
+        emit_inputs(self.messages, self.skip, |_| (), |_| Err(())).is_ok()
     }
 }
 
-impl Serialize for CodexInputs<'_> {
+impl Serialize for WireInputs<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
-        emit_inputs(self.0, 0, S::Error::custom, |item| {
+        emit_inputs(self.messages, self.skip, S::Error::custom, |item| {
             seq.serialize_element(&item)
         })?;
         seq.end()
@@ -125,16 +142,25 @@ fn emit_inputs<E>(
     convert_error: impl Fn(ResponsesError) -> E,
     mut emit: impl FnMut(InputItem) -> Result<(), E>,
 ) -> Result<(), E> {
-    for part in messages
-        .iter()
-        .skip(skip)
-        .flat_map(|request| &request.parts)
-    {
+    for request in messages.iter().skip(skip) {
+        emit_request(request, &convert_error, &mut emit)?;
+    }
+    Ok(())
+}
+
+/// One request's input items, in order. A streamed history converts one request at a time
+/// through this, so the items are the ones [`history_to_wire`] produces.
+pub(crate) fn emit_request<E>(
+    request: &ModelRequest,
+    convert_error: &impl Fn(ResponsesError) -> E,
+    emit: &mut impl FnMut(InputItem) -> Result<(), E>,
+) -> Result<(), E> {
+    for part in &request.parts {
         match part {
             ModelRequestPart::SystemPrompt(_) => {}
             ModelRequestPart::UserPrompt(prompt) => emit(InputItem::Easy(EasyInputMessage {
                 role: InputRole::User,
-                content: Some(user_content_to_wire(&prompt.content).map_err(&convert_error)?),
+                content: Some(user_content_to_wire(&prompt.content).map_err(convert_error)?),
             }))?,
             ModelRequestPart::ToolReturn(tool_return) => {
                 emit(function_call_output_item(tool_return))?
@@ -155,7 +181,7 @@ fn emit_inputs<E>(
     Ok(())
 }
 
-fn validate_user_part(part: &UserContentPart) -> Result<(), ResponsesError> {
+pub(crate) fn validate_user_part(part: &UserContentPart) -> Result<(), ResponsesError> {
     match part {
         UserContentPart::Text { .. } | UserContentPart::Image { .. } => Ok(()),
         UserContentPart::Video { .. }

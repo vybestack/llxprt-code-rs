@@ -153,6 +153,8 @@ fn valid_path(path: &str) -> bool {
 pub enum SecurityError {
     #[error("environment quoting predicate failed")]
     Quoting,
+    #[error("request history could not be read: {0}")]
+    Source(String),
     #[error("authenticated scoped authority required")]
     Authority,
     #[error("configuration is not envelope-named and hash-pinned in scope")]

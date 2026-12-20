@@ -39,7 +39,7 @@ fn assert_probe(output: Output) {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value, json!({"session_state_versions": [11]}));
+    assert_eq!(value, json!({"session_state_versions": [12]}));
     assert_eq!(output.stdout, format!("{value}\n").as_bytes());
 }
 
@@ -277,16 +277,145 @@ fn format_v10_is_refused_without_changing_bytes() {
         std::fs::write(dir.join(name), bytes).unwrap();
     }
     let before = tree(root.path());
-    let store = SessionStore::load_at(&id, root.path()).unwrap();
+    let error = SessionStore::load_at(&id, root.path())
+        .err()
+        .unwrap()
+        .to_string();
     assert!(
-        store
-            .start_request(None, None, "hello", root.path())
-            .is_err(),
-        "format 10 accepted for write"
+        error.contains("storage format 10, but this build supports only format 12"),
+        "format 10 accepted: {error}"
     );
     assert!(
         SessionStore::read_transcript_at(&id, root.path()).is_err(),
         "format 10 accepted for read"
     );
     assert_eq!(tree(root.path()), before);
+}
+
+const REFUSAL: &str = "Session uses storage format 11, but this build supports only format 12. Start a new session or use a format-11 build to open this session. No files were changed.";
+
+fn install_v11(root: &Path, with_lock: bool) {
+    fn copy(from: &Path, to: &Path, with_lock: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(to).unwrap();
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_dir() {
+                copy(&path, &to.join(name), with_lock);
+                continue;
+            }
+            let name = name.strip_suffix(".fixture").unwrap();
+            if name == ".lock" && !with_lock {
+                continue;
+            }
+            let target = to.join(name);
+            std::fs::copy(&path, &target).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/session-v11");
+    let sessions = root.join("code-rs-sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    copy(&fixtures, &sessions.join("format-v11"), with_lock);
+}
+
+/// Every entry's path, kind, mode and bytes.
+fn exact_tree(root: &Path) -> Vec<(std::path::PathBuf, u32, Vec<u8>)> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let mode = meta.permissions().mode();
+        if meta.is_dir() {
+            entries.push((path.clone(), mode, Vec::new()));
+            entries.extend(exact_tree(&path));
+        } else {
+            entries.push((path.clone(), mode, std::fs::read(&path).unwrap()));
+        }
+    }
+    entries.sort();
+    entries
+}
+
+#[test]
+fn format_v11_with_a_sent_prefix_is_refused_without_changing_anything() {
+    for with_lock in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        install_v11(root.path(), with_lock);
+        std::fs::create_dir_all(root.path().join("profiles")).unwrap();
+        std::fs::write(
+            root.path().join("profiles/fixture.json"),
+            json!({
+                "provider":"openai", "model":"fixture-model",
+                "ephemeralSettings":{"base-url":"http://127.0.0.1:1/v1", "auth-key":"fixture-not-a-real-key"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let before = exact_tree(root.path());
+        let id = SessionId::parse("format-v11").unwrap();
+
+        let error = SessionStore::load_at(&id, root.path())
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, REFUSAL, "lock {with_lock}");
+        let error = SessionStore::read_transcript_at(&id, root.path())
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, REFUSAL, "lock {with_lock}");
+        let output = bin(root.path())
+            .env(
+                "HTTP_PROXY",
+                format!("http://{}", listener.local_addr().unwrap()),
+            )
+            .args([
+                "--session",
+                "format-v11",
+                "--profile",
+                "fixture",
+                "--turn",
+                "2",
+                "-p",
+                "next",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_ne!(output.status.code(), Some(0), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout).to_string()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains(REFUSAL), "{text}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "no provider connection"
+        );
+        let resume = bin(root.path())
+            .args([
+                "--session",
+                "format-v11",
+                "--profile",
+                "fixture",
+                "--turn",
+                "1",
+                "-p",
+                "hello",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_ne!(resume.status.code(), Some(0));
+        assert_eq!(
+            exact_tree(root.path()),
+            before,
+            "lock {with_lock}: nothing changed"
+        );
+    }
 }

@@ -244,13 +244,16 @@ fn truncation_retry_does_not_restart_the_clock() {
 }
 
 #[test]
-fn provider_context_retry_does_not_restart_the_clock() {
+fn provider_context_verdict_is_returned_without_a_second_attempt() {
     let first = Reply {
         delay: Duration::from_secs(6),
         result: Err("context length exceeded".into()),
     };
-    let mut f = Fixture::new_with_prior(vec![first, reply(6, "OK", vec![])], Some(10));
-    f.assert_timeout(2, 0);
+    let mut f = Fixture::new_with_prior(vec![first], Some(10));
+    let error = f.run().unwrap_err();
+    assert_eq!(error.key, "context-limit");
+    assert_eq!(f.agent.model_calls(), 1);
+    assert_eq!(f.active.get(), 0);
 }
 
 #[test]

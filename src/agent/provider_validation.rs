@@ -1,5 +1,6 @@
 //! Provider reply admission precedes transcripts, usage and tool dispatch.
 //! Names are provider function-name fields, not names extracted from assistant prose.
+use super::History;
 use super::{LlmResult, RoundFailure};
 
 pub(super) fn validate(result: &LlmResult, secrets: &[String]) -> Result<(), RoundFailure> {
@@ -87,7 +88,7 @@ impl super::Turn<'_> {
     /// same backend and clock, without replaying unsafe fields or executing its batch.
     pub(super) fn round(
         &self,
-        requests: &mut Vec<serdes_ai::core::ModelRequest>,
+        requests: &mut History,
         tools: &[crate::tools::ToolSpec],
         context: (
             &crate::session::SessionStore,
@@ -99,18 +100,17 @@ impl super::Turn<'_> {
             Err(RoundFailure::ToolCallRefusal(message)) => message,
             other => return other,
         };
-        let mut correction = requests.clone();
-        correction.push(crate::adapter::user_request(
+        requests.push(crate::adapter::user_request(
             "Your previous tool-call reply was refused: a function name was invalid or exceeded \
              the 64-byte cap. None of that reply's tools ran. Use only the exact registered \
              tool names, or provide your final plain-text summary.",
         ));
-        if super::round_budget_exceeded(&correction, tools, self.context_limit) {
+        if requests.over_budget(tools, self.context_limit) {
+            requests.pop_pending();
             return Err(RoundFailure::ToolCallRefusal(format!(
                 "{first}; corrective reissue refused by request budget"
             )));
         }
-        *requests = correction;
         match self.retry_stream(requests, tools, context) {
             Err(RoundFailure::ToolCallRefusal(second)) => Err(RoundFailure::ToolCallRefusal(
                 format!("{first}; one corrective reissue exhausted: {second}"),

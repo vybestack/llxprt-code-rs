@@ -133,6 +133,15 @@
             "null"
           ]
         },
+        "calibration_miss_tokens": {
+          "description": "Observed input tokens above the pre-send bound, when both were known.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "connect_queue_ms": {
           "format": "uint64",
           "minimum": 0,

@@ -5,6 +5,9 @@ use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+#[allow(dead_code)]
+#[path = "../src/test_loopback.rs"]
+mod loopback;
 
 fn read_request(stream: &mut TcpStream) {
     stream
@@ -12,6 +15,7 @@ fn read_request(stream: &mut TcpStream) {
         .unwrap();
     let mut reader = std::io::BufReader::new(stream);
     let mut length = None;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         assert!(reader.read_line(&mut line).unwrap() > 0);
@@ -21,11 +25,19 @@ fn read_request(stream: &mut TcpStream) {
         if let Some((key, value)) = line.split_once(':') {
             if key.eq_ignore_ascii_case("content-length") {
                 length = Some(value.trim().parse::<usize>().unwrap());
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+            {
+                chunked = true;
             }
         }
     }
-    let mut body = vec![0; length.expect("request content length")];
-    reader.read_exact(&mut body).unwrap();
+    if chunked {
+        loopback::dechunk_body(&mut reader).unwrap();
+    } else {
+        let mut body = vec![0; length.expect("request content length")];
+        reader.read_exact(&mut body).unwrap();
+    }
 }
 
 fn accept(listener: &TcpListener) -> TcpStream {

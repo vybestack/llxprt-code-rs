@@ -240,7 +240,7 @@ mod tests {
         };
         admit_fixture(&store, &reserved, &write);
         let mut attempt = AttemptState {
-            requests: Vec::new(),
+            requests: crate::agent::history::History::resident(Vec::new()),
             rounds: Vec::new(),
             current: Some(fixture_reply()),
             ids: Default::default(),

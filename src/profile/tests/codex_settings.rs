@@ -8,6 +8,74 @@ fn astra() -> serde_json::Value {
 }
 
 #[test]
+fn codex_profile_omissions_keep_runtime_defaults_without_inventing_policy() {
+    let mut value = astra();
+    let ephemeral = value["ephemeralSettings"].as_object_mut().unwrap();
+    for key in [
+        "base-url",
+        "reasoning.enabled",
+        "reasoning.effort",
+        "reasoning.adaptiveThinking",
+        "reasoning.includeInResponse",
+        "reasoning.includeInContext",
+        "reasoning.stripFromContext",
+        "reasoning.summary",
+        "text.verbosity",
+        "maxTurnsPerPrompt",
+        "loopDetectionEnabled",
+        "prompt-caching",
+        "tools.disabled",
+        "shell-default-timeout-seconds",
+        "shell-max-timeout-seconds",
+        "stream-first-response-timeout-ms",
+    ] {
+        ephemeral.remove(key);
+    }
+    value["modelParams"] = json!({});
+
+    let profile = parse_profile_value(&value, "stock-codex").unwrap();
+    assert_eq!(profile.ephemeral.context_limit, Some(300000));
+    assert_eq!(profile.ephemeral.max_turns_per_prompt, None);
+    assert_eq!(profile.ephemeral.loop_detection_enabled, None);
+    assert!(profile.ephemeral.base_url.is_some());
+    assert_eq!(profile.codex_settings.unwrap().reasoning_effort, None);
+    assert_eq!(profile.ephemeral.max_output_tokens, None);
+}
+
+#[test]
+fn codex_omitted_setting_defaults_do_not_weaken_explicit_validation() {
+    for (key, invalid) in [
+        ("base-url", json!("https://example.com/v1")),
+        ("reasoning.enabled", json!("true")),
+        ("reasoning.adaptiveThinking", json!(false)),
+        ("reasoning.includeInResponse", json!(false)),
+        ("reasoning.includeInContext", json!(false)),
+        ("reasoning.stripFromContext", json!("all")),
+        ("text.verbosity", json!("low")),
+        ("maxTurnsPerPrompt", json!(0)),
+        ("loopDetectionEnabled", json!(true)),
+    ] {
+        let mut value = astra();
+        value["ephemeralSettings"][key] = invalid;
+        assert!(
+            parse_profile_value(&value, "explicit-invalid").is_err(),
+            "{key}"
+        );
+    }
+
+    let mut reasoning_without_enablement = astra();
+    let settings = reasoning_without_enablement["ephemeralSettings"]
+        .as_object_mut()
+        .unwrap();
+    settings.remove("reasoning.enabled");
+    assert!(parse_profile_value(
+        &reasoning_without_enablement,
+        "reasoning-without-enablement"
+    )
+    .is_err());
+}
+
+#[test]
 fn configured_codex_context_budgets_are_preserved() {
     for limit in [1, 262_143, 262_144, 300_000, 1_000_000, u64::MAX] {
         let mut value = astra();

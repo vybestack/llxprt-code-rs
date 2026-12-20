@@ -146,19 +146,73 @@ pub(super) fn create_empty(dir: &openat::Dir, name: &str) -> Result<(), StoreErr
     sync_dir(dir)
 }
 
+/// The manifest fields that identify a session's storage format.
+#[derive(Deserialize)]
+struct FormatProbe {
+    format_version: u32,
+    current: SetProbe,
+}
+
+#[derive(Deserialize)]
+struct SetProbe {
+    snapshot: String,
+}
+
+/// The store format a snapshot's state records. Older layouts keep their store format here
+/// rather than in the manifest, whose top-level version is the layout version.
+#[derive(Deserialize)]
+struct SnapshotProbe {
+    state: StateProbe,
+}
+
+#[derive(Deserialize)]
+struct StateProbe {
+    version: u32,
+}
+
+/// The storage format of a session whose manifest is not this build's, or `None` when the
+/// manifest is current. Only the fields that identify the format are read.
+fn foreign_format(dir: &openat::Dir, bytes: &[u8]) -> Result<Option<u32>, StoreError> {
+    let probe: FormatProbe = serde_json::from_slice(bytes)
+        .map_err(|_| StoreError::Corrupt("session manifest is invalid".into()))?;
+    if probe.format_version == STORE_VERSION {
+        return Ok(None);
+    }
+    let snapshot = read_artifact(dir, &probe.current.snapshot, MAX_SNAPSHOT_BYTES)?;
+    let state: SnapshotProbe = serde_json::from_slice(&snapshot)
+        .map_err(|_| StoreError::Corrupt("session snapshot is invalid".into()))?;
+    Ok(Some(state.state.version))
+}
+
+/// Refuses a manifest written by another storage format before any other field is trusted.
+fn require_current_format(dir: &openat::Dir, bytes: &[u8]) -> Result<(), StoreError> {
+    match foreign_format(dir, bytes)? {
+        Some(found) => Err(StoreError::UnsupportedFormat { found }),
+        None => Ok(()),
+    }
+}
+
+/// Read-only: refuses a session in another storage format before anything is opened for
+/// writing. A manifest that cannot be parsed is left to the readers that report it as
+/// corruption, so this preflight never turns it into a different error.
+pub(super) fn preflight_format(dir: &openat::Dir) -> Result<(), StoreError> {
+    match read_optional(dir, MANIFEST, 256 * 1024)? {
+        Some(bytes) => match serde_json::from_slice::<FormatProbe>(&bytes) {
+            Ok(_) => require_current_format(dir, &bytes),
+            Err(_) => Ok(()),
+        },
+        None => Ok(()),
+    }
+}
+
 pub(super) fn read_manifest(dir: &openat::Dir) -> Result<Option<Manifest>, StoreError> {
     let bytes = match read_optional(dir, MANIFEST, 256 * 1024)? {
         Some(bytes) => bytes,
         None => return Ok(None),
     };
+    require_current_format(dir, &bytes)?;
     let manifest: Manifest = serde_json::from_slice(&bytes)
         .map_err(|_| StoreError::Corrupt("session manifest is invalid".into()))?;
-    if manifest.format_version != STORE_VERSION {
-        return Err(StoreError::Corrupt(format!(
-            "unsupported session manifest version {}",
-            manifest.format_version
-        )));
-    }
     // Validate every untrusted artifact name before selection: an invalid current
     // or retained name is not recoverable corruption in an otherwise safe set.
     // O_NOFOLLOW on the opener protects only the final component.

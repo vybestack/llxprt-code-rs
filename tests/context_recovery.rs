@@ -161,6 +161,26 @@ fn page_text(store: &SessionStore) -> Vec<u8> {
 
 /// Runs one attempt that reads a 64 KiB file so a bulk result is ingested, and
 /// returns the store for further inspection.
+/// Format 12 keeps the sent request prefix in its own packs, not in the vault. A durable
+/// generation therefore holds a non-empty prefix index and every reachable pack.
+fn assert_prefix_durable(store: &SessionStore) {
+    let committed = store.session_dir.join("context/committed");
+    let index = std::fs::read(committed.join("request-prefix-index.bin")).unwrap();
+    assert!(!index.is_empty(), "the prefix index is durable");
+    let mut packs = 0;
+    for entry in std::fs::read_dir(&committed).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if name.starts_with("prefix-data-") {
+            packs += 1;
+            assert!(
+                !std::fs::read(committed.join(&name)).unwrap().is_empty(),
+                "prefix pack {name} is durable"
+            );
+        }
+    }
+    assert!(packs > 0, "the sent prefix has a durable pack");
+}
+
 fn run_bulk_turn(store: &SessionStore, cwd: &Path, name: &str, id: &str) {
     std::fs::write(cwd.join(name), "q".repeat(64 * 1024)).unwrap();
     let round = LlmResult {
@@ -454,16 +474,11 @@ fn restart_reopens_spine_vault_and_filter_versions() {
         .iter()
         .filter(|slot| !slot.erased)
         .collect::<Vec<_>>();
-    assert!(!vault_slots.is_empty(), "the restored vault has live slots");
-    for slot in vault_slots {
-        let path = second.session_dir.join("context/committed/vault").join(
-            llxprt_code_rs::context_store::vault::slot_file_name(&slot.handle),
-        );
-        assert!(
-            !std::fs::read(path).unwrap().is_empty(),
-            "restored vault slot is durable"
-        );
-    }
+    assert!(
+        vault_slots.is_empty(),
+        "the sent prefix is not held in the vault"
+    );
+    assert_prefix_durable(&second);
     let manifest: serde_json::Value =
         serde_json::from_slice(&artifact(&second, "manifest.json")).unwrap();
     assert!(
@@ -1072,18 +1087,12 @@ fn symlinked_vault_artifact_fails_recovery() {
     let cwd = workspace();
     let first = store("symlink-vault");
     run_bulk_turn(&first, &cwd, "bulk.txt", "c0");
-    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
-        serde_json::from_slice(&artifact(&first, "vault-manifest.json")).unwrap();
-    let slot = vault_manifest
-        .slots
-        .iter()
-        .find(|slot| !slot.erased)
-        .expect("the durable vault has a live slot");
-    let vault = first.session_dir.join("context/committed/vault").join(
-        llxprt_code_rs::context_store::vault::slot_file_name(&slot.handle),
-    );
+    // The sent prefix is the artifact a restarted turn must read; symlink one of its packs.
+    let vault = first
+        .session_dir
+        .join("context/committed/prefix-data-0.bin");
     let vault_before = std::fs::read(&vault).unwrap();
-    assert!(!vault_before.is_empty(), "the vault slot is durable");
+    assert!(!vault_before.is_empty(), "the prefix pack is durable");
 
     // Replace a ciphertext slot with a symlink: O_NOFOLLOW makes open fail
     // with a kind that is not NotFound, so recovery must refuse.
@@ -1096,10 +1105,10 @@ fn symlinked_vault_artifact_fails_recovery() {
     let a = agent(Box::new(MockBackend::new(vec![result("done")])), &cwd);
     let refused = a.run(&second, &second_turn);
     let error =
-        refused.expect_err("a symlinked vault artifact must fail the turn, not read as absence");
+        refused.expect_err("a symlinked prefix artifact must fail the turn, not read as absence");
     assert!(
-        error.to_string().contains("context vault unreadable"),
-        "the failure names the unreadable vault artifact: {error}"
+        error.to_string().contains("request prefix"),
+        "the failure names the unreadable prefix artifact: {error}"
     );
 }
 
@@ -1206,10 +1215,6 @@ fn production_secret_corpus_never_reaches_the_durable_artifacts() {
         .iter()
         .filter(|slot| !slot.erased)
         .collect::<Vec<_>>();
-    assert!(
-        !vault_slots.is_empty(),
-        "the vault contains committed slots"
-    );
     for slot in vault_slots {
         let vault = std::fs::read(store.session_dir.join("context/committed/vault").join(
             llxprt_code_rs::context_store::vault::slot_file_name(&slot.handle),
@@ -1998,30 +2003,7 @@ fn torn_publication_never_yields_a_mixed_generation() {
         !old_spine.is_empty(),
         "the first generation holds spine evidence"
     );
-    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
-        serde_json::from_slice(&std::fs::read(committed.join("vault-manifest.json")).unwrap())
-            .unwrap();
-    let live_slots = vault_manifest
-        .slots
-        .iter()
-        .filter(|slot| !slot.erased)
-        .collect::<Vec<_>>();
-    assert!(
-        !live_slots.is_empty(),
-        "the first generation has vault slots"
-    );
-    for slot in live_slots {
-        let slot_path =
-            committed
-                .join("vault")
-                .join(llxprt_code_rs::context_store::vault::slot_file_name(
-                    &slot.handle,
-                ));
-        assert!(
-            !std::fs::read(slot_path).unwrap().is_empty(),
-            "the first generation holds ciphertext for every live slot"
-        );
-    }
+    assert_prefix_durable(&first);
 
     // A crash between artifact writes: a stage carrying a NEW spine and no
     // manifest, with the committed generation left intact.

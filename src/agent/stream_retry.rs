@@ -4,7 +4,7 @@ use super::*;
 impl Turn<'_> {
     pub(super) fn retry_stream(
         &self,
-        requests: &mut [serdes_ai::core::ModelRequest],
+        history: &mut History,
         tools: &[crate::tools::ToolSpec],
         context: (&SessionStore, &ReservedRequest, usize),
     ) -> Result<LlmResult, RoundFailure> {
@@ -13,36 +13,62 @@ impl Turn<'_> {
             self.telemetry_attempt.set(0);
         }
         let trigger = self.checkpoint_pending.get();
+        if self.backend.streams_history() {
+            // Save first, then send from the saved prefix: nothing of the history stays
+            // in memory while the body is written, and every reissue reads the same pin.
+            let epoch = history
+                .seal(store, reserved, trigger)
+                .map_err(RoundFailure::RetryStore)?;
+            self.checkpoint_pending.set(None);
+            self.backend.set_context_epoch(epoch);
+            let feed = history.feed();
+            return self.send_attempts(&SendView::Saved(&feed), tools, context, (epoch, trigger));
+        }
+        let requests = history.requests().map_err(RoundFailure::RetryStore)?;
         let epoch = store
             .record_request_prefix(reserved, requests, trigger)
             .map_err(RoundFailure::RetryStore)?;
         self.checkpoint_pending.set(None);
         self.backend.set_context_epoch(epoch);
         let projection = super::send_projection::SendProjection::new(requests);
-        let requests = projection.requests();
+        self.send_attempts(
+            &SendView::Resident(projection.history()),
+            tools,
+            context,
+            (epoch, trigger),
+        )
+    }
+
+    fn send_attempts(
+        &self,
+        requests: &SendView<'_>,
+        tools: &[crate::tools::ToolSpec],
+        context: (&SessionStore, &ReservedRequest, usize),
+        cut: (u64, Option<crate::context_policy::cache::CutTrigger>),
+    ) -> Result<LlmResult, RoundFailure> {
+        let (store, reserved, round) = context;
+        let (epoch, trigger) = cut;
+        let mut retried_unsent = false;
         for retry in 0..=super::rate_limit::MAX_RETRIES {
             let result = self.gateway_round(requests, tools, retry > 0, (store, reserved), epoch);
-            if let Some(call) = self.observations.borrow().rounds.last() {
-                if result.is_ok() {
-                    store
-                        .observe_epoch_usage(
-                            epoch,
-                            call.input_tokens,
-                            call.cached_input_tokens,
-                            trigger
-                                == Some(crate::context_policy::cache::CutTrigger::BudgetPressure),
-                        )
-                        .map_err(RoundFailure::RetryStore)?;
-                }
+            if result.is_ok() {
+                self.observe_retry_epoch(store, epoch, trigger)?;
             }
             self.persist_observations(store, reserved)?;
+            if retried_unsent {
+                return result;
+            }
             let events = match result {
                 Err(RoundFailure::StreamInterrupted(events))
                     if retry < super::rate_limit::MAX_RETRIES =>
                 {
                     events
                 }
-                Err(RoundFailure::ModelTransport(failure)) if failure.permits_replay() => {
+                Err(RoundFailure::ModelTransport(failure))
+                    if failure.permits_replay()
+                        || (retry == 0 && self.can_retry_unsent(round, requests, &failure)) =>
+                {
+                    retried_unsent = failure.connection_refused_before_send();
                     let started = std::time::Instant::now();
                     let result = self.rate_limit_delay(store, reserved, failure.clone(), retry);
                     if !matches!(result, Err(RoundFailure::TransportRetryStopped { .. })) {
@@ -80,6 +106,41 @@ impl Turn<'_> {
             result?;
         }
         unreachable!("last attempt returns its result")
+    }
+
+    fn observe_retry_epoch(
+        &self,
+        store: &SessionStore,
+        epoch: u64,
+        trigger: Option<crate::context_policy::cache::CutTrigger>,
+    ) -> Result<(), RoundFailure> {
+        if let Some(call) = self.observations.borrow().rounds.last() {
+            store
+                .observe_epoch_usage(
+                    epoch,
+                    call.input_tokens,
+                    call.cached_input_tokens,
+                    trigger == Some(crate::context_policy::cache::CutTrigger::BudgetPressure),
+                )
+                .map_err(RoundFailure::RetryStore)?;
+        }
+        Ok(())
+    }
+
+    fn can_retry_unsent(
+        &self,
+        round: usize,
+        requests: &SendView<'_>,
+        failure: &TransportFailure,
+    ) -> bool {
+        // The stateless production routes use single POSTs with redirects disabled.
+        // A connect failure after a redirect would not prove the first POST was unsent.
+        failure.connection_refused_before_send()
+            && self.backend.provider_class()
+                == crate::context_gateway::ProviderClass::StatelessAttested
+            && round == 1
+            && self.telemetry_attempt.get() == 1
+            && !requests.shape().has_tool_returns()
     }
 }
 

@@ -49,7 +49,7 @@ fn mixed_returns_match_reference_and_restore_format_10_bytes() {
     }
     {
         let guard = SendProjection::new(&mut requests);
-        let view = guard.requests();
+        let view: &[ModelRequest] = guard.history();
         assert_eq!(
             serde_json::to_vec(view).unwrap(),
             serde_json::to_vec(&expected).unwrap()
@@ -69,7 +69,7 @@ fn mixed_returns_match_reference_and_restore_format_10_bytes() {
     assert_eq!(serde_json::to_vec(&requests).unwrap(), raw);
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let guard = SendProjection::new(&mut requests);
-        assert_eq!(guard.requests(), expected);
+        assert_eq!(&**guard.history(), expected.as_slice());
         std::panic::resume_unwind(Box::new("interrupt send"));
     }))
     .unwrap_err();

@@ -12,6 +12,7 @@ pub(in crate::session) fn read_transcript(
     let dir = sessions
         .sub_dir(&session.id)
         .map_err(|_| StoreError::Io("open existing session directory failed".into()))?;
+    preflight_format(&dir)?;
     let file = open_regular_at(&dir, ".lock", libc::O_RDONLY, 0)
         .map_err(|_| StoreError::Io("open existing session lock failed".into()))?;
     let deadline = Instant::now()

@@ -82,9 +82,12 @@ fn profile(work: &Path, address: std::net::SocketAddr, provider: &str) {
     .unwrap();
 }
 
-fn read_request(stream: &mut loopback::Connection) -> Value {
+/// Read one provider request, framed by `Content-Length` or chunked transfer
+/// coding, and return its exact raw body bytes plus the parsed JSON.
+fn read_request(stream: &mut loopback::Connection) -> (usize, Value) {
     let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
     let mut length = None;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         assert!(
@@ -95,14 +98,25 @@ fn read_request(stream: &mut loopback::Connection) -> Value {
             break;
         }
         if let Some((key, value)) = line.split_once(':') {
+            let value = value.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                length = Some(value.trim().parse::<usize>().unwrap());
+                length = Some(value.parse::<usize>().unwrap());
+            }
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && value.eq_ignore_ascii_case("chunked")
+            {
+                chunked = true;
             }
         }
     }
-    let mut body = vec![0; length.expect("request has content-length")];
-    reader.read_exact(&mut body).unwrap();
-    serde_json::from_slice(&body).unwrap()
+    let body = if chunked {
+        loopback::dechunk_body(&mut reader).unwrap()
+    } else {
+        let mut body = vec![0; length.expect("request has content-length")];
+        reader.read_exact(&mut body).unwrap();
+        body
+    };
+    (body.len(), serde_json::from_slice(&body).unwrap())
 }
 
 fn response(provider: &str, tool: bool, turn: usize, assistant_bytes: usize) -> Value {
@@ -214,17 +228,19 @@ fn run_server_turn(
     turn: usize,
     payload_bytes: usize,
     profile_path: Option<&Path>,
-) -> Output {
+) -> (Output, Vec<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     profile(work, address, provider);
     let server_provider = provider.to_owned();
-    let server = loopback::spawn(listener, move |listener| -> Result<(), String> {
+    let server = loopback::spawn(listener, move |listener| -> Result<Vec<usize>, String> {
+        let mut lengths = Vec::new();
         for is_tool in [true, false] {
             let (mut stream, _) = listener
                 .accept()
                 .map_err(|error| format!("loopback accept failed: {error}"))?;
-            let _request = read_request(&mut stream);
+            let (length, _request) = read_request(&mut stream);
+            lengths.push(length);
             let body = response(&server_provider, is_tool, turn, payload_bytes).to_string();
             write!(
                 stream,
@@ -234,7 +250,7 @@ fn run_server_turn(
             )
             .map_err(|error| format!("loopback write failed: {error}"))?;
         }
-        Ok(())
+        Ok(lengths)
     });
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"));
@@ -264,11 +280,12 @@ fn run_server_turn(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    server_result.unwrap_or_else(|error| panic!("provider={provider} turn={turn}: {error}"));
+    let lengths =
+        server_result.unwrap_or_else(|error| panic!("provider={provider} turn={turn}: {error}"));
     let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["status"], "ok");
     assert_eq!(envelope["tool_calls"], 1);
-    output
+    (output, lengths)
 }
 
 fn run_case(provider: &str, case: Case) {
@@ -295,7 +312,7 @@ fn run_case(provider: &str, case: Case) {
     }
 
     let profile_path = work.path().join("probe-memory.jsonl");
-    run_server_turn(
+    let (_, request_body_bytes) = run_server_turn(
         work.path(),
         provider,
         &session,
@@ -359,6 +376,7 @@ fn run_case(provider: &str, case: Case) {
                         | "session_read"
                         | "requests_materialized"
                         | "model_call_before"
+                        | "model_call_after"
                         | "tool_exec_after"
                         | "pre_exit"
                         | "profile_complete"
@@ -375,6 +393,7 @@ fn run_case(provider: &str, case: Case) {
                 "heap_freed_bytes": event["heap_freed_bytes"],
                 "heap_live_bytes": event["heap_live_bytes"],
                 "heap_peak_live_bytes": event["heap_peak_live_bytes"],
+                "heap_interval_peak_live_bytes": event["heap_interval_peak_live_bytes"],
                 "request_estimate_bytes": event["request_estimate_bytes"],
                 "tool_result_persisted_bytes": event["tool_result_persisted_bytes"],
                 "turn_output_bytes": event["turn_output_bytes"],
@@ -390,6 +409,7 @@ fn run_case(provider: &str, case: Case) {
             "probe_turn": case.turns + 1,
             "payload_bytes": case.payload_bytes,
             "peak_rss_bytes": peak,
+            "request_body_bytes": request_body_bytes,
             "phases": phase_events
         })
     );

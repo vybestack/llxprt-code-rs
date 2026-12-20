@@ -1,24 +1,27 @@
 use serdes_ai::core::{ModelRequest, ModelRequestPart, UserPromptPart};
+use serdes_ai::models::history::SharedHistory;
 use serdes_ai::models::openai::OpenAIChatModel;
-use serdes_ai::models::{telemetry::Collector, Model, ModelError};
+use serdes_ai::models::Model;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use std::io::{BufRead, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const ITEM_BYTES: usize = 65_539;
-thread_local! {
-    static ITEMS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-}
+// The body is written on a blocking worker, so the census covers every thread.
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
 
 struct ScratchCounter;
 
 fn note(size: usize, delta: isize) {
-    if size == ITEM_BYTES {
-        let _ = ITEMS.try_with(|items| {
-            if let Some((live, peak)) = items.get() {
-                let live = live.saturating_add_signed(delta);
-                items.set(Some((live, peak.max(live))));
-            }
-        });
+    if size == ITEM_BYTES && COUNTING.load(Ordering::Relaxed) {
+        let live = if delta > 0 {
+            LIVE.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            LIVE.fetch_sub(1, Ordering::Relaxed) - 1
+        };
+        PEAK.fetch_max(live, Ordering::Relaxed);
     }
 }
 
@@ -60,20 +63,54 @@ async fn chat_send_keeps_at_most_one_converted_item_live() {
             ))])
         })
         .collect();
-    let model =
-        OpenAIChatModel::new("test-model", "fixture-key").with_base_url("http://127.0.0.1:9/v1");
-    let collector = Collector::with_wire_gate(|wire| {
-        assert!(wire.len() > 64 * ITEM_BYTES);
-        Err(ModelError::RequestBound { limit: 1 })
+    let history = SharedHistory::new(history);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let model = OpenAIChatModel::new("test-model", "fixture-key")
+        .with_base_url(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut received = 0;
+        let mut size = String::new();
+        loop {
+            size.clear();
+            reader.read_line(&mut size).unwrap();
+            let size = usize::from_str_radix(size.trim(), 16).unwrap();
+            if size == 0 {
+                break;
+            }
+            std::io::copy(
+                &mut (&mut reader).take(size as u64 + 2),
+                &mut std::io::sink(),
+            )
+            .unwrap();
+            received += size;
+        }
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        received
     });
-    ITEMS.set(Some((0, 0)));
-    let error = collector
-        .scope(model.request(&history, &Default::default(), &Default::default()))
-        .await
-        .unwrap_err();
-    let (live, peak) = ITEMS.take().unwrap();
-    assert!(matches!(error, ModelError::RequestBound { limit: 1 }));
-    assert_eq!(live, 0);
+    LIVE.store(0, Ordering::Relaxed);
+    PEAK.store(0, Ordering::Relaxed);
+    COUNTING.store(true, Ordering::Relaxed);
+    let result = model
+        .request_shared(&history, &Default::default(), &Default::default())
+        .await;
+    COUNTING.store(false, Ordering::Relaxed);
+    assert!(result.is_err(), "the peer rejects the request");
+    assert!(server.join().unwrap() > 64 * ITEM_BYTES);
+    assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+    let peak = PEAK.load(Ordering::Relaxed);
     assert!(
         peak <= 1,
         "{peak} item-sized allocations were live together"

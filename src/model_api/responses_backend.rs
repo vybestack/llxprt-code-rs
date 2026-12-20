@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serdes_ai::core::ModelRequest;
+use serdes_ai::models::history::{RecordFeed, SharedHistory};
 use serdes_ai::models::Model as _;
 use serdes_ai::ModelSettings;
 use serdes_ai_responses::client::OpenResponsesModel;
@@ -50,9 +51,37 @@ impl ResponsesBackend {
         self
     }
 
+    /// The streamed codex HTTP send: the history is read from `feed` as the body is written.
+    async fn request_records_async(
+        &self,
+        feed: std::sync::Arc<dyn RecordFeed>,
+        tools: &[crate::tools::ToolSpec],
+    ) -> Result<LlmResult, BackendError> {
+        let ResponsesModel::Codex(model) = &self.model else {
+            unreachable!("streams_history is only true for the Codex HTTP route")
+        };
+        let params = SerdeAiParams {
+            tools: std::sync::Arc::new(tools.iter().map(schema_for).collect()),
+        };
+        let request_parameters = params.to_model_request_parameters();
+        let mut settings = self.model_settings.clone();
+        settings.extra.get_or_insert_with(|| serde_json::json!({}))["context_epoch"] =
+            serde_json::json!(self.context_epoch.get());
+        let response = model
+            .request_records(feed, &settings, &request_parameters)
+            .await
+            .map_err(|error| {
+                if let serdes_ai::models::ModelError::StreamInterrupted { events } = &error {
+                    self.interrupted.set(Some(*events));
+                }
+                BackendError::from_model(error)
+            })?;
+        Ok(LlmResult::from_response(&response, &self.secrets))
+    }
+
     async fn request_async(
         &self,
-        requests: &[ModelRequest],
+        history: &SharedHistory,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, BackendError> {
         let params = SerdeAiParams {
@@ -65,12 +94,12 @@ impl ResponsesBackend {
         let response = match &self.model {
             ResponsesModel::Codex(model) => {
                 model
-                    .request(requests, &settings, &request_parameters)
+                    .request_shared(history, &settings, &request_parameters)
                     .await
             }
             ResponsesModel::OpenAi(model) => {
                 model
-                    .request(requests, &settings, &request_parameters)
+                    .request_shared(history, &settings, &request_parameters)
                     .await
             }
         }
@@ -96,6 +125,23 @@ impl ChatBackend for ResponsesBackend {
     fn set_context_epoch(&self, epoch: u64) {
         self.context_epoch.set(epoch);
     }
+    fn streams_history(&self) -> bool {
+        match &self.model {
+            ResponsesModel::Codex(model) => model.uses_http(),
+            ResponsesModel::OpenAi(_) => false,
+        }
+    }
+    fn request_records<'a>(
+        &'a self,
+        feed: std::sync::Arc<dyn RecordFeed>,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
+            self.interrupted.set(None);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.request_records_async(feed, tools).await
+        })
+    }
     fn streams_response(&self) -> bool {
         matches!(self.model, ResponsesModel::Codex(_))
     }
@@ -116,6 +162,17 @@ impl ChatBackend for ResponsesBackend {
         tools: &'a [crate::tools::ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
         Box::pin(async move {
+            self.request_shared(&SharedHistory::copied_from(requests), tools)
+                .await
+        })
+    }
+
+    fn request_shared<'a>(
+        &'a self,
+        history: &'a SharedHistory,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
             self.interrupted.set(None);
             self.calls.fetch_add(1, Ordering::SeqCst);
             // HTTP applies its own timeout through the body, retaining received
@@ -125,11 +182,11 @@ impl ChatBackend for ResponsesBackend {
                 _ => None,
             };
             match host_timer {
-                Some(limit) => tokio::time::timeout(limit, self.request_async(requests, tools))
+                Some(limit) => tokio::time::timeout(limit, self.request_async(history, tools))
                     .await
                     .map_err(|_| BackendError::from_model(serdes_ai::models::ModelError::Timeout))
                     .and_then(|result| result),
-                None => self.request_async(requests, tools).await,
+                None => self.request_async(history, tools).await,
             }
         })
     }
@@ -345,8 +402,11 @@ pub(super) mod tests {
         assert_eq!(second.thinking, "codex reasoning two");
     }
 
-    /// Reads one full HTTP request (headers plus a content-length body) off
-    /// the accepted codex connection.
+    /// Reads one full HTTP request (headers plus a fixed-length or chunked
+    /// body) off the accepted codex connection. Chunked framing is collected
+    /// only through the zero-size chunk terminator, so the returned request
+    /// always carries the complete raw payload; a malformed chunk size or a
+    /// truncated chunk fails the read instead of ending it early.
     pub(crate) fn read_codex_request(stream: &mut crate::test_loopback::Connection) -> Vec<u8> {
         use std::io::Read as _;
 
@@ -356,8 +416,23 @@ pub(super) mod tests {
             let n = stream.read(&mut buf).expect("read codex request");
             assert!(n > 0, "codex connection closed before the body arrived");
             request.extend_from_slice(&buf[..n]);
-            if let Some(body_start) = find_body_start(&request) {
-                let headers = String::from_utf8_lossy(&request[..body_start]).to_lowercase();
+            let Some(body_start) = find_body_start(&request) else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..body_start]).to_lowercase();
+            if is_chunked_request(&request, body_start) {
+                if complete_chunked_body(&request, body_start) {
+                    // Replace the chunk framing with the raw payload so callers
+                    // parse provider JSON bytes, not chunk markers.
+                    let payload = crate::test_loopback::dechunk_body(&mut std::io::BufReader::new(
+                        &request[body_start..],
+                    ))
+                    .expect("chunked body just verified complete");
+                    request.truncate(body_start);
+                    request.extend_from_slice(&payload);
+                    break;
+                }
+            } else {
                 let length = headers
                     .lines()
                     .find_map(|line| line.strip_prefix("content-length:"))
@@ -369,6 +444,26 @@ pub(super) mod tests {
             }
         }
         request
+    }
+
+    fn is_chunked_request(request: &[u8], body_start: usize) -> bool {
+        String::from_utf8_lossy(&request[..body_start])
+            .to_lowercase()
+            .lines()
+            .any(|line| line.starts_with("transfer-encoding:") && line.contains("chunked"))
+    }
+
+    /// True once the chunked body in `request` decodes through its zero-size
+    /// chunk. An incomplete buffer is `false` (more bytes may still arrive);
+    /// any other framing failure panics, because a codex request never
+    /// legitimately breaks chunked framing.
+    fn complete_chunked_body(request: &[u8], body_start: usize) -> bool {
+        let mut reader = std::io::BufReader::new(&request[body_start..]);
+        match crate::test_loopback::dechunk_body(&mut reader) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => false,
+            Err(error) => panic!("codex chunked request: {error}"),
+        }
     }
 
     /// Provider-reported usage shared by each synthetic completed turn.

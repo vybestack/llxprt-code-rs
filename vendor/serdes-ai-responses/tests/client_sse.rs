@@ -9,6 +9,35 @@ use serdes_ai_responses::client::OpenResponsesModel;
 use serdes_ai_responses::types::{ErrorBodyRef, ResponseObject, ResponseStatus, StreamEvent};
 use std::io::{Read, Write};
 
+/// Read one request, framed by `Content-Length` or by chunked transfer coding.
+fn drain_request(socket: &mut std::net::TcpStream) {
+    let mut request = Vec::new();
+    loop {
+        let mut buffer = [0; 4096];
+        let n = socket.read(&mut buffer).unwrap();
+        assert!(n > 0);
+        request.extend_from_slice(&buffer[..n]);
+        let Some(start) = request.windows(4).position(|v| v == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&request[..start]).to_lowercase();
+        let body = &request[start + 4..];
+        let complete = match headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+        {
+            Some(length) => body.len() >= length.parse::<usize>().unwrap(),
+            None => {
+                assert!(headers.contains("transfer-encoding: chunked"));
+                body.ends_with(b"0\r\n\r\n")
+            }
+        };
+        if complete {
+            return;
+        }
+    }
+}
+
 // These clients only talk to the in-process loopback fixture. Do not inherit
 // CI's off-box proxy blackhole (or a developer's proxy) for that connection.
 fn fixture_model(port: u16) -> OpenResponsesModel {
@@ -32,25 +61,7 @@ fn serve_http(
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
-        let mut request = Vec::new();
-        loop {
-            let mut buffer = [0; 4096];
-            let n = socket.read(&mut buffer).unwrap();
-            assert!(n > 0);
-            request.extend_from_slice(&buffer[..n]);
-            if let Some(start) = request.windows(4).position(|v| v == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&request[..start]).to_lowercase();
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                if request.len() >= start + 4 + length {
-                    break;
-                }
-            }
-        }
+        drain_request(&mut socket);
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len() + missing_bytes).unwrap();
         // Keep byte fragmentation (including a split non-ASCII codepoint), but
         // do not dispatch the first frame until the entire semantic witness can
@@ -158,25 +169,7 @@ fn stalled_server_with_prefix(prefix: String) -> (OpenResponsesModel, std::threa
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .unwrap();
-        let mut request = Vec::new();
-        loop {
-            let mut buffer = [0; 4096];
-            let n = socket.read(&mut buffer).unwrap();
-            assert!(n > 0);
-            request.extend_from_slice(&buffer[..n]);
-            if let Some(start) = request.windows(4).position(|v| v == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&request[..start]).to_lowercase();
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                if request.len() >= start + 4 + length {
-                    break;
-                }
-            }
-        }
+        drain_request(&mut socket);
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         if !prefix.is_empty() {
             write!(socket, "{:x}\r\n{}\r\n", prefix.len(), prefix).unwrap();

@@ -3,7 +3,8 @@ use super::*;
 use crate::adapter::{
     assistant_request, system_request, tool_return_request, user_request, ToolCall,
 };
-use serdes_ai::models::{telemetry::Collector, Model, ModelError};
+use serdes_ai::models::{telemetry::Collector, Model};
+use std::io::{BufRead, Write};
 
 fn requests() -> Vec<serdes_ai::core::ModelRequest> {
     let mut requests = vec![system_request("instructions"), user_request("prompt")];
@@ -32,27 +33,64 @@ fn requests() -> Vec<serdes_ai::core::ModelRequest> {
     requests
 }
 
-fn models() -> Vec<Box<dyn Model>> {
+fn models(base: &str) -> Vec<Box<dyn Model>> {
+    let client = || reqwest::Client::builder().no_proxy().build().unwrap();
     vec![
         Box::new(crate::adapter::openai_chat_model(
             "test-model",
             "fixture-key",
-            "http://127.0.0.1:9/v1",
+            &format!("{base}/v1"),
             std::time::Duration::from_secs(5),
         )),
         Box::new(
             serdes_ai::models::anthropic::AnthropicModel::new("test-model", "fixture-key")
-                .with_base_url("http://127.0.0.1:9"),
+                .with_base_url(base),
         ),
         Box::new(
             serdes_ai::models::openai::OpenAIResponsesModel::new("test-model", "fixture-key")
-                .with_base_url("http://127.0.0.1:9/v1"),
+                .with_base_url(format!("{base}/v1")),
         ),
-        Box::new(serdes_ai_responses::client::OpenResponsesModel::new(
-            "test-model",
-            "http://127.0.0.1:9/responses",
-        )),
+        Box::new(
+            serdes_ai_responses::client::OpenResponsesModel::new(
+                "test-model",
+                format!("{base}/responses"),
+            )
+            .with_http_client(client()),
+        ),
+        Box::new(
+            serdes_ai_responses::client::OpenResponsesModel::new(
+                "test-model",
+                format!("{base}/responses"),
+            )
+            .codex_http()
+            .with_http_client(client()),
+        ),
     ]
+}
+
+/// A peer that reads one chunked request, answers 400 and reports the body length.
+fn spawn_peer() -> (String, std::thread::JoinHandle<usize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let body = crate::test_loopback::dechunk_body(&mut reader).unwrap();
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        body.len()
+    });
+    (base, peer)
 }
 
 #[test]
@@ -75,29 +113,28 @@ fn long_turn_overhead_is_conservative_against_actual_send_projections() {
         .enable_all()
         .build()
         .unwrap();
-    for model in models() {
-        // Capture the exact production projection, then refuse it before network I/O.
-        let collector = Collector::with_wire_gate(|_| {
-            Err(ModelError::Configuration("fixture capture complete".into()))
-        });
-        let error = runtime
+    let model_count = models("http://127.0.0.1:9").len();
+    for index in 0..model_count {
+        // The exact production body for each route is what a loopback peer receives.
+        let (base, peer) = spawn_peer();
+        let model = models(&base).swap_remove(index);
+        let collector = Collector::default();
+        runtime
             .block_on(collector.scope(model.request(&requests, &Default::default(), &params)))
             .unwrap_err();
-        match error {
-            ModelError::Configuration(message) => assert_eq!(message, "fixture capture complete"),
-            other => panic!("unexpected capture failure: {other:?}"),
-        }
-        let wire = collector.snapshot().wire.unwrap();
+        let wire_len = peer.join().unwrap();
+        let wire = collector.snapshot().request.unwrap();
+        assert_eq!(wire.bytes as usize, wire_len);
         println!(
             "{}: wire={} estimated={} typed_parts={} framing={}",
             model.system(),
-            wire.len(),
+            wire_len,
             estimate,
             parts,
             framing
         );
         assert!(
-            wire.len() <= estimate,
+            wire_len <= estimate,
             "the complete admission guard must remain conservative"
         );
         assert!(

@@ -6,7 +6,7 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        mut requests: Vec<serdes_ai::core::ModelRequest>,
+        mut requests: History,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
         let mut recovered = match store.recover_provider_turns(reserved) {
@@ -36,7 +36,9 @@ impl Turn<'_> {
         let final_reply = restore_responses(&mut recovered)?;
         let rounds = recovered.rounds;
         for round in &rounds {
-            requests.extend(persisted_round_requests(round));
+            for request in persisted_round_requests(round) {
+                requests.push(request);
+            }
         }
         let ids = rounds
             .iter()

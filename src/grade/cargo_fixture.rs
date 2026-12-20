@@ -27,6 +27,19 @@ pub(super) fn write_manifest(base: &Path, text: &str) -> bool {
 }
 
 pub(super) fn run(program: &str, base: &Path, max_output: usize) -> Option<process::CmdOutcome> {
+    // Resolve the crypto dependencies from the shipped source closure: the graded
+    // build must not depend on whatever happens to sit in the ambient Cargo
+    // cache (which is empty and isolated under CI).
+    let registry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("registry-vendor");
+    let config = format!(
+        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\
+         [source.vendored-sources]\ndirectory = {registry:?}\n"
+    );
+    if std::fs::create_dir_all(base.join(".cargo")).is_err()
+        || std::fs::write(base.join(".cargo/config.toml"), config).is_err()
+    {
+        return None;
+    }
     match process::run_cmd(CmdSpec {
         program: program.to_string(),
         args: vec![

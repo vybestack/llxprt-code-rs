@@ -30,20 +30,22 @@ impl Turn<'_> {
 
     pub(super) fn observed_round(
         &self,
-        requests: &[serdes_ai::core::ModelRequest],
+        requests: &SendView<'_>,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
+        basis: &request_budget::baseline::SendBasis,
     ) -> Result<LlmResult, RoundFailure> {
         self.telemetry_attempt
             .set(self.telemetry_attempt.get().saturating_add(1));
         let started = std::time::Instant::now();
-        let collector = request_budget::live::collector(
-            self.backend.request_contract(),
-            self.context_limit,
-            &self.calibration.borrow(),
-        );
-        let mut result = self.round_once_inner(requests, tools, reattempt, &collector);
-        let mut observed = collector.take_observation();
+        let admission = self.admission(&requests.shape(), tools, basis);
+        let collector = serdes_ai::models::telemetry::Collector::default();
+        // The refusal precedes any provider body, so nothing is serialized or sent.
+        let mut result = match self.admission_refusal(&admission) {
+            Some(limit) => Err(RoundFailure::RequestBound { limit }),
+            None => self.round_once_inner(requests, tools, reattempt, &collector),
+        };
+        let observed = collector.take_observation();
         let wall = started.elapsed();
         if let Ok(reply) = &mut result {
             reply.usage.reasoning_tokens =
@@ -57,16 +59,14 @@ impl Turn<'_> {
         let mut call = ModelCall {
             round: self.telemetry_round.get() as u64,
             attempt: self.telemetry_attempt.get(),
-            request_estimate_bytes: estimate_request_bytes(requests)
-                .saturating_add(crate::adapter::estimate_tool_schema_bytes(tools))
-                as u64,
+            request_estimate_bytes: admission.neutral_bytes as u64,
+            request_token_estimate: admission.estimate.tokens,
             wall_ms: millis(wall),
             ttft_ms: observed.first_body_ms,
             wait_ms: observed.first_body_ms,
             connect_queue_ms: observed.headers_ms,
             ..Default::default()
         };
-        call.request_token_estimate = call.request_estimate_bytes.div_ceil(3);
         // Only the streamed Codex route separates event arrival from generation. A JSON
         // body arrives after generation, so claiming a throughput there would be false.
         if self.backend.streams_response() {
@@ -76,14 +76,11 @@ impl Turn<'_> {
                 .map(|(first, completed)| completed.saturating_sub(first));
         }
         self.fill_usage(&mut call, &result);
-        call.request_bound = self
-            .measure_bound(observed.wire.take().as_deref(), call.input_tokens)
-            .map_err(RoundFailure::Calibration)?;
         result = self.validated_reply(result);
-        result = enforce_calibration(&call, result);
         if let Err(failure) = &result {
             call.outcome = outcome(failure).into();
         }
+        self.settle_estimate(basis, &admission, &mut call, result.is_ok());
         let mut telemetry = self.observations.borrow_mut();
         if let Some(previous) = telemetry
             .rounds
@@ -238,17 +235,4 @@ fn outcome(failure: &RoundFailure) -> &'static str {
         | RoundFailure::TransportRetryStopped { failure: f, .. } => f.kind.token(),
         _ => "failed",
     }
-}
-
-fn enforce_calibration(
-    call: &ModelCall,
-    result: Result<LlmResult, RoundFailure>,
-) -> Result<LlmResult, RoundFailure> {
-    if let Some(bound) = &call.request_bound {
-        if bound.bounded_input.is_some() && bound.observed_input.is_some() {
-            request_budget::calibration::check_held_out(bound)
-                .map_err(RoundFailure::Calibration)?;
-        }
-    }
-    result
 }

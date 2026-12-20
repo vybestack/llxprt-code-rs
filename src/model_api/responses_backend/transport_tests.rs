@@ -37,6 +37,9 @@ fn codex_http_status_facts_survive_diagnostic_body_timeout_and_quota() {
                     release.recv().unwrap();
                 }
             });
+            // Rebound after `server` so unwinding drops it first: a failed assertion then
+            // releases the fixture instead of deadlocking `server`'s join.
+            let done = done;
             let mut model =
                 OpenResponsesModel::new("fixture", format!("http://{address}/responses"))
                     .with_http_client(reqwest::Client::builder().no_proxy().build().unwrap());
@@ -46,7 +49,10 @@ fn codex_http_status_facts_survive_diagnostic_body_timeout_and_quota() {
             let backend = ResponsesBackend::new(
                 model,
                 ModelSettings {
-                    timeout: incomplete.then_some(Duration::from_millis(100)),
+                    // The HTTP timeout bounds the whole exchange, headers included. The body
+                    // never completes, so this always expires during the body read; it only
+                    // needs enough slack that a loaded scheduler still delivers the status.
+                    timeout: incomplete.then_some(Duration::from_secs(2)),
                     ..Default::default()
                 },
             );

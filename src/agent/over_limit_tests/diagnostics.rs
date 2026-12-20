@@ -122,7 +122,9 @@ fn reduced_but_oversized_preflight_names_both_estimates() {
     )
     .with_context_limit(Some(10_000));
     let turn = Turn::new(&agent).unwrap();
-    let error = turn.preflight_recovery(&store, &reserved).unwrap_err();
+    let Err(error) = turn.preflight_recovery(&store, &reserved) else {
+        panic!("the history stays over the limit after compaction");
+    };
     let (before, after) = reported_estimates(&error.message);
     assert!(after < before);
     assert!(after > reserved.prompt.len());
@@ -154,10 +156,12 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
     }
     let tools = crate::tools::tool_specs(false);
     let before = request_total_bytes(&requests, &tools);
-    let error = Turn::new(&agent)
-        .unwrap()
-        .recover_request_budget(&store, &reserved, &mut requests, &tools, &rounds)
-        .unwrap_err();
+    let error = crate::agent::history::through_history(&mut requests, |h| {
+        Turn::new(&agent)
+            .unwrap()
+            .recover_request_budget(&store, &reserved, h, &tools, &rounds)
+    })
+    .unwrap_err();
     let after = request_total_bytes(&requests, &tools);
     assert!(after < before);
     assert_measurements(&error.message, before, after, 30_000);

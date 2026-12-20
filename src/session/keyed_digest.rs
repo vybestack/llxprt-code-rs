@@ -47,10 +47,6 @@ impl Hmac {
         outer.update(inner);
         outer.finalize().into()
     }
-
-    pub(crate) fn finalize_hex(self) -> String {
-        hex(&self.finalize())
-    }
 }
 
 impl io::Write for Hmac {
@@ -84,15 +80,6 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
             .zip(right)
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
             == 0
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut out, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    out
 }
 
 #[cfg(test)]

@@ -72,6 +72,9 @@ pub struct ModelCall {
     pub request_token_estimate: u64,
     #[serde(deserialize_with = "required_bound")]
     pub request_bound: Option<bounds::RequestBound>,
+    /// Observed input tokens above the pre-send bound, when both were known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_miss_tokens: Option<u64>,
     pub wall_ms: u64,
     pub ttft_ms: Option<u64>,
     pub wait_ms: Option<u64>,

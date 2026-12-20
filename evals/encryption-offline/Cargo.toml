@@ -1,0 +1,17 @@
+[package]
+name = "encryption-eval-offline-dependencies"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+aes-gcm = "=0.10.3"
+chacha20poly1305 = "=0.10.1"
+pbkdf2 = { version = "=0.12.2", features = ["sha2"] }
+rand = "=0.8.7"
+sha2 = "=0.10.9"
+
+[workspace]

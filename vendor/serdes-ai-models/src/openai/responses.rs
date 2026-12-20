@@ -10,8 +10,10 @@
 //! - Different output format with `ResponseOutputItem` variants
 
 use crate::error::ModelError;
+use crate::history::SharedHistory;
 use crate::model::{Model, ModelRequestParameters, StreamedResponse};
 use crate::profile::{openai_o1_profile, ModelProfile};
+use crate::upload::{self, Upload};
 use async_trait::async_trait;
 use base64::Engine;
 use reqwest::Client;
@@ -1324,8 +1326,16 @@ impl Model for OpenAIResponsesModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
-        let body = self.build_request(messages, settings, params, false)?;
+        self.request_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
 
+    async fn request_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<ModelResponse, ModelError> {
         let timeout = settings.timeout.unwrap_or(self.default_timeout);
 
         let mut request = self
@@ -1342,10 +1352,20 @@ impl Model for OpenAIResponsesModel {
             request = request.header("OpenAI-Project", project);
         }
 
-        let bytes = serde_json::to_vec(&body).map_err(ModelError::Serialization)?;
-        let bytes = crate::telemetry::wire_projection(bytes)?;
-        crate::telemetry::request_sent();
-        let response = request.body(bytes).send().await?;
+        // Typed history is validated by the plan before it reports ready, so a request
+        // the provider cannot represent opens no connection.
+        let upload = {
+            let model = self.clone();
+            let history = history.lease();
+            let settings = settings.clone();
+            let params = params.clone();
+            Upload::start(move |writer| {
+                let body = model.build_request(&history, &settings, &params, false)?;
+                writer.ready();
+                writer.json(&body)
+            })
+        };
+        let response = upload::post(request, upload).await?;
         crate::telemetry::headers();
 
         if !response.status().is_success() {
@@ -1364,9 +1384,19 @@ impl Model for OpenAIResponsesModel {
         settings: &ModelSettings,
         params: &ModelRequestParameters,
     ) -> Result<StreamedResponse, ModelError> {
+        self.request_stream_shared(&SharedHistory::copied_from(messages), settings, params)
+            .await
+    }
+
+    async fn request_stream_shared(
+        &self,
+        history: &SharedHistory,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
         // For now, fall back to non-streaming
         // TODO: Implement proper streaming with ResponsesStreamParser
-        let response = self.request(messages, settings, params).await?;
+        let response = self.request_shared(history, settings, params).await?;
 
         // Convert to a single-event stream
         let events: Vec<Result<serdes_ai_core::messages::ModelResponseStreamEvent, ModelError>> =
