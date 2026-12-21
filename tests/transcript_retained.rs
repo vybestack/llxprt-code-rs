@@ -1,8 +1,10 @@
 //! Read-only selection must not publish the retained recovery set.
+pub mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore};
+use log_fixture::Fixture;
 
 #[test]
-fn retained_set_is_selected_without_manifest_repair() {
+fn last_complete_turn_is_selected_without_tail_repair() {
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::parse("retained").unwrap();
     let store = SessionStore::load_at(&id, root.path()).unwrap();
@@ -10,7 +12,7 @@ fn retained_set_is_selected_without_manifest_repair() {
         .start_request(None, None, "prompt", root.path())
         .unwrap();
     store
-        .finalize(
+        .finish(
             &request,
             "done",
             &[RoundRecord {
@@ -21,17 +23,17 @@ fn retained_set_is_selected_without_manifest_repair() {
             }],
         )
         .unwrap();
-    let state = store.snapshot().unwrap();
-    store.replace_snapshot(&state).unwrap();
-    let manifest_path = store.session_dir().join("session.manifest.json");
-    let manifest_bytes = std::fs::read(&manifest_path).unwrap();
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
-    assert!(manifest["previous"].is_object());
-    let current = store
-        .session_dir()
-        .join(manifest["current"]["snapshot"].as_str().unwrap());
-    std::fs::write(&current, b"broken snapshot").unwrap();
-    let before: Vec<_> = std::fs::read_dir(store.session_dir())
+    let path = store.session_dir().with_extension("0001.log");
+    let dir = store.session_dir().parent().unwrap().to_owned();
+    drop(store);
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(&[64, 0, 0])
+        .unwrap();
+    let before: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.is_file())
@@ -52,5 +54,4 @@ fn retained_set_is_selected_without_manifest_repair() {
             modified
         );
     }
-    assert_eq!(std::fs::read(manifest_path).unwrap(), manifest_bytes);
 }

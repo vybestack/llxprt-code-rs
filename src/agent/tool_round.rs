@@ -23,7 +23,9 @@ impl super::Turn<'_> {
                 &attempt.rounds,
             )
         })?;
-        attempt.requests.push(assistant_request(&current));
+        attempt
+            .requests
+            .push(self.admitted_message.take().expect("admitted tool reply"));
         // Enforce the tool-call budget by executing only what fits: the model
         // gets explicit refusals for the rest, and the turn resolves through a
         // forced summary instead of dying mid-work.
@@ -59,18 +61,16 @@ impl super::Turn<'_> {
         let emitted_prefix = calls.len();
         attempt.rounds.push(round);
         for call in &attempt.rounds.last().expect("recorded round").calls[emitted_prefix..] {
-            store
-                .complete_provider_tool(reserved, call)
+            let message = store
+                .complete_tool_message(reserved, call, None)
                 .map_err(AgentError::from_store)?;
+            attempt.requests.push(message);
             self.emit_result(reserved.turn, attempt.rounds.len(), call)
                 .map_err(|error| {
                     self.dead(store, reserved, "transcript", &error, &attempt.rounds)
                 })?;
         }
         self.enforce_usage(store, reserved, &attempt.rounds, &attempt.usage)?;
-        store
-            .checkpoint(reserved, &attempt.rounds)
-            .map_err(AgentError::from_store)?;
         self.update_profile_usage(&attempt.usage);
         self.profile_store(store, "session_written", attempt.rounds.len(), None)?;
         Ok(truncated)
@@ -84,7 +84,6 @@ impl super::Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<(), AgentError> {
-        let session = (store, reserved);
         for (index, call) in calls.iter().enumerate() {
             let position = (index, calls.len());
             self.update_profile_usage(&attempt.usage);
@@ -97,43 +96,22 @@ impl super::Turn<'_> {
                     ..Default::default()
                 },
             )?;
-            let outcome = store
-                .with_tool_lease(reserved, || {
-                    self.execute_one_call(config, session, attempt, round, call, position)
-                })
-                .unwrap_or_else(|error| Err(ToolCallFailure::Session(error)));
-            let outcome = in_flight::finish(store, reserved, outcome);
-            if let Err(failure) = outcome {
-                // Calls enter the round only after execution and result admission.
-                // Publish that prefix on failure too, never the unexecuted suffix.
-                // SessionStore::fail strips live projections from its durable copy.
-                if !round.calls.is_empty()
-                    || round.continuation.is_some()
-                    || !round.thinking.is_empty()
-                {
-                    attempt.rounds.push(RoundRecord {
-                        thinking: std::mem::take(&mut round.thinking),
-                        continuation: round.continuation.take(),
-                        assistant: std::mem::take(&mut round.assistant),
-                        calls: std::mem::take(&mut round.calls),
-                    });
-                }
-                return Err(self.tool_failure(store, reserved, failure, &attempt.rounds));
-            }
-            store
-                .complete_provider_tool(reserved, round.calls.last().expect("admitted call record"))
+            let outcome = self.execute_one_call(config, store, attempt, round, call, position);
+            let admission = outcome
+                .map_err(|failure| self.tool_failure(store, reserved, failure, &attempt.rounds))?;
+            let message = store
+                .complete_tool_message(
+                    reserved,
+                    round.calls.last().expect("admitted call record"),
+                    admission,
+                )
                 .map_err(AgentError::from_store)?;
+            attempt.requests.push(message);
             if let Err(error) = self.emit_result(
                 reserved.turn,
                 round_index,
                 round.calls.last().expect("admitted call record"),
             ) {
-                attempt.rounds.push(RoundRecord {
-                    thinking: std::mem::take(&mut round.thinking),
-                    continuation: round.continuation.take(),
-                    assistant: std::mem::take(&mut round.assistant),
-                    calls: std::mem::take(&mut round.calls),
-                });
                 return Err(self.dead(store, reserved, "transcript", &error, &attempt.rounds));
             }
             self.update_profile_usage(&attempt.usage);
@@ -165,14 +143,7 @@ impl super::Turn<'_> {
         rounds: &[RoundRecord],
     ) -> AgentError {
         match failure {
-            ToolCallFailure::Session(error) => self.dead_coded(
-                store,
-                reserved,
-                crate::envelope::Code::Session,
-                "session",
-                &error.to_string(),
-                rounds,
-            ),
+            ToolCallFailure::Session(error) => AgentError::from_store(error),
             ToolCallFailure::Invalid(error) => {
                 self.dead(store, reserved, "invalid-tool-call", &error, rounds)
             }
@@ -239,19 +210,7 @@ mod tests {
             args_json: "[".into(),
         };
         admit_fixture(&store, &reserved, &write);
-        let mut attempt = AttemptState {
-            requests: crate::agent::history::History::resident(Vec::new()),
-            rounds: Vec::new(),
-            current: Some(fixture_reply()),
-            ids: Default::default(),
-            usage: TurnUsage {
-                assistant_bytes: 0,
-                args_bytes: 0,
-                output_bytes: 0,
-                total_calls: 0,
-            },
-            budget_exhausted: false,
-        };
+        let mut attempt = fixture_attempt();
         let mut round = RoundRecord {
             thinking: String::new(),
             continuation: None,
@@ -268,6 +227,16 @@ mod tests {
                 &reserved,
             )
             .unwrap_err();
+        // The driver owns the terminal append, including failure telemetry.
+        let error = agent
+            .close_run(
+                &store,
+                &reserved,
+                Err(error),
+                turn.snapshot_observations(&store),
+                None,
+            )
+            .unwrap_err();
         assert_eq!(error.key, "invalid-tool-call");
         assert_eq!(
             std::fs::read(cwd.path().join("written.txt")).unwrap(),
@@ -281,6 +250,7 @@ mod tests {
             .find(|b| b.branch_id == reserved.branch_id)
             .unwrap();
         assert_written_prefix(&store, branch, &write);
+        drop(store);
         let reopened =
             SessionStore::load(&crate::session::SessionId::parse("later-invalid-prefix").unwrap())
                 .unwrap();
@@ -291,40 +261,25 @@ mod tests {
     }
 
     fn admit_fixture(store: &SessionStore, reserved: &ReservedRequest, write: &ToolCall) {
-        let permit = store
-            .provider_intent(
-                reserved,
-                crate::context_gateway::SendIntent {
-                    identity: String::new(),
-                    branch: reserved.branch_id.clone(),
-                    owner: reserved.owner.clone(),
-                    epoch: 1,
-                    context_version: 1,
-                    request_hash: crate::context_gateway::digest(b"fixture"),
-                    contract_hash: crate::context_gateway::digest(b"contract"),
-                    class: crate::context_gateway::ProviderClass::AtMostOneAttempt,
-                    kind: crate::context_gateway::TurnKind::Conversation,
-                    allowance: 4096,
-                },
-            )
-            .unwrap();
-        let identity = store.admit_send(reserved, permit).unwrap().identity;
+        use crate::log_fixture::Fixture;
         let mut reply = fixture_reply();
         reply.calls = vec![write.clone()];
-        store
-            .admit_provider_response(
-                reserved,
-                &identity,
-                serde_json::to_vec(&reply).unwrap(),
-                vec![crate::context_gateway::ExecutionIntent {
-                    id: write.id.clone(),
-                    tool: write.name.clone(),
-                    args: write.args_json.clone(),
-                    read_only: false,
-                    completion: None,
-                }],
-            )
-            .unwrap();
+        store.admit(reserved, &reply).unwrap();
+    }
+    fn fixture_attempt() -> AttemptState {
+        AttemptState {
+            requests: crate::agent::history::History::resident(Vec::new()),
+            rounds: Vec::new(),
+            current: Some(fixture_reply()),
+            ids: Default::default(),
+            usage: TurnUsage {
+                assistant_bytes: 0,
+                args_bytes: 0,
+                output_bytes: 0,
+                total_calls: 0,
+            },
+            budget_exhausted: false,
+        }
     }
 
     fn fixture_reply() -> LlmResult {

@@ -38,14 +38,14 @@ src/
   adapter.rs     SerdesAI wiring: OpenAI chat-completions request shape, tool schemas
   model.rs       ModelConfig resolution: profile key -> adapter settings (memory only)
   profile.rs     profile parsing + standard config-dir discovery
-  session.rs     disk-backed session/turn store (flock + two-slot recovery, cwd pinning)
+  session.rs     generation log, exclusive locking, recovery and cwd pinning
   tools.rs       tool specs and execution (file ops confined to --cwd), bounded shell
   harness.rs     black-box subprocess scaffolding shared by the parity binary
   grade.rs       structural / protocol / tool-use / build-test scoring
   bin/llxprt-parity.rs  the parity runner binary
 tests/
   cli_contract.rs  offline black-box tests of the exactly-one-JSON contract
-  phase2.rs        storage/branch/replay/lease/protocol tests via a mock backend
+  phase2.rs        storage/branch/replay/locking/protocol tests via a mock backend
   process.rs       bounded-subprocess runner tests
 ```
 
@@ -74,10 +74,9 @@ tests/
 Design constraints kept on purpose, and why:
 
 - **One process, one turn.** Durable session state lives under
-  `<config>/code-rs-sessions/<id>`. The session log and snapshots track branch metadata;
-  rounds, provider transitions, and context artifacts have separate indexed or append-only
-  storage. Context publications stage a generation before swapping it into `committed`, with
-  `.prev` retained during the swap. See [session storage](docs/session-storage.md).
+  `<config>/code-rs-sessions/`. Each generation has one encrypted log for
+  messages, provider transitions, tool outcomes and context state. See
+  [session storage](docs/session-storage.md).
 - **Exactly one JSON object on stdout.** Scripts and the parity harness parse it directly
   with no line sniffing. All human-facing logs go to stderr.
 - **Fail fast.** A missing keyfile, empty base-url, bad profile, or unsupported
@@ -195,7 +194,7 @@ Example success object:
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[10]}
+# {"session_state_versions":[14]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading
@@ -205,43 +204,41 @@ migration. It is independent of the executable version and stdout schema version
 
 Every successful turn (including a persisted replay) reports the integer
 `session_state_version` at the top level of its terminal envelope. Errors report
-it too when an existing current-format snapshot can be identified, including
+it too when the persisted format can be identified, including
 setup/usage/profiling failures and corrupt-log or busy-session errors. This is a
 bounded, no-follow, read-only metadata inspection; it never repairs the store or
-waits for its lock. Fresh setup failures and unidentifiable/corrupt snapshots omit
+waits for its lock. Fresh setup failures and unidentifiable sessions omit
 the field rather than inventing a persisted format. Non-turn outputs such as
 `--print-config`, transcript rendering and the capability probe are not terminal
 turn envelopes.
 
-`session::STORE_VERSION` is the single persisted-format authority. Any
-incompatible layout change must bump it. `tests/session_format_guard.rs` pins the
-complete storage source trees (records, framed log/snapshot codecs, context
-artifacts, vault, reasoning and telemetry), not just an empty sample record.
-The guard is deliberately conservative: covered source edits require a version
-bump and a new versioned fingerprint even if their layout impact is compatible.
-This build writes and reads session format **10**. The session directory contains the framed session log and snapshots, indexed round-archive files, the provider-turn ledger, and a `context/` directory with committed context generations. Each generation contains a spine, vault manifest and encrypted vault slots, policy/checkpoint data, and request-prefix metadata. Rounds and provider transitions are read from disk on demand. There is no reader or migration for format 9 or older; a v9 session is refused, so start a new session.
+Keep `session::STORE_VERSION` and the file header version in sync. Bump both
+for incompatible layout changes. `tests/session_format_guard.rs` pins the
+storage sources including the framed log codecs, context, reasoning and
+telemetry. The guard deliberately detects even compatible source changes.
+This build reads and writes **format 14**. Use a matching build to open an
+older session or start a new one. There is no migration on open.
 
 ## `--session` and `--turn` semantics (documented current behavior)
 
-- `--session ID` is a directory name under `<config>/code-rs-sessions/`. Turn numbers
+- `--session ID` names a series of generation logs under `<config>/code-rs-sessions/`. Turn numbers
   restart per session and are 1-based. OpenAI Chat, public OpenAI Responses, and Codex HTTP
   use this validated label as `prompt_cache_key` unless prompt caching is `off`; it is
   independent of response-continuation state. See [prompt caching](docs/prompt-caching.md).
-  Omitting `--session` uses the literal label `default`. Do not use a sensitive value as a
-  session ID.
+  Omitting `--session` generates a fresh label. Pass `--session default` explicitly
+  to reuse that name. Do not use a sensitive value as a session ID.
 - No `--turn` runs the **next** turn: the first invocation of a session runs turn 1,
-  the second runs turn 2. Earlier rounds and provider transitions remain in disk-backed
-  archives and are read as needed; the selected branch continues in the same workspace.
+  the second runs turn 2. Earlier rounds and provider transitions are read from
+  the selected generation as needed. The workspace stays pinned.
 - `--turn N` where `N == latest+1` runs that next turn. `N <= latest` **replays** that
-  turn: a completed branch with the same prompt at that turn is served entirely from the
+  turn: a matching completed attempt on the selected lineage is served entirely from the
   persisted session with no model request. If you pass a **different** prompt for an
   earlier turn, that becomes a new branch with explicit parent lineage and a fresh `branch_id`
   and does not corrupt the other turns' transcripts. Turn 0 is a usage error; a gap above
   `latest+1` is rejected.
-- The session log stores branch metadata and references to archived rounds. Round payloads
-  live in indexed `round-data-*` files; provider transitions live in
-  `provider-turn-ledger.log` with a separate manifest. Context state is published in
-  `context/committed` generations. Replays use persisted records and do not rewrite history.
+- Use `--branch` to select another lineage. `transcript --session ID --previous`
+  reads the retained predecessor. `verify --session ID` checks all retained logs
+  without changing them. The envelope's `session_dir` is a logical path.
 - `--cwd` is pinned to the session on its first turn; subsequent turns on the same session
   with a different cwd are rejected. `-p`/`--prompt` sets the prompt; when it is
   omitted the entire stdin is the prompt.
@@ -598,11 +595,9 @@ all pass.
 
 ## Sessions
 
-- **Lifecycle and leases.** A reserved branch is `pending` under a unique owner token with a
-  1-hour lease, renewed around every model request and checkpoint. A `pending` branch whose
-  lease has expired can be reclaimed by another process; a live pending reservation by another
-  owner is `busy`. Renewal, checkpoint, finalize, and fail all re-verify the owner token,
-  prompt digest, and turn, so a stale owner can never mutate a reclaimed branch.
+- **Exclusive access.** A worker holds the generation lock through terminal output.
+  Concurrent readers and writers receive `session busy`. After an interruption,
+  inspect the transcript before starting a new attempt.
 - **Grader semantics.** Protocol, tool-use, build/test, structural, and hidden-grader scores
   are independent behavioral graders: each is computed from its own re-run (or no-follow file
   probe), a scenario only passes when all pass, and a good score in one category cannot cover
@@ -699,19 +694,14 @@ also emits a value-free `model_retry` event. Exhaustion remains a typed model
 failure, never partial success. Retry evidence survives a failed turn or process
 exit; a fresh process does not resume an interrupted model request.
 
-This adds required retry metadata to the **session store version 4** format.
-Earlier store versions are refused; start a fresh session. No old-format reader
-or migration path is provided. Invocation retry counts are separately carried in
-the stdout envelope; they do not change the session store format.
-
+The log records the retry schedule with the next send. Retry counts in the
+stdout envelope are separate from the session format version.
 
 ### Interrupted worker evidence
 
-A worker interrupted during a tool call retains bounded, redacted arguments,
-round and start time in `tool-in-flight.json`. `transcript --session TASK_ID --json`
-reports SIGINT/SIGTERM as a typed cancellation with the in-flight tool, without
-inventing a completed round. See [operator recovery details](docs/interrupted-workers.md)
-for locations, limits, signal semantics and preserving evidence before retry.
+`transcript --session TASK_ID --json` reports unmatched tool starts with
+bounded, redacted arguments. The log alone cannot tell which commands ran or
+which signal interrupted the worker. See [operator recovery details](docs/interrupted-workers.md).
 
 ### Turn telemetry
 

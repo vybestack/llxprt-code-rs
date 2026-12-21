@@ -1,4 +1,6 @@
+pub mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, StoreError, STORE_VERSION};
+use log_fixture::Fixture;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -12,30 +14,27 @@ fn finish(store: &SessionStore, root: &Path, prompt: &str) -> String {
         calls: vec![],
     };
     store
-        .finalize(&r, &round.assistant, std::slice::from_ref(&round))
+        .finish(&r, &round.assistant, std::slice::from_ref(&round))
         .unwrap();
     r.branch_id
 }
 
 fn damage_only_round(store: &SessionStore) {
-    let paths: Vec<_> = fs::read_dir(store.session_dir())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            p.file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("round-data-")
-        })
-        .collect();
-    assert_eq!(paths.len(), 1);
-    let mut bytes = fs::read(&paths[0]).unwrap();
-    let mid = bytes.len() / 2;
-    bytes[mid] ^= 1;
-    fs::write(&paths[0], bytes).unwrap();
+    use llxprt_code_rs::session::log_file::format::*;
+    let path = store.session_dir().with_extension("0001.log");
+    let mut bytes = fs::read(&path).unwrap();
+    let mut at = FILE_HEADER_SIZE;
+    loop {
+        let h =
+            RecordHeader::decode(bytes[at..at + RECORD_HEADER_SIZE].try_into().unwrap()).unwrap();
+        if h.kind == RecordKind::Reply {
+            bytes[at + RECORD_HEADER_SIZE] ^= 1;
+            break;
+        }
+        at += h.frame_len();
+    }
+    fs::write(path, bytes).unwrap();
 }
-
 #[test]
 fn normal_resume_never_reads_inactive_payloads() {
     let root = tempfile::tempdir().unwrap();
@@ -51,38 +50,16 @@ fn normal_resume_never_reads_inactive_payloads() {
         .unwrap();
     assert_eq!(next.history.len(), 1);
     assert_eq!(next.history[0].summary, "new".repeat(2048));
-    reopened.renew_lease(&next).unwrap();
+
     assert!(matches!(
         reopened.read_archived_round(&old, 0),
         Err(StoreError::Corrupt(_))
     ));
+    drop(reopened);
     assert!(matches!(
         SessionStore::read_transcript_at(&id, root.path()),
         Err(StoreError::Corrupt(_))
     ));
-}
-
-#[test]
-fn rotation_replays_only_bounded_tail() {
-    let root = tempfile::tempdir().unwrap();
-    let id = SessionId::fresh();
-    let store = SessionStore::load_at(&id, root.path()).unwrap();
-    let r = store
-        .start_request(None, None, "turn", root.path())
-        .unwrap();
-    for _ in 0..130 {
-        store.renew_lease(&r).unwrap();
-    }
-    let manifest: serde_json::Value = serde_json::from_slice(
-        &fs::read(store.session_dir().join("session.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    assert!(manifest["current"]["base_seq"].as_u64().unwrap() >= 128);
-    drop(store);
-    SessionStore::load_at(&id, root.path())
-        .unwrap()
-        .renew_lease(&r)
-        .unwrap();
 }
 
 #[test]
@@ -92,6 +69,7 @@ fn selected_corruption_fails_before_send() {
     let store = SessionStore::load_at(&id, root.path()).unwrap();
     let selected = finish(&store, root.path(), "selected");
     damage_only_round(&store);
+    drop(store);
     let fresh = SessionStore::load_at(&id, root.path()).unwrap();
     assert!(matches!(
         fresh.start_request(None, Some(&selected), "next", root.path()),
@@ -150,7 +128,7 @@ fn assert_refused_unchanged(root: &std::path::Path, id: &SessionId, dir: &std::p
 
 #[test]
 fn format_12_refusal_leaves_tree_unchanged() {
-    assert_eq!(STORE_VERSION, 13);
+    assert_eq!(STORE_VERSION, 14);
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::fresh();
     let dir = format_12_session(root.path(), &id, 0);
@@ -165,4 +143,32 @@ fn large_format_12_snapshot_is_refused_not_reported_corrupt() {
     let id = SessionId::fresh();
     let dir = format_12_session(root.path(), &id, 4 * 1024 * 1024);
     assert_refused_unchanged(root.path(), &id, &dir);
+}
+
+#[test]
+fn format_13_directory_is_refused_before_key_or_log_creation() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SessionId::fresh();
+    let sessions = root.path().join("code-rs-sessions");
+    let dir = sessions.join(&id.id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(
+        dir.join("session.manifest.json"),
+        br#"{"format_version":13}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("journal-locator"), b"retained").unwrap();
+    let before = inventory(&dir);
+    assert!(matches!(
+        SessionStore::load_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 13 })
+    ));
+    assert!(matches!(
+        SessionStore::read_transcript_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 13 })
+    ));
+    assert_eq!(before, inventory(&dir));
+    assert_eq!(fs::read_dir(sessions).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }

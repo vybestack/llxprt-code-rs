@@ -500,16 +500,20 @@ fn terminal_outcomes_are_allowed_alternatives() {
 
 #[test]
 fn cache_acceptance_report_reads_durable_conditional_telemetry() {
-    let dir = std::env::temp_dir().join(format!("ctxeval-cache-{}", crate::harness::uniq()));
-    fs::create_dir_all(dir.join("context")).unwrap();
-    let mut epochs = crate::context_policy::cache::EpochCache::default();
-    epochs.start("a".repeat(64), 1).unwrap();
-    epochs.observe(0, Some(100), Some(50), true).unwrap();
-    fs::write(
-        dir.join("context/epochs.json"),
-        serde_json::to_vec(&epochs).unwrap(),
-    )
-    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store =
+        crate::session::SessionStore::load_at(&crate::session::SessionId::fresh(), root.path())
+            .unwrap();
+    let dir = store.session_dir().to_owned();
+    let r = store
+        .start_request(None, None, "cache", root.path())
+        .unwrap();
+    store.log().unwrap().start_epoch(&r.request).unwrap();
+    store
+        .observe_epoch_usage(&r, 0, Some(100), Some(50), true)
+        .unwrap();
+    store.fail(&r, "closed", &Default::default()).unwrap();
+    drop(store);
     let cache = report::cache_block_from_session(Some(&dir));
     assert_eq!(cache["class"], "measured");
     assert_eq!(cache["epochs"][0]["invalidations"], 0);

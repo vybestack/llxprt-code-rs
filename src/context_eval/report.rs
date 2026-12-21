@@ -103,15 +103,18 @@ pub fn cache_block_from_session(session_dir: Option<&Path>) -> Value {
     let Some(dir) = session_dir else {
         return cache_block();
     };
-    let bytes = match std::fs::read(crate::session::context_artifact_dir(dir).join("epochs.json")) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return cache_block(),
-        Err(e) => return json!({"class":"corrupt", "error": e.to_string()}),
-    };
-    let cache = match serde_json::from_slice::<crate::context_policy::cache::EpochCache>(&bytes) {
+    let result = super::inspect_session(dir).and_then(|store| {
+        let log = store.log().map_err(|e| e.to_string())?;
+        log.epoch_cache().map_err(|e| e.to_string())
+    });
+    let cache = match result {
+        Ok(cache) if cache.records().is_empty() => return cache_block(),
         Ok(cache) => cache,
-        Err(e) => return json!({"class":"corrupt", "error": e.to_string()}),
+        Err(e) => return json!({"class":"corrupt","error":e}),
     };
+    measured_cache(cache)
+}
+pub(super) fn measured_cache(cache: crate::context_policy::cache::EpochCache) -> Value {
     if let Err(e) = cache.validate() {
         return json!({"class":"corrupt", "error":e.to_string()});
     }
@@ -126,7 +129,7 @@ pub fn cache_block_from_session(session_dir: Option<&Path>) -> Value {
             value
         })
         .collect();
-    json!({"class": "measured", "epochs": epochs, "source": "context/epochs.json"})
+    json!({"class": "measured", "epochs": epochs, "source":"session-log/policy"})
 }
 
 /// Preserve epoch conditionals rather than averaging unrelated prefixes.

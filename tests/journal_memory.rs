@@ -31,7 +31,7 @@ fn profile_counts_real_allocations_at_each_boundary() {
 
 #[test]
 fn two_post_oracle_reopens_the_same_selected_lineage() {
-    fixed_pairs("wire", &[1], 1, |_, pairs| assert_eq!(pairs.len(), 1));
+    fixed_pairs("wire", &[1, 8], 1, check_fixed);
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn reduced_retained_control() {
 #[ignore = "release matrix: real CLI processes and native stores"]
 fn inactive_siblings_keep_heap_and_io_flat() {
     require_release();
-    fixed_pairs("fixed", &[40, 80, 161, 640], 5, check_fixed);
+    fixed_pairs("fixed", DEPTHS, 5, check_fixed);
 }
 
 #[test]

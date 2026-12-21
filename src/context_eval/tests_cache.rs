@@ -44,11 +44,14 @@ fn phase9_expected_red_preserves_actual_failure_evidence_but_pass_cannot() {
 #[test]
 fn phase9_corrupt_epoch_artifact_is_not_reclassified_as_unknown_telemetry() {
     let root = tempfile::tempdir().unwrap();
-    let dir = crate::session::context_artifact_dir(root.path());
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("epochs.json"), b"{truncated").unwrap();
+    let store =
+        crate::session::SessionStore::load_at(&crate::session::SessionId::fresh(), root.path())
+            .unwrap();
+    let dir = store.session_dir().to_owned();
+    drop(store);
+    std::fs::write(dir.with_extension("0001.log"), b"{truncated").unwrap();
     let mut scenario = good_report();
-    scenario["cache"] = report::cache_block_from_session(Some(root.path()));
+    scenario["cache"] = report::cache_block_from_session(Some(&dir));
     assert_eq!(scenario["cache"]["class"], "corrupt");
     assert!(report::validate(&scenario, false).is_err());
 }
@@ -76,12 +79,8 @@ fn aggregate_cache_overflow_is_a_harness_error_not_a_zero_or_unknown_price() {
     let mut cache = crate::context_policy::cache::EpochCache::default();
     cache.start("a".repeat(64), 4).unwrap();
     cache.observe(0, Some(u64::MAX), Some(0), false).unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let dir = crate::session::context_artifact_dir(root.path());
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("epochs.json"), serde_json::to_vec(&cache).unwrap()).unwrap();
     let mut a = good_report();
-    a["cache"] = report::cache_block_from_session(Some(root.path()));
+    a["cache"] = report::measured_cache(cache);
     report::validate(&a, false).unwrap();
     let mut b = a.clone();
     b["id"] = json!("distinct");
@@ -104,12 +103,16 @@ fn grader_requires_current_committed_generation_not_stale_flat_artifacts() {
         .1;
     let root = tempfile::tempdir().unwrap();
     let flat = root.path().join("context");
-    let committed = flat.join("committed");
-    std::fs::create_dir_all(&committed).unwrap();
+    std::fs::create_dir_all(&flat).unwrap();
+    let store =
+        crate::session::SessionStore::load_at(&crate::session::SessionId::fresh(), root.path())
+            .unwrap();
     let ev = super::grader::Evidence {
-        session_dir: Some(root.path().to_path_buf()),
+        session_dir: Some(store.session_dir().to_owned()),
         ..Default::default()
     };
+    let id = crate::session::SessionId::parse(&store.session_id).unwrap();
+    drop(store);
     for name in ["events.log", "checkpoints"] {
         std::fs::write(flat.join(name), b"stale").unwrap();
     }
@@ -122,9 +125,20 @@ fn grader_requires_current_committed_generation_not_stale_flat_artifacts() {
             .count(),
         2
     );
-    for name in ["events.log", "checkpoints"] {
-        std::fs::write(committed.join(name), b"fixture").unwrap();
-    }
+    let store = crate::session::SessionStore::load_at(&id, root.path()).unwrap();
+    let request = store
+        .start_request(None, None, "evidence", root.path())
+        .unwrap();
+    let mut checkpoint = store.context_checkpoint().unwrap();
+    checkpoint.revision += 1;
+    checkpoint.applied += 1;
+    store
+        .log()
+        .unwrap()
+        .record_context(&request.request, checkpoint)
+        .unwrap();
+    store.fail(&request, "closed", &Default::default()).unwrap();
+    drop(store);
     let after = super::grader::grade(scenario, &ev);
     assert_eq!(
         after

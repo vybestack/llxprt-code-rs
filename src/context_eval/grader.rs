@@ -183,13 +183,23 @@ fn evidence_failures(scen: &Scenario, ev: &Evidence) -> Vec<String> {
         match &ev.session_dir {
             None => out.push(format!("no persisted session to hold {rel}")),
             Some(dir) => {
-                // Manifest context paths are logical names. Inspect the committed
-                // generation, never a stale flat context file after publication.
-                let path = match rel.strip_prefix("context/") {
-                    Some(name) => crate::session::context_artifact_dir(dir).join(name),
-                    None => dir.join(rel),
-                };
-                if !path.exists() {
+                let present = super::inspect_session(dir).ok().is_some_and(|store| {
+                    let Ok(log) = store.log() else { return false };
+                    let context = log.context();
+                    match rel.as_str() {
+                        "context/epochs.json" => !context.epochs.records().is_empty(),
+                        "context/manifest.json" | "context/checkpoints" => {
+                            context.checkpoint.revision != 0
+                        }
+                        "context/events.log" | "context/committed/events.log" => {
+                            context.checkpoint.applied != 0
+                        }
+                        "context/sanitized" => context.checkpoint.spine_len != 0,
+                        // A missing capability must never grade as observed.
+                        _ => false,
+                    }
+                });
+                if !present {
                     out.push(format!("required context artifact absent: {rel}"));
                 }
             }

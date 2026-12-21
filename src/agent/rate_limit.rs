@@ -21,8 +21,6 @@ fn delay(retry: usize, hint: Option<Duration>, entropy: u64) -> Option<Duration>
 impl Turn<'_> {
     pub(super) fn rate_limit_delay(
         &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
         failure: TransportFailure,
         retries: usize,
     ) -> Result<(), RoundFailure> {
@@ -45,9 +43,6 @@ impl Turn<'_> {
                 reason: "Retry-After exceeds the 30s wait bound; no early retry sent",
             });
         };
-        store
-            .renew_lease(reserved)
-            .map_err(RoundFailure::RetryStore)?;
         self.retry_delay(wait)
     }
 }

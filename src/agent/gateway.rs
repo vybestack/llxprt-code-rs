@@ -1,8 +1,8 @@
 //! The only agent-to-provider dispatch boundary, for every transport attempt.
 use super::*;
-use crate::context_gateway::{
-    self as gateway, Capability, Command, RenderPublication, SendIntent, TurnKind,
-};
+use crate::context_gateway::{self as gateway, Capability, RenderPublication, TurnKind};
+
+use crate::session::log_file::records::SendIntent;
 
 impl Turn<'_> {
     pub(super) fn gateway_round(
@@ -72,14 +72,20 @@ impl Turn<'_> {
             contract_hash: &publication.contract_hash,
         };
         self.restore_baseline(store, reserved, requests, &basis)?;
-        store
-            .record_provider_boundary()
-            .map_err(RoundFailure::RetryStore)?;
+        let admission = self.admission(&requests.shape(), tools, &basis);
         let intent = SendIntent {
             identity: String::new(),
             branch: reserved.branch_id.clone(),
-            owner: reserved.owner.clone(),
-            epoch,
+            attempt: reserved.attempt,
+            // The protocol uses a nonzero fence. Projection and cache coordinates
+            // continue to use the generation-local, zero-based context version.
+            epoch: epoch
+                .checked_add(1)
+                .ok_or_else(|| RoundFailure::Model("epoch overflow".into()))?,
+            size: admission.neutral_bytes as u64,
+            estimated_input: admission.estimate.tokens,
+            retry: 0,
+            prefix: None,
             context_version: epoch,
             request_hash: publication
                 .request_hash_from(&mut *requests.source(), epoch)
@@ -94,19 +100,22 @@ impl Turn<'_> {
         let permit = store
             .provider_intent(reserved, intent)
             .map_err(RoundFailure::RetryStore)?;
-        let admitted = store
-            .admit_send(reserved, permit)
-            .map_err(RoundFailure::RetryStore)?;
-        crate::context_kernel::security::legal_quotes_from(&mut *requests.source())
-            .map_err(|e| RoundFailure::Model(e.to_string()))?;
-        let reply = match self.round_once(requests, tools, reattempt, &basis) {
+        let admitted = permit.consume();
+        let reply = match self.round_once(store, requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
-                Self::reject_send(store, reserved, admitted.identity)?;
+                Self::reject_failure(store, reserved, &admitted, &error)?;
                 return Err(error);
             }
         };
-        if is_output_truncation(&reply) {
+        // The caller still classifies these refusals, but none may become
+        // an admitted reply or authorize tool starts.
+        // A blank summary trigger belongs in the sealed history but costs no round.
+        if is_output_truncation(&reply)
+            || (self.telemetry_round.get() > self.max_rounds && reply.has_round_content())
+            || malformed_tool_call::classify(&reply.text, reply.calls.len(), self.allow_shell)
+                .is_some()
+        {
             Self::reject_send(store, reserved, admitted.identity)?;
             return Ok(reply);
         }
@@ -114,19 +123,44 @@ impl Turn<'_> {
         finish_check(&reply).map_err(RoundFailure::FinishReason)?;
         validate_calls(&mut std::collections::HashSet::new(), &reply)
             .map_err(RoundFailure::InvalidToolCall)?;
-        // This live lease check suppresses a response from an old owner before any
-        // response bytes, execution intent, transcript, or world effect are released.
-        self.admit_reply(store, reserved, &admitted.identity, &reply)?;
+        // Refused missions have no execution intent. Let the mission handler
+        // render its typed refusal without publishing a reply or tool starts.
+        if let Ok(Some(command)) = one_command::command(&reserved.prompt) {
+            if one_command::validate_mission_reply(command, &reply).is_err() {
+                Self::reject_send(store, reserved, admitted.identity)?;
+                return Ok(reply);
+            }
+        }
+        self.admit_reply(store, reserved, &admitted, &reply, requests.len())?;
         self.accept_reply(&basis, requests.len());
         Ok(reply)
     }
+    fn reject_failure(
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        admitted: &SendIntent,
+        error: &RoundFailure,
+    ) -> Result<(), RoundFailure> {
+        // A scheduled SSE retry records its own rejection with the schedule.
+        if !matches!(error, RoundFailure::StreamInterrupted(_)) {
+            let retryable = match error {
+                RoundFailure::ModelTransport(failure) => failure.permits_replay(),
+                _ => false,
+            };
+            store
+                .reject_send(reserved, &admitted.identity, retryable)
+                .map_err(RoundFailure::RetryStore)?;
+        }
+        Ok(())
+    }
+
     fn reject_send(
         store: &SessionStore,
         reserved: &ReservedRequest,
         identity: String,
     ) -> Result<(), RoundFailure> {
         store
-            .provider_command(reserved, Command::Reject { identity })
+            .reject_send(reserved, &identity, false)
             .map_err(RoundFailure::RetryStore)
     }
     fn check_environment_projection(
@@ -159,10 +193,10 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        identity: &str,
+        send: &SendIntent,
         reply: &LlmResult,
+        ordinal: usize,
     ) -> Result<(), RoundFailure> {
-        let bytes = serde_json::to_vec(&reply).map_err(|e| RoundFailure::Model(e.to_string()))?;
         let executions = reply
             .calls
             .iter()
@@ -180,12 +214,30 @@ impl Turn<'_> {
                 completion: None,
             })
             .collect();
+        let mut message = assistant_request(reply);
+        if self.backend.streams_history() {
+            if reply.calls.is_empty() && !reply.text.trim().is_empty() {
+                send_projection::tag_parent(&mut message, &send.contract_hash);
+            } else if let Some(target) = self.backend.replay_target() {
+                send_projection::Origin::new(target, reserved).tag_batch(&mut message, ordinal);
+            }
+        }
         store
-            .admit_provider_response(reserved, identity, bytes, executions)
+            .admit_provider_response(
+                reserved,
+                &send.identity,
+                reply,
+                executions,
+                self.latest_usage.get().input,
+                &message,
+            )
             .map_err(RoundFailure::RetryStore)?;
+        if !reply.calls.is_empty() || reply.text.trim().is_empty() {
+            self.admitted_message.replace(Some(message));
+        }
         Ok(())
     }
-    fn render_publication(
+    pub(super) fn render_publication(
         &self,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<RenderPublication, RoundFailure> {

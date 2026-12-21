@@ -858,7 +858,22 @@ fn session_dir(prepared: &runner::Prepared) -> Option<PathBuf> {
         .config_home
         .join("code-rs-sessions")
         .join(&prepared.session);
-    dir.is_dir().then_some(dir)
+    let generations = crate::session::log_file::discover(dir.parent()?, &prepared.session).ok()?;
+    (!generations.is_empty()).then_some(dir)
+}
+
+/// The envelope carries a logical name. Never open it as a directory.
+fn inspect_session(dir: &Path) -> Result<crate::session::SessionStore, String> {
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid session name")?;
+    let id = crate::session::SessionId::parse(name)?;
+    let root = dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("invalid session path")?;
+    crate::session::SessionStore::open_in(&id, root, None, true).map_err(|e| e.to_string())
 }
 
 fn evidence_from_results(results: &[BbResult]) -> Evidence {

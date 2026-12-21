@@ -309,19 +309,15 @@ fn refusal_names_the_calibrated_limit_and_never_reaches_the_backend() {
 fn an_association_that_cannot_be_proven_estimates_from_neutral_content() {
     let f = fixture("baseline-unproven");
     let first = f.reserve(None, "first prompt");
-    let parent = f
-        .agent(&Scripted::new(vec![stop(
-            "answer",
-            usage(Some(20_000), Some(7)),
-        )]))
-        .run(&f.store, &first)
-        .unwrap();
-    // A telemetry snapshot with a call the provider ledger never recorded cannot be
-    // aligned with it, so the reported count is not attributed to the last reply.
-    let mut telemetry = *parent.telemetry.unwrap();
-    telemetry.rounds.push(telemetry.rounds[0].clone());
-    telemetry.model_calls += 1;
-    f.store.record_telemetry(&first, &telemetry).unwrap();
+    use crate::log_fixture::Fixture;
+    let reply = stop("answer", usage(Some(20_000), Some(7)));
+    f.store.admit(&first, &reply).unwrap();
+    let telemetry = crate::telemetry::Telemetry {
+        model_calls: 2,
+        rounds: vec![Default::default(), Default::default()],
+        ..Default::default()
+    };
+    f.store.finalize(&first, "answer", &telemetry).unwrap();
     let backend = Scripted::new(vec![stop("again", usage(Some(20_100), Some(5)))]);
     let run = f.run(&f.agent(&backend), "second prompt");
     let calls = calls(&run);

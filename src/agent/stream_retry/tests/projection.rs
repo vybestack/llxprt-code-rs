@@ -25,6 +25,9 @@ enum First {
 }
 
 impl ChatBackend for Wire {
+    fn provider_class(&self) -> crate::context_gateway::ProviderClass {
+        crate::context_gateway::ProviderClass::StatelessAttested
+    }
     fn stream_interruption(&self) -> Option<usize> {
         self.interrupted.get().then_some(4)
     }
@@ -117,6 +120,7 @@ fn prompt_ptr(requests: &[ModelRequest]) -> usize {
 fn setup(name: &str) -> (tempfile::TempDir, SessionStore, ReservedRequest) {
     let root = tempfile::tempdir().unwrap();
     let store = SessionStore::load_at(&SessionId::parse(name).unwrap(), root.path()).unwrap();
+    store.log().unwrap().system_message = Some(system_request("fixture instructions"));
     let reserved = store.start_request(None, None, "P", root.path()).unwrap();
     (root, store, reserved)
 }
@@ -145,18 +149,6 @@ fn requests(evidence: &str) -> Vec<ModelRequest> {
     requests
 }
 
-/// The saved prefix as the JSON array it encodes, read back through the cursor.
-fn segment(store: &SessionStore, reserved: &ReservedRequest) -> Vec<u8> {
-    let pinned = store
-        .pin_current_prefix(&reserved.branch_id)
-        .unwrap()
-        .expect("a saved prefix");
-    let saved =
-        crate::session::prefix::collect_bounded(&pinned, crate::session::prefix::COLLECT_BUDGET)
-            .unwrap();
-    serde_json::to_vec(&saved).unwrap()
-}
-
 #[test]
 fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
     for recover in [false, true] {
@@ -181,6 +173,7 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
         let _entered = rt.enter();
         let evidence = "raw \"evidence\"\n\t\0".repeat(if recover { 48 } else { 1 });
         let mut requests = requests(&evidence);
+        record_durable_read(&turn, &store, &reserved, evidence.clone());
         let raw = serde_json::to_vec(&requests).unwrap();
         if recover {
             requests = recover_bound(&turn, &store, &reserved, requests, evidence);
@@ -189,7 +182,7 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
                 crate::agent::history::through_history(&mut requests, |h| turn.retry_stream(
                     h,
                     &[],
-                    (&store, &reserved, 1)
+                    (&store, &reserved, 2)
                 ))
                 .is_ok()
             );
@@ -199,30 +192,38 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
         let (current, owner) = active.pair();
         let records = if recover {
             assert_eq!(current.generation(), 1);
-            assert_ne!(store.journal_id(), current.journal_id());
-            assert_ne!(reserved.owner, owner.owner);
-            let mut source = store.sealed_provider_turns().unwrap();
+            let old = current.log().unwrap().previous_store().unwrap();
+            assert_ne!(old.journal_id(), current.journal_id());
+            let mut source = old.inspect().unwrap();
             assert_eq!(source.len(), 2);
-            assert!(source[0].executions[0].completion.is_some());
-            let mut retry = current.committed_provider_turns().unwrap();
+            assert_eq!(
+                old.read_round(&reserved.branch_id, 0).unwrap().calls.len(),
+                1
+            );
+            let mut retry = current.log().unwrap().inspect().unwrap();
             assert_eq!(retry.len(), 1);
-            assert_eq!(retry[0].intent.owner, owner.owner);
+            assert_eq!(retry[0].branch, owner.branch_id);
             vec![source.pop().unwrap(), retry.pop().unwrap()]
         } else {
-            assert_eq!(current.journal_id(), store.journal_id());
-            store.committed_provider_turns().unwrap()
+            let mut sends = store.log().unwrap().inspect().unwrap();
+            assert_eq!(sends.len(), 3);
+            assert_eq!(sends.remove(0).executions, ["read"]);
+            sends
         };
         assert_eq!(records.len(), 2);
         assert!(matches!(
             records[0].status,
             crate::context_gateway::Status::Rejected
         ));
-        assert!(records[1].response.is_some());
+        assert!(matches!(
+            records[1].status,
+            crate::context_gateway::Status::Admitted
+        ));
         let seen = seen.borrow();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].2 == seen[1].2, !recover);
-        let prefix = segment(current, owner);
-        assert_eq!(prefix, serde_json::to_vec(&requests).unwrap());
+        let prefix = serde_json::to_vec(&requests).unwrap();
+
         assert_base_fixture(recover, &requests, &records, &prefix, &seen[1].2);
     }
 }
@@ -235,7 +236,6 @@ fn recover_bound(
     evidence: String,
 ) -> Vec<ModelRequest> {
     let mut attempt = bound_attempt(requests, evidence);
-    record_durable_read(store, reserved, &attempt);
     turn.provider_round_with_recovery(
         store,
         reserved,
@@ -289,56 +289,27 @@ fn bound_attempt(requests: Vec<ModelRequest>, evidence: String) -> AttemptState 
     }
 }
 
-fn record_durable_read(store: &SessionStore, reserved: &ReservedRequest, attempt: &AttemptState) {
-    // The admitted read belongs to the source. A rollover requires its durable
-    // completion and checkpoint; the empty follow-up is not an archived tool batch.
-    use crate::context_gateway::{self as gateway, ExecutionIntent, SendIntent};
-    let call = &attempt.rounds[0].calls[0];
-    let permit = store
-        .provider_intent(
-            reserved,
-            SendIntent {
-                identity: String::new(),
-                branch: reserved.branch_id.clone(),
-                owner: reserved.owner.clone(),
-                epoch: 0,
-                context_version: 0,
-                request_hash: gateway::digest(b"read"),
-                contract_hash: gateway::digest(b"fixture"),
-                class: gateway::ProviderClass::AtMostOneAttempt,
-                kind: gateway::TurnKind::Conversation,
-                allowance: 4096,
-            },
-        )
-        .unwrap();
-    let identity = store.admit_send(reserved, permit).unwrap().identity;
-    let response = reply(vec![ToolCall {
-        id: call.id.clone(),
-        name: call.name.clone(),
-        args_json: call.args.clone(),
-    }]);
+fn record_durable_read(
+    turn: &Turn<'_>,
+    store: &SessionStore,
+    reserved: &ReservedRequest,
+    evidence: String,
+) {
+    let publication = turn
+        .render_publication(&[])
+        .unwrap_or_else(|_| panic!("invalid fixture publication"));
     store
-        .admit_provider_response(
-            reserved,
-            &identity,
-            serde_json::to_vec(&response).unwrap(),
-            vec![ExecutionIntent {
-                id: call.id.clone(),
-                tool: call.name.clone(),
-                args: call.args.clone(),
-                read_only: true,
-                completion: None,
-            }],
-        )
+        .publish_render_contract(reserved, publication)
         .unwrap();
-    store.complete_provider_tool(reserved, call).unwrap();
-    store.checkpoint(reserved, &attempt.rounds[..1]).unwrap();
+    let attempt = bound_attempt(Vec::new(), evidence);
+    use crate::log_fixture::Fixture;
+    store.publish(reserved, &attempt.rounds[..1]).unwrap();
 }
 
 fn assert_base_fixture(
     recover: bool,
     requests: &[ModelRequest],
-    records: &[crate::context_gateway::TurnRecord],
+    records: &[crate::session::log_file::ProviderTurn],
     prefix: &[u8],
     second_body: &[u8],
 ) {
@@ -403,6 +374,10 @@ fn send_borrows_history_and_budget_scratch_is_request_local() {
     let turn = Turn::new(&agent).unwrap();
     let mut requests = requests(&"x".repeat(8192));
     requests.extend((0..24).map(|_| user_request(&"y".repeat(8192))));
+    record_durable_read(&turn, &store, &reserved, "x".repeat(8192));
+    for prompt in &requests[4..] {
+        store.follow_up(&reserved, prompt).unwrap();
+    }
     let addresses = (requests.as_ptr() as usize, prompt_ptr(&requests));
     let mut total = 0;
     let scratch = crate::allocation_counters::test_peak(|| {
@@ -453,6 +428,10 @@ fn cancellation_and_pre_admission_refusal_restore_the_raw_prefix() {
             turn.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(10));
         }
         let mut requests = requests("tool result");
+        record_durable_read(&turn, &store, &reserved, "tool result".into());
+        let before = store.log().unwrap().inspect().unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].executions, ["read"]);
         let raw = serde_json::to_vec(&requests).unwrap();
         let result = crate::agent::history::through_history(&mut requests, |h| {
             turn.retry_stream(h, &[], (&store, &reserved, 1))
@@ -466,9 +445,20 @@ fn cancellation_and_pre_admission_refusal_restore_the_raw_prefix() {
                 Err(RoundFailure::RequestBound { limit: 1 })
             ));
             assert!(seen.borrow().is_empty());
-            assert!(store.committed_provider_turns().unwrap().is_empty());
+            let after = store.log().unwrap().inspect().unwrap();
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after[0].identity, before[0].identity);
+            assert_eq!(after[0].status, before[0].status);
         }
         assert_eq!(serde_json::to_vec(&requests).unwrap(), raw);
-        assert_eq!(segment(&store, &reserved), raw);
+        assert_eq!(store.snapshot().unwrap().branches[0].round_count, 1);
+        assert_eq!(
+            store
+                .read_archived_round(&reserved.branch_id, 0)
+                .unwrap()
+                .calls[0]
+                .id,
+            "read"
+        );
     }
 }

@@ -144,32 +144,20 @@ use std::sync::Arc;
 
 const CONTRACT: &str = "host_render_contract";
 
-/// The final public answer is reconstructed from the parent round on resume.
-/// It can delimit continuity but cannot itself authorize private replay.
-pub(super) fn tag_parent(
-    tail: &mut [ModelRequest],
-    store: &crate::session::SessionStore,
-    reserved: &crate::session::ReservedRequest,
-) -> Result<(), StoreError> {
-    let Some(parent) = reserved.history.last() else {
-        return Ok(());
-    };
-    let Some(ModelRequestPart::ModelResponse(response)) =
-        tail.first_mut().and_then(|r| r.parts.first_mut())
-    else {
-        return Ok(());
+/// The final answer can delimit continuity but cannot authorize private replay.
+/// Record its contract when the answer is admitted, before the next turn pins it.
+pub(super) fn tag_parent(request: &mut ModelRequest, contract: &str) {
+    let Some(ModelRequestPart::ModelResponse(response)) = request.parts.first_mut() else {
+        return;
     };
     if response.vendor_details.is_none()
         && response
             .parts
             .iter()
-            .all(|part| matches!(part, ModelResponsePart::Text(_)))
+            .all(|p| matches!(p, ModelResponsePart::Text(_)))
     {
-        if let Some(call) = store.last_admitted_call(&parent.branch_id)? {
-            response.vendor_details = Some(serde_json::json!({(CONTRACT):call.contract_hash}));
-        }
+        response.vendor_details = Some(serde_json::json!({(CONTRACT):contract}));
     }
-    Ok(())
 }
 
 const BINDING: &str = "host_reasoning_binding";

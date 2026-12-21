@@ -2,6 +2,11 @@
 
 #![deny(rustdoc::broken_intra_doc_links)]
 
+#[cfg(test)]
+extern crate self as llxprt_code_rs;
+#[cfg(test)]
+mod log_fixture;
+
 mod allocation_counters;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: allocation_counters::CountingAllocator =

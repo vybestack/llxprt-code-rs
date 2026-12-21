@@ -36,7 +36,8 @@ fn read_current_session(config_root: &std::path::Path, session: &str) -> Value {
 }
 
 fn read_all_session_bytes(config_root: &std::path::Path, session: &str) -> Vec<u8> {
-    let session_dir = config_root.join("code-rs-sessions").join(session);
+    let session_dir = config_root.join("code-rs-sessions");
+    assert!(session_dir.join(format!("{session}.0001.log")).is_file());
     let mut names = std::fs::read_dir(&session_dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -601,8 +602,8 @@ fn omitted_session_is_fresh_and_matches_its_directory() {
         assert!(home
             .path()
             .join("code-rs-sessions")
-            .join(&session_id)
-            .is_dir());
+            .join(format!("{session_id}.0001.log"))
+            .is_file());
         session_id
     };
 
@@ -660,8 +661,8 @@ fn explicit_default_session_resumes() {
     assert!(home
         .path()
         .join("code-rs-sessions")
-        .join("default")
-        .is_dir());
+        .join("default.0001.log")
+        .is_file());
     server.join().unwrap();
 }
 

@@ -1,0 +1,212 @@
+use super::{
+    records::*,
+    reduce::Turn,
+    store::{Batch, Result},
+    Request, Store, StoreError,
+};
+use crate::{
+    context_gateway::ExecutionIntent,
+    session::conversation::{assistant_request, tool_return_request, LlmResult},
+    session::ToolCallRecord,
+};
+use sha2::{Digest, Sha256};
+
+/// Only a successful live send boundary can construct a permit.
+#[must_use]
+pub struct SendPermit(SendIntent);
+impl SendPermit {
+    pub fn intent(&self) -> &SendIntent {
+        &self.0
+    }
+    pub fn consume(self) -> SendIntent {
+        self.0
+    }
+}
+
+impl Store {
+    pub(super) fn commit_turn(
+        &mut self,
+        mut turn: Turn,
+        batch: Batch,
+        skip: usize,
+        sync: bool,
+    ) -> Result<()> {
+        batch.check_budget(turn.request.start)?;
+        for frame in &batch.frames[skip..] {
+            turn.apply(frame)?;
+        }
+        // Refuse counter overflow before releasing any effect, not at close.
+        turn.advance(&self.head, turn.tip, false)?.encode()?;
+        self.write(batch, sync)?;
+        self.active = Some(turn);
+        Ok(())
+    }
+    pub fn send_intent(&mut self, r: &Request, mut intent: SendIntent) -> Result<SendPermit> {
+        let turn = self.current(r)?;
+        let mut batch = Batch::new(&self.log, Some(turn.tip));
+        intent.retry = turn
+            .retry
+            .as_ref()
+            .map_or(0, |old| old.retry.saturating_add(1));
+        let epoch = turn.context.epochs.records().last().map_or(0, |e| e.epoch);
+        intent.prefix = Some(self.history(r)?.prefix(epoch)?);
+        batch.push(&intent)?;
+        self.commit_turn(turn.clone(), batch, 0, true)?;
+        Ok(SendPermit(intent))
+    }
+    pub fn admit_reply(
+        &mut self,
+        r: &Request,
+        identity: &str,
+        result: &LlmResult,
+        executions: Vec<ExecutionIntent>,
+    ) -> Result<()> {
+        self.admit_measured_reply(r, identity, result, executions, result.usage.request_tokens)
+    }
+    pub fn admit_measured_reply(
+        &mut self,
+        r: &Request,
+        identity: &str,
+        result: &LlmResult,
+        executions: Vec<ExecutionIntent>,
+        input_tokens: Option<u64>,
+    ) -> Result<()> {
+        self.admit_projected_reply(
+            r,
+            identity,
+            result,
+            executions,
+            input_tokens,
+            &assistant_request(result),
+        )
+    }
+    pub(crate) fn admit_projected_reply(
+        &mut self,
+        r: &Request,
+        identity: &str,
+        result: &LlmResult,
+        executions: Vec<ExecutionIntent>,
+        input_tokens: Option<u64>,
+        message: &Message,
+    ) -> Result<()> {
+        let turn = self.current(r)?;
+        let mut batch = Batch::new(&self.log, Some(turn.tip));
+        let reply = Reply {
+            input_tokens,
+            identity: identity.into(),
+            response: serde_json::to_string(result).map_err(|_| StoreError::Invalid("reply"))?,
+            usage: result.usage.clone(),
+            executions,
+        };
+        batch.push(&reply)?;
+        batch.push(message)?;
+        for call in &reply.executions {
+            batch.push(&ToolStart::from(call))?;
+        }
+        // No effect can escape a final reply. Share its sync with TurnEnd and Head.
+        self.commit_turn(turn.clone(), batch, 0, !reply.executions.is_empty())
+    }
+    /// Supply only the sanitized output admitted by ingress, never raw tool bytes.
+    pub fn complete_tool(&mut self, r: &Request, call: &ToolCallRecord) -> Result<()> {
+        self.complete_admitted_tool(r, call, None).map(drop)
+    }
+    pub(crate) fn complete_admitted_tool(
+        &mut self,
+        r: &Request,
+        call: &ToolCallRecord,
+        admission: Option<Admission>,
+    ) -> Result<Message> {
+        let turn = self.current(r)?;
+        let next = turn.pending.front().ok_or(StoreError::Transition)?;
+        if next.id != call.id
+            || next.name != call.name
+            || next.argument_digest != <[u8; 32]>::from(Sha256::digest(&call.args))
+        {
+            return Err(StoreError::Invalid("tool identity"));
+        }
+        let mut batch = Batch::new(&self.log, Some(turn.tip));
+        let result = ToolResult {
+            admission,
+            id: call.id.clone(),
+            ok: call.ok,
+            refused: call.refused,
+            compact: call.result.clone(),
+            live: (call.result_live != call.result).then(|| call.result_live.clone()),
+        };
+        batch.push(&result)?;
+        let message = tool_return_request(&call.name, &call.id, call.ok, &call.result_live);
+        batch.push(&message)?;
+        self.commit_turn(turn.clone(), batch, 0, true)?;
+        Ok(message)
+    }
+    pub fn finalize(
+        &mut self,
+        r: &Request,
+        summary: &str,
+        telemetry: Option<Telemetry>,
+    ) -> Result<()> {
+        self.close(
+            r,
+            Outcome::Completed {
+                summary: summary.into(),
+            },
+            telemetry,
+        )
+    }
+    pub fn fail(&mut self, r: &Request, error: &str, telemetry: Option<Telemetry>) -> Result<()> {
+        self.close(
+            r,
+            Outcome::Failed {
+                error: error.into(),
+            },
+            telemetry,
+        )
+    }
+    fn close(&mut self, r: &Request, outcome: Outcome, telemetry: Option<Telemetry>) -> Result<()> {
+        if self.active.is_none() {
+            self.idle()?;
+            if !r.replay && self.file_salt()? == r.file_salt {
+                if let Some(end) = self.last_end()?.filter(|end| end.start == r.start) {
+                    return if end.outcome == outcome {
+                        Ok(())
+                    } else {
+                        Err(StoreError::Invalid("conflicting terminal operation"))
+                    };
+                }
+            }
+            return Err(StoreError::Stale);
+        }
+        let turn = self.current(r)?;
+        let end = turn.end(outcome)?;
+        let mut batch = Batch::new(&self.log, Some(turn.tip));
+        if let Some(value) = telemetry {
+            if value.0.get("stream_retry").is_some() || value.0.get("rejected_send").is_some() {
+                return Err(StoreError::Invalid("reserved telemetry tag"));
+            }
+            batch.push(&value)?;
+        }
+        let pos = batch.push(&end)?;
+        let head = turn.advance(
+            &self.head,
+            pos,
+            matches!(end.outcome, Outcome::Completed { .. }),
+        )?;
+        batch.push(&head)?;
+        self.write(batch, true)?;
+        self.head = head;
+        self.pinned = Default::default();
+        self.active = None;
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Host instructions (forced summary or corrective reissue) are new neutral
+    /// messages, not edits to the input of an earlier send.
+    pub(crate) fn follow_up(&mut self, r: &Request, message: &Message) -> Result<()> {
+        let turn = self.current(r)?;
+        let mut batch = Batch::new(&self.log, Some(turn.tip));
+        batch.push(message)?;
+        self.commit_turn(turn.clone(), batch, 0, false)
+    }
+}

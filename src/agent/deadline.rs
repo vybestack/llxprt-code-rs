@@ -17,7 +17,7 @@ const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_mi
 pub(super) struct Turn<'a> {
     agent: &'a CodingAgent,
     /// The child journal and reservation after a pressure rollover in this turn.
-    pub(super) promoted: std::cell::RefCell<Option<std::rc::Rc<(SessionStore, ReservedRequest)>>>,
+    pub(super) promoted: std::cell::RefCell<Option<ReservedRequest>>,
     pub(super) checkpoint_pending:
         std::cell::Cell<Option<crate::context_policy::cache::CutTrigger>>,
     /// A committed compaction in this turn already cleared eligible narration,
@@ -28,6 +28,8 @@ pub(super) struct Turn<'a> {
     pub(super) baseline: std::cell::RefCell<Option<request_budget::baseline::Baseline>>,
     /// The resumed branch's reply has been looked up once for this turn.
     pub(super) baseline_restored: std::cell::Cell<bool>,
+    // Rebuilding a message changes its timestamp and invalidates the stored request hash.
+    pub(super) admitted_message: std::cell::RefCell<Option<ModelRequest>>,
     pub(super) latest_usage: std::cell::Cell<request_budget::baseline::ReportedUsage>,
     pub(super) observations: std::cell::RefCell<crate::telemetry::Telemetry>,
     pub(super) telemetry_round: std::cell::Cell<usize>,
@@ -97,6 +99,7 @@ impl<'a> Turn<'a> {
             calibration: Default::default(),
             baseline: Default::default(),
             baseline_restored: Default::default(),
+            admitted_message: Default::default(),
             latest_usage: Default::default(),
             observations: Default::default(),
             telemetry_round: std::cell::Cell::new(1),
@@ -163,12 +166,18 @@ impl<'a> Turn<'a> {
 
     pub(super) fn round_once(
         &self,
+        store: &SessionStore,
         requests: &SendView<'_>,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         basis: &request_budget::baseline::SendBasis,
     ) -> Result<LlmResult, RoundFailure> {
-        self.observed_round(requests, tools, reattempt, basis)
+        let before = self.profiler.as_ref().map(|_| store.io());
+        let result = self.observed_round(requests, tools, reattempt, basis);
+        if let (Some(profile), Some(before)) = (&self.profiler, before) {
+            profile.provider_wait(before, store.io());
+        }
+        result
     }
 
     pub(super) fn round_once_inner(

@@ -102,9 +102,10 @@ impl ResponsesBackend {
 impl ChatBackend for ResponsesBackend {
     fn provider_class(&self) -> crate::context_gateway::ProviderClass {
         // Codex WebSocket state is not attested stateless; HTTP requests are complete.
-        match self.model {
-            ResponsesModel::Codex(_) => crate::context_gateway::ProviderClass::AtMostOneAttempt,
-            ResponsesModel::OpenAi(_) => crate::context_gateway::ProviderClass::StatelessAttested,
+        if self.streams_history() {
+            crate::context_gateway::ProviderClass::StatelessAttested
+        } else {
+            crate::context_gateway::ProviderClass::AtMostOneAttempt
         }
     }
 

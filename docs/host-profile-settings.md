@@ -11,7 +11,7 @@ retained, never projected into provider requests, and has no effect on text.
   maximum, `-1` rejects. These are shell budgets, not provider/turn deadlines.
 - `stream-first-response-timeout-ms` supplies the existing bounded **whole
   request** budget, not a simulated first-token timer. Positive integer
-  milliseconds must satisfy the native lease bound; `0`, `-1` or omission select
+  milliseconds must satisfy the native request timeout limit; `0`, `-1` or omission select
   native request policy (900 seconds unless a higher-priority layer overrides it).
   Other negative values, strings, fractions, booleans and null reject. Responses
   now consumes this key through its existing request-budget path too.

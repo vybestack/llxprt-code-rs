@@ -45,7 +45,7 @@ rejected without truncation. Two diagnostic owners or external redirection targe
 the same existing file fail explicitly (`cache-output-open`, config exit 3); no
 stream mixing or silent drop. Parents must already exist. Cache destinations are also forbidden anywhere under the
 resolved configuration home's **whole `code-rs-sessions` namespace**, including
-currently absent snapshot/temp/lock paths, other sessions and context children.
+future generation logs, the shared `.key` file and all other sessions.
 The namespace root itself is reserved before creation. Preflight compares retained
 directory identities/ancestry (so supported parent aliases and `..` cannot bypass
 ownership), then creates through that same output-parent descriptor. Ownership

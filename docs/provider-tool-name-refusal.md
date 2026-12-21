@@ -37,7 +37,7 @@ use all existing tool, round, output and turn gates.
 If the corrective reply also has an invalid name, the error uses the existing
 `malformed_tool_call` key and `error.terminal_outcome`, with model-family exit
 status **5**. Completed earlier rounds survive in the failed attempt; the session
-lease is released and the existing explicit retry mechanism remains available.
+lock is released on exit and an explicit retry remains available.
 The correction is bounded to one reissue per provider round, not an unbounded
 retry loop. Transport/authentication errors are not corrected or substituted.
 

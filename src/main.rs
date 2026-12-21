@@ -53,7 +53,8 @@ fn main() {
         },
         None => None,
     };
-    let mut outcome = cli::run_profiled(args, profiler.clone());
+    let mut guard = cli::RunGuard::default();
+    let mut outcome = cli::run_guarded(args, profiler.clone(), &mut guard);
     let mut summary = None;
     if let Some(profiler) = profiler {
         if outcome
@@ -61,7 +62,7 @@ fn main() {
             .err()
             .is_none_or(|error| error.code != cli::Code::Profiling)
         {
-            let pre_exit = profiler.event("pre_exit", Default::default());
+            let pre_exit = profiler.event("pre_exit", guard.profile_sample());
             let result = pre_exit.and_then(|()| profiler.finalize(outcome_class(&outcome)));
             match result {
                 Ok(done) => summary = Some(done),
@@ -72,7 +73,7 @@ fn main() {
             }
         }
     }
-    let value = cli::json(&outcome, &session_hint);
+    let value = guard.json(&outcome, &session_hint);
     let code = cli::exit_code(&outcome);
     println!("{value}");
     // Default thinking reserves stderr for transcript JSONL; profiling stays in its file.
@@ -81,13 +82,13 @@ fn main() {
 }
 
 fn render_transcript(args: &cli::Args) -> bool {
-    if let Some(llxprt_code_rs::transcript::Command::Transcript(options)) = &args.command {
+    if let Some(options) = &args.command {
         match options.render() {
             Ok(output) => print!("{output}"),
             Err(error) => {
                 let code = error.code as i32;
                 let error = cli::AppError::new(error.code, error.key, error.message);
-                println!("{}", cli::json(&Err(error), &options.session));
+                println!("{}", cli::json(&Err(error), options.session()));
                 std::process::exit(code);
             }
         }

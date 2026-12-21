@@ -148,65 +148,32 @@ impl super::Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<History, AgentError> {
-        self.renew(store, reserved)?;
-        if let Some((_, count)) = store.seed_progress(reserved) {
-            return self
-                .seed_history(store, reserved, count)
-                .map_err(AgentError::from_store);
-        }
-        let tail = |parent: &crate::session::HistoryTurn| -> Result<
-            Vec<serdes_ai::core::ModelRequest>,
-            crate::session::StoreError,
-        > {
-            let mut tail = Vec::new();
-            if parent.round_count > 0 {
-                let turn_index = reserved.history.len() - 1;
-                let round =
-                    reserved
-                        .history
-                        .read_round(store, turn_index, parent.round_count - 1)?;
-                tail.extend(crate::adapter::persisted_round_requests(&round));
-            }
-            tail.push(crate::adapter::user_request(&reserved.prompt));
-            Ok(tail)
-        };
+        store
+            .log()
+            .map_err(AgentError::from_store)?
+            .bind_root_system(&reserved.request, || self.system_message())
+            .map_err(|e| AgentError::from_store(e.into()))?;
+        let pin = store
+            .pin_messages(reserved)
+            .map_err(AgentError::from_store)?;
         let mut history = if self.backend.streams_history() {
-            // The saved prefix stays on disk; only what follows it is built.
-            match store
-                .resume_pinned_prefix(reserved)
-                .map_err(AgentError::from_store)?
-            {
-                Some(base) => {
-                    let parent = reserved
-                        .history
-                        .last()
-                        .expect("a resumed prefix has a parent");
-                    History::saved(base, tail(parent).map_err(AgentError::from_store)?)
-                        .map_err(AgentError::from_store)?
-                }
-                None => History::resident(
-                    self.materialize_requests(store, reserved)
-                        .map_err(AgentError::from_store)?,
-                ),
-            }
+            History::saved(pin, Vec::new()).map_err(AgentError::from_store)?
         } else {
+            use crate::session::messages::{collect_bounded, COLLECT_BUDGET};
             History::resident(
-                store
-                    .resume_request_prefix(
-                        reserved,
-                        || self.materialize_requests(store, reserved),
-                        tail,
-                    )
-                    .map_err(AgentError::from_store)?,
+                collect_bounded(&pin, COLLECT_BUDGET).map_err(AgentError::from_store)?,
             )
         };
         let tools = crate::tools::tool_specs(self.allow_shell);
-        if self.checkpoint_requested
-            && self.compact_history(store, reserved, &mut history, &[], false)?
-        {
-            self.checkpoint_pending.set(Some(
+        if self.checkpoint_requested && !history.over_budget(&tools, self.context_limit) {
+            self.cut(
+                store,
+                reserved,
+                &mut history,
+                &[],
+                &tools,
                 crate::context_policy::cache::CutTrigger::ExplicitRequest,
-            ));
+            )?;
         }
         if !history.over_budget(&tools, self.context_limit) {
             return Ok(history);
@@ -301,6 +268,7 @@ impl super::Turn<'_> {
 
     /// Commit recovery only for an eligible strict content reduction. Internal
     /// serialization timestamps still count in admission, never retry eligibility.
+    #[cfg(test)]
     pub(super) fn compact_provider_context(
         &self,
         store: &SessionStore,
@@ -313,7 +281,7 @@ impl super::Turn<'_> {
 
     /// Compaction works on the requests as a vector, collected under the bounded adapter
     /// limit, and leaves the history resident.
-    fn compact_history(
+    pub(super) fn compact_history(
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,

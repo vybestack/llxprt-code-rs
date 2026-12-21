@@ -15,8 +15,11 @@ impl Turn<'_> {
             // A consumed/truncated tool reply (including its preamble) lives in requests,
             // and must receive a final follow-up over the actual admitted results.
             debug_assert!(current.calls.is_empty());
-            if !current.text.trim().is_empty() {
+            let counts_as_round = current.has_round_content();
+            if counts_as_round {
                 self.check_round_limit(store, reserved, &attempt.rounds)?;
+            }
+            if !current.text.trim().is_empty() {
                 if let Some((_, message)) = malformed_tool_call::classify(
                     &current.text,
                     current.calls.len(),
@@ -43,8 +46,12 @@ impl Turn<'_> {
                 return Ok(text);
             }
             // Ordinary empty no-tool replies have not yet joined the outgoing requests.
-            attempt.requests.push(assistant_request(&current));
-            if current.continuation.is_some() || !current.thinking.is_empty() {
+            attempt.requests.push(
+                self.admitted_message
+                    .take()
+                    .unwrap_or_else(|| assistant_request(&current)),
+            );
+            if counts_as_round {
                 attempt.rounds.push(RoundRecord {
                     thinking: current.thinking,
                     continuation: current.continuation,
@@ -64,7 +71,11 @@ impl Turn<'_> {
         attempt: &mut AttemptState,
     ) -> Result<String, AgentError> {
         self.enforce_usage(store, reserved, &attempt.rounds, &attempt.usage)?;
-        attempt.requests.push(final_summary_request());
+        let prompt = final_summary_request();
+        store
+            .follow_up(reserved, &prompt)
+            .map_err(AgentError::from_store)?;
+        attempt.requests.push(prompt);
         self.recover_request_budget(
             store,
             reserved,
@@ -91,7 +102,7 @@ impl Turn<'_> {
     }
 
     /// Final calls share provider recovery, the original turn clock, exact live
-    /// usage and typed publication errors. Lease renewals still bracket finalize.
+    /// usage and typed publication errors.
     fn run_final_round(
         &self,
         store: &SessionStore,
@@ -99,18 +110,13 @@ impl Turn<'_> {
         tools: &[crate::tools::ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<LlmResult, AgentError> {
-        self.renew(store, reserved)?;
-        let reply = self.provider_round_with_recovery(
+        self.provider_round_with_recovery(
             store,
             reserved,
             tools,
             attempt,
             ("forced_summary_before", "forced_summary_after"),
-        )?;
-        let active = self.active(store, reserved);
-        let (store, reserved) = active.pair();
-        self.renew(store, reserved)?;
-        Ok(reply)
+        )
     }
 
     fn validate_forced_summary(

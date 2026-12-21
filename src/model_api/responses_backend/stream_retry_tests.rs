@@ -72,7 +72,9 @@ fn run_detailed(
         .unwrap();
     let result = agent.run(&store, &reserved);
     let requests = server.join().unwrap();
+    drop(store);
     let state = SessionStore::read_transcript_at(&id, root.path()).unwrap();
+    let store = SessionStore::load_at(&id, root.path()).unwrap();
     let rounds = (0..state.branches[0].round_count)
         .map(|ordinal| store.read_archived_round(&state.branches[0].branch_id, ordinal))
         .collect::<Result<Vec<_>, _>>()

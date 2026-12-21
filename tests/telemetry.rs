@@ -265,13 +265,17 @@ fn telemetry_file_is_create_only_and_cannot_target_the_session_store() {
         work.path(),
     )
     .unwrap();
+    // Format 14 stores generation files directly under the sessions root.
+    let metrics = store.session_dir().with_file_name("metrics.jsonl");
+    drop(store);
     let output = command(work.path())
         .arg("--telemetry-output")
-        .arg(store.session_dir().join("metrics.jsonl"))
+        .arg(&metrics)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(3));
-    assert!(!store.session_dir().join("metrics.jsonl").exists());
+    assert_eq!(envelope(&output)["error"]["code"], "telemetry-output");
+    assert!(!metrics.exists());
 }
 
 #[test]
@@ -381,20 +385,8 @@ fn partial_tail_recovery_is_visible_and_store_reads_are_not_old_prefix_estimates
         work.path(),
     )
     .unwrap();
-    let manifest: Value = serde_json::from_slice(
-        &std::fs::read(store.session_dir().join("session.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    let snapshot_bytes = std::fs::metadata(
-        store
-            .session_dir()
-            .join(manifest["current"]["snapshot"].as_str().unwrap()),
-    )
-    .unwrap()
-    .len();
-    let segment = store
-        .session_dir()
-        .join(manifest["current"]["segment"].as_str().unwrap());
+    let segment = store.session_dir().with_extension("0001.log");
+    let snapshot_bytes = 0;
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&segment)

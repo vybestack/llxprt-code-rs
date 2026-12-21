@@ -434,7 +434,7 @@ fn codex_settings_forward_the_profile_output_bound() {
     assert_eq!(settings.top_p, profile.model_params.top_p);
     assert_eq!(settings.timeout, Some(std::time::Duration::from_secs(900)));
     crate::limits::validate_timeout(settings.timeout)
-        .expect("900s Codex timeout must clear the lease bound");
+        .expect("900s Codex timeout must fit the request limit");
 }
 
 #[test]
@@ -475,17 +475,22 @@ fn request_timeout_codex_consumes_provider_timeout_data() {
     let settings = codex_model_settings(&profile);
     assert_eq!(settings.timeout, Some(std::time::Duration::from_secs(120)));
     crate::limits::validate_timeout(settings.timeout)
-        .expect("120s Codex timeout must clear the lease bound");
+        .expect("120s Codex timeout must fit the request limit");
 }
 
 #[test]
-fn request_timeout_at_lease_margin_still_fails_validation() {
-    // A resolved timeout at/above lease minus the margin is refused by the leaf the
-    // registry enforces for every provider.
+fn request_timeout_at_explicit_limit_fails_validation() {
+    use crate::limits::validate_timeout;
+    use std::time::Duration;
+    validate_timeout(Some(Duration::from_secs(3539))).unwrap();
+    assert_eq!(
+        validate_timeout(Some(Duration::from_secs(3540))).unwrap_err(),
+        "request timeout 3540s must be below 3540s"
+    );
     let high = std::time::Duration::from_secs(3600);
-    let error =
-        crate::limits::validate_timeout(Some(high)).expect_err("3600s must exceed the lease bound");
-    assert!(error.contains("session lease"), "{error}");
+    let error = crate::limits::validate_timeout(Some(high))
+        .expect_err("3600s must exceed the request bound");
+    assert_eq!(error, "request timeout 3600s must be below 3540s");
 }
 
 #[test]

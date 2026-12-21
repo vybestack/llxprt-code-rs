@@ -104,9 +104,6 @@ pub(super) fn refuse_over_budget(
     for call in skipped {
         let notice = budget_notice(budget, attempt.usage.total_calls);
         let text = format!("tool call refused: tool-call budget exhausted\n\n{notice}");
-        attempt.requests.push(super::tool_return_request(
-            &call.name, &call.id, false, &text,
-        ));
         round.calls.push(refused_call_record(call, text));
     }
 }
@@ -169,30 +166,16 @@ impl super::CodingAgent {
     /// reclassifying every setup failure as a model failure.
     pub(super) fn dead_coded(
         &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
+        _store: &SessionStore,
+        _reserved: &ReservedRequest,
         code: crate::envelope::Code,
         key: &'static str,
         message: &str,
-        rounds: &[RoundRecord],
+        _rounds: &[RoundRecord],
     ) -> AgentError {
         let bounded = crate::redact::scrub_and_bound(message, &self.secrets);
-        match store.fail(reserved, &bounded, rounds) {
-            Ok(()) => {
-                let profile = self.profile_store(store, "session_written", rounds.len(), None);
-                match profile {
-                    Ok(()) => AgentError::new(code, key, bounded),
-                    Err(profile_error) => profile_error,
-                }
-            }
-            Err(pe) => AgentError::new(
-                crate::envelope::Code::Session,
-                "session-persist",
-                format!(
-                    "turn failed ({key}: {bounded}); additionally, persisting the failure failed: {pe}"
-                ),
-            ),
-        }
+        // The outer turn closes once, after collecting its terminal observations.
+        AgentError::new(code, key, bounded)
     }
 }
 

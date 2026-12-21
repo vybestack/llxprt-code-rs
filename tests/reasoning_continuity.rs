@@ -235,7 +235,8 @@ fn assert_prior(provider: &str, request: &Value, prior: usize) {
 }
 
 fn assert_lookback(root: &Path, turn: usize) {
-    let dir = root.join("code-rs-sessions/reasoning");
+    let dir = root.join("code-rs-sessions");
+    assert!(dir.join("reasoning.0001.log").is_file());
     let before = files(&dir);
     for json in [true, false] {
         let mut cmd = cli(root);
@@ -275,18 +276,15 @@ fn assert_lookback(root: &Path, turn: usize) {
 fn retain(root: &Path) {
     let id = llxprt_code_rs::session::SessionId::parse("reasoning").unwrap();
     let store = llxprt_code_rs::session::SessionStore::load_at(&id, root).unwrap();
-    store.replace_snapshot(&store.snapshot().unwrap()).unwrap();
-    let manifest: Value = serde_json::from_slice(
-        &std::fs::read(store.session_dir().join("session.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        store
-            .session_dir()
-            .join(manifest["current"]["snapshot"].as_str().unwrap()),
-        "corrupt active snapshot",
-    )
-    .unwrap();
+    let path = store.session_dir().with_extension("0001.log");
+    drop(store);
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(&[64, 0, 0])
+        .unwrap();
     assert_lookback(root, 0);
 }
 

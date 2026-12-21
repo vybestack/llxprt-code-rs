@@ -149,7 +149,7 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
     let old = boundaries::admitted_round(&store, "observed", &"old evidence\n".repeat(1200));
     let latest = boundaries::admitted_round(&store, "latest", &"界".repeat(15_000));
     let rounds = vec![old, latest];
-    store.checkpoint(&reserved, &rounds).unwrap();
+    store.publish(&reserved, &rounds).unwrap();
     let mut requests = agent.materialize_requests(&store, &reserved).unwrap();
     for round in &rounds {
         boundaries::append_live(&mut requests, round);
@@ -178,6 +178,12 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
         Some(rounds[1].calls[0].result_live.as_str())
     );
     assert_eq!(agent.model_calls(), 0);
+    // The turn owner commits failure together with terminal telemetry.
+    assert_eq!(store.generation(), 0);
+    let closed = agent
+        .close_run(&store, &reserved, Err(error), Default::default(), None)
+        .unwrap_err();
+    assert_eq!(closed.key, "context-limit");
     let state = store.snapshot().unwrap();
     assert_eq!(
         state.branches[0].lifecycle,
@@ -193,3 +199,6 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
         "latest"
     );
 }
+
+#[cfg(test)]
+use crate::log_fixture::Fixture;

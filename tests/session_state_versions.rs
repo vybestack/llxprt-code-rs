@@ -1,5 +1,7 @@
 //! Worker-repin contract exercised through the stock CLI, with no live provider.
+pub mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, STORE_VERSION};
+use log_fixture::Fixture;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -39,7 +41,7 @@ fn assert_probe(output: Output) {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value, json!({"session_state_versions": [13]}));
+    assert_eq!(value, json!({"session_state_versions": [14]}));
     assert_eq!(output.stdout, format!("{value}\n").as_bytes());
 }
 
@@ -126,7 +128,7 @@ fn seed(root: &Path) {
     let store = SessionStore::load_at(&SessionId::parse("persisted").unwrap(), root).unwrap();
     let reserved = store.start_request(Some(1), None, "hello", root).unwrap();
     store
-        .finalize(
+        .finish(
             &reserved,
             "done",
             &[RoundRecord {
@@ -224,11 +226,10 @@ fn fresh_setup_error_does_not_claim_persisted_state_or_create_it() {
 fn corrupt_log_error_still_identifies_the_persisted_snapshot_without_repair() {
     let root = tempfile::tempdir().unwrap();
     seed(root.path());
-    let dir = root.path().join("code-rs-sessions/persisted");
-    let manifest: Value =
-        serde_json::from_slice(&std::fs::read(dir.join("session.manifest.json")).unwrap()).unwrap();
-    let segment = dir.join(manifest["current"]["segment"].as_str().unwrap());
-    std::fs::write(segment, b"invalid log").unwrap();
+    let segment = root.path().join("code-rs-sessions/persisted.0001.log");
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[95] ^= 1;
+    std::fs::write(segment, bytes).unwrap();
     let before = tree(root.path());
     let output = bin(root.path())
         .args(["--session", "persisted", "--unknown"])
@@ -244,7 +245,8 @@ fn corrupt_log_error_still_identifies_the_persisted_snapshot_without_repair() {
 fn busy_session_error_declares_version_without_waiting_for_lock() {
     let root = tempfile::tempdir().unwrap();
     seed(root.path());
-    let file = std::fs::File::open(root.path().join("code-rs-sessions/persisted/.lock")).unwrap();
+    let file =
+        std::fs::File::open(root.path().join("code-rs-sessions/persisted.0001.log")).unwrap();
     fs2::FileExt::lock_exclusive(&file).unwrap();
     let output = bounded_output(bin(root.path()).args(["--session", "persisted", "--unknown"]));
     assert_eq!(output.status.code(), Some(2));
@@ -282,7 +284,7 @@ fn format_v10_is_refused_without_changing_bytes() {
         .unwrap()
         .to_string();
     assert!(
-        error.contains("storage format 10, but this build supports only format 13"),
+        error.contains("storage format 10, but this build supports only format 14"),
         "format 10 accepted: {error}"
     );
     assert!(
@@ -292,7 +294,7 @@ fn format_v10_is_refused_without_changing_bytes() {
     assert_eq!(tree(root.path()), before);
 }
 
-const REFUSAL: &str = "Session uses storage format 11, but this build supports only format 13. Start a new session or use a format-11 build to open this session. No files were changed.";
+const REFUSAL: &str = "Session uses storage format 11, but this build supports only format 14. Start a new session or use a format-11 build to open this session. No files were changed.";
 
 fn install_v11(root: &Path, with_lock: bool) {
     fn copy(from: &Path, to: &Path, with_lock: bool) {
