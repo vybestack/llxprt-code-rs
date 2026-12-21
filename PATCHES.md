@@ -52,14 +52,20 @@ is returned as its own typed error and is never reported as a connection failure
 retained Responses tests read `Content-Length` or chunked requests; wire identity is
 checked against the buffered serializers.
 
-## Codex WebSocket single serialization
+## Codex WebSocket streamed request
 
-A `response.create` frame is serialized once into an owned string. The telemetry digest
-(`telemetry::observe_request`) covers those exact UTF-8 bytes and the same string moves to
-`send_text`. The debug-level copy of the frame and the second serialization inside
-`send_json` are removed. Continuation suffixes, reconnects and stale-continuation replay are
-unchanged, and each resend serializes its own frame. WebSocket sends one complete text
-message; there is no fragmentation.
+Each attempt opens the pinned feed once. The HTTP upload worker writes the flat
+`response.create` JSON into 32 KiB chunks and hashes the exact message bytes. The
+socket sends the first chunk as text and the rest as continuations. Only a successful
+producer sends an empty final continuation. A record failure drops the socket without
+FIN and returns the producer error. Cancelling the request also drops the socket.
+
+A chained send skips the delivered prefix and assistant echo while retaining system
+instructions from the whole feed. The serializer writes instructions after input, so
+it can gather them during the same pass. Tool results can be large even on a delta.
+Both paths use the same bounded queue. Stale continuations and reconnects reopen the
+feed for full replay. Tests compare reassembled bytes with the buffered serializer,
+inspect masked frames on loopback, and measure peak live heap with a draining peer.
 
 ## Incremental OpenAI Chat messages
 
@@ -231,7 +237,7 @@ placement before connecting, then uses independent cursors for lookahead and out
 Even a run of adjacent user prompts or system instructions streams into the JSON writer.
 Both routes check cancellation between records and return `ModelError::History` on
 source failure without trying the resident path. The transport and inbound limits are
-unchanged. Codex WebSocket still sends a single resident frame. A change to the host's
+unchanged. A change to the host's
 continuation scope drops the old socket, response ID and sent count before connecting.
 
 The upstream revision and licenses are unchanged; the aggregate
@@ -289,7 +295,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `039ae31363cd5a1f07c07dd38f8d309be2e3fd0f4532e84c52a212c2d50ea397`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `5913fda593a312397da96cb09f6666840400f0e35374ead66ceb26f75df835f2`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:

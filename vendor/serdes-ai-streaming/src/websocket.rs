@@ -137,6 +137,16 @@ fn build_request(
     Ok(request)
 }
 
+/// Fragments of one UTF-8 message. Code points may span fragment boundaries.
+pub enum TextFragment {
+    /// First payload, with the text opcode.
+    Start(bytes::Bytes),
+    /// More payload for the open message.
+    Continue(bytes::Bytes),
+    /// Commit the complete message with an empty final continuation.
+    Finish,
+}
+
 /// WebSocket stream wrapper for LLM streaming.
 pub struct WebSocketStream {
     inner: TungsteniteStream<MaybeTlsStream<TcpStream>>,
@@ -180,6 +190,25 @@ impl WebSocketStream {
         let text: String = text.into();
         self.inner
             .send(WsMessage::Text(text.into()))
+            .await
+            .map_err(|e| StreamError::Send(e.to_string()))
+    }
+
+    /// Send one fragment. Send `Start`, zero or more `Continue`s, then `Finish`.
+    /// If the producer fails, discard the socket instead of finishing the message.
+    pub async fn send_text_fragment(&mut self, fragment: TextFragment) -> StreamResult<()> {
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::{Data, OpCode},
+            Frame,
+        };
+        let (data, opcode, fin) = match fragment {
+            TextFragment::Start(data) => (data, Data::Text, false),
+            TextFragment::Continue(data) => (data, Data::Continue, false),
+            TextFragment::Finish => (bytes::Bytes::new(), Data::Continue, true),
+        };
+        let frame = Frame::message(data, OpCode::Data(opcode), fin);
+        self.inner
+            .send(WsMessage::Frame(frame))
             .await
             .map_err(|e| StreamError::Send(e.to_string()))
     }
