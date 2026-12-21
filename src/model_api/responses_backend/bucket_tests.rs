@@ -1,0 +1,182 @@
+use super::tests::{codex_turn_sse_payload, read_codex_request};
+use super::*;
+use crate::agent::{AgentError, CodingAgent};
+use crate::model_api::credentials::{
+    parse_credential, Clock, CodexCredential, CredentialError, CredentialSource, SystemClock,
+};
+use crate::model_api::failover::Buckets;
+use crate::session::{SessionId, SessionStore};
+use std::io::Write;
+use std::sync::Arc;
+
+struct Fake(bool);
+
+impl CredentialSource for Fake {
+    fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+        if self.0 && bucket == "two" {
+            return Err(CredentialError::Unavailable);
+        }
+        let value = serde_json::json!({"access_token":format!("fake-{bucket}"),
+            "account_id":format!("pair-{bucket}"),"expiry":i64::MAX,"token_type":"Bearer"});
+        parse_credential(&serde_json::to_vec(&value).unwrap(), clock)
+    }
+    fn refresh(
+        &self,
+        bucket: &str,
+        _: &CodexCredential,
+        clock: &dyn Clock,
+    ) -> Result<CodexCredential, CredentialError> {
+        self.load(&format!("{bucket}-new"), clock)
+    }
+}
+
+fn status(code: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {code} Rejected\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn sse_quota(partial: bool) -> String {
+    let count = if partial { 5 } else { 2 };
+    let mut prefix = codex_turn_sse_payload(0)
+        .split_inclusive("\n\n")
+        .take(count)
+        .collect::<String>();
+    prefix.push_str("data: {\"type\":\"error\",\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"private\"}}\n\n");
+    prefix
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    id: SessionId,
+    url: String,
+    server: crate::test_loopback::Server<Vec<&'static str>>,
+}
+
+impl Fixture {
+    fn new(replies: Vec<String>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server = crate::test_loopback::spawn(listener, move |listener| {
+            let mut seen = Vec::new();
+            for payload in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let request = read_codex_request(&mut stream);
+                let raw = std::str::from_utf8(&request).unwrap();
+                let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+                let headers = headers.to_ascii_lowercase();
+                let name = ["one", "one-new", "two", "three"]
+                    .into_iter()
+                    .find(|name| {
+                        headers
+                            .lines()
+                            .any(|l| l == format!("authorization: bearer fake-{name}"))
+                            && headers
+                                .lines()
+                                .any(|l| l == format!("chatgpt-account-id: pair-{name}"))
+                    })
+                    .expect("expected paired fixture headers");
+                assert_eq!(headers.matches("chatgpt-account-id:").count(), 1);
+                assert!(!body.contains("fake-") && !body.contains("pair-"));
+                seen.push(name);
+                stream.write_all(payload.as_bytes()).unwrap();
+            }
+            seen
+        });
+        Self {
+            root: tempfile::tempdir().unwrap(),
+            id: SessionId::fresh(),
+            url,
+            server,
+        }
+    }
+
+    fn run(&self, missing: bool) -> Result<(), AgentError> {
+        let store = SessionStore::load_at(&self.id, self.root.path()).unwrap();
+        let reserved = store
+            .start_request(None, None, "prompt", self.root.path())
+            .unwrap();
+        let buckets = Buckets::new(
+            Arc::new(Fake(missing)),
+            Arc::new(SystemClock),
+            ["one", "two", "three"].map(String::from).to_vec(),
+        );
+        let model = OpenResponsesModel::new("loopback-codex", &self.url)
+            .codex_http()
+            .with_http_client(
+                serdes_ai::models::model_http_client_builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap(),
+            );
+        let backend = ResponsesBackend::new(model, ModelSettings::default()).with_buckets(buckets);
+        let agent = CodingAgent::with_backend(Box::new(backend), self.root.path().into(), false);
+        agent.run(&store, &reserved)?;
+        if missing {
+            let report = store.log().unwrap().codex_bucket().unwrap();
+            assert_eq!(report.failed.to_string(), "one: quota, two: missing");
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn quota_switches_are_fresh_sends_and_serving_bucket_survives_reopen() {
+    let f = Fixture::new(vec![
+        sse_quota(false),
+        status(429, "insufficient_quota"),
+        codex_turn_sse_payload(0),
+        codex_turn_sse_payload(1),
+    ]);
+    f.run(false).unwrap();
+    f.run(false).unwrap();
+    assert_eq!(f.server.join().unwrap(), ["one", "two", "three", "three"]);
+}
+
+#[test]
+fn missing_bucket_is_reported_without_a_send() {
+    let f = Fixture::new(vec![status(402, ""), codex_turn_sse_payload(0)]);
+    f.run(true).unwrap();
+    assert_eq!(f.server.join().unwrap(), ["one", "three"]);
+}
+
+#[test]
+fn exhausted_is_typed_and_never_contains_provider_prose() {
+    let f = Fixture::new(vec![
+        status(401, "private"),
+        status(403, "private"),
+        sse_quota(false),
+    ]);
+    let error = f.run(true).unwrap_err();
+    assert_eq!(error.envelope_code, Some("model-buckets-exhausted"));
+    assert!(error
+        .message
+        .contains("one: auth, two: missing, three: quota"));
+    assert!(
+        !error.message.contains("private")
+            && !error.message.contains("fake-")
+            && !error.message.contains("pair-")
+    );
+    assert_eq!(f.server.join().unwrap(), ["one", "one-new", "three"]);
+}
+
+#[test]
+fn throttle_retries_once_before_switching() {
+    let f = Fixture::new(vec![
+        status(429, "slow"),
+        status(429, "slow"),
+        codex_turn_sse_payload(0),
+    ]);
+    f.run(false).unwrap();
+    assert_eq!(f.server.join().unwrap(), ["one", "one", "two"]);
+}
+
+#[test]
+fn partial_output_is_never_replayed_on_quota() {
+    let f = Fixture::new(vec![sse_quota(true), codex_turn_sse_payload(0)]);
+    assert!(f.run(false).is_err());
+    assert_eq!(f.server.join().unwrap(), ["one"]);
+}

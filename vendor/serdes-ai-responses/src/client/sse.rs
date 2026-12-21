@@ -358,7 +358,19 @@ fn provider_failure(code: Option<&str>, kind: Option<&str>, status: Option<u16>)
     }
     ModelError::api_with_code(
         format!("responses SSE: provider error ({detail}); request not replayed"),
-        format!("sse_provider_{category}"),
+        if [code, kind].into_iter().flatten().any(|id| {
+            matches!(
+                id,
+                "usage_limit_reached"
+                    | "insufficient_quota"
+                    | "quota_exceeded"
+                    | "billing_hard_limit_reached"
+            )
+        }) {
+            "sse_provider_quota".to_string()
+        } else {
+            format!("sse_provider_{category}")
+        },
     )
 }
 

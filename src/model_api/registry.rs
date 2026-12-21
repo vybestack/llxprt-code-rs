@@ -382,14 +382,8 @@ fn construct_codex(
         .ok_or_else(|| "Codex Responses settings were not resolved".to_string())?;
     let pool = CredentialPool::resolve(dependencies.credential_source(), profile.auth.as_ref())
         .map_err(|error| error.to_string())?;
-    let (_, credential) = pool
-        .first_usable(dependencies.clock())
-        .map_err(|error| error.to_string())?;
-    let secret_values: Vec<String> = credential
-        .secret_values()
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .collect();
+    // A pool's starting name depends on the reserved branch, unavailable here.
+    let mut secret_values = Vec::new();
 
     let user_agent = format!("llxprt-code-rs/{}", env!("CARGO_PKG_VERSION"));
     let cache_key = (profile.ephemeral.prompt_caching
@@ -398,8 +392,6 @@ fn construct_codex(
     let mut model = OpenResponsesModel::new(draft.model(), draft.endpoint().responses_url())
         .codex_http()
         .with_prompt_cache_key(cache_key.clone())
-        .bearer(credential.access_token())
-        .header("chatgpt-account-id", credential.account_id())
         .header("OpenAI-Beta", CODEX_RESPONSES_BETA)
         .header("originator", ORIGINATOR)
         .header("User-Agent", user_agent);
@@ -416,10 +408,21 @@ fn construct_codex(
     // them on its own.
     let model_settings = codex_model_settings(profile);
     crate::limits::validate_timeout(model_settings.timeout)?;
+    let backend = if profile.auth.is_some() {
+        ResponsesBackend::new(model, model_settings)
+            .with_buckets(dependencies.buckets(pool.into_names()))
+    } else {
+        let (_, credential) = pool
+            .first_usable(dependencies.clock())
+            .map_err(|error| error.to_string())?;
+        secret_values.extend(credential.secret_values().map(str::to_owned));
+        model = model
+            .bearer(credential.access_token())
+            .header("chatgpt-account-id", credential.account_id());
+        ResponsesBackend::new(model, model_settings).with_secrets(secret_values.clone())
+    };
     Ok(ConstructedBackend {
-        backend: Box::new(
-            ResponsesBackend::new(model, model_settings).with_secrets(secret_values.clone()),
-        ),
+        backend: Box::new(backend),
         secret_values,
         context_limit: profile.ephemeral.context_limit,
         max_rounds,

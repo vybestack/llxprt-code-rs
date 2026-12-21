@@ -141,7 +141,7 @@ fn expiry_requires_checked_strict_skew() {
     for expiry in [1_000, 1_030] {
         let mut value = valid_value();
         value["expiry"] = serde_json::json!(expiry);
-        assert_fixed_error(parse_value(&value));
+        assert_eq!(parse_value(&value), Err(CredentialError::Expired));
     }
     let mut valid = valid_value();
     valid["expiry"] = serde_json::json!(1_031);

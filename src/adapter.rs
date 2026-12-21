@@ -15,6 +15,7 @@ pub use crate::session::conversation::{
     assistant_request, persisted_round_requests, system_request, tool_return_request, user_request,
     LlmResult, LlmUsage, ToolCall,
 };
+pub mod buckets;
 mod error;
 pub use error::BackendError;
 use serdes_ai::core::{
@@ -89,6 +90,9 @@ pub type ModelFuture<'a> =
 
 /// The model-facing backend: one request, one round.
 pub trait ChatBackend {
+    fn buckets(&self) -> Option<&dyn buckets::BucketControl> {
+        None
+    }
     /// The gateway uses this identity before sizing, hashing or dispatch.
     fn replay_target(&self) -> Option<crate::request_source::ReplayTarget> {
         None

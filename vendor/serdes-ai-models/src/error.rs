@@ -222,7 +222,10 @@ pub fn classify_status(status: u16, body: &str) -> TransportClass {
 
 /// Whether a bounded provider body reads as a quota or billing hard stop.
 fn quota_body(body: &str) -> bool {
-    const MARKERS: [&str; 6] = [
+    const MARKERS: [&str; 9] = [
+        "usage_limit_reached",
+        "quota_exceeded",
+        "billing_hard_limit_reached",
         "insufficient_quota",
         "usage limit",
         "usage cap",

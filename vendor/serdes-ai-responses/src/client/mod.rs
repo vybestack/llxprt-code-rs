@@ -260,6 +260,39 @@ impl OpenResponsesModel {
         self
     }
 
+    /// Bind one stateless Codex HTTP attempt without mutating shared headers.
+    #[must_use]
+    pub fn codex_attempt(&self, bearer: &str, account: &str) -> Self {
+        let base = &self.inner;
+        assert!(base.codex_http && self.uses_http());
+        let mut headers = base.headers.clone();
+        headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("authorization")
+                && !name.eq_ignore_ascii_case("chatgpt-account-id")
+        });
+        Self {
+            inner: Arc::new(Inner {
+                model_name: base.model_name.clone(),
+                endpoint: base.endpoint.clone(),
+                transport: Transport::Http,
+                codex_http: true,
+                headers,
+                reasoning: base.reasoning.clone(),
+                prompt_cache_key: base.prompt_cache_key.clone(),
+                http: base.http.clone(),
+                profile: base.profile.clone(),
+                session: Mutex::new(Session {
+                    socket: None,
+                    previous_response_id: None,
+                    sent_requests: 0,
+                    scope: None,
+                }),
+            }),
+        }
+        .bearer(bearer)
+        .header("chatgpt-account-id", account)
+    }
+
     /// Authenticate with a bearer token (HTTP `Authorization` header, or the
     /// same header on the websocket handshake).
     #[must_use]
@@ -1274,7 +1307,12 @@ fn retain_sse_evidence(error: ModelError, events: usize) -> ModelError {
         )),
         ModelError::Api { message, code } => ModelError::Api {
             message: format!("{message}; accumulated {events} stream events (partial response is not completion)"),
-            code,
+            // Only folded HTTP attempts know whether any output preceded the error.
+            code: match code.as_deref() {
+                Some("sse_provider_quota") if events == 0 => Some("sse_provider_quota_before_output".into()),
+                Some("sse_provider_quota") => Some("sse_provider_rate_limit_exceeded".into()),
+                _ => code,
+            },
         },
         other => other,
     }

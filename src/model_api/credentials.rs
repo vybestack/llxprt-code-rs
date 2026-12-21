@@ -26,6 +26,7 @@ const UNSUPPORTED_PLATFORM: &str =
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CredentialError {
     Unavailable,
+    Expired,
     EmptyPool,
     ListingFailed,
     Exhausted(Vec<String>),
@@ -57,7 +58,7 @@ impl CredentialError {
 impl fmt::Display for CredentialError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable => formatter.write_str(CREDENTIAL_REMEDIATION),
+            Self::Unavailable | Self::Expired => formatter.write_str(CREDENTIAL_REMEDIATION),
             Self::EmptyPool => {
                 formatter.write_str("no Codex OAuth buckets found in the macOS keychain")
             }
@@ -104,6 +105,14 @@ pub(crate) trait CredentialSource: Send + Sync {
     }
 
     fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError>;
+    fn refresh(
+        &self,
+        _bucket: &str,
+        _previous: &CodexCredential,
+        _clock: &dyn Clock,
+    ) -> Result<CodexCredential, CredentialError> {
+        Err(CredentialError::Unavailable)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -224,7 +233,7 @@ impl CredentialFields {
                 .checked_add(CREDENTIAL_EXPIRY_SKEW_SECONDS)
                 .ok_or_else(CredentialError::remediation)?;
             if expiry <= minimum_expiry {
-                return Err(CredentialError::remediation());
+                return Err(CredentialError::Expired);
             }
         }
         Ok(CodexCredential {
