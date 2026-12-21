@@ -81,11 +81,25 @@ pub(super) fn compact_narration(requests: &mut [ModelRequest], history: &super::
         let ModelRequestPart::ModelResponse(response) = part else {
             continue;
         };
+        // Identical narration can occur in a signed continuation as well as
+        // in a plain round. A text digest alone cannot authorize editing it.
+        if response.parts.iter().any(|part| match part {
+            serdes_ai::core::ModelResponsePart::Text(t) => {
+                t.provider_details.is_some() || t.id.is_some()
+            }
+            serdes_ai::core::ModelResponsePart::ToolCall(c) => {
+                c.provider_details.is_some() || c.id.is_some()
+            }
+            _ => true,
+        }) {
+            continue;
+        }
         for piece in &mut response.parts {
             let serdes_ai::core::ModelResponsePart::Text(text) = piece else {
                 continue;
             };
             if !text.content.is_empty()
+                && !history.summaries.contains(&text.content)
                 && history
                     .assistant_text_digests
                     .contains(&super::CompactionFacts::digest(&text.content))
@@ -98,21 +112,10 @@ pub(super) fn compact_narration(requests: &mut [ModelRequest], history: &super::
 
 /// Put a compact, stable summary at the head only when crossing a checkpoint.
 /// All subsequent calls inherit it verbatim through the persisted projection.
-pub(super) fn checkpoint_head(requests: &mut Vec<ModelRequest>, history: &super::CompactionFacts) {
-    requests.retain(|request| {
-        !request.parts.iter().any(|part| {
-            if let ModelRequestPart::SystemPrompt(prompt) = part {
-                prompt.dynamic_ref.as_deref() == Some("context-checkpoint")
-            } else {
-                false
-            }
-        })
-    });
-    let summary = history.checkpoint_summary.as_str();
-    let mut text = String::from("Context checkpoint: older results use admitted digests; older completed executions may be elided from this projection. Preserve prompts, completed summaries, latest evidence and tool pairing.");
-    if !summary.is_empty() {
-        text.push('\n');
-        text.push_str(summary);
+pub(super) fn checkpoint_head(requests: &mut Vec<ModelRequest>, mut text: String) {
+    requests.retain(|request| super::turns::checkpoint(request).is_none());
+    if text.is_empty() {
+        text.push_str("Context checkpoint: older results use admitted digests; older completed executions may be elided from this projection. Preserve prompts, completed summaries, latest evidence and tool pairing.");
     }
     let head = ModelRequest {
         parts: vec![ModelRequestPart::SystemPrompt(
