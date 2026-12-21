@@ -42,10 +42,29 @@ Fresh session, `glimmer-mi300x` through the derived smoke profile. Turn 1 read `
 
 fmt, `xtask quality`, `xtask compat`, coupling check (no feedback edges, empty ledger), envelope schema, vendor provenance and all-target Clippy with warnings denied pass at `88f08098`. Full suite results are in the PR.
 
+## Repeated compression
+
+All five sessions passed with 100 compressions per session on `6ad56d20`. The [probe](../../tests/journal_memory.rs) starts a fresh CLI process per turn against a loopback Chat provider. Every pair of cuts uses four pressure turns, a cut, two more turns and a second cut. The next pair branches at the last promoted turn. This keeps the selected history comparable while the same session advances from generation 1 to 101. Without branching, the third cut retained 43 messages. Framing alone cost 35,712 bytes and the retained request needed 50,245 bytes against the 49,152-byte guard.
+
+Each measured turn advanced one generation, kept at most two logs plus `.key`, and sent two POSTs. The first contained the checkpoint, expected prompts and paired tool history without the narration. The second preserved that prefix and added one read and its result.
+
+Heap in bytes per compression across 500 cuts. The last two columns show the largest increase within a session from cuts 1 to 10 to cuts 91 to 100. The preflight peak includes building and publishing the seed.
+
+| Measurement | Median | Maximum | Median increase | Maximum increase |
+|---|---:|---:|---:|---:|
+| Live at exit | 27,026 | 27,026 | 4 | 4 |
+| Live before POST 1 | 167,972.5 | 175,781 | 19.5 | 14 |
+| Live before POST 2 | 203,612 | 213,249 | 52 | 32 |
+| Peak during call 1 | 286,427 | 318,067 | 1,035 | 25,061 |
+| Peak during call 2 | 310,524 | 335,334 | 7,967 | 7,420 |
+| Preflight peak | 467,818 | 511,922 | 78 | 95 |
+| Full process peak | 467,818 | 511,922 | 78 | 95 |
+
+The median growth limits are 256 KiB live, 512 KiB for each call and the full process peak, and 1 MiB for preflight. Maximum growth limits are twice those amounts. The per-generation readings and captured requests are in the worktree's ignored `target/tmp/issue-432/release.log` and `target/tmp/issue-432/release/`.
+
 ## Known gaps
 
 - Each turn caches up to 128 frames (256 KiB) authenticated on first read. Later passes replay those bytes unchanged; the next disk read of a damaged record (including a new turn, reopen or read-only view) and `verify` detect the damage.
-- `compression_does_not_ratchet_live_heap` (ignored release probe) fails at its fixture before measuring anything: compaction leaves the request 1,093 bytes over a 49,152-byte guard. It fails the same way on main with format 13 (`b2dbfd74`, 1,094 bytes over), so it is a fixture or compaction limit issue that predates this change. Tracked separately.
 - Disk per abandoned sibling turn is about 49.8 KB for roughly 17 KB of prompt, tool output and answer, because a tool result is stored in both its `ToolResult` and its history `Message`, and an answer in both `Reply` and `Message`. This is 14 times smaller than format 13 (about 690 KB per sibling) and does not affect turn cost, but it can be halved by storing the history entry by reference.
 - Deadline tests with tight wall-clock limits (`process::descendant_pipes_past_deadline_return_timed_out`, `turn_deadline::cli_initial_silent_request_emits_timeout_and_releases_session`) failed once under load average 47 and pass serially.
 - Detection does not cover replacing a whole log with an older valid copy or cutting a valid suffix, which needs state outside the file.
