@@ -1,0 +1,50 @@
+# Session log results, 2026-12-20
+
+Measured on the format 14 release build from `88f08098` (binary sha256 `3aaddbe3…3b59` for the probes, `5e346574…5e76` for the smoke run after a relink), macOS ARM64, ext3 USB SSD, host load average 30 to 47 from unrelated jobs. Logs are in the worktree's ignored `target/tmp/release-e`, `target/tmp/verify-final` and `target/tmp/smoke-20261220-212417`.
+
+## Files per session
+
+| Session | Format 13 | Format 14 |
+|---|---:|---:|
+| Glimmer smoke, 2 turns, 1 tool call | 68 files, 320 KB | 1 log (20,608 B) plus the shared `.key` |
+| Probe fixture, 4 turns with 8 KB tool output | 265 files, 1.7 MB | 1 log (281,142 B) plus `.key` |
+| Same with 310 abandoned retries | about 39,000 files, 213 MB | 1 log |
+| Same with 640 abandoned retries | not measured | 1 log (31,869,203 B) plus `.key` |
+
+Each log is exactly 64 + body bytes + 52 bytes per record. The smoke log holds 30 records: 18,984 body bytes and 1,560 bytes of framing. Layout tests check this through three compressions, at most two generation files per session, and mode 0600.
+
+## Cost against abandoned retries
+
+The probe resumes the same four-turn conversation with 0 abandoned siblings and with N abandoned siblings at turn 5, then sends two POSTs (one tool round). Six alternating pairs per depth; both POST bodies are byte-identical between the two stores at every depth.
+
+| Abandoned siblings | Records read | Payload bytes read (0 / N) | Syncs | Bytes written | Extra live heap, median | Extra peak heap, median |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 92 / 92 | 286,620 / 295,014 | 5 / 5 | 27,666 / 27,683 | 4 B | 0 B |
+| 40 | 92 / 92 | 286,614 / 295,068 | 5 / 5 | 27,663 / 27,700 | 6 B | 0 B |
+| 80 | 92 / 92 | 286,611 / 295,064 | 5 / 5 | 27,664 / 27,711 | 6 B | 37 B |
+| 161 | 92 / 92 | 286,620 / 295,083 | 5 / 5 | 27,678 / 27,736 | 8 B | 420 B |
+| 310 | 92 / 92 | 286,613 / 295,103 | 5 / 5 | 27,682 / 27,752 | 8 B | 48 B |
+| 640 | 92 / 92 | 286,619 / 295,127 | 5 / 5 | 27,674 / 27,752 | 8 B | 0 B |
+
+Live heap is the `pre_exit` paired median; peak heap is the full-run paired median. The maximum live heap over the run is 410.7 KB at every depth, and peak RSS stays at 12.9 MB. Format 13 held 277 KB of extra live heap at 161 siblings and format 12 held 5.4 MB.
+
+The 8.4 KB difference in payload bytes read is the selected chain's longer predecessor at the fork point, the same at every depth. Five syncs is 2 + 3n for one tool round. Metadata read is 6,304 B at every depth.
+
+### Time
+
+Per-phase timestamps show the CLI's own work does not grow with depth. At 640 siblings, open to reservation takes 3 to 42 ms, sending a request takes about 1 ms, and reply handling takes 0 to 67 ms. The probe's total wall time does grow (555 ms to 5,986 ms median at 640), but all of that is the test peer hashing the 31 MB store for its inventory before it releases each reply: 2,290 ms and 3,418 ms in the 640 pair, against 2 to 4 ms for the small store. Format 13 took 2 to 8 minutes per turn near 305 siblings.
+
+## Live smoke
+
+Fresh session, `glimmer-mi300x` through the derived smoke profile. Turn 1 read `codeword.txt` with `read_file` (2 model calls, 1 tool call) and answered with the random word. Turn 2, in a new process, answered the same word without tools. Both exit 0. The sessions root afterwards holds `.key` and `smoke.0001.log` only.
+
+## Gates
+
+fmt, `xtask quality`, `xtask compat`, coupling check (no feedback edges, empty ledger), envelope schema, vendor provenance and all-target Clippy with warnings denied pass at `88f08098`. Full suite results are in the PR.
+
+## Known gaps
+
+- `compression_does_not_ratchet_live_heap` (ignored release probe) fails at its fixture before measuring anything: compaction leaves the request 1,093 bytes over a 49,152-byte guard. It fails the same way on main with format 13 (`b2dbfd74`, 1,094 bytes over), so it is a fixture or compaction limit issue that predates this change. Tracked separately.
+- Disk per abandoned sibling turn is about 49.8 KB for roughly 17 KB of prompt, tool output and answer, because a tool result is stored in both its `ToolResult` and its history `Message`, and an answer in both `Reply` and `Message`. This is 14 times smaller than format 13 (about 690 KB per sibling) and does not affect turn cost, but it can be halved by storing the history entry by reference.
+- Deadline tests with tight wall-clock limits (`process::descendant_pipes_past_deadline_return_timed_out`, `turn_deadline::cli_initial_silent_request_emits_timeout_and_releases_session`) failed once under load average 47 and pass serially.
+- Detection does not cover replacing a whole log with an older valid copy or cutting a valid suffix, which needs state outside the file.
