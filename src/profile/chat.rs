@@ -198,6 +198,7 @@ pub(super) fn parse_ephemeral(
             unsupported.push(key.clone());
         }
     }
+    super::host::resolve_timeout(&mut settings, &map, name)?;
     super::host::validate(&settings, name)?;
     settings.unsupported = unsupported;
     Ok(settings)

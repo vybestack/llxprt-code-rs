@@ -482,15 +482,13 @@ fn request_timeout_codex_consumes_provider_timeout_data() {
 fn request_timeout_at_explicit_limit_fails_validation() {
     use crate::limits::validate_timeout;
     use std::time::Duration;
-    validate_timeout(Some(Duration::from_secs(3539))).unwrap();
+    // A stock local profile waits an hour for a slow first token.
+    validate_timeout(Some(Duration::from_secs(3600))).unwrap();
+    validate_timeout(Some(Duration::from_secs(86_399))).unwrap();
     assert_eq!(
-        validate_timeout(Some(Duration::from_secs(3540))).unwrap_err(),
-        "request timeout 3540s must be below 3540s"
+        validate_timeout(Some(Duration::from_secs(86_400))).unwrap_err(),
+        "request timeout 86400s must be below 86400s"
     );
-    let high = std::time::Duration::from_secs(3600);
-    let error = crate::limits::validate_timeout(Some(high))
-        .expect_err("3600s must exceed the request bound");
-    assert_eq!(error, "request timeout 3600s must be below 3540s");
 }
 
 #[test]

@@ -528,15 +528,15 @@ fn request_timeout_env_beats_profile() {
 fn request_timeout_above_explicit_limit_fails_validation() {
     // The resolver resolves the value; the request bound stays enforced on it.
     let mut l = layers();
-    l.cli.budgets.request_timeout = Some("3600".into());
+    l.cli.budgets.request_timeout = Some("86400".into());
     let settings = resolve(l).unwrap();
     assert_eq!(
         settings.budgets.request_timeout.value,
-        std::time::Duration::from_secs(3600)
+        std::time::Duration::from_secs(86_400)
     );
     let error =
         crate::limits::validate_timeout(Some(settings.budgets.request_timeout.value)).unwrap_err();
-    assert_eq!(error, "request timeout 3600s must be below 3540s");
+    assert_eq!(error, "request timeout 86400s must be below 86400s");
 }
 
 #[test]
