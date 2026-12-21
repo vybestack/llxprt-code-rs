@@ -229,7 +229,7 @@ fn no_tool_turn_persists_final_response_and_turn2_includes_prior() {
     let r2 = reserved(&st, None, None, "P2", &cwd).unwrap();
     assert!(!r2.replay);
     assert_eq!(r2.history.len(), 1);
-    assert_eq!(r2.history[0].prompt, "P1");
+    assert_eq!(r2.history[0].read_prompt(&st).unwrap(), "P1");
     assert_eq!(r2.history[0].round_count, 1);
     let archived = archived_round(&st, &r2.history[0], 0);
     assert_eq!(archived.assistant, "T1 summary");
@@ -283,7 +283,7 @@ fn multi_tool_turn_persists_call_ids_results_and_turn2_replays_roles() {
 
     let r2 = reserved(&st, None, None, "P2", &cwd).unwrap();
     let h = &r2.history[0];
-    assert_eq!(h.prompt, "P1");
+    assert_eq!(h.read_prompt(&st).unwrap(), "P1");
     let archived = archived_round(&st, h, 0);
     assert_eq!(archived.calls[0].id, "call-1");
     assert!(archived.calls[0].result.contains("wrote 1 bytes"));
@@ -345,7 +345,7 @@ fn changed_prompt_creates_branch_and_branch_continuation_excludes_sibling() {
     let r2 = reserved(&st, None, None, "P3", &cwd).unwrap();
     assert!(!r2.replay);
     assert_eq!(r2.history.len(), 1, "only the branch lineage, no sibling");
-    assert_eq!(r2.history[0].prompt, "P1b");
+    assert_eq!(r2.history[0].read_prompt(&st).unwrap(), "P1b");
     let backend = MockBackend::new(vec![final_round("P3 done")]);
     let a = agent(Box::new(backend), &cwd);
     let out = a.run(&st, &r2).expect("continuation");

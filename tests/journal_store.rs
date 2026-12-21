@@ -1,4 +1,5 @@
 pub mod log_fixture;
+use llxprt_code_rs::session::log_file::RecordKind;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, StoreError, STORE_VERSION};
 use log_fixture::Fixture;
 use std::fs;
@@ -19,7 +20,7 @@ fn finish(store: &SessionStore, root: &Path, prompt: &str) -> String {
     r.branch_id
 }
 
-fn damage_only_round(store: &SessionStore) {
+fn damage_first(store: &SessionStore, kind: RecordKind) {
     use llxprt_code_rs::session::log_file::format::*;
     let path = store.session_dir().with_extension("0001.log");
     let mut bytes = fs::read(&path).unwrap();
@@ -27,7 +28,7 @@ fn damage_only_round(store: &SessionStore) {
     loop {
         let h =
             RecordHeader::decode(bytes[at..at + RECORD_HEADER_SIZE].try_into().unwrap()).unwrap();
-        if h.kind == RecordKind::Reply {
+        if h.kind == kind {
             bytes[at + RECORD_HEADER_SIZE] ^= 1;
             break;
         }
@@ -35,13 +36,59 @@ fn damage_only_round(store: &SessionStore) {
     }
     fs::write(path, bytes).unwrap();
 }
+
+#[test]
+fn prior_text_reads_authenticate_only_the_requested_record() {
+    for damaged in [RecordKind::TurnStart, RecordKind::TurnEnd] {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::load_at(&SessionId::fresh(), root.path()).unwrap();
+        let prompt = "日";
+        finish(&store, root.path(), prompt);
+        let next = store
+            .start_request(None, None, "next", root.path())
+            .unwrap();
+        let turn = &next.history[0];
+        assert_eq!(turn.prompt_len, prompt.len());
+        assert_eq!(turn.summary_len, prompt.len() * 2048);
+        damage_first(&store, damaged);
+        if damaged == RecordKind::TurnStart {
+            assert!(matches!(
+                turn.read_prompt(&store),
+                Err(StoreError::Corrupt(_))
+            ));
+            assert_eq!(turn.read_summary(&store).unwrap(), prompt.repeat(2048));
+        } else {
+            assert_eq!(turn.read_prompt(&store).unwrap(), prompt);
+            assert!(matches!(
+                turn.read_summary(&store),
+                Err(StoreError::Corrupt(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn prior_offsets_are_bound_to_their_log() {
+    let root = tempfile::tempdir().unwrap();
+    let first = SessionStore::load_at(&SessionId::fresh(), root.path()).unwrap();
+    let other = SessionStore::load_at(&SessionId::fresh(), root.path()).unwrap();
+    finish(&first, root.path(), "one");
+    finish(&other, root.path(), "two");
+    let next = first
+        .start_request(None, None, "next", root.path())
+        .unwrap();
+    let turn = &next.history[0];
+    assert!(matches!(turn.read_prompt(&other), Err(StoreError::Stale)));
+    assert!(matches!(turn.read_summary(&other), Err(StoreError::Stale)));
+}
+
 #[test]
 fn normal_resume_never_reads_inactive_payloads() {
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::fresh();
     let store = SessionStore::load_at(&id, root.path()).unwrap();
     let old = finish(&store, root.path(), "old");
-    damage_only_round(&store);
+    damage_first(&store, RecordKind::Reply);
     let selected = finish(&store, root.path(), "new");
     drop(store);
     let reopened = SessionStore::load_at(&id, root.path()).unwrap();
@@ -49,7 +96,10 @@ fn normal_resume_never_reads_inactive_payloads() {
         .start_request(None, Some(&selected), "next", root.path())
         .unwrap();
     assert_eq!(next.history.len(), 1);
-    assert_eq!(next.history[0].summary, "new".repeat(2048));
+    assert_eq!(
+        next.history[0].read_summary(&reopened).unwrap(),
+        "new".repeat(2048)
+    );
 
     assert!(matches!(
         reopened.read_archived_round(&old, 0),
@@ -68,7 +118,7 @@ fn selected_corruption_fails_before_send() {
     let id = SessionId::fresh();
     let store = SessionStore::load_at(&id, root.path()).unwrap();
     let selected = finish(&store, root.path(), "selected");
-    damage_only_round(&store);
+    damage_first(&store, RecordKind::Reply);
     drop(store);
     let fresh = SessionStore::load_at(&id, root.path()).unwrap();
     assert!(matches!(

@@ -1,6 +1,6 @@
 //! A promoted log starts at the current turn. Carry bounded, quoted turn facts
 //! through the checkpoint so later cuts need neither old logs nor nested heads.
-use crate::session::HistoryTurn;
+use crate::session::{HistoryTurn, SessionStore, StoreError};
 use serdes_ai::core::{ModelRequest, ModelRequestPart};
 
 // Keep the last exchange and its immediate predecessor available for follow-ups.
@@ -27,13 +27,19 @@ fn prefix(text: &str) -> &str {
     &text[..end]
 }
 
-impl From<&HistoryTurn> for Preview {
-    fn from(t: &HistoryTurn) -> Self {
-        Self {
-            turn: t.turn,
-            prompt: prefix(&t.prompt).into(),
-            summary: prefix(&t.summary).into(),
-        }
+impl Preview {
+    fn read(store: &SessionStore, turn: &HistoryTurn) -> Result<Self, StoreError> {
+        Ok(Self {
+            turn: turn.turn,
+            // Keep the full prompt for exact matching until we write the preview.
+            prompt: turn.read_prompt(store)?,
+            summary: prefix(&turn.read_summary(store)?).into(),
+        })
+    }
+
+    fn line(mut self) -> String {
+        self.prompt.truncate(prefix(&self.prompt).len());
+        serde_json::to_string(&self).expect("turn preview")
     }
 }
 
@@ -64,21 +70,18 @@ fn carried(head: &str) -> impl Iterator<Item = Preview> + '_ {
 /// across a promotion has only the bounded preview, not a history cursor entry.
 fn retained_start(
     requests: &[ModelRequest],
-    history: &[HistoryTurn],
+    full_prompts: usize,
     recent: &[Preview],
 ) -> Option<usize> {
     let mut start = requests.len();
     for (i, fact) in recent.iter().enumerate() {
-        let full = history.iter().rev().nth(i);
         start = requests[..start]
             .iter()
             .rposition(|r| match r.parts.as_slice() {
-                [ModelRequestPart::UserPrompt(p)] => {
-                    p.content.as_text().is_some_and(|text| match full {
-                        Some(turn) => text == turn.prompt,
-                        None => prefix(text) == fact.prompt,
-                    })
-                }
+                [ModelRequestPart::UserPrompt(p)] => p.content.as_text().is_some_and(|text| {
+                    let prompt = if i < full_prompts { text } else { prefix(text) };
+                    prompt == fact.prompt
+                }),
                 _ => false,
             })?;
     }
@@ -90,46 +93,50 @@ fn retained_start(
 pub(super) fn fold(
     requests: &mut Vec<ModelRequest>,
     current: usize,
+    store: &SessionStore,
     history: &[HistoryTurn],
-) -> (bool, String) {
+) -> Result<(bool, String), StoreError> {
     let previous = requests.get(2).and_then(checkpoint).unwrap_or_default();
     let Some(first) = history.first() else {
-        return (false, previous.to_owned());
+        return Ok((false, previous.to_owned()));
     };
     let mut turns = history
         .iter()
         .rev()
-        .map(Preview::from)
-        .chain(carried(previous).filter(|t| t.turn < first.turn));
-    let recent: Vec<_> = turns.by_ref().take(KEEP).collect();
+        .map(|turn| Preview::read(store, turn))
+        .chain(carried(previous).filter(|t| t.turn < first.turn).map(Ok));
+    let recent = turns.by_ref().take(KEEP).collect::<Result<Vec<_>, _>>()?;
     let Some(start) = current
         .checked_sub(1)
-        .and_then(|end| retained_start(&requests[..end], history, &recent))
+        .and_then(|end| retained_start(&requests[..end], history.len(), &recent))
     else {
-        return (false, previous.to_owned());
+        return Ok((false, previous.to_owned()));
     };
     let mut text = format!("{INTRO}{RECENT}");
-    for turn in &recent {
-        text.push('\n');
-        text.push_str(&serde_json::to_string(turn).expect("turn preview"));
-    }
     let folded = recent.last().expect("completed turn").turn - 1;
+    for turn in recent {
+        text.push('\n');
+        text.push_str(&turn.line());
+    }
     if folded == 0 {
-        return (false, text);
+        return Ok((false, text));
     }
     text.push('\n');
-    text.push_str(&earlier(turns, folded));
+    text.push_str(&earlier(turns, folded)?);
     let changed = start > 2 + usize::from(!previous.is_empty());
     if changed {
         requests.drain(2..start);
     }
-    (changed, text)
+    Ok((changed, text))
 }
 
-fn earlier(turns: impl Iterator<Item = Preview>, mut omitted: u32) -> String {
+fn earlier(
+    turns: impl Iterator<Item = Result<Preview, StoreError>>,
+    mut omitted: u32,
+) -> Result<String, StoreError> {
     let mut entries = String::new();
     for turn in turns {
-        let line = serde_json::to_string(&turn).expect("turn preview");
+        let line = turn?.line();
         // Reserve the header and all ten decimal digits of a u32 count.
         if EARLIER.len() + 10 + entries.len() + 1 + line.len() > EARLIER_BYTES {
             break;
@@ -138,5 +145,5 @@ fn earlier(turns: impl Iterator<Item = Preview>, mut omitted: u32) -> String {
         entries.push_str(&line);
         omitted -= 1;
     }
-    format!("{EARLIER}{omitted}{entries}")
+    Ok(format!("{EARLIER}{omitted}{entries}"))
 }

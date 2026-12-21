@@ -5,7 +5,8 @@ use super::{
     Offset, Record, RecordKind, Request, Store, StoreError,
 };
 use crate::{
-    limits::prompt_digest, session::conversation::user_request, session::MAX_PROMPT_BYTES,
+    limits::prompt_digest,
+    session::{conversation::user_request, HistoryTurn, MAX_PROMPT_BYTES},
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -258,7 +259,7 @@ impl Store {
 
 impl Store {
     /// Follow only completed parent links. No branch catalogue or round reads.
-    pub(crate) fn prior_turns(&self, r: &Request) -> Result<Vec<crate::session::HistoryTurn>> {
+    pub(crate) fn prior_turns(&self, r: &Request) -> Result<Vec<HistoryTurn>> {
         if r.replay {
             return Ok(Vec::new());
         }
@@ -271,19 +272,52 @@ impl Store {
                 return Err(StoreError::Corrupt);
             };
             let t = c.end.totals;
-            turns.push(crate::session::HistoryTurn {
+            turns.push(HistoryTurn {
                 turn: c.start.turn,
                 attempt: c.start.attempt,
                 branch_id: c.start.branch,
-                prompt: c.start.prompt,
+                prompt_len: c.start.prompt.len(),
+                summary_len: summary.len(),
                 round_count: t.rounds,
                 assistant_bytes: t.assistant_bytes,
                 argument_bytes: t.argument_bytes,
                 result_bytes: t.result_bytes,
-                summary,
+                file_salt: r.file_salt,
+                start: c.end.start,
+                end: pos,
             });
         }
         turns.reverse();
         Ok(turns)
+    }
+
+    pub(crate) fn prior_prompt(&self, turn: &HistoryTurn) -> Result<String> {
+        if self.file_salt()? != turn.file_salt {
+            return Err(StoreError::Stale);
+        }
+        let start = self.read_start(&self.log.read_at(turn.start)?)?;
+        if start.turn != turn.turn
+            || start.attempt != turn.attempt
+            || start.branch != turn.branch_id
+            || start.prompt.len() != turn.prompt_len
+        {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(start.prompt)
+    }
+
+    pub(crate) fn prior_summary(&self, turn: &HistoryTurn) -> Result<String> {
+        if self.file_salt()? != turn.file_salt {
+            return Err(StoreError::Stale);
+        }
+        let end = TurnEnd::decode(&self.log.read_at(turn.end)?)?;
+        match end.outcome {
+            Outcome::Completed { summary }
+                if end.start == turn.start && summary.len() == turn.summary_len =>
+            {
+                Ok(summary)
+            }
+            _ => Err(StoreError::Corrupt),
+        }
     }
 }

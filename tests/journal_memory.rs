@@ -241,7 +241,7 @@ fn active_pairs(provider: &'static str, targets: &[u64], repeats: usize) {
             &pairs,
             "active pre-POST",
             |s| s.phase("model_call_before")[i][LIVE].as_u64().unwrap(),
-            512 * KIB,
+            96 * KIB,
             &mut failures,
         );
         growth(
