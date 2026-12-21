@@ -62,6 +62,10 @@ Heap in bytes per compression across 500 cuts. The last two columns show the lar
 
 The median growth limits are 256 KiB live, 512 KiB for each call and the full process peak, and 1 MiB for preflight. Maximum growth limits are twice those amounts. The per-generation readings and captured requests are in the worktree's ignored `target/tmp/issue-432/release.log` and `target/tmp/issue-432/release/`.
 
+### Linear sessions after folding older turns (#435)
+
+With older completed turns folded into the checkpoint, the probe no longer branches. Five linear sessions each ran 100 compressions (generation 2 to 101) in release. POST bodies grew from 6,347 B and 6,974 B at the first cuts to a fixed 15.4 KB and 16.0 KB once the 8 KiB fold cap filled, and stayed there through generation 101. Live heap at exit was 27,136 B for every cut, the peak during preflight and compression stayed at 425.3 KB to 425.4 KB, and the call peaks stayed at 272.8 KB and 289.7 KB. Log: the worktree's ignored `target/tmp/release-435/run.log`.
+
 ## Known gaps
 
 - Each turn caches up to 128 frames (256 KiB) authenticated on first read. Later passes replay those bytes unchanged; the next disk read of a damaged record (including a new turn, reopen or read-only view) and `verify` detect the damage.
