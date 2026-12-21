@@ -63,6 +63,34 @@ impl ResponsesBackend {
         self
     }
 
+    fn websocket(&self) -> bool {
+        match &self.model {
+            ResponsesModel::Codex(model) => !model.uses_http(),
+            ResponsesModel::OpenAi(_) => false,
+        }
+    }
+
+    fn send<'a>(
+        &'a self,
+        input: Input<'a>,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
+            self.interrupted.set(None);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let request = self.request_async(input, tools);
+            // HTTP owns its timeout through the diagnostic body. Only WebSocket
+            // needs a host deadline, including when writing from a saved feed.
+            if let Some(limit) = self.model_settings.timeout.filter(|_| self.websocket()) {
+                tokio::time::timeout(limit, request)
+                    .await
+                    .map_err(|_| BackendError::from_model(serdes_ai::models::ModelError::Timeout))?
+            } else {
+                request.await
+            }
+        })
+    }
+
     async fn request_async(
         &self,
         input: Input<'_>,
@@ -141,7 +169,7 @@ impl ChatBackend for ResponsesBackend {
     }
     fn provider_class(&self) -> crate::context_gateway::ProviderClass {
         // Codex WebSocket state is not attested stateless; HTTP requests are complete.
-        if self.streams_history() {
+        if !self.websocket() {
             crate::context_gateway::ProviderClass::StatelessAttested
         } else {
             crate::context_gateway::ProviderClass::AtMostOneAttempt
@@ -151,28 +179,18 @@ impl ChatBackend for ResponsesBackend {
     fn set_context_epoch(&self, epoch: u64) {
         self.context_epoch.set(epoch);
     }
-    fn needs_resident_frame(&self) -> bool {
-        !self.streams_history()
-    }
     fn set_continuation_scope(&self, scope: &str) {
         self.continuation_scope.replace(Some(scope.to_owned()));
     }
     fn streams_history(&self) -> bool {
-        match &self.model {
-            ResponsesModel::Codex(model) => model.uses_http(),
-            ResponsesModel::OpenAi(_) => true,
-        }
+        true
     }
     fn request_records<'a>(
         &'a self,
         feed: std::sync::Arc<dyn RecordFeed>,
         tools: &'a [crate::tools::ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
-        Box::pin(async move {
-            self.interrupted.set(None);
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.request_async(Input::Feed(feed), tools).await
-        })
+        self.send(Input::Feed(feed), tools)
     }
     fn streams_response(&self) -> bool {
         matches!(self.model, ResponsesModel::Codex(_))
@@ -204,27 +222,7 @@ impl ChatBackend for ResponsesBackend {
         history: &'a SharedHistory,
         tools: &'a [crate::tools::ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
-        Box::pin(async move {
-            self.interrupted.set(None);
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            // HTTP applies its own timeout through the body, retaining received
-            // status on diagnostic-read failure. Only WebSocket needs a host timer.
-            let host_timer = match &self.model {
-                ResponsesModel::Codex(model) if !model.uses_http() => self.model_settings.timeout,
-                _ => None,
-            };
-            match host_timer {
-                Some(limit) => {
-                    tokio::time::timeout(limit, self.request_async(Input::Resident(history), tools))
-                        .await
-                        .map_err(|_| {
-                            BackendError::from_model(serdes_ai::models::ModelError::Timeout)
-                        })
-                        .and_then(|result| result)
-                }
-                None => self.request_async(Input::Resident(history), tools).await,
-            }
-        })
+        self.send(Input::Resident(history), tools)
     }
 
     fn request_calls(&self) -> usize {
@@ -295,9 +293,16 @@ pub(super) mod tests {
             },
         );
 
+        assert!(backend.streams_history());
+        assert!(!backend.needs_resident_frame());
+        assert_eq!(
+            backend.provider_class(),
+            crate::context_gateway::ProviderClass::AtMostOneAttempt
+        );
+        let feed = std::sync::Arc::new(SharedHistory::new(vec![ModelRequest::default()]).lease());
         let started = std::time::Instant::now();
         let error = test_runtime()
-            .block_on(backend.request(&[ModelRequest::default()], &[]))
+            .block_on(backend.request_records(feed, &[]))
             .expect_err("silent server must trip the backend timeout");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(4),

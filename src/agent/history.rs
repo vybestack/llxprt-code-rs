@@ -408,11 +408,11 @@ impl SavedFeed {
         Ok(Arc::new(feed))
     }
 
-    /// WebSocket sends one frame; reject an oversized resident projection before collection.
+    /// Only backends that explicitly request a resident projection pay for collection.
     pub(super) fn frame(&self) -> Result<SharedHistory, StoreError> {
         if self.shape.quoted_estimate() > COLLECT_BUDGET {
             return Err(StoreError::Invalid(
-                "WebSocket history exceeds collection bound".into(),
+                "Resident history exceeds collection bound".into(),
             ));
         }
         let mut records = Vec::with_capacity(self.shape.len());

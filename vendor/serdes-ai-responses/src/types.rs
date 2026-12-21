@@ -13,10 +13,28 @@ use serde_json::Value;
 // Requests
 // ============================================================================
 
+// The records serializer fills this field as it writes the preceding input.
+// Check presence at field emission, not when constructing the request.
+pub(crate) trait InstructionsField: Serialize {
+    fn absent(&self) -> bool;
+}
+
+impl InstructionsField for Option<String> {
+    fn absent(&self) -> bool {
+        self.is_none()
+    }
+}
+
+impl InstructionsField for &std::cell::RefCell<Option<String>> {
+    fn absent(&self) -> bool {
+        self.borrow().is_none()
+    }
+}
+
 /// A `POST /v1/responses` request body (also carried by websocket
 /// `response.create` frames, minus the HTTP-specific fields).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateResponseRequest<Input = ResponseInput> {
+pub struct CreateResponseRequest<Input = ResponseInput, Instructions = Option<String>> {
     /// Model name requested by the client.
     ///
     /// The server serves the model it was configured with; the requested name
@@ -33,8 +51,12 @@ pub struct CreateResponseRequest<Input = ResponseInput> {
     pub input: Input,
 
     /// System/developer instructions, prepended to the history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "InstructionsField::absent",
+        bound(serialize = "Instructions: InstructionsField")
+    )]
+    pub instructions: Instructions,
 
     /// Tools the model may call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
