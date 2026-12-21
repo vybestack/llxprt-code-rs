@@ -109,6 +109,15 @@ fn codex_transport_identity_is_fixed() {
 }
 
 #[test]
+fn codex_cache_key_is_also_sent_as_the_session_id_header() {
+    assert_eq!(
+        super::codex_cache_affinity(Some("session-a".into())),
+        Some(("session_id", "session-a".to_string()))
+    );
+    assert_eq!(super::codex_cache_affinity(None), None);
+}
+
+#[test]
 fn chat_registry_construction_does_not_load_native_credentials() {
     let profile = crate::profile::parse_profile_value(
         &serde_json::json!({
