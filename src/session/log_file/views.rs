@@ -241,6 +241,7 @@ pub(super) struct Projection {
     replies: Vec<(usize, Vec<u8>)>,
     planned: VecDeque<ExecutionIntent>,
     pending: VecDeque<ExecutionIntent>,
+    result: Option<ToolResult>,
     after_tool: bool,
 }
 
@@ -257,10 +258,19 @@ impl Projection {
             replies: vec![],
             planned: VecDeque::new(),
             pending: VecDeque::new(),
+            result: None,
             after_tool: false,
         }
     }
     fn event(&mut self, frame: &Record, recover: bool) -> Result<()> {
+        // project has checked that this frame links directly to the ToolResult.
+        if let Some(result) = self.result.take() {
+            let live = result
+                .live_text(Message::decode(frame)?)
+                .ok_or(StoreError::Corrupt)?;
+            self.after_tool = true;
+            return self.complete(result, live);
+        }
         match frame.kind {
             RecordKind::SendIntent => {
                 self.after_tool = false;
@@ -290,10 +300,7 @@ impl Projection {
                 }
                 self.pending.push_back(call);
             }
-            RecordKind::ToolResult => {
-                self.complete(ToolResult::decode(frame)?)?;
-                self.after_tool = true;
-            }
+            RecordKind::ToolResult => self.result = Some(ToolResult::decode(frame)?),
             RecordKind::Message if self.after_tool => {
                 if let [serdes_ai::core::ModelRequestPart::ModelResponse(response)] =
                     Message::decode(frame)?.parts.as_slice()
@@ -365,7 +372,7 @@ impl Projection {
         });
         Ok(())
     }
-    fn complete(&mut self, result: ToolResult) -> Result<()> {
+    fn complete(&mut self, result: ToolResult, live: String) -> Result<()> {
         let call = self.pending.pop_front().ok_or(StoreError::Corrupt)?;
         if call.id != result.id || !self.planned.is_empty() || result.ok && result.refused {
             return Err(StoreError::Corrupt);
@@ -380,7 +387,7 @@ impl Projection {
                 args: call.args,
                 ok: result.ok,
                 refused: result.refused,
-                result: result.compact,
+                result: result.compact.unwrap_or(live),
                 result_live: String::new(),
             });
         Ok(())

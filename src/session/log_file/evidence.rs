@@ -1,8 +1,8 @@
 //! Sanitized ranges follow publication order, independently of model lineage.
-//! The head points to the newest admission. Each result links to the previous
-//! admission, so range reads need neither unrelated messages nor a disk index.
+//! Point at the return Message: its authenticated back link reaches the admission
+//! on ToolResult. The reverse direction would require a scan or a forward index.
 use super::{
-    records::{Payload, ToolResult},
+    records::{Message, Payload, ToolResult},
     store::{Batch, Result},
     Offset, RecordKind, Store, StoreError, MAX_BODY_SIZE,
 };
@@ -32,14 +32,18 @@ impl Store {
     fn span(&self, pos: Offset, end: u64) -> Result<Span> {
         let frame = self.log.read_at(pos)?;
         let span = match frame.kind {
-            RecordKind::ToolResult => {
-                let result = ToolResult::decode(&frame)?;
+            RecordKind::Message => {
+                let back = frame.back.ok_or(StoreError::Corrupt)?;
+                let result = ToolResult::decode(&self.log.read_at(back)?)?;
+                let live = result
+                    .live_text(Message::decode(&frame)?)
+                    .ok_or(StoreError::Corrupt)?;
                 let admission = result.admission.ok_or(StoreError::Corrupt)?;
                 Span {
                     previous: admission.previous,
                     start: admission.start,
                     handle: admission.handle,
-                    sanitized: admission.dropped.or(result.live).unwrap_or(result.compact),
+                    sanitized: admission.dropped.unwrap_or(live),
                 }
             }
             RecordKind::Policy => Span::decode(&frame)?,

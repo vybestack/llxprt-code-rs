@@ -11,7 +11,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum Phase {
     Prompt,
     Ready,
@@ -19,7 +19,7 @@ enum Phase {
     Assistant,
     Starting,
     Tools,
-    ResultMessage,
+    ResultMessage(Box<ToolResult>),
     Final,
 }
 
@@ -105,10 +105,10 @@ impl From<&ExecutionIntent> for ToolStart {
 
 impl Turn {
     pub fn has_admitted_answer(&self) -> bool {
-        self.phase == Phase::Final && self.stopped && !self.telemetry
+        matches!(self.phase, Phase::Final) && self.stopped && !self.telemetry
     }
     pub fn can_cut(&self) -> bool {
-        self.phase == Phase::Ready && self.retry.is_none()
+        matches!(self.phase, Phase::Ready) && self.retry.is_none()
     }
     pub fn resume(&mut self, seed: super::rollover::Seed, tip: Offset) {
         self.phase = Phase::Ready;
@@ -122,15 +122,13 @@ impl Turn {
         if self.telemetry || frame.back != Some(self.tip) {
             return Err(StoreError::Transition);
         }
-        match frame.kind {
-            RecordKind::Message => self.message(frame)?,
-            RecordKind::SendIntent if self.phase == Phase::Ready => {
-                self.send(SendIntent::decode(frame)?)?
-            }
-            RecordKind::Reply if self.phase == Phase::Sent => {
-                self.reply(Reply::decode(frame)?, frame.offset)?
-            }
-            RecordKind::ToolStart if self.phase == Phase::Starting => {
+        match (&self.phase, frame.kind) {
+            (Phase::ResultMessage(_), RecordKind::Message) => self.tool_result(frame)?,
+            (Phase::ResultMessage(_), _) => return Err(StoreError::Transition),
+            (_, RecordKind::Message) => self.message(frame)?,
+            (Phase::Ready, RecordKind::SendIntent) => self.send(SendIntent::decode(frame)?)?,
+            (Phase::Sent, RecordKind::Reply) => self.reply(Reply::decode(frame)?, frame.offset)?,
+            (Phase::Starting, RecordKind::ToolStart) => {
                 let tool = ToolStart::decode(frame)?;
                 if self.planned.pop_front().as_ref() != Some(&tool) {
                     return Err(StoreError::Transition);
@@ -140,10 +138,16 @@ impl Turn {
                     self.phase = Phase::Tools;
                 }
             }
-            RecordKind::ToolResult if self.phase == Phase::Tools => {
-                self.tool_result(frame)?;
+            (Phase::Tools, RecordKind::ToolResult) => {
+                let result = ToolResult::decode(frame)?;
+                let call = self.pending.front().ok_or(StoreError::Transition)?;
+                if call.id != result.id || result.refused && result.ok {
+                    return Err(StoreError::Transition);
+                }
+                // A torn batch must leave the tool pending until its output is durable.
+                self.phase = Phase::ResultMessage(Box::new(result));
             }
-            RecordKind::Policy if self.phase != Phase::Prompt => {
+            (phase, RecordKind::Policy) if !matches!(phase, Phase::Prompt) => {
                 use super::policy::Delta;
                 match Delta::decode(frame)? {
                     Delta::Binding(p) if self.sends.is_empty() && self.policy.is_none() => {
@@ -155,24 +159,25 @@ impl Turn {
                     change => self.context.apply(change)?,
                 }
             }
-            RecordKind::Telemetry => self.telemetry(frame)?,
+            (_, RecordKind::Telemetry) => self.telemetry(frame)?,
             _ => return Err(StoreError::Transition),
         }
         self.tip = frame.offset;
         Ok(())
     }
     fn tool_result(&mut self, frame: &Record) -> Result<()> {
-        let result = ToolResult::decode(frame)?;
-        let call = self.pending.pop_front().ok_or(StoreError::Transition)?;
-        if call.id != result.id || result.refused && result.ok {
+        let Phase::ResultMessage(result) = &mut self.phase else {
             return Err(StoreError::Transition);
-        }
+        };
+        let text = result
+            .live_text(Message::decode(frame)?)
+            .ok_or(StoreError::Transition)?;
+        let call = self.pending.pop_front().ok_or(StoreError::Transition)?;
         if result.ok
             && call.name == "run_shell_command"
             && self.totals.rounds == 1
             && self.ids.len() == 1
         {
-            let text = result.live.as_ref().unwrap_or(&result.compact);
             let answer = if text.trim().is_empty() {
                 "Named shell command completed successfully (no output)."
             } else {
@@ -180,13 +185,8 @@ impl Turn {
             };
             self.command_hash = Some(Sha256::digest(answer).into());
         }
-        if let Some(admission) = result.admission {
-            let bytes = admission
-                .dropped
-                .as_ref()
-                .or(result.live.as_ref())
-                .unwrap_or(&result.compact)
-                .as_bytes();
+        if let Some(admission) = result.admission.take() {
+            let bytes = admission.dropped.as_deref().unwrap_or(&text).as_bytes();
             let previous = &self.context.checkpoint;
             if admission.previous != self.context.evidence_tip
                 || admission.start != previous.spine_len
@@ -212,8 +212,12 @@ impl Turn {
                 )))?;
         }
         self.totals.tool_entries += 1;
-        self.totals.result_bytes += result.compact.len();
-        self.phase = Phase::ResultMessage;
+        self.totals.result_bytes += result.compact.as_ref().unwrap_or(&text).len();
+        self.phase = if self.pending.is_empty() {
+            Phase::Ready
+        } else {
+            Phase::Tools
+        };
         Ok(())
     }
 
@@ -255,7 +259,7 @@ impl Turn {
     fn message(&mut self, frame: &Record) -> Result<()> {
         use serdes_ai::core::ModelRequestPart::*;
         let message = Message::decode(frame)?;
-        self.phase = match (self.phase, message.parts.as_slice()) {
+        self.phase = match (&self.phase, message.parts.as_slice()) {
             (Phase::Prompt, [SystemPrompt(_)])
                 if self.parent.is_none() && self.tip == self.request.start =>
             {
@@ -287,8 +291,6 @@ impl Turn {
             }
             (Phase::Assistant, [ModelResponse(_)]) if self.planned.is_empty() => Phase::Final,
             (Phase::Assistant, [ModelResponse(_)]) => Phase::Starting,
-            (Phase::ResultMessage, [ToolReturn(_)]) if self.pending.is_empty() => Phase::Ready,
-            (Phase::ResultMessage, [ToolReturn(_)]) => Phase::Tools,
             _ => return Err(StoreError::Transition),
         };
         Ok(())
@@ -396,7 +398,7 @@ impl Turn {
     pub fn end(&self, outcome: Outcome) -> Result<TurnEnd> {
         let valid = match &outcome {
             Outcome::Completed { summary } => {
-                self.phase == Phase::Final
+                matches!(self.phase, Phase::Final)
                     && self.answer_hash == <[u8; 32]>::from(Sha256::digest(summary))
             }
             Outcome::Failed { .. } => true,

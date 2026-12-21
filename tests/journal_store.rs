@@ -128,7 +128,7 @@ fn assert_refused_unchanged(root: &std::path::Path, id: &SessionId, dir: &std::p
 
 #[test]
 fn format_12_refusal_leaves_tree_unchanged() {
-    assert_eq!(STORE_VERSION, 14);
+    assert_eq!(STORE_VERSION, 15);
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::fresh();
     let dir = format_12_session(root.path(), &id, 0);
@@ -171,4 +171,28 @@ fn format_13_directory_is_refused_before_key_or_log_creation() {
     assert_eq!(before, inventory(&dir));
     assert_eq!(fs::read_dir(sessions).unwrap().count(), 1);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn format_14_log_is_refused_without_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SessionId::fresh();
+    let store = SessionStore::load_at(&id, root.path()).unwrap();
+    let path = store.session_dir().with_extension("0001.log");
+    finish(&store, root.path(), "old");
+    drop(store);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[8..10].copy_from_slice(&14u16.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+    let sessions = path.parent().unwrap();
+    let before = inventory(sessions);
+    assert!(matches!(
+        SessionStore::load_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 14 })
+    ));
+    assert!(matches!(
+        SessionStore::read_transcript_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 14 })
+    ));
+    assert_eq!(before, inventory(sessions));
 }

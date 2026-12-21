@@ -1,4 +1,4 @@
-//! Append-only session logs, format 14.
+//! Append-only session logs, format 15.
 mod evidence;
 pub mod format;
 mod frame;

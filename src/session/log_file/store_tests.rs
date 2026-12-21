@@ -193,7 +193,10 @@ fn every_append_boundary_recovers_only_missing_close_records() {
     let r = start(&mut s, root);
     let _permit = s.send_intent(&r, intent(&r, "first")).unwrap();
     admit(&mut s, &r, "first", &["a"]).unwrap();
-    s.complete_tool(&r, &tool("a")).unwrap();
+    let call = tool("a");
+    let admission = admission_for(&s, &call.result_live);
+    s.complete_admitted_tool(&r, &call, Some(admission))
+        .unwrap();
     finish(&mut s, &r);
     drop(s);
     let path = root.join("chat.0001.log");
@@ -222,7 +225,7 @@ fn every_append_boundary_recovers_only_missing_close_records() {
         assert_eq!(s.sync_count(), usize::from(frame.kind != RecordKind::Head));
         let reason = match index {
             2 => Some(Interruption::SendIntent("first".into())),
-            5 => Some(Interruption::ToolStart(vec!["a".into()])),
+            5 | 6 => Some(Interruption::ToolStart(vec!["a".into()])),
             8 => Some(Interruption::SendIntent("last".into())),
             _ => None,
         };
@@ -234,7 +237,13 @@ fn every_append_boundary_recovers_only_missing_close_records() {
             Outcome::Interrupted { reason }
         };
         assert_eq!(end.outcome, outcome, "{index}");
-        assert_eq!(end.totals.tool_entries, usize::from(index >= 6));
+        assert_eq!(end.totals.tool_entries, usize::from(index >= 7));
+        if frame.kind == RecordKind::ToolResult {
+            assert_eq!(end.totals.result_bytes, 0);
+            assert!(s.recovery(&r).unwrap().rounds.is_empty());
+            assert_eq!(s.context().checkpoint.spine_len, 0);
+            assert!(s.context().evidence_tip.is_none());
+        }
         drop(s);
         let s = open(root);
         assert_eq!(s.sync_count(), 0);
@@ -456,4 +465,76 @@ fn invalid_replies_leave_the_send_and_log_unchanged() {
     assert!(store.complete_tool(&request, &tool("other")).is_err());
     store.complete_tool(&request, &tool("id")).unwrap();
     finish(&mut store, &request);
+}
+
+fn admission_for(s: &Store, text: &str) -> Admission {
+    let context = s.context();
+    let mut checkpoint = context.checkpoint.clone();
+    let start = checkpoint.spine_len;
+    checkpoint.spine_len += text.len() as u64;
+    checkpoint.revision += 1;
+    checkpoint.applied += 1;
+    Admission {
+        previous: context.evidence_tip,
+        checkpoint,
+        events: vec![],
+        start,
+        handle: crate::context_store::spine::SpineFrame::canonical_handle(start, text.as_bytes()),
+        dropped: None,
+    }
+}
+
+#[test]
+fn tool_output_is_stored_once_and_replays_both_projections() {
+    use serdes_ai::core::ModelRequestPart::ToolReturn;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let r = start(&mut s, dir.path());
+    s.send_intent(&r, intent(&r, "first")).unwrap().consume();
+    admit(&mut s, &r, "first", &["a", "b"]).unwrap();
+    let mut a = tool("a");
+    a.result_live = "verbatim-output-雪".repeat(400);
+    a.result.clone_from(&a.result_live);
+    let mut b = tool("b");
+    b.ok = false;
+    for call in [&a, &b] {
+        let admission = admission_for(&s, &call.result_live);
+        s.complete_admitted_tool(&r, call, Some(admission)).unwrap();
+    }
+    let history = s.history(&r).unwrap();
+    assert_eq!(history.offsets().len(), 4);
+    for (i, call) in [&a, &b].into_iter().enumerate() {
+        let message = history.cursor().nth(i + 2).unwrap().unwrap();
+        let [ToolReturn(part)] = message.parts.as_slice() else {
+            panic!("missing return")
+        };
+        assert_eq!(part.content.as_text(), Some(call.result_live.as_str()));
+        let frame = s.log.read_at(history.offsets()[i + 2]).unwrap();
+        let result = s.log.read_at(frame.back.unwrap()).unwrap();
+        assert_eq!(result.kind, RecordKind::ToolResult);
+        let body = std::str::from_utf8(&result.body).unwrap();
+        assert!(!body.contains(&call.result_live));
+        let fields: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(fields.get("live").is_none());
+        if i == 0 {
+            assert!(fields.get("compact").is_none());
+        } else {
+            assert_eq!(fields["compact"], call.result);
+        }
+    }
+    drop(s);
+    let s = open(dir.path());
+    let view = s.recovery(&r).unwrap();
+    let calls = &view.rounds[0].calls;
+    assert_eq!(calls[0].result, a.result);
+    assert_eq!(calls[1].result, b.result);
+    assert!(calls.iter().all(|c| c.result_live.is_empty()));
+    let totals = &s.head().totals;
+    assert_eq!(totals.tool_entries, 2);
+    assert_eq!(totals.result_bytes, a.result.len() + b.result.len());
+    let evidence = a.result_live + &b.result_live;
+    let page = s
+        .context_page(0..evidence.len() as u64, evidence.len())
+        .unwrap();
+    assert_eq!(page.bytes, evidence.as_bytes());
 }
