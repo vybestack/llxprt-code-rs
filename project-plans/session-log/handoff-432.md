@@ -1,0 +1,2 @@
+# Issue 432 verification
+The release probe passed 500 cuts. Formatting, Clippy and quality passed. Confirm the remaining serial tests in target/tmp/issue-432/gates.log: the journal_memory, effective_compaction and session_format_guard integration command, then the agent::over_limit library tests. The detached runner stops on failure. Gates complete means no work remains. Otherwise fix the first failure and rerun that command and any subsequent command from target/tmp/issue-432/gates.sh with the same worktree TMPDIR and CARGO_BUILD_JOBS=4. No storage change or repin.
