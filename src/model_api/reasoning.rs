@@ -86,6 +86,9 @@ impl ChatBackend for BoundBackend {
     fn streams_response(&self) -> bool {
         self.inner.streams_response()
     }
+    fn buckets(&self) -> Option<&dyn crate::adapter::buckets::BucketControl> {
+        self.inner.buckets()
+    }
     fn stream_interruption(&self) -> Option<usize> {
         self.inner.stream_interruption()
     }

@@ -195,6 +195,7 @@ pub struct SendIntent {
 
 #[derive(Serialize, Deserialize)]
 pub struct Reply {
+    pub codex_bucket: Option<crate::session::buckets::ServingBucket>,
     pub identity: String,
     /// Exact UTF-8 JSON bytes of the validated adapter LlmResult.
     pub response: String,

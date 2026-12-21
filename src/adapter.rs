@@ -15,6 +15,7 @@ pub use crate::session::conversation::{
     assistant_request, persisted_round_requests, system_request, tool_return_request, user_request,
     LlmResult, LlmUsage, ToolCall,
 };
+pub mod buckets;
 mod error;
 pub use error::BackendError;
 use serdes_ai::core::{
@@ -27,6 +28,22 @@ use serdes_ai::models::openai::OpenAIChatModel;
 use serdes_ai::models::Model as _;
 
 impl LlmResult {
+    pub(crate) fn contains_secret(&self, secrets: &[String]) -> bool {
+        // Check the complete reply before selecting any diagnostic or cutting a span.
+        std::iter::once(&self.text)
+            .chain(std::iter::once(&self.thinking))
+            .chain(
+                self.calls
+                    .iter()
+                    .flat_map(|call| [&call.id, &call.name, &call.args_json]),
+            )
+            .any(|value| {
+                secrets
+                    .iter()
+                    .any(|secret| !secret.is_empty() && value.contains(secret))
+            })
+    }
+
     /// Scrub provider reasoning before its first lossy bound, including cross-part secrets.
     pub fn from_response(resp: &ModelResponse, secrets: &[String]) -> Self {
         let mut text = String::new();
@@ -89,6 +106,9 @@ pub type ModelFuture<'a> =
 
 /// The model-facing backend: one request, one round.
 pub trait ChatBackend {
+    fn buckets(&self) -> Option<&dyn buckets::BucketControl> {
+        None
+    }
     /// The gateway uses this identity before sizing, hashing or dispatch.
     fn replay_target(&self) -> Option<crate::request_source::ReplayTarget> {
         None

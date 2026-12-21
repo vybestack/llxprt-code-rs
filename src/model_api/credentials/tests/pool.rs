@@ -156,7 +156,7 @@ fn registry_binds_the_first_usable_listed_bucket() {
         Arc::new(FixedClock(1_000)),
         ConfigHomeRoot::for_test(dir.path().to_path_buf()).unwrap(),
     );
-    construct_backend(
+    let constructed = construct_backend(
         &profile,
         &crate::session::SessionId::parse("binding").unwrap(),
         &deps,
@@ -165,7 +165,18 @@ fn registry_binds_the_first_usable_listed_bucket() {
         crate::settings::ModelParamsMode::default(),
     )
     .unwrap();
+    assert!(source.reads.lock().unwrap().is_empty());
+    let pool = constructed.backend.buckets().unwrap();
+    pool.begin(None).unwrap();
     assert_eq!(*source.reads.lock().unwrap(), ["expired", "missing", "z"]);
+    assert_eq!(pool.serving().name, "z");
+    assert_eq!(
+        pool.serving().failed.to_string(),
+        "expired: expired, missing: missing"
+    );
+    source.reads.lock().unwrap().clear();
+    pool.begin(Some("z")).unwrap();
+    assert_eq!(*source.reads.lock().unwrap(), ["z"]);
 }
 
 #[test]
@@ -175,5 +186,20 @@ fn fatal_source_errors_stop_the_search() {
     let pool = CredentialPool::resolve(&source, Some(&policy)).unwrap();
     let error = pool.first_usable(&FixedClock(1_000)).unwrap_err();
     assert_eq!(error.to_string(), "timeout");
+    assert_eq!(*source.reads.lock().unwrap(), ["timeout"]);
+}
+
+#[test]
+fn request_binding_stops_on_a_source_failure() {
+    use crate::adapter::buckets::{BucketControl, SelectionError};
+    use std::sync::Arc;
+    let source = Arc::new(FakeKeychain::default());
+    let pool = crate::model_api::failover::Buckets::new(
+        source.clone(),
+        Arc::new(FixedClock(1_000)),
+        strings(&["timeout", "default"]),
+    );
+    let error = pool.begin(None).unwrap_err();
+    assert!(matches!(error, SelectionError::Source(_)));
     assert_eq!(*source.reads.lock().unwrap(), ["timeout"]);
 }

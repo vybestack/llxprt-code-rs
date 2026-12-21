@@ -19,7 +19,7 @@ pub(super) fn random<const N: usize>() -> Result<[u8; N], LogError> {
 // HKDF-SHA256, RFC 5869. A 32-byte AES key needs only expansion block 1.
 pub(super) fn derive(user: &[u8; 32], salt: &[u8; 16], name: &str) -> [u8; 32] {
     let mut expand = Hmac::new(&mac(salt, user));
-    expand.update(b"llxprt/session-log/v15\0");
+    expand.update(b"llxprt/session-log/v16\0");
     expand.update(name.as_bytes());
     expand.update(&[1]);
     expand.finalize()

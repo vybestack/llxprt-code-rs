@@ -58,7 +58,37 @@ fn parses_exact_required_shape_and_redacts_debug() {
 fn in_memory_source_uses_injected_clock_and_exact_parser() {
     let source = InMemorySource(serde_json::to_vec(&valid_value()).unwrap());
     assert!(source.load("default", &FixedClock(1_000)).is_ok());
-    assert_fixed_error(source.load("default", &FixedClock(1_001)));
+    assert_eq!(
+        source.load("default", &FixedClock(1_001)),
+        Err(CredentialError::Expired)
+    );
+}
+
+#[test]
+fn native_recovery_requires_a_different_unexpired_access_token() {
+    let owner = fake_keychain::FakeKeychain::default();
+    let source = owner.other_client();
+    let clock = FixedClock(1_000);
+    let mut item = valid_value();
+    owner.write("one", &item);
+    let rejected = source.load("one", &clock).unwrap();
+    let recover = || source.recover_rejected("one", &rejected, &clock);
+    assert_eq!(recover(), Err(CredentialError::Unavailable));
+
+    item["account_id"] = "other-account".into();
+    owner.write("one", &item);
+    assert_eq!(recover(), Err(CredentialError::Unavailable));
+
+    item["access_token"] = "replacement".into();
+    item["expiry"] = 900.into();
+    owner.write("one", &item);
+    assert_eq!(recover(), Err(CredentialError::Expired));
+
+    item["expiry"] = 1_031.into();
+    owner.write("one", &item);
+    assert_eq!(recover(), parse_value(&item));
+    assert_eq!(source.reads(), ["one"; 5]);
+    source.assert_no_writes();
 }
 
 #[test]
@@ -141,7 +171,7 @@ fn expiry_requires_checked_strict_skew() {
     for expiry in [1_000, 1_030] {
         let mut value = valid_value();
         value["expiry"] = serde_json::json!(expiry);
-        assert_fixed_error(parse_value(&value));
+        assert_eq!(parse_value(&value), Err(CredentialError::Expired));
     }
     let mut valid = valid_value();
     valid["expiry"] = serde_json::json!(1_031);

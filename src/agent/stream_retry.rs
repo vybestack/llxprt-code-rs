@@ -1,5 +1,6 @@
 //! Host-owned transport reissues. Failed/partial responses never reach tools or history.
 use super::*;
+use crate::adapter::buckets::{Reissue, Rejection};
 
 impl Turn<'_> {
     pub(super) fn retry_stream(
@@ -11,6 +12,14 @@ impl Turn<'_> {
         let (store, reserved, round) = context;
         if self.telemetry_round.replace(round) != round {
             self.telemetry_attempt.set(0);
+        }
+        if let Some(pool) = self.backend.buckets() {
+            let preferred = store
+                .log()
+                .map_err(RoundFailure::RetryStore)?
+                .codex_bucket();
+            pool.begin(preferred.as_ref().map(|b| b.name.as_str()))
+                .map_err(RoundFailure::Buckets)?;
         }
         let trigger = self.checkpoint_pending.get();
         if self.backend.streams_history() {
@@ -51,10 +60,20 @@ impl Turn<'_> {
         let (store, reserved, round) = context;
         let (epoch, trigger) = cut;
         let mut retried_unsent = false;
-        for retry in 0..=super::rate_limit::MAX_RETRIES {
-            let result = self.gateway_round(requests, tools, retry > 0, (store, reserved), epoch);
+        let mut retry = 0;
+        let mut ordinal = 0usize;
+        loop {
+            let ordinal_byte = u8::try_from(ordinal)
+                .map_err(|_| RoundFailure::Model("provider retry ordinal exhausted".into()))?;
+            let result = self.gateway_round(requests, tools, ordinal > 0, (store, reserved), epoch);
             if result.is_ok() {
                 self.observe_retry_epoch(store, reserved, epoch, trigger)?;
+            }
+            if let Err(RoundFailure::ModelTransport(failure)) = &result {
+                if self.retry_bucket(failure)? {
+                    ordinal += 1;
+                    continue;
+                }
             }
             if retried_unsent {
                 return result;
@@ -76,13 +95,17 @@ impl Turn<'_> {
                         self.observed_retry(Some(&failure), started.elapsed());
                     }
                     result?;
+                    retry += 1;
+                    ordinal += 1;
                     continue;
                 }
                 other => return other,
             };
             let record = crate::session::StreamRetryRecord {
                 round,
-                retry: u8::try_from(retry + 1).expect("retry cap fits u8"),
+                retry: ordinal_byte.checked_add(1).ok_or_else(|| {
+                    RoundFailure::Model("provider retry ordinal exhausted".into())
+                })?,
                 delay_ms: 250 * (1 << retry),
                 events,
             };
@@ -100,8 +123,22 @@ impl Turn<'_> {
             let result = self.retry_delay(std::time::Duration::from_millis(record.delay_ms));
             self.observed_retry(None, started.elapsed());
             result?;
+            retry += 1;
+            ordinal += 1;
         }
-        unreachable!("last attempt returns its result")
+    }
+
+    fn retry_bucket(&self, failure: &TransportFailure) -> Result<bool, RoundFailure> {
+        let (Some(pool), Some(reason)) = (self.backend.buckets(), Rejection::classify(failure))
+        else {
+            return Ok(false);
+        };
+        let started = std::time::Instant::now();
+        if let Reissue::Backoff = pool.reject(reason).map_err(RoundFailure::Buckets)? {
+            self.rate_limit_delay(failure.clone(), 0)?;
+        }
+        self.observed_retry(Some(failure), started.elapsed());
+        Ok(true)
     }
 
     fn observe_retry_epoch(

@@ -104,7 +104,7 @@ impl Turn<'_> {
         let reply = match self.round_once(store, requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
-                Self::reject_failure(store, reserved, &admitted, &error)?;
+                self.reject_failure(store, reserved, &admitted, &error)?;
                 return Err(error);
             }
         };
@@ -136,6 +136,7 @@ impl Turn<'_> {
         Ok(reply)
     }
     fn reject_failure(
+        &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
         admitted: &SendIntent,
@@ -144,7 +145,11 @@ impl Turn<'_> {
         // A scheduled SSE retry records its own rejection with the schedule.
         if !matches!(error, RoundFailure::StreamInterrupted(_)) {
             let retryable = match error {
-                RoundFailure::ModelTransport(failure) => failure.permits_replay(),
+                RoundFailure::ModelTransport(failure) => {
+                    failure.permits_replay()
+                        || (self.backend.buckets().is_some()
+                            && crate::adapter::buckets::Rejection::classify(failure).is_some())
+                }
                 _ => false,
             };
             store
@@ -229,7 +234,7 @@ impl Turn<'_> {
                 reply,
                 executions,
                 self.latest_usage.get().input,
-                &message,
+                (&message, self.backend.buckets().map(|b| b.serving())),
             )
             .map_err(RoundFailure::RetryStore)?;
         if !reply.calls.is_empty() || reply.text.trim().is_empty() {

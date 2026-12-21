@@ -31,7 +31,7 @@ Device login releases the lock while waiting for browser authorization. On compl
 
 Publication writes a create-only private staging file in the same directory, syncs the file, atomically renames it over the validated destination and syncs the directory. Readers cannot observe a partially written token. A crash can leave an unreferenced private staging file; it is not a credential source. A post-rename directory-sync failure is reported even though the new file may already be installed.
 
-Tokens are loaded and, if needed, refreshed when a backend is constructed. This does not refresh an already constructed backend in the middle of a turn or replay a failed model request. Filesystem permissions protect against other users, not programs running as the same user. The advisory lock coordinates participating LLxprt instances; unrelated programs must not modify the store during use.
+Without an `auth` block, the backend loads the local credential at construction. With an explicit `default` OAuth bucket, each request loads it after session reservation. If HTTP 401 or 403 rejects that request before output, the worker tries one refresh under the same lock and resends with the updated credential. A second rejection exhausts the single local bucket. The worker never falls back to Keychain or opens a browser. Filesystem permissions protect against other users, not programs running as the same user. The advisory lock coordinates participating LLxprt instances; unrelated programs must not modify the store during use.
 
 ## Login failure diagnostics
 

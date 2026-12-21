@@ -802,6 +802,7 @@ enum RoundFailure {
     InvalidToolCall(String),
     FinishReason(String),
     ModelTransport(TransportFailure),
+    Buckets(crate::adapter::buckets::SelectionError),
     TransportRetryStopped {
         failure: TransportFailure,
         retries: usize,

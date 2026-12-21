@@ -31,15 +31,56 @@ impl CredentialSource for LocalCredentialSource {
         }
     }
 
+    fn recover_rejected(
+        &self,
+        _: &str,
+        rejected: &CodexCredential,
+        clock: &dyn Clock,
+    ) -> Result<CodexCredential, CredentialError> {
+        let store = store::LockedStore::open(&self.root)?;
+        let bytes = store.read()?.ok_or(CredentialError::Unavailable)?;
+        refresh_rejected(
+            &bytes,
+            rejected,
+            clock,
+            |old| exchange(old, clock),
+            |new| store.write(&new),
+        )
+    }
+
     fn load(&self, _bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         let store = store::LockedStore::open(&self.root)?;
         let bytes = store.read()?.ok_or_else(|| {
             CredentialError::local("no token file; run --localoauth --oauth-login to sign in")
         })?;
-        load_or_refresh(&store, &bytes, clock, |previous| {
-            block_on(protocol::Protocol::production()?.refresh(previous, clock))
-        })
+        load_or_refresh(&store, &bytes, clock, |previous| exchange(previous, clock))
     }
+}
+
+fn exchange(previous: &Value, clock: &dyn Clock) -> Result<Vec<u8>, CredentialError> {
+    block_on(protocol::Protocol::production()?.refresh(previous, clock))
+}
+
+/// The caller holds the store lock from re-read through publication. A concurrent
+/// refresh already replaced the rejected pair if the current one differs.
+fn refresh_rejected(
+    bytes: &[u8],
+    rejected: &CodexCredential,
+    clock: &dyn Clock,
+    refresh: impl FnOnce(&Value) -> Result<Vec<u8>, CredentialError>,
+    publish: impl FnOnce(Vec<u8>) -> Result<(), CredentialError>,
+) -> Result<CodexCredential, CredentialError> {
+    match parse_credential(bytes, clock) {
+        Ok(current) if current != *rejected => return Ok(current),
+        Ok(_) | Err(CredentialError::Expired) => (),
+        Err(error) => return Err(error),
+    }
+    let previous: Value =
+        serde_json::from_slice(bytes).map_err(|_| CredentialError::Unavailable)?;
+    let updated = refresh(&previous)?;
+    let credential = parse_credential(&updated, clock)?;
+    publish(updated)?;
+    Ok(credential)
 }
 
 fn load_or_refresh(

@@ -216,7 +216,7 @@ Keep `session::STORE_VERSION` and the file header version in sync. Bump both
 for incompatible layout changes. `tests/session_format_guard.rs` pins the
 storage sources including the framed log codecs, context, reasoning and
 telemetry. The guard deliberately detects even compatible source changes.
-This build reads and writes **format 15**. Use a matching build to open an
+This build reads and writes **format 16**. Use a matching build to open an
 older session or start a new one. There is no migration on open.
 
 ## `--session` and `--turn` semantics (documented current behavior)

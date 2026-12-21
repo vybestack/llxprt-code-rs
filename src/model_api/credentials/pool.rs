@@ -31,6 +31,10 @@ impl<'a> CredentialPool<'a> {
         })
     }
 
+    pub(crate) fn into_names(self) -> Vec<String> {
+        self.buckets
+    }
+
     fn load(&self, index: usize, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         self.source.load(&self.buckets[index], clock)
     }
@@ -42,7 +46,9 @@ impl<'a> CredentialPool<'a> {
         for (index, bucket) in self.buckets.iter().enumerate() {
             match self.load(index, clock) {
                 Ok(credential) => return Ok((bucket, credential)),
-                Err(CredentialError::Unavailable) if !self.implicit => continue,
+                Err(CredentialError::Unavailable | CredentialError::Expired) if !self.implicit => {
+                    continue
+                }
                 Err(error) => return Err(error),
             }
         }

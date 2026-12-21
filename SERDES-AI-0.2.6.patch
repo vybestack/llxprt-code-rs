@@ -13570,10 +13570,10 @@ index ed106b6..9090fbc 100644
  }
  
 diff --git a/vendor/serdes-ai-models/src/error.rs b/vendor/serdes-ai-models/src/error.rs
-index 58b6fc1..52d6fc9 100644
+index 58b6fc1..a9ba4f3 100644
 --- a/vendor/serdes-ai-models/src/error.rs
 +++ b/vendor/serdes-ai-models/src/error.rs
-@@ -1,14 +1,247 @@
+@@ -1,14 +1,250 @@
  //! Model-related error types.
  
 +pub mod cause;
@@ -13801,7 +13801,10 @@ index 58b6fc1..52d6fc9 100644
 +
 +/// Whether a bounded provider body reads as a quota or billing hard stop.
 +fn quota_body(body: &str) -> bool {
-+    const MARKERS: [&str; 6] = [
++    const MARKERS: [&str; 9] = [
++        "usage_limit_reached",
++        "quota_exceeded",
++        "billing_hard_limit_reached",
 +        "insufficient_quota",
 +        "usage limit",
 +        "usage cap",
@@ -13825,7 +13828,7 @@ index 58b6fc1..52d6fc9 100644
      Http {
          /// HTTP status code.
          status: u16,
-@@ -19,7 +252,6 @@ pub enum ModelError {
+@@ -19,7 +255,6 @@ pub enum ModelError {
      },
  
      /// API-level error.
@@ -13833,7 +13836,7 @@ index 58b6fc1..52d6fc9 100644
      Api {
          /// Error message.
          message: String,
-@@ -27,69 +259,149 @@ pub enum ModelError {
+@@ -27,69 +262,149 @@ pub enum ModelError {
          code: Option<String>,
      },
  
@@ -14012,7 +14015,7 @@ index 58b6fc1..52d6fc9 100644
  }
  
  impl ModelError {
-@@ -97,14 +409,34 @@ impl ModelError {
+@@ -97,14 +412,34 @@ impl ModelError {
      #[must_use]
      pub fn is_retryable(&self) -> bool {
          match self {
@@ -14048,7 +14051,7 @@ index 58b6fc1..52d6fc9 100644
      /// Get the retry-after duration if applicable.
      #[must_use]
      pub fn retry_after(&self) -> Option<Duration> {
-@@ -199,18 +531,20 @@ impl ModelError {
+@@ -199,18 +534,20 @@ impl ModelError {
  
  impl From<reqwest::Error> for ModelError {
      fn from(err: reqwest::Error) -> Self {
@@ -14074,7 +14077,7 @@ index 58b6fc1..52d6fc9 100644
          }
      }
  }
-@@ -222,9 +556,19 @@ pub type ModelResult<T> = Result<T, ModelError>;
+@@ -222,9 +559,19 @@ pub type ModelResult<T> = Result<T, ModelError>;
  mod tests {
      use super::*;
  
@@ -14095,7 +14098,7 @@ index 58b6fc1..52d6fc9 100644
          assert!(ModelError::rate_limited(None).is_retryable());
          assert!(ModelError::Connection("failed".into()).is_retryable());
          assert!(ModelError::http(500, "Server error").is_retryable());
-@@ -244,16 +588,252 @@ mod tests {
+@@ -244,16 +591,252 @@ mod tests {
          let err = ModelError::rate_limited(None);
          assert_eq!(err.retry_after(), None);
  
@@ -30030,7 +30033,7 @@ index 0000000..45d03c3
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/client/mod.rs b/vendor/serdes-ai-responses/src/client/mod.rs
-index f90cc22..07ff657 100644
+index f90cc22..4927391 100644
 --- a/vendor/serdes-ai-responses/src/client/mod.rs
 +++ b/vendor/serdes-ai-responses/src/client/mod.rs
 @@ -6,20 +6,32 @@
@@ -30154,7 +30157,7 @@ index f90cc22..07ff657 100644
      /// Override the transport inferred from the URL scheme.
      ///
      /// Builder methods must be called before the model is shared (used to
-@@ -193,6 +247,19 @@ impl OpenResponsesModel {
+@@ -193,6 +247,52 @@ impl OpenResponsesModel {
          self
      }
  
@@ -30171,10 +30174,43 @@ index f90cc22..07ff657 100644
 +        self
 +    }
 +
++    /// Bind one stateless Codex HTTP attempt without mutating shared headers.
++    #[must_use]
++    pub fn codex_attempt(&self, bearer: &str, account: &str) -> Self {
++        let base = &self.inner;
++        assert!(base.codex_http && self.uses_http());
++        let mut headers = base.headers.clone();
++        headers.retain(|(name, _)| {
++            !name.eq_ignore_ascii_case("authorization")
++                && !name.eq_ignore_ascii_case("chatgpt-account-id")
++        });
++        Self {
++            inner: Arc::new(Inner {
++                model_name: base.model_name.clone(),
++                endpoint: base.endpoint.clone(),
++                transport: Transport::Http,
++                codex_http: true,
++                headers,
++                reasoning: base.reasoning.clone(),
++                prompt_cache_key: base.prompt_cache_key.clone(),
++                http: base.http.clone(),
++                profile: base.profile.clone(),
++                session: Mutex::new(Session {
++                    socket: None,
++                    previous_response_id: None,
++                    sent_requests: 0,
++                    scope: None,
++                }),
++            }),
++        }
++        .bearer(bearer)
++        .header("chatgpt-account-id", account)
++    }
++
      /// Authenticate with a bearer token (HTTP `Authorization` header, or the
      /// same header on the websocket handshake).
      #[must_use]
-@@ -214,6 +281,15 @@ impl OpenResponsesModel {
+@@ -214,6 +314,15 @@ impl OpenResponsesModel {
          self
      }
  
@@ -30190,7 +30226,7 @@ index f90cc22..07ff657 100644
      /// Configure reasoning (effort/summary) for every turn.
      #[must_use]
      pub fn with_reasoning(mut self, reasoning: ReasoningSettings) -> Self {
-@@ -284,10 +360,22 @@ async fn run_ws_turn(
+@@ -284,10 +393,22 @@ async fn run_ws_turn(
      sink: &mut dyn EventSink,
  ) -> Result<ResponseObject, ModelError> {
      let mut session = inner.session.lock().await;
@@ -30213,7 +30249,7 @@ index f90cc22..07ff657 100644
          // Reconnect if needed. A fresh socket means a fresh server-side
          // session, so continuation state from the old socket is void.
          if session.socket.is_none() {
-@@ -314,10 +402,12 @@ async fn run_ws_turn(
+@@ -314,10 +435,12 @@ async fn run_ws_turn(
              kind: "response.create",
              response: &request,
          };
@@ -30228,7 +30264,7 @@ index f90cc22..07ff657 100644
              Ok(()) => None,
              Err(e) => Some(if streamed_any {
                  AttemptOutcome::Failed(ModelError::Connection(e.to_string()))
-@@ -333,6 +423,14 @@ async fn run_ws_turn(
+@@ -333,6 +456,14 @@ async fn run_ws_turn(
  
          match outcome.expect("outcome set") {
              AttemptOutcome::Finished(response, _reason) => {
@@ -30243,7 +30279,7 @@ index f90cc22..07ff657 100644
                  session.previous_response_id = Some(response.id.clone());
                  session.sent_requests = messages.len();
                  return Ok(*response);
-@@ -346,7 +444,12 @@ async fn run_ws_turn(
+@@ -346,7 +477,12 @@ async fn run_ws_turn(
                  session.socket = None;
                  continue;
              }
@@ -30257,7 +30293,7 @@ index f90cc22..07ff657 100644
          }
      }
  
-@@ -366,6 +469,7 @@ async fn read_ws_events(
+@@ -366,6 +502,7 @@ async fn read_ws_events(
      sink: &mut dyn EventSink,
      streamed_any: &mut bool,
  ) -> AttemptOutcome {
@@ -30265,7 +30301,7 @@ index f90cc22..07ff657 100644
      loop {
          let message = match socket.next_message().await {
              Some(Ok(message)) => message,
-@@ -393,7 +497,12 @@ async fn read_ws_events(
+@@ -393,7 +530,12 @@ async fn read_ws_events(
              }
          };
          let text = match message {
@@ -30279,7 +30315,7 @@ index f90cc22..07ff657 100644
              WsStreamMessage::Close => {
                  if !*streamed_any {
                      tracing::warn!("close frame before any event; reconnecting");
-@@ -429,6 +538,11 @@ async fn read_ws_events(
+@@ -429,6 +571,11 @@ async fn read_ws_events(
              },
          };
  
@@ -30291,7 +30327,7 @@ index f90cc22..07ff657 100644
          // Capture the terminal response object before translation consumes
          // the event; the terminal model event must be the last one sent.
          let mut terminal: Option<(ResponseObject, FinishReason)> = None;
-@@ -445,7 +559,11 @@ async fn read_ws_events(
+@@ -445,7 +592,11 @@ async fn read_ws_events(
              _ => {}
          }
  
@@ -30304,7 +30340,7 @@ index f90cc22..07ff657 100644
              match translated {
                  Ok(event) => {
                      if sink.send(event).await.is_err() {
-@@ -472,7 +590,33 @@ fn build_request(
+@@ -472,7 +623,33 @@ fn build_request(
      previous_response_id: Option<String>,
      store: bool,
  ) -> Result<CreateResponseRequest, ModelError> {
@@ -30338,7 +30374,7 @@ index f90cc22..07ff657 100644
      let tools: Option<Vec<_>> = if params.tools.is_empty() {
          None
      } else {
-@@ -484,19 +628,35 @@ fn build_request(
+@@ -484,19 +661,35 @@ fn build_request(
                  .collect(),
          )
      };
@@ -30381,7 +30417,7 @@ index f90cc22..07ff657 100644
          stream: None,
          background: None,
          store: Some(store),
-@@ -506,41 +666,29 @@ fn build_request(
+@@ -506,41 +699,29 @@ fn build_request(
          metadata: None,
          user: None,
          truncation: None,
@@ -30435,7 +30471,7 @@ index f90cc22..07ff657 100644
      }
  }
  
-@@ -559,19 +707,46 @@ impl Model for OpenResponsesModel {
+@@ -559,19 +740,46 @@ impl Model for OpenResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -30484,7 +30520,7 @@ index f90cc22..07ff657 100644
          }
      }
  
-@@ -580,33 +755,51 @@ impl Model for OpenResponsesModel {
+@@ -580,33 +788,51 @@ impl Model for OpenResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -30544,7 +30580,7 @@ index f90cc22..07ff657 100644
      }
  
      fn profile(&self) -> &ModelProfile {
-@@ -620,7 +813,7 @@ fn response_from_events(
+@@ -620,7 +846,7 @@ fn response_from_events(
      model_name: &str,
      response_id: &str,
  ) -> ModelResponse {
@@ -30553,7 +30589,7 @@ index f90cc22..07ff657 100644
  
      let mut parts: Vec<serdes_ai_core::messages::ModelResponsePart> = Vec::new();
      let mut finish_reason = None;
-@@ -654,8 +847,8 @@ fn response_from_events(
+@@ -654,8 +880,8 @@ fn response_from_events(
                      request_tokens: complete.input_tokens,
                      response_tokens: complete.output_tokens,
                      total_tokens: match (complete.input_tokens, complete.output_tokens) {
@@ -30564,7 +30600,7 @@ index f90cc22..07ff657 100644
                      },
                      cache_creation_tokens: complete.cache_creation_tokens,
                      cache_read_tokens: complete.cache_read_tokens,
-@@ -665,6 +858,40 @@ fn response_from_events(
+@@ -665,6 +891,40 @@ fn response_from_events(
          }
      }
  
@@ -30605,7 +30641,7 @@ index f90cc22..07ff657 100644
      ModelResponse {
          parts,
          model_name: Some(model_name.to_string()),
-@@ -677,15 +904,271 @@ fn response_from_events(
+@@ -677,15 +937,271 @@ fn response_from_events(
      }
  }
  
@@ -30879,7 +30915,7 @@ index f90cc22..07ff657 100644
          let mut session = inner.session.lock().await;
  
          for _attempt in 0..MAX_ATTEMPTS {
-@@ -696,23 +1179,36 @@ impl OpenResponsesModel {
+@@ -696,23 +1212,36 @@ impl OpenResponsesModel {
                  0
              };
              let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
@@ -30927,7 +30963,7 @@ index f90cc22..07ff657 100644
                      .ok()
                      .map(|envelope| envelope.error.code)
                      .unwrap_or_default();
-@@ -721,13 +1217,16 @@ impl OpenResponsesModel {
+@@ -721,13 +1250,16 @@ impl OpenResponsesModel {
                      session.sent_requests = 0;
                      continue;
                  }
@@ -30949,7 +30985,7 @@ index f90cc22..07ff657 100644
              session.previous_response_id = Some(object.id.clone());
              session.sent_requests = messages.len();
              return Ok(ModelResponse {
-@@ -744,7 +1243,9 @@ impl OpenResponsesModel {
+@@ -744,7 +1276,9 @@ impl OpenResponsesModel {
                      response_tokens: usage.output_tokens,
                      total_tokens: usage.total_tokens,
                      cache_creation_tokens: None,
@@ -30960,7 +30996,7 @@ index f90cc22..07ff657 100644
                      details: None,
                  }),
                  vendor_id: Some(object.id),
-@@ -759,22 +1260,44 @@ impl OpenResponsesModel {
+@@ -759,22 +1293,49 @@ impl OpenResponsesModel {
      }
  }
  
@@ -30979,7 +31015,12 @@ index f90cc22..07ff657 100644
 +        )),
 +        ModelError::Api { message, code } => ModelError::Api {
 +            message: format!("{message}; accumulated {events} stream events (partial response is not completion)"),
-+            code,
++            // Only folded HTTP attempts know whether any output preceded the error.
++            code: match code.as_deref() {
++                Some("sse_provider_quota") if events == 0 => Some("sse_provider_quota_before_output".into()),
++                Some("sse_provider_quota") => Some("sse_provider_rate_limit_exceeded".into()),
++                _ => code,
++            },
 +        },
 +        other => other,
 +    }
@@ -31013,7 +31054,7 @@ index f90cc22..07ff657 100644
      let mut session = inner.session.lock().await;
  
      let response = loop {
-@@ -785,23 +1308,25 @@ async fn run_http_stream(
+@@ -785,23 +1346,25 @@ async fn run_http_stream(
              0
          };
          let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
@@ -31053,7 +31094,7 @@ index f90cc22..07ff657 100644
              .ok()
              .map(|envelope| envelope.error.code)
              .unwrap_or_default();
-@@ -810,32 +1335,113 @@ async fn run_http_stream(
+@@ -810,32 +1373,113 @@ async fn run_http_stream(
              session.sent_requests = 0;
              continue;
          }
@@ -31132,9 +31173,7 @@ index f90cc22..07ff657 100644
 +                return Err(ModelError::InvalidResponse(
 +                    "responses SSE: frame after DONE".to_string(),
 +                ));
-             }
--            let event: StreamEvent = serde_json::from_str(payload)
--                .map_err(|e| ModelError::InvalidResponse(e.to_string()))?;
++            }
 +            let event = match frame {
 +                sse::Frame::Control => continue,
 +                sse::Frame::Done if terminal_id.is_some() => {
@@ -31152,7 +31191,9 @@ index f90cc22..07ff657 100644
 +                return Err(ModelError::InvalidResponse(
 +                    "responses SSE: semantic event after terminal event".to_string(),
 +                ));
-+            }
+             }
+-            let event: StreamEvent = serde_json::from_str(payload)
+-                .map_err(|e| ModelError::InvalidResponse(e.to_string()))?;
 +            let adopted = lifecycle.validate(&event)?;
              if let StreamEvent::ResponseCompleted { response, .. }
              | StreamEvent::ResponseIncomplete { response, .. } = &event
@@ -31182,7 +31223,7 @@ index f90cc22..07ff657 100644
                  match translated {
                      Ok(event) => {
                          tx.send(Ok(event))
-@@ -846,14 +1452,196 @@ async fn run_http_stream(
+@@ -846,14 +1490,196 @@ async fn run_http_stream(
                          // Error delivered as a stream item; returning Ok
                          // avoids the task re-sending it.
                          let _ = tx.send(Err(error)).await;
@@ -31385,10 +31426,10 @@ index f90cc22..07ff657 100644
  }
 diff --git a/vendor/serdes-ai-responses/src/client/sse.rs b/vendor/serdes-ai-responses/src/client/sse.rs
 new file mode 100644
-index 0000000..775118f
+index 0000000..1cbe677
 --- /dev/null
 +++ b/vendor/serdes-ai-responses/src/client/sse.rs
-@@ -0,0 +1,899 @@
+@@ -0,0 +1,915 @@
 +//! Strict Responses SSE transport boundary. No payload text enters diagnostics.
 +use crate::types::{ResponseStatus, StreamEvent};
 +use serde::Deserialize;
@@ -31749,7 +31790,19 @@ index 0000000..775118f
 +    }
 +    ModelError::api_with_code(
 +        format!("responses SSE: provider error ({detail}); request not replayed"),
-+        format!("sse_provider_{category}"),
++        if [code, kind].into_iter().flatten().any(|id| {
++            matches!(
++                id,
++                "usage_limit_reached"
++                    | "insufficient_quota"
++                    | "quota_exceeded"
++                    | "billing_hard_limit_reached"
++            )
++        }) {
++            "sse_provider_quota".to_string()
++        } else {
++            format!("sse_provider_{category}")
++        },
 +    )
 +}
 +
@@ -32097,7 +32150,11 @@ index 0000000..775118f
 +                "type": "error", "status_code": 429, "error": {"code": code, "message": "SECRET"}
 +            });
 +            let (message, error_code) = api_failure(&payload.to_string());
-+            assert_eq!(error_code, "sse_provider_rate_limit_exceeded", "{code}");
++            let expected = match code {
++                "usage_limit_reached" | "insufficient_quota" => "sse_provider_quota",
++                _ => "sse_provider_rate_limit_exceeded",
++            };
++            assert_eq!(error_code, expected, "{code}");
 +            assert!(
 +                message.contains("provider error (rate_limit_exceeded"),
 +                "{message}"

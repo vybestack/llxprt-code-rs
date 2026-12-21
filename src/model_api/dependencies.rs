@@ -136,6 +136,9 @@ impl RuntimeDependencies {
         }
     }
 
+    pub(super) fn buckets(&self, names: Vec<String>) -> super::failover::Buckets {
+        super::failover::Buckets::new(self.credential_source.clone(), self.clock.clone(), names)
+    }
     pub(crate) fn credential_source(&self) -> &dyn CredentialSource {
         self.credential_source.as_ref()
     }
