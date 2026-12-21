@@ -83,7 +83,8 @@ fn cli_retains_only_current_and_previous_across_three_cuts() {
             f.run(home, None, &format!("add-{cycle}-{i}"), "done", None);
             inventory(home, cycle);
         }
-        f.window(home, 16384 + (cycle - 1) * 4096);
+        // Cuts keep the retained request bounded, so one window must cut every cycle.
+        f.window(home, 16384);
         f.run(home, None, &format!("cut-{cycle}"), "done", None);
         inventory(home, cycle + 1);
         llxprt_code_rs::session::log_file::verify(&home.join("code-rs-sessions"), "journal")
