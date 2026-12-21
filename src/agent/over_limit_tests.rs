@@ -4,6 +4,7 @@ mod accounting;
 mod assistant_framing;
 mod assistant_pairs;
 mod boundaries;
+mod bounded_cuts;
 mod diagnostics;
 mod effective_compaction;
 mod epochs;

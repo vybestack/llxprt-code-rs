@@ -276,31 +276,18 @@ fn pressure_sequence(sequence: usize, cycles: usize) {
     let f = Fixture::new(&format!("pressure-{sequence}"), "openai", 256);
     let seed = f.seed(262144);
     let mut cuts = Vec::new();
-    let mut prompts = Vec::new();
-    let mut turn = 1;
     for i in 0..cycles {
-        // A third straight cut leaves 43 messages even without narration:
-        // 8192 + 43 * (512 + 128) bytes of framing alone. Prompts, summaries
-        // and evidence then overflow the 49152-byte guard. Fork at the last
-        // promoted turn every other cut to repeat the same two input sizes
-        // without replacing the session or resetting its generation.
-        let fresh = i % 2 == 0;
-        if fresh {
-            prompts.clear();
-        }
+        let prior_groups = cuts.last().map_or(0, |s: &Sample| tool_groups(&s.posts[1]));
         f.window(seed.path(), 262144);
-        let additions = if fresh { 4 } else { 2 };
+        let additions = if i == 0 { 4 } else { 2 };
         for j in 0..additions {
             let id = format!("add-{i:04}-{j}");
-            let fork = (fresh && j == 0).then_some(turn);
-            let added = f.run(seed.path(), fork, &id, "done", None);
+            let added = f.run(seed.path(), None, &id, "done", None);
             assert_eq!(check_files(seed.path()), i as u64 + 1);
-            prompts.push(format!("Read fixture.txt and report {id}."));
             let body = std::str::from_utf8(&added.posts[1]).unwrap();
             assert_eq!(body.matches(&"n".repeat(12288)).count(), j + 1);
-            assert_eq!(tool_groups(&added.posts[1]), prompts.len());
+            assert_eq!(tool_groups(&added.posts[1]), prior_groups + j + 1);
         }
-        turn += additions + usize::from(!fresh);
         f.window(seed.path(), 16384);
         let id = format!("cycle-{i:04}");
         let s = f.run(seed.path(), None, &id, "done", Some(&format!("turn-{i}")));
@@ -310,14 +297,20 @@ fn pressure_sequence(sequence: usize, cycles: usize) {
             counter(&s.events.last().unwrap()["journal_io"], "rotations"),
             1
         );
-        prompts.push(format!("Read fixture.txt and report {id}."));
-        check_pressure_posts(&s, &prompts, &id);
+        println!(
+            "cycle={i} first POST bytes={} groups={}",
+            s.posts[0].len(),
+            tool_groups(&s.posts[0])
+        );
         let before = s.phase("model_call_before");
         let after = s.phase("model_call_after");
         println!("sequence={sequence} generation={generation} exit={} before={},{} call_peak={},{} compression_peak={} run_peak={}",
             s.phase("pre_exit")[0][LIVE], before[0][LIVE], before[1][LIVE], after[0][PEAK], after[1][PEAK],
             s.phase("requests_materialized")[0]["heap_phase_peak_live_bytes"], s.events.last().unwrap()["heap_peak_live_bytes"]);
         cuts.push(s);
+    }
+    for (i, cut) in cuts.iter().enumerate() {
+        check_pressure_posts(cut, i);
     }
     if cycles == 100 {
         // Format 14 publishes the seed inside preflight, between session_read
@@ -356,7 +349,15 @@ fn pressure_sequence(sequence: usize, cycles: usize) {
     }
 }
 
-fn check_pressure_posts(s: &Sample, prompts: &[String], id: &str) {
+fn check_pressure_posts(s: &Sample, i: usize) {
+    let id = format!("cycle-{i:04}");
+    let j = if i == 0 { 2 } else { 0 };
+    let prompts = [
+        "Read fixture.txt and report add-0000-0.".to_string(),
+        format!("Read fixture.txt and report add-{i:04}-{j}."),
+        format!("Read fixture.txt and report add-{i:04}-{}.", j + 1),
+        format!("Read fixture.txt and report {id}."),
+    ];
     let [first, second] =
         [0, 1].map(|i| serde_json::from_slice::<serde_json::Value>(&s.posts[i]).unwrap());
     let messages = first["messages"].as_array().unwrap();
@@ -380,8 +381,16 @@ fn check_pressure_posts(s: &Sample, prompts: &[String], id: &str) {
         .iter()
         .filter(|m| m["tool_calls"].is_array())
         .all(|m| m["content"] == ""));
-    assert_eq!(tool_groups(&s.posts[0]), prompts.len() - 1);
-    assert_eq!(tool_groups(&s.posts[1]), prompts.len());
+    assert_eq!(tool_groups(&s.posts[0]), 2);
+    assert_eq!(tool_groups(&s.posts[1]), 3);
+    let head = messages[2]["content"].as_str().unwrap();
+    assert!(head.contains("Earlier turns"));
+    if i > 0 {
+        assert!(head.contains(&format!("cycle-{:04}", i - 1)));
+    }
+    if i < 4 {
+        assert!(head.contains("add-0000-1"));
+    }
 }
 
 fn tool_groups(body: &[u8]) -> usize {

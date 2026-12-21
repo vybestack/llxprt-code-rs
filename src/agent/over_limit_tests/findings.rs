@@ -56,18 +56,28 @@ fn mandatory_history_rejection_calls_backend_exactly_once() {
         .clone();
     assert_eq!(requests.len(), 202);
     timestamps(&mut requests, "2026-10-04T03:12:08.269228001Z");
-    let before = requests.clone();
-    assert!(
-        !crate::agent::history::through_history(&mut requests, |h| turn.compact_provider_context(
-            &store,
-            &reserved,
-            h,
-            &[]
-        ))
+    let mut before = requests.clone();
+    // The 98 oldest identical prompts now fold. The shell, initial prompt,
+    // both recent turns and the current prompt retain their exact metadata.
+    let compact = |requests: &mut Vec<ModelRequest>| {
+        crate::agent::history::through_history(requests, |h| {
+            turn.compact_provider_context(&store, &reserved, h, &[])
+        })
         .unwrap()
+    };
+    assert!(compact(&mut requests));
+    assert_eq!(requests.len(), 8);
+    assert_eq!(requests[..2], before[..2]);
+    assert_eq!(requests[3..], before[197..]);
+    let reduced = requests.clone();
+    assert!(!compact(&mut requests));
+    assert_eq!(
+        requests, reduced,
+        "unaffected creation metadata stays exact"
     );
-    assert_eq!(requests, before, "unaffected creation metadata stays exact");
-    let error = crate::agent::history::through_history(&mut requests, |h| {
+    // The probe above did not publish a seed. Send the actual pinned prefix.
+    let turn = Turn::new(&agent).unwrap();
+    let error = crate::agent::history::through_history(&mut before, |h| {
         turn.first_completion(&store, &reserved, h, &crate::tools::tool_specs(false))
     })
     .unwrap_err();

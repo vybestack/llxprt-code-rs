@@ -3,6 +3,7 @@
 pub(super) mod content;
 mod diagnostics;
 mod executions;
+mod turns;
 
 use diagnostics::over_limit_message;
 
@@ -74,20 +75,24 @@ use crate::agent::{AgentError, LlmResult};
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 
 #[derive(Default)]
-pub(super) struct CompactionFacts {
+pub(super) struct CompactionFacts<'a> {
     summaries: std::collections::HashSet<String>,
     assistant_text_digests: std::collections::HashSet<[u8; 32]>,
-    checkpoint_summary: String,
+    // Borrow the prompt and summary metadata already owned by the cursor.
+    turns: &'a [crate::session::HistoryTurn],
     /// Some summarized turn still has nonempty narration besides its summary.
     narration_eligible: bool,
 }
 
-impl CompactionFacts {
+impl<'a> CompactionFacts<'a> {
     fn from_history(
         store: &SessionStore,
-        history: &crate::session::HistoryCursor,
+        history: &'a crate::session::HistoryCursor,
     ) -> Result<Self, crate::session::StoreError> {
-        let mut facts = Self::default();
+        let mut facts = Self {
+            turns: history,
+            ..Self::default()
+        };
         let mut charged = 0usize;
         let mut charge = |bytes: usize| -> Result<(), crate::session::StoreError> {
             charged = charged.saturating_add(bytes);
@@ -98,12 +103,12 @@ impl CompactionFacts {
             }
             Ok(())
         };
-        for (turn_index, turn) in history.iter().enumerate() {
-            facts.checkpoint_summary.clone_from(&turn.summary);
+        // Whole-turn folds need no archived rounds or narration digests.
+        for (turn_index, turn) in history.iter().enumerate().rev().take(turns::KEEP) {
             if turn.summary.is_empty() {
                 continue;
             }
-            charge(2 * turn.summary.len())?;
+            charge(turn.summary.len())?;
             facts.summaries.insert(turn.summary.clone());
             for ordinal in 0..turn.round_count {
                 let round = history.read_round(store, turn_index, ordinal)?;
@@ -329,7 +334,8 @@ impl super::Turn<'_> {
         }
         let results_changed = compact_observed_results(&mut candidate[current..], rounds, false);
         let tools = crate::tools::tool_specs(self.allow_shell);
-        let mut changed = history_changed || results_changed;
+        let (folded, head) = turns::fold(&mut candidate, current, history.turns);
+        let mut changed = folded || history_changed || results_changed;
         // Admitted results and completed summaries are the least destructive cut.
         // If they cannot fit (or a provider rejected an otherwise unchanged request),
         // reclaim older complete executions, never half of a call/result pair.
@@ -342,7 +348,7 @@ impl super::Turn<'_> {
         if !changed {
             return Ok(false);
         }
-        content::checkpoint_head(&mut candidate, &history);
+        content::checkpoint_head(&mut candidate, head);
         while crate::agent::round_budget_exceeded(&candidate, &tools, self.context_limit) {
             if !executions::elide_oldest(&mut candidate, &history) {
                 break;
