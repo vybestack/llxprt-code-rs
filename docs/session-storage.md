@@ -1,4 +1,4 @@
-# Session storage format 15
+# Session storage format 16
 
 A session has one encrypted, append-only log per generation. The CLI keeps the
 current generation and at most its immediate predecessor. For example, after
@@ -17,7 +17,7 @@ read the session. When a log already exists, a missing key is an error. The
 writer does not silently generate a replacement.
 
 Use `llxprt-code-rs --session-state-versions` to check support without opening
-a session. This build reads and writes only format 15. It refuses an existing
+a session. This build reads and writes only format 16. It refuses an existing
 session directory before creating a key or repairing a log. Use a matching
 build to read older sessions, or start a fresh session under another name.
 There is no conversion on open. The envelope's `session_dir` remains the
@@ -54,7 +54,7 @@ integers. Each file begins with this 64-byte header:
 | Byte offsets, inclusive | Contents |
 | --- | --- |
 | 0..7 | ASCII `LLXSLOG` and a zero byte |
-| 8..9 | Version 15 (`u16`) |
+| 8..9 | Version 16 (`u16`) |
 | 10..15 | Zero |
 | 16..31 | Random 16-byte file salt |
 | 32..39 | File generation (`u64`, nonzero) |
@@ -102,7 +102,7 @@ limit can still be too large when encoded in a record.
 | 2 `TurnStart` | 4 MiB | Branch, parent, turn, attempt, prompt, settings and workspace identity |
 | 3 `Message` | 64 MiB | System, user, assistant or tool-return message for request history |
 | 4 `SendIntent` | 8 KiB | Request identity, hashes, class, allowance, prefix and retry ordinal |
-| 5 `Reply` | 64 MiB | Admitted response, usage and ordered execution intents |
+| 5 `Reply` | 64 MiB | Admitted response, usage, ordered execution intents, and the serving and failed OAuth bucket names |
 | 6 `ToolStart` | 4 KiB | Call ID, name, argument digest and read-only flag |
 | 7 `ToolResult` | 64 MiB | Tool outcome, optional compact text and any sanitized admission with checkpoint and events |
 | 8 `Policy` | By payload | Render binding, digest floor, checkpoint, epoch, usage or copied evidence |
