@@ -532,18 +532,20 @@ mod tests {
                 crate::adapter::system_request("instructions")
             })
             .unwrap();
-        let round = super::super::over_limit_tests::compactable_round();
+        // The third message alone exceeds the 256 KiB cache, so each pass reads it from disk.
+        let mut round = super::super::over_limit_tests::compactable_round();
+        round.assistant = "x".repeat(256 * 1024 + 1);
         store.publish(&reserved, &[round]).unwrap();
         let base = store.pin_messages(&reserved).unwrap();
-        let count = store
+        let offsets = store
             .log()
             .unwrap()
             .history(&reserved.request)
             .unwrap()
             .offsets()
-            .len();
-        assert!(count >= 3);
-        let mut history = History::saved(base, prompts(5 - count)).unwrap();
+            .to_vec();
+        assert_eq!(offsets.len(), 3);
+        let mut history = History::saved(base, prompts(2)).unwrap();
         Arc::make_mut(&mut history.kept).append(&mut history.pending);
         let feed = history.feed();
 
@@ -552,18 +554,21 @@ mod tests {
         assert_eq!(first.len(), 5);
         assert_eq!(first, again, "a reissue reads the same pinned view");
 
-        // Damage the third record after the view was pinned and preflight read it.
-        let pos = store
-            .log()
-            .unwrap()
-            .history(&reserved.request)
-            .unwrap()
-            .offsets()[2]
-            .get();
         let pack = store.session_dir.with_extension("0001.log");
-        let mut bytes = std::fs::read(&pack).unwrap();
-        bytes[pos as usize + 28] ^= 0x40;
-        std::fs::write(pack, bytes).unwrap();
+        let original = std::fs::read(&pack).unwrap();
+        let damage = |index: usize| {
+            let mut bytes = original.clone();
+            bytes[offsets[index].get() as usize + 28] ^= 0x40;
+            std::fs::write(&pack, bytes).unwrap();
+        };
+        damage(0);
+        let replay = texts(feed.open().unwrap().as_mut()).unwrap();
+        assert_eq!(
+            first, replay,
+            "the pinned message keeps its authenticated bytes"
+        );
+
+        damage(2);
         // Failure on the last requested record must not turn into a verified end.
         let mut limited = Take::new(feed.source(), 3);
         assert!(limited.advance().unwrap());

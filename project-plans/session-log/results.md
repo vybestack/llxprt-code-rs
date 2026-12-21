@@ -44,6 +44,7 @@ fmt, `xtask quality`, `xtask compat`, coupling check (no feedback edges, empty l
 
 ## Known gaps
 
+- Each turn caches up to 128 frames (256 KiB) authenticated on first read. Later passes replay those bytes unchanged; the next disk read of a damaged record (including a new turn, reopen or read-only view) and `verify` detect the damage.
 - `compression_does_not_ratchet_live_heap` (ignored release probe) fails at its fixture before measuring anything: compaction leaves the request 1,093 bytes over a 49,152-byte guard. It fails the same way on main with format 13 (`b2dbfd74`, 1,094 bytes over), so it is a fixture or compaction limit issue that predates this change. Tracked separately.
 - Disk per abandoned sibling turn is about 49.8 KB for roughly 17 KB of prompt, tool output and answer, because a tool result is stored in both its `ToolResult` and its history `Message`, and an answer in both `Reply` and `Message`. This is 14 times smaller than format 13 (about 690 KB per sibling) and does not affect turn cost, but it can be halved by storing the history entry by reference.
 - Deadline tests with tight wall-clock limits (`process::descendant_pipes_past_deadline_return_timed_out`, `turn_deadline::cli_initial_silent_request_emits_timeout_and_releases_session`) failed once under load average 47 and pass serially.

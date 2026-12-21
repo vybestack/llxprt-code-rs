@@ -104,7 +104,10 @@ fn explicit_request_uses_existing_compactor_but_idle_turn_does_not_cut() {
 
 #[test]
 fn a_tampered_prefix_record_fails_recovery() {
-    let (_cwd, store, reserved) = recovery_store("damaged-message");
+    use crate::session::StoreError;
+
+    let (cwd, store, reserved) = recovery_store("damaged-message");
+    let id = SessionId::parse(&store.session_id).unwrap();
     let pos = store
         .log()
         .unwrap()
@@ -113,10 +116,26 @@ fn a_tampered_prefix_record_fails_recovery() {
         .offsets()[0]
         .get();
     let path = store.session_dir.with_extension("0001.log");
+    drop(store);
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[pos as usize + 28] ^= 1;
     std::fs::write(path, bytes).unwrap();
-    assert!(store.seal_messages(&reserved, 1).is_err());
-    drop(store);
-    assert!(SessionStore::load(&SessionId::parse("damaged-message").unwrap()).is_err());
+
+    let config = shared_config_home();
+    assert!(matches!(
+        SessionStore::load(&id),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(matches!(
+        SessionStore::open_in(&id, &config, Some(cwd.path()), true),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(matches!(
+        SessionStore::read_transcript_at(&id, &config),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(matches!(
+        SessionStore::verify_at(&id, &config),
+        Err(StoreError::Corrupt(_))
+    ));
 }

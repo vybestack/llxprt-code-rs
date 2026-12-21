@@ -124,7 +124,24 @@ fn no_replace(dir: &Dir, from: &str, to: &str) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn no_replace(dir: &Dir, from: &str, to: &str) -> io::Result<()> {
-    openat::rename_flags(dir, from, dir, to, libc::RENAME_NOREPLACE as i32)
+    let from = CString::new(from)?;
+    let to = CString::new(to)?;
+    let fd = dir.as_raw_fd();
+    // SAFETY: both C strings and the directory descriptor outlive the syscall.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            fd,
+            from.as_ptr(),
+            fd,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
