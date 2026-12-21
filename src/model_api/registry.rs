@@ -267,6 +267,13 @@ fn responses_transport_base(endpoint: &crate::profile::RedactedUrl) -> &str {
     endpoint.full().trim_end_matches('/')
 }
 
+/// The ChatGPT backend routes its prompt cache by the `session_id` header, as
+/// the Codex CLI sends it. With only the body `prompt_cache_key`, a resent
+/// prefix gets no cached tokens.
+pub(super) fn codex_cache_affinity(cache_key: Option<String>) -> Option<(&'static str, String)> {
+    cache_key.map(|key| ("session_id", key))
+}
+
 fn construct_anthropic(
     profile: &Profile,
     resolved: &crate::model_api::interpret::ResolvedProfile,
@@ -383,18 +390,20 @@ fn construct_codex(
         .collect();
 
     let user_agent = format!("llxprt-code-rs/{}", env!("CARGO_PKG_VERSION"));
+    let cache_key = (profile.ephemeral.prompt_caching
+        != Some(crate::profile::provider_settings::PromptCachingSetting::Off))
+    .then(|| session_id.id.clone());
     let mut model = OpenResponsesModel::new(draft.model(), draft.endpoint().responses_url())
         .codex_http()
-        .with_prompt_cache_key(
-            (profile.ephemeral.prompt_caching
-                != Some(crate::profile::provider_settings::PromptCachingSetting::Off))
-            .then(|| session_id.id.clone()),
-        )
+        .with_prompt_cache_key(cache_key.clone())
         .bearer(credential.access_token())
         .header("chatgpt-account-id", credential.account_id())
         .header("OpenAI-Beta", CODEX_RESPONSES_BETA)
         .header("originator", ORIGINATOR)
         .header("User-Agent", user_agent);
+    if let Some((name, value)) = codex_cache_affinity(cache_key) {
+        model = model.header(name, value);
+    }
     if let Some(reasoning) = draft.responses_reasoning() {
         model = model.with_reasoning(reasoning);
     }
