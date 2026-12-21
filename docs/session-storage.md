@@ -1,4 +1,4 @@
-# Session storage format 14
+# Session storage format 15
 
 A session has one encrypted, append-only log per generation. The CLI keeps the
 current generation and at most its immediate predecessor. For example, after
@@ -17,7 +17,7 @@ read the session. When a log already exists, a missing key is an error. The
 writer does not silently generate a replacement.
 
 Use `llxprt-code-rs --session-state-versions` to check support without opening
-a session. This build reads and writes only format 14. It refuses an existing
+a session. This build reads and writes only format 15. It refuses an existing
 session directory before creating a key or repairing a log. Use a matching
 build to read older sessions, or start a fresh session under another name.
 There is no conversion on open. The envelope's `session_dir` remains the
@@ -54,7 +54,7 @@ integers. Each file begins with this 64-byte header:
 | Byte offsets, inclusive | Contents |
 | --- | --- |
 | 0..7 | ASCII `LLXSLOG` and a zero byte |
-| 8..9 | Version 14 (`u16`) |
+| 8..9 | Version 15 (`u16`) |
 | 10..15 | Zero |
 | 16..31 | Random 16-byte file salt |
 | 32..39 | File generation (`u64`, nonzero) |
@@ -74,7 +74,7 @@ length. There is no padding between frames.
 | 16..27 | Random 12-byte nonce |
 | Next `N` | Encrypted JSON body |
 | Next 16 | AES-256-GCM authentication tag |
-| Last 8 | `N` again (`u32`), then ASCII `SL14` |
+| Last 8 | `N` again (`u32`), then ASCII `SL15` |
 
 The repeated length and magic allow a backward walk from the end. A nonzero
 back link points to an earlier record in the same file. For example, a
@@ -82,7 +82,7 @@ back link points to an earlier record in the same file. For example, a
 The physical authentication chain always follows append order, across branches.
 
 [Key derivation](../src/session/log_file/key.rs) uses HKDF-SHA256 with the
-32-byte user key, the file salt and the info bytes `llxprt/session-log/v14`
+32-byte user key, the file salt and the info bytes `llxprt/session-log/v15`
 followed by a zero byte and the session name. Each record gets a new OS-random
 nonce. [The codec](../src/session/log_file/frame.rs) authenticates the file
 header, record header, absolute record offset (`u64`) and preceding physical
@@ -104,7 +104,7 @@ limit can still be too large when encoded in a record.
 | 4 `SendIntent` | 8 KiB | Request identity, hashes, class, allowance, prefix and retry ordinal |
 | 5 `Reply` | 64 MiB | Admitted response, usage and ordered execution intents |
 | 6 `ToolStart` | 4 KiB | Call ID, name, argument digest and read-only flag |
-| 7 `ToolResult` | 64 MiB | Tool outcome, compact result and any sanitized admission with checkpoint and events |
+| 7 `ToolResult` | 64 MiB | Tool outcome, optional compact text and any sanitized admission with checkpoint and events |
 | 8 `Policy` | By payload | Render binding, digest floor, checkpoint, epoch, usage or copied evidence |
 | 9 `Telemetry` | 1 MiB | Terminal observations or tagged retry and rejection entries |
 | 10 `TurnEnd` | 8 MiB | Outcome, totals and links for the attempt |
@@ -117,8 +117,11 @@ in a reply, with IDs of at most 256 bytes and tool names of at most 64 bytes.
 The `SessionState` view validator allows up to 4,096 branches and 20,000 tool
 entries. The [turn byte budgets](../src/limits.rs) allow 1 MiB each of assistant
 content and arguments, and 16 MiB of tool output. Raw quarantine bytes never
-enter the log. Sanitized evidence can be read by range; the live tool output
-field is omitted from serialized tool records.
+enter the log. The return `Message` stores the live text. Its `back` link points
+to the `ToolResult`, which stores compact text only when the two differ.
+Evidence reads follow the admission chain to each return `Message`, then its
+authenticated `back` link to the admission metadata. A drop verdict keeps the
+sanitized evidence in the admission because the message contains only a stub.
 
 ## When a turn becomes durable
 
@@ -162,7 +165,8 @@ transcript can preview the checked prefix of a torn append without changing it.
 
 The store [replays the suffix](../src/session/log_file/recover.rs) after the
 last head. A valid `TurnEnd` missing its `Head` needs only that head. An
-unresolved send or tool start yields an interrupted attempt. Recovery never
+unresolved send or tool start yields an interrupted attempt. A `ToolResult`
+without its return `Message` leaves the call pending and publishes no evidence. Recovery never
 reissues the old permit or invents a tool result. A complete, nonblank
 conversation stop and its message without terminal telemetry can be finalized
 locally by a matching turn, parent and prompt. Otherwise the writer closes an

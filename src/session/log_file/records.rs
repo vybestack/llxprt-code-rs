@@ -211,21 +211,40 @@ pub struct ToolStart {
     pub read_only: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ToolResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) admission: Option<Admission>,
     pub id: String,
     pub ok: bool,
     pub refused: bool,
-    pub compact: String,
-    /// Admitted, sanitized output only. Never persist quarantined bytes.
-    pub live: Option<String>,
+    /// Omitted when the linked return Message already contains this text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact: Option<String>,
 }
 
-/// For pass and digest verdicts the admitted bytes already live in the result.
+impl ToolResult {
+    /// Read the exact text written by tool_return_request, including unprefixed errors.
+    pub(super) fn live_text(&self, message: Message) -> Option<String> {
+        use serdes_ai::core::{messages::ToolReturnContent, ModelRequestPart};
+        let mut parts = message.parts.into_iter();
+        let ModelRequestPart::ToolReturn(part) = parts.next()? else {
+            return None;
+        };
+        if parts.next().is_some() || part.tool_call_id.as_deref() != Some(&self.id) {
+            return None;
+        }
+        match part.content {
+            ToolReturnContent::Text { content } if self.ok => Some(content),
+            ToolReturnContent::Error { error } if !self.ok => Some(error.message),
+            _ => None,
+        }
+    }
+}
+
+/// For pass and digest verdicts the admitted bytes live in the return Message.
 /// A drop stub must never replace the evidence in a range read.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Admission {
     pub(crate) previous: Option<Offset>,
     pub(crate) checkpoint: super::ContextCheckpoint,

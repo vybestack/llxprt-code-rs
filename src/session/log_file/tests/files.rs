@@ -12,7 +12,7 @@ fn fixed_frame_and_derivation() {
     let key = std::array::from_fn(|i| i as u8);
     assert_eq!(
         key::derive(&key, &header().salt, "alpha").as_slice(),
-        hex("ea247b0c8c1104c0d8376a51e4fb15a3c644be03399c302211e4528427df2b4c")
+        hex("4334350552ea4f1cf6e8ed5de8e1defea4915f6c3b3f2cbb381363ba3005c191")
     );
     let frame = Frame::fixed(header(), key, std::array::from_fn(|i| i as u8)).unwrap();
     assert_eq!(
@@ -20,8 +20,8 @@ fn fixed_frame_and_derivation() {
         hex(concat!(
             "05000000030000004000000000000000000102030405060708090a0b",
             "2f67ba77aa",
-            "bc3fa45947aa180c78e0d70bd697856f",
-            "05000000534c3134"
+            "bb34cf311dd5b76935c6f9b7ce3cd47c",
+            "05000000534c3135"
         ))
     );
 }

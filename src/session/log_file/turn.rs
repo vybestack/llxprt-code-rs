@@ -130,8 +130,7 @@ impl Store {
             id: call.id.clone(),
             ok: call.ok,
             refused: call.refused,
-            compact: call.result.clone(),
-            live: (call.result_live != call.result).then(|| call.result_live.clone()),
+            compact: (call.result != call.result_live).then(|| call.result.clone()),
         };
         batch.push(&result)?;
         let message = tool_return_request(&call.name, &call.id, call.ok, &call.result_live);
