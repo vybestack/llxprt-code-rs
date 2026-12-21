@@ -33,9 +33,26 @@ fn chat_effort_wire_format_and_socket_timeout_parse_strictly() {
         chat(json!({"socket-timeout": 600000, "stream-first-response-timeout-ms": 600000}))
             .unwrap();
     assert_eq!(profile.ephemeral.timeout_ms, Some(600000));
-    let error = chat(json!({"socket-timeout": 600000, "stream-first-response-timeout-ms": 30000}))
-        .unwrap_err();
-    assert!(error.contains("must agree"), "{error}");
+    // Stock profiles set both with different values: the socket timeout of the
+    // original CLI and its first-response watchdog. The single request timeout
+    // follows the first-response value when it is armed, else the socket value.
+    let profile =
+        chat(json!({"socket-timeout": 600000, "stream-first-response-timeout-ms": 1800000}))
+            .unwrap();
+    assert_eq!(profile.ephemeral.timeout_ms, Some(1800000));
+    let profile =
+        chat(json!({"socket-timeout": 600000, "stream-first-response-timeout-ms": 30000})).unwrap();
+    assert_eq!(profile.ephemeral.timeout_ms, Some(30000));
+    for disabled in [-1, 0] {
+        let profile =
+            chat(json!({"socket-timeout": 600000, "stream-first-response-timeout-ms": disabled}))
+                .unwrap();
+        assert_eq!(profile.ephemeral.timeout_ms, Some(600000), "{disabled}");
+    }
+    let profile = chat(json!({"socket-timeout": 600000})).unwrap();
+    assert_eq!(profile.ephemeral.timeout_ms, Some(600000));
+    let profile = chat(json!({"stream-first-response-timeout-ms": -1})).unwrap();
+    assert_eq!(profile.ephemeral.timeout_ms, None);
     let error = chat(json!({"socket-timeout": 0})).unwrap_err();
     assert!(error.contains("positive integer"), "{error}");
 

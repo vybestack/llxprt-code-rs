@@ -3,6 +3,29 @@
 use super::EphemeralSettings;
 use serde_json::Value;
 
+fn socket_timeout(value: &Value, name: &str) -> Result<u64, String> {
+    value
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("profile {name:?}: 'socket-timeout' must be a positive integer"))
+}
+
+/// The request timeout follows an armed `stream-first-response-timeout-ms`,
+/// else `socket-timeout`. Stock profiles set both, often to different values,
+/// because they are separate watchdogs in llxprt-code.
+pub(super) fn resolve_timeout(
+    settings: &mut EphemeralSettings,
+    map: &std::collections::BTreeMap<String, Value>,
+    name: &str,
+) -> Result<(), String> {
+    if settings.timeout_ms.is_none() {
+        if let Some(value) = map.get("socket-timeout") {
+            settings.timeout_ms = Some(socket_timeout(value, name)?);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn parse(
     settings: &mut EphemeralSettings,
     key: &str,
@@ -10,23 +33,14 @@ pub(super) fn parse(
     name: &str,
 ) -> Result<bool, String> {
     if key == "socket-timeout" {
-        // The llxprt-code socket timeout bounds the same provider request as
-        // `stream-first-response-timeout-ms` here; both spellings must agree.
-        let n = value
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| format!("profile {name:?}: '{key}' must be a positive integer"))?;
+        // llxprt-code's HTTP socket timeout. This CLI has one request timeout,
+        // so it applies only when no first-response timeout is armed; see
+        // [`resolve_timeout`].
+        let n = socket_timeout(value, name)?;
         crate::limits::validate_timeout(Some(std::time::Duration::from_millis(n)))?;
-        if settings.timeout_ms.is_some_and(|existing| existing != n) {
-            return Err(format!(
-                "profile {name:?}: 'socket-timeout' and 'stream-first-response-timeout-ms' must agree"
-            ));
-        }
-        settings.timeout_ms = Some(n);
         return Ok(true);
     }
     if key == "stream-first-response-timeout-ms" {
-        let previous = settings.timeout_ms;
         settings.timeout_ms = match (value.as_i64(), value.as_u64()) {
             (Some(-1), _) | (_, Some(0)) => None,
             (_, Some(n)) => {
@@ -39,11 +53,6 @@ pub(super) fn parse(
                 ))
             }
         };
-        if previous.is_some() && previous != settings.timeout_ms {
-            return Err(format!(
-                "profile {name:?}: 'socket-timeout' and 'stream-first-response-timeout-ms' must agree"
-            ));
-        }
         return Ok(true);
     }
     if !matches!(

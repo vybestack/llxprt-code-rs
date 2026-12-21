@@ -35,8 +35,9 @@ pub(crate) fn is_safe_tool_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-/// Exclusive request timeout limit, independent of session ownership.
-pub const REQUEST_TIMEOUT_LIMIT_SECONDS: u64 = 3540;
+/// Exclusive request timeout limit. A session holds its lock for the whole run,
+/// so the only bound is a sanity cap on obviously wrong values.
+pub const REQUEST_TIMEOUT_LIMIT_SECONDS: u64 = 86_400;
 
 pub fn validate_timeout(timeout: Option<std::time::Duration>) -> Result<(), String> {
     let max = REQUEST_TIMEOUT_LIMIT_SECONDS;
