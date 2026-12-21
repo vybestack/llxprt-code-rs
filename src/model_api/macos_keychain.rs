@@ -15,7 +15,6 @@ const KEYCHAIN_LOAD_BOUND: Duration = Duration::from_secs(10);
 
 pub(crate) struct MacOsCredentialSource {
     pub(crate) transcript: bool,
-    pub(crate) root: std::path::PathBuf,
 }
 
 impl CredentialSource for MacOsCredentialSource {
@@ -23,67 +22,21 @@ impl CredentialSource for MacOsCredentialSource {
         read_bounded(CODEX_SERVICE, "codex:*", list_accounts, KEYCHAIN_LOAD_BOUND)
     }
 
-    fn refresh(
-        &self,
-        bucket: &str,
-        rejected: &CodexCredential,
-        clock: &dyn Clock,
-    ) -> Result<CodexCredential, CredentialError> {
-        use super::local_oauth::{exchange, refresh_rejected, store::LockedStore};
-        // Share only the process lock with local OAuth. Credentials stay in Keychain.
-        let guard = LockedStore::open(&self.root)?;
-        let account = format!("codex:{bucket}");
-        let old = self.read(&account)?;
-        let target = account.clone();
-        refresh_rejected(
-            &old,
-            rejected,
-            clock,
-            |previous| exchange(previous, clock),
-            |new| {
-                // Retain the lock in the worker even if a prompt times out. Another
-                // client may not use our lock, so check for a concurrent login too.
-                let expected = old.clone();
-                read_bounded(
-                    CODEX_SERVICE,
-                    &account,
-                    move || {
-                        let _lock = guard;
-                        if read_generic_password(CODEX_SERVICE, &target)? != expected {
-                            return Err(CredentialError::Unavailable);
-                        }
-                        security_framework::passwords::set_generic_password(
-                            CODEX_SERVICE,
-                            &target,
-                            &new,
-                        )
-                        .map_err(|_| CredentialError::Unavailable)
-                    },
-                    KEYCHAIN_LOAD_BOUND,
-                )
-            },
-        )
-    }
-
     fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
-        parse_credential(&self.read(&format!("codex:{bucket}"))?, clock)
-    }
-}
-
-impl MacOsCredentialSource {
-    fn read(&self, account: &str) -> Result<Vec<u8>, CredentialError> {
+        let account = format!("codex:{bucket}");
         if !self.transcript {
             eprintln!(
                 "loading macOS keychain credential (service={CODEX_SERVICE}, account={account}); this can block on an authorization prompt"
             );
         }
-        let lookup = account.to_owned();
-        read_bounded(
+        let lookup = account.clone();
+        let bytes = read_bounded(
             CODEX_SERVICE,
-            account,
+            &account,
             move || read_generic_password(CODEX_SERVICE, &lookup),
             KEYCHAIN_LOAD_BOUND,
-        )
+        )?;
+        parse_credential(&bytes, clock)
     }
 }
 

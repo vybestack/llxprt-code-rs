@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 mod protocol;
-pub(super) mod store;
+mod store;
 
 pub(crate) struct LocalCredentialSource {
     root: PathBuf,
@@ -31,7 +31,7 @@ impl CredentialSource for LocalCredentialSource {
         }
     }
 
-    fn refresh(
+    fn recover_rejected(
         &self,
         _: &str,
         rejected: &CodexCredential,
@@ -57,13 +57,13 @@ impl CredentialSource for LocalCredentialSource {
     }
 }
 
-pub(super) fn exchange(previous: &Value, clock: &dyn Clock) -> Result<Vec<u8>, CredentialError> {
+fn exchange(previous: &Value, clock: &dyn Clock) -> Result<Vec<u8>, CredentialError> {
     block_on(protocol::Protocol::production()?.refresh(previous, clock))
 }
 
 /// The caller holds the store lock from re-read through publication. A concurrent
 /// refresh already replaced the rejected pair if the current one differs.
-pub(super) fn refresh_rejected(
+fn refresh_rejected(
     bytes: &[u8],
     rejected: &CodexCredential,
     clock: &dyn Clock,

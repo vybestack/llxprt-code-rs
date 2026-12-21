@@ -20,7 +20,7 @@ struct Request {
 struct Binding {
     name: String,
     credential: CodexCredential,
-    refreshed: bool,
+    retried_auth: bool,
     throttled: bool,
 }
 
@@ -53,7 +53,7 @@ impl Buckets {
                     request.active = Some(Binding {
                         name,
                         credential,
-                        refreshed: false,
+                        retried_auth: false,
                         throttled: false,
                     });
                     return Ok(());
@@ -93,13 +93,13 @@ impl BucketControl for Buckets {
             active.throttled = true;
             return Ok(Reissue::Backoff);
         }
-        if rejection == Rejection::Auth && !active.refreshed {
+        if rejection == Rejection::Auth && !active.retried_auth {
             if let Ok(updated) =
                 self.source
-                    .refresh(&active.name, &active.credential, self.clock.as_ref())
+                    .recover_rejected(&active.name, &active.credential, self.clock.as_ref())
             {
                 active.credential = updated;
-                active.refreshed = true;
+                active.retried_auth = true;
                 return Ok(Reissue::Immediate);
             }
         }

@@ -65,6 +65,33 @@ fn in_memory_source_uses_injected_clock_and_exact_parser() {
 }
 
 #[test]
+fn native_recovery_requires_a_different_unexpired_access_token() {
+    let owner = fake_keychain::FakeKeychain::default();
+    let source = owner.other_client();
+    let clock = FixedClock(1_000);
+    let mut item = valid_value();
+    owner.write("one", &item);
+    let rejected = source.load("one", &clock).unwrap();
+    let recover = || source.recover_rejected("one", &rejected, &clock);
+    assert_eq!(recover(), Err(CredentialError::Unavailable));
+
+    item["account_id"] = "other-account".into();
+    owner.write("one", &item);
+    assert_eq!(recover(), Err(CredentialError::Unavailable));
+
+    item["access_token"] = "replacement".into();
+    item["expiry"] = 900.into();
+    owner.write("one", &item);
+    assert_eq!(recover(), Err(CredentialError::Expired));
+
+    item["expiry"] = 1_031.into();
+    owner.write("one", &item);
+    assert_eq!(recover(), parse_value(&item));
+    assert_eq!(source.reads(), ["one"; 5]);
+    source.assert_no_writes();
+}
+
+#[test]
 fn total_encoded_size_accepts_exact_cap_and_rejects_plus_one() {
     let mut bytes = serde_json::to_vec(&valid_value()).unwrap();
     let closing = bytes.pop().unwrap();

@@ -105,13 +105,20 @@ pub(crate) trait CredentialSource: Send + Sync {
     }
 
     fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError>;
-    fn refresh(
+
+    /// LLxprt Code owns Keychain refresh and rotation. Only a source that owns
+    /// its store (local OAuth) may exchange tokens instead of just re-reading.
+    fn recover_rejected(
         &self,
-        _bucket: &str,
-        _previous: &CodexCredential,
-        _clock: &dyn Clock,
+        bucket: &str,
+        rejected: &CodexCredential,
+        clock: &dyn Clock,
     ) -> Result<CodexCredential, CredentialError> {
-        Err(CredentialError::Unavailable)
+        let current = self.load(bucket, clock)?;
+        if current.access_token == rejected.access_token {
+            return Err(CredentialError::Unavailable);
+        }
+        Ok(current)
     }
 }
 
@@ -384,5 +391,7 @@ fn is_header_value_byte(byte: u8) -> bool {
     (32..=126).contains(&byte)
 }
 
+#[cfg(test)]
+pub(super) mod fake_keychain;
 #[cfg(test)]
 mod tests;

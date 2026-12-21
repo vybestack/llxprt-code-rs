@@ -1,33 +1,19 @@
 use super::tests::{codex_turn_sse_payload, read_codex_request};
 use super::*;
 use crate::agent::{AgentError, CodingAgent};
-use crate::model_api::credentials::{
-    parse_credential, Clock, CodexCredential, CredentialError, CredentialSource, SystemClock,
-};
+use crate::model_api::credentials::{fake_keychain::FakeKeychain, SystemClock};
 use crate::model_api::failover::Buckets;
 use crate::session::{SessionId, SessionStore};
 use std::io::Write;
 use std::sync::Arc;
 
-struct Fake(bool);
-
-impl CredentialSource for Fake {
-    fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
-        if self.0 && bucket == "two" {
-            return Err(CredentialError::Unavailable);
-        }
-        let value = serde_json::json!({"access_token":format!("fake-{bucket}"),
-            "account_id":format!("pair-{bucket}"),"expiry":i64::MAX,"token_type":"Bearer"});
-        parse_credential(&serde_json::to_vec(&value).unwrap(), clock)
-    }
-    fn refresh(
-        &self,
-        bucket: &str,
-        _: &CodexCredential,
-        clock: &dyn Clock,
-    ) -> Result<CodexCredential, CredentialError> {
-        self.load(&format!("{bucket}-new"), clock)
-    }
+fn item(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "access_token": format!("fake-{name}"),
+        "account_id": format!("pair-{name}"),
+        "expiry": i64::MAX,
+        "token_type": "Bearer"
+    })
 }
 
 fn status(code: u16, body: &str) -> String {
@@ -48,6 +34,7 @@ fn sse_quota(partial: bool) -> String {
 }
 
 struct Fixture {
+    source: Arc<FakeKeychain>,
     root: tempfile::TempDir,
     id: SessionId,
     url: String,
@@ -56,6 +43,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(replies: Vec<String>) -> Self {
+        Self::with_external_update(replies, false)
+    }
+
+    fn with_external_update(replies: Vec<String>, update_one: bool) -> Self {
+        let owner = FakeKeychain::default();
+        let source = Arc::new(owner.other_client());
+        owner.write("one", &item("one"));
+        owner.write("three", &item("three"));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/responses", listener.local_addr().unwrap());
         let server = crate::test_loopback::spawn(listener, move |listener| {
@@ -82,12 +77,16 @@ impl Fixture {
                 assert_eq!(headers.matches("chatgpt-account-id:").count(), 1);
                 assert!(!body.contains("fake-"));
                 assert!(!body.contains("pair-"));
+                if update_one && seen.is_empty() {
+                    owner.write("one", &item("one-new"));
+                }
                 seen.push(name);
                 stream.write_all(payload.as_bytes()).unwrap();
             }
             seen
         });
         Self {
+            source,
             root: tempfile::tempdir().unwrap(),
             id: SessionId::fresh(),
             url,
@@ -100,8 +99,11 @@ impl Fixture {
         let reserved = store
             .start_request(None, None, "prompt", self.root.path())
             .unwrap();
+        if !missing {
+            self.source.other_client().write("two", &item("two"));
+        }
         let buckets = Buckets::new(
-            Arc::new(Fake(missing)),
+            self.source.clone(),
             Arc::new(SystemClock),
             ["one", "two", "three"].map(String::from).to_vec(),
         );
@@ -115,7 +117,9 @@ impl Fixture {
             );
         let backend = ResponsesBackend::new(model, ModelSettings::default()).with_buckets(buckets);
         let agent = CodingAgent::with_backend(Box::new(backend), self.root.path().into(), false);
-        agent.run(&store, &reserved)?;
+        let result = agent.run(&store, &reserved);
+        self.source.assert_no_writes();
+        result?;
         if missing {
             let report = store.log().unwrap().codex_bucket().unwrap();
             assert_eq!(report.failed.to_string(), "one: quota, two: missing");
@@ -146,11 +150,14 @@ fn missing_bucket_is_reported_without_a_send() {
 
 #[test]
 fn exhausted_is_typed_and_never_contains_provider_prose() {
-    let f = Fixture::new(vec![
-        status(401, "private"),
-        status(403, "private"),
-        sse_quota(false),
-    ]);
+    let f = Fixture::with_external_update(
+        vec![
+            status(401, "private"),
+            status(403, "private"),
+            sse_quota(false),
+        ],
+        true,
+    );
     let error = f.run(true).unwrap_err();
     assert_eq!(error.envelope_code, Some("model-buckets-exhausted"));
     assert!(error
@@ -159,6 +166,7 @@ fn exhausted_is_typed_and_never_contains_provider_prose() {
     assert!(!error.message.contains("private"));
     assert!(!error.message.contains("fake-"));
     assert!(!error.message.contains("pair-"));
+    assert_eq!(f.source.reads(), ["one", "one", "two", "three"]);
     assert_eq!(f.server.join().unwrap(), ["one", "one-new", "three"]);
 }
 
@@ -225,9 +233,24 @@ fn rebound_credentials_are_checked_before_admitting_output() {
 }
 
 #[test]
-fn refresh_can_recover_without_switching_buckets() {
-    let f = Fixture::new(vec![status(403, ""), codex_turn_sse_payload(0)]);
+fn unchanged_native_item_advances_after_one_reread() {
+    for code in [401, 403] {
+        let f = Fixture::new(vec![status(code, ""), codex_turn_sse_payload(0)]);
+        f.run(false).unwrap();
+        assert_eq!(f.source.reads(), ["one", "one", "two"]);
+        assert_eq!(f.server.join().unwrap(), ["one", "two"]);
+        let store = SessionStore::load_at(&f.id, f.root.path()).unwrap();
+        let report = store.log().unwrap().codex_bucket().unwrap();
+        assert_eq!(report.name, "two");
+        assert_eq!(report.failed.to_string(), "one: auth");
+    }
+}
+
+#[test]
+fn external_update_retries_the_same_bucket_with_the_new_pair() {
+    let f = Fixture::with_external_update(vec![status(401, ""), codex_turn_sse_payload(0)], true);
     f.run(false).unwrap();
+    assert_eq!(f.source.reads(), ["one", "one"]);
     assert_eq!(f.server.join().unwrap(), ["one", "one-new"]);
 }
 
