@@ -66,6 +66,21 @@ The median growth limits are 256 KiB live, 512 KiB for each call and the full pr
 
 With older completed turns folded into the checkpoint, the probe no longer branches. Five linear sessions each ran 100 compressions (generation 2 to 101) in release. POST bodies grew from 6,347 B and 6,974 B at the first cuts to a fixed 15.4 KB and 16.0 KB once the 8 KiB fold cap filled, and stayed there through generation 101. Live heap at exit was 27,136 B for every cut, the peak during preflight and compression stayed at 425.3 KB to 425.4 KB, and the call peaks stayed at 272.8 KB and 289.7 KB. Log: the worktree's ignored `target/tmp/release-435/run.log`.
 
+## Active history (streamed upload)
+
+`active_input_scaling` grows the selected history and sends one request per size, in release on `024cc429`. Five alternating repeats per size; medians.
+
+| Route | Target tokens | POST bytes | Live heap before POST | Peak during call | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| OpenAI Chat | 32,768 | 56,004 | 350,082 | 518,055 | 12.4 MB |
+| OpenAI Chat | 131,072 | 272,370 | 597,666 | 772,416 | 12.7 MB |
+| OpenAI Chat | 245,760 | 532,020 | 821,644 | 1,003,448 | 12.9 MB |
+| OpenAI Responses | 32,768 | 55,763 | 348,633 | 509,357 | 12.6 MB |
+| OpenAI Responses | 131,072 | 270,879 | 596,127 | 763,648 | 12.9 MB |
+| OpenAI Responses | 245,760 | 529,029 | 820,122 | 994,700 | 13.0 MB |
+
+The send itself streams: the extra memory during the call stays at 168 KB to 182 KB while the body grows from 56 KB to 532 KB. Live heap before the POST grows about one byte per byte of body, because a reservation loads every earlier turn's prompt and final answer (`prior_turns`), and this fixture puts the padding in those answers. Anthropic waits for its OAuth route (#439). Codex over WebSocket sends a delta within one process, but the first send of each process builds the whole active history as one frame of at most 128 MiB.
+
 ## Known gaps
 
 - Each turn caches up to 128 frames (256 KiB) authenticated on first read. Later passes replay those bytes unchanged; the next disk read of a damaged record (including a new turn, reopen or read-only view) and `verify` detect the damage.
