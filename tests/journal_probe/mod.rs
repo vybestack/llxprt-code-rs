@@ -266,13 +266,14 @@ pub fn identical(first: &Sample, second: &Sample) {
 
 pub const DEPTHS: &[usize] = &[1, 40, 80, 161, 310, 640];
 
-fn check_files(home: &Path) {
+pub fn check_files(home: &Path) -> u64 {
     let root = home.join("code-rs-sessions");
     assert_eq!(llxprt_code_rs::session::STORE_VERSION, 14);
     let logs = llxprt_code_rs::session::log_file::discover(&root, "journal").unwrap();
     assert!((1..=2).contains(&logs.len()));
     assert!(root.join(".key").is_file());
     assert_eq!(fs::read_dir(root).unwrap().count(), logs.len() + 1);
+    *logs.last().unwrap()
 }
 
 fn seed_siblings(home: &Path, cwd: &Path, range: std::ops::Range<usize>, answer: &str) {
