@@ -38,7 +38,7 @@ fn killed_owner_releases_lock() {
     const CHILD: &str = "LLXPRT_TEST_SESSION_LOG_OWNER";
     if let Some(root) = env::var_os(CHILD) {
         let _owner = LogFile::open(Path::new(&root), "alpha", 1).unwrap();
-        writeln!(io::stdout(), "\nlocked").unwrap();
+        println!("\nlocked");
         io::stdout().flush().unwrap();
         // EOF also releases the lock if the parent fails before killing us.
         let _ = io::stdin().read_exact(&mut [0]);

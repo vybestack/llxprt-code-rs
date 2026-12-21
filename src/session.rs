@@ -374,7 +374,13 @@ impl SessionStore {
                 ));
             }
             let pinned = &log.head().workspace;
-            if Path::new(&pinned.cwd) == cwd && (pinned.dev, pinned.ino) != current.identity() {
+            // The pin stores the canonical path; compare it with the canonical request path
+            // so a symlinked spelling such as /var for /private/var cannot skip the check.
+            let canonical = cwd
+                .canonicalize()
+                .map_err(|e| StoreError::Invalid(format!("workspace path: {e}")))?;
+            if Path::new(&pinned.cwd) == canonical && (pinned.dev, pinned.ino) != current.identity()
+            {
                 return Err(StoreError::Invalid(
                     "session workspace identity changed".into(),
                 ));
