@@ -93,17 +93,26 @@ fn select_credential_source(
     if localoauth {
         Arc::new(super::local_oauth::LocalCredentialSource::new(root))
     } else {
-        production_credential_source(transcript)
+        production_credential_source(root, transcript)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn production_credential_source(transcript: bool) -> Arc<dyn CredentialSource> {
-    Arc::new(super::macos_keychain::MacOsCredentialSource { transcript })
+fn production_credential_source(
+    root: &ConfigHomeRoot,
+    transcript: bool,
+) -> Arc<dyn CredentialSource> {
+    Arc::new(super::macos_keychain::MacOsCredentialSource {
+        root: root.as_path().to_owned(),
+        transcript,
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn production_credential_source(_transcript: bool) -> Arc<dyn CredentialSource> {
+fn production_credential_source(
+    _root: &ConfigHomeRoot,
+    _transcript: bool,
+) -> Arc<dyn CredentialSource> {
     Arc::new(super::credentials::UnsupportedCredentialSource)
 }
 

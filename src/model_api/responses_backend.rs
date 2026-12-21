@@ -111,9 +111,24 @@ impl ResponsesBackend {
             if let serdes_ai::models::ModelError::StreamInterrupted { events } = &error {
                 self.interrupted.set(Some(*events));
             }
-            BackendError::from_model(error)
+            let mut error = BackendError::from_model(error);
+            if self.buckets.is_some() {
+                if let BackendError::Transport(failure) = &mut error {
+                    failure.body_prefix = None;
+                }
+            }
+            error
         })?;
-        Ok(LlmResult::from_response(&response, &secrets))
+        let result = LlmResult::from_response(&response, &secrets);
+        if self.buckets.is_some() {
+            if let Some(state) = &result.continuation {
+                state.validate(&secrets)?;
+            }
+            if result.contains_secret(&secrets) {
+                return Err("model response contained a configured secret".into());
+            }
+        }
+        Ok(result)
     }
 }
 

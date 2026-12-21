@@ -156,7 +156,7 @@ fn registry_binds_the_first_usable_listed_bucket() {
         Arc::new(FixedClock(1_000)),
         ConfigHomeRoot::for_test(dir.path().to_path_buf()).unwrap(),
     );
-    construct_backend(
+    let constructed = construct_backend(
         &profile,
         &crate::session::SessionId::parse("binding").unwrap(),
         &deps,
@@ -165,7 +165,18 @@ fn registry_binds_the_first_usable_listed_bucket() {
         crate::settings::ModelParamsMode::default(),
     )
     .unwrap();
+    assert!(source.reads.lock().unwrap().is_empty());
+    let pool = constructed.backend.buckets().unwrap();
+    pool.begin(None).unwrap();
     assert_eq!(*source.reads.lock().unwrap(), ["expired", "missing", "z"]);
+    assert_eq!(pool.serving().name, "z");
+    assert_eq!(
+        pool.serving().failed.to_string(),
+        "expired: expired, missing: missing"
+    );
+    source.reads.lock().unwrap().clear();
+    pool.begin(Some("z")).unwrap();
+    assert_eq!(*source.reads.lock().unwrap(), ["z"]);
 }
 
 #[test]

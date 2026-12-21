@@ -171,3 +171,45 @@ fn invalid_stored_shapes_never_trigger_refresh() {
         assert!(!error.to_string().contains("keychain"));
     }
 }
+
+#[test]
+fn rejection_refreshes_a_valid_token_and_waiters_reuse_the_update() {
+    let original = token("first", 3_000);
+    let rejected = parse_credential(&original, &FixedClock).unwrap();
+    let mut saved = Vec::new();
+    let result = refresh_rejected(
+        &original,
+        &rejected,
+        &FixedClock,
+        |_| Ok(token("second", 4_000)),
+        |updated| {
+            saved = updated;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_ne!(result, rejected);
+    let waiter = refresh_rejected(
+        &saved,
+        &rejected,
+        &FixedClock,
+        |_| panic!("a waiter must not refresh twice"),
+        |_| panic!("no publication needed"),
+    )
+    .unwrap();
+    assert_eq!(waiter, result);
+}
+
+#[test]
+fn rejection_does_not_publish_an_invalid_exchange() {
+    let original = token("first", 3_000);
+    let rejected = parse_credential(&original, &FixedClock).unwrap();
+    let result = refresh_rejected(
+        &original,
+        &rejected,
+        &FixedClock,
+        |_| Ok(token("expired", 1_000)),
+        |_| panic!("must not publish"),
+    );
+    assert!(result.is_err());
+}

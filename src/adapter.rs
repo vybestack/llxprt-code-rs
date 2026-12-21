@@ -28,6 +28,22 @@ use serdes_ai::models::openai::OpenAIChatModel;
 use serdes_ai::models::Model as _;
 
 impl LlmResult {
+    pub(crate) fn contains_secret(&self, secrets: &[String]) -> bool {
+        // Check the complete reply before selecting any diagnostic or cutting a span.
+        std::iter::once(&self.text)
+            .chain(std::iter::once(&self.thinking))
+            .chain(
+                self.calls
+                    .iter()
+                    .flat_map(|call| [&call.id, &call.name, &call.args_json]),
+            )
+            .any(|value| {
+                secrets
+                    .iter()
+                    .any(|secret| !secret.is_empty() && value.contains(secret))
+            })
+    }
+
     /// Scrub provider reasoning before its first lossy bound, including cross-part secrets.
     pub fn from_response(resp: &ModelResponse, secrets: &[String]) -> Self {
         let mut text = String::new();

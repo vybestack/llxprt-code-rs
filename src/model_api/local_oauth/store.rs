@@ -13,13 +13,13 @@ const TOKEN: &str = "codex.json";
 const LOCK: &str = "codex.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(120);
 
-pub(super) struct LockedStore {
+pub(in crate::model_api) struct LockedStore {
     dir: openat::Dir,
     _lock: File,
 }
 
 impl LockedStore {
-    pub(super) fn open(root: &Path) -> Result<Self, CredentialError> {
+    pub(in crate::model_api) fn open(root: &Path) -> Result<Self, CredentialError> {
         let root = open_root(root)?;
         validate_directory(&root, false)?;
         match root.create_dir("oauth", 0o700) {

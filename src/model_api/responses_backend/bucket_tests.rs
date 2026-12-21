@@ -80,7 +80,8 @@ impl Fixture {
                     })
                     .expect("expected paired fixture headers");
                 assert_eq!(headers.matches("chatgpt-account-id:").count(), 1);
-                assert!(!body.contains("fake-") && !body.contains("pair-"));
+                assert!(!body.contains("fake-"));
+                assert!(!body.contains("pair-"));
                 seen.push(name);
                 stream.write_all(payload.as_bytes()).unwrap();
             }
@@ -155,11 +156,9 @@ fn exhausted_is_typed_and_never_contains_provider_prose() {
     assert!(error
         .message
         .contains("one: auth, two: missing, three: quota"));
-    assert!(
-        !error.message.contains("private")
-            && !error.message.contains("fake-")
-            && !error.message.contains("pair-")
-    );
+    assert!(!error.message.contains("private"));
+    assert!(!error.message.contains("fake-"));
+    assert!(!error.message.contains("pair-"));
     assert_eq!(f.server.join().unwrap(), ["one", "one-new", "three"]);
 }
 
@@ -179,4 +178,48 @@ fn partial_output_is_never_replayed_on_quota() {
     let f = Fixture::new(vec![sse_quota(true), codex_turn_sse_payload(0)]);
     assert!(f.run(false).is_err());
     assert_eq!(f.server.join().unwrap(), ["one"]);
+}
+
+#[test]
+fn response_failed_quota_reissues_the_same_intent_with_new_permits() {
+    use serdes_ai_responses::types::{ResponseObject, ResponseStatus, StreamEvent};
+    let request =
+        serde_json::from_value(serde_json::json!({"model":"fixture","input":[]})).unwrap();
+    let mut response = ResponseObject::in_progress("r", 1, "fixture", &request);
+    response.status = ResponseStatus::Failed;
+    response.error = Some(
+        serde_json::from_value(
+            serde_json::json!({"code":"insufficient_quota","message":"private"}),
+        )
+        .unwrap(),
+    );
+    let event = serde_json::to_string(&StreamEvent::ResponseFailed {
+        sequence_number: 1,
+        response,
+    })
+    .unwrap();
+    let f = Fixture::new(vec![format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\n"),status(429,"usage_limit_reached"),codex_turn_sse_payload(0)]);
+    f.run(false).unwrap();
+    assert_eq!(f.server.join().unwrap(), ["one", "two", "three"]);
+    let store = SessionStore::load_at(&f.id, f.root.path()).unwrap();
+    let attempts = store.log().unwrap().inspect().unwrap();
+    assert_eq!(attempts.len(), 3);
+    for pair in attempts.windows(2) {
+        let a = &pair[0].intent;
+        let b = &pair[1].intent;
+        assert_ne!(a.identity, b.identity);
+        assert_eq!(a.request_hash, b.request_hash);
+        assert_eq!(a.prefix, b.prefix);
+        assert_eq!(b.retry, a.retry + 1);
+    }
+}
+
+#[test]
+fn rebound_credentials_are_checked_before_admitting_output() {
+    let echo = codex_turn_sse_payload(0).replace("codex turn one", "pair-two");
+    let f = Fixture::new(vec![status(402, ""), echo]);
+    let error = f.run(false).unwrap_err();
+    assert!(error.message.contains("configured secret"));
+    assert!(!error.message.contains("pair-two"));
+    assert_eq!(f.server.join().unwrap(), ["one", "two"]);
 }

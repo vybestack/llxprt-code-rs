@@ -58,7 +58,10 @@ fn parses_exact_required_shape_and_redacts_debug() {
 fn in_memory_source_uses_injected_clock_and_exact_parser() {
     let source = InMemorySource(serde_json::to_vec(&valid_value()).unwrap());
     assert!(source.load("default", &FixedClock(1_000)).is_ok());
-    assert_fixed_error(source.load("default", &FixedClock(1_001)));
+    assert_eq!(
+        source.load("default", &FixedClock(1_001)),
+        Err(CredentialError::Expired)
+    );
 }
 
 #[test]
