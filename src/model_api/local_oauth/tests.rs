@@ -72,14 +72,14 @@ fn local_source_loads_without_native_keychain() {
     let temp = tempfile::tempdir().unwrap();
     let root = ConfigHomeRoot::for_test(temp.path().canonicalize().unwrap()).unwrap();
     let source = LocalCredentialSource::new(&root);
-    let error = source.load(&FixedClock).unwrap_err().to_string();
+    let error = source.load("default", &FixedClock).unwrap_err().to_string();
     assert!(error.contains("--localoauth --oauth-login"));
     assert!(!error.contains("keychain"));
     store::LockedStore::open(root.as_path())
         .unwrap()
         .write(&token("synthetic-token", 2_000))
         .unwrap();
-    let credential = source.load(&FixedClock).unwrap();
+    let credential = source.load("default", &FixedClock).unwrap();
     assert_eq!(credential.access_token(), "synthetic-token");
     assert!(!format!("{credential:?}").contains("synthetic-token"));
 }

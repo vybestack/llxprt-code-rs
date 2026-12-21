@@ -5,6 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 
+mod pool;
+pub(super) use pool::CredentialPool;
+
 const MAX_CREDENTIAL_BYTES: usize = 65_536;
 const MAX_CREDENTIAL_FIELDS: usize = 32;
 const MAX_ACCESS_TOKEN_BYTES: usize = 4_096;
@@ -21,43 +24,52 @@ const UNSUPPORTED_PLATFORM: &str =
     "Codex OAuth credentials require the native macOS keychain on this platform";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CredentialError {
-    diagnostic: String,
+pub(crate) enum CredentialError {
+    Unavailable,
+    EmptyPool,
+    ListingFailed,
+    Exhausted(Vec<String>),
+    Diagnostic(String),
 }
 
 impl CredentialError {
     pub(crate) fn local(message: &str) -> Self {
-        Self {
-            diagnostic: format!("local OAuth: {message}"),
-        }
+        Self::Diagnostic(format!("local OAuth: {message}"))
     }
 
     pub(crate) fn remediation() -> Self {
-        Self {
-            diagnostic: CREDENTIAL_REMEDIATION.to_owned(),
-        }
+        Self::Unavailable
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn keychain_timeout(service: &str, account: &str) -> Self {
-        Self {
-            diagnostic: format!(
-                "The macOS keychain prompt for service={service}, account={account} went unanswered for 10s in a headless run. Run once from an interactive Terminal and click Always Allow, or pre-grant with security set-generic-password-partition-list.",
-            ),
-        }
+        Self::Diagnostic(format!(
+            "The macOS keychain prompt for service={service}, account={account} went unanswered for 10s in a headless run. Run once from an interactive Terminal and click Always Allow, or pre-grant with security set-generic-password-partition-list.",
+        ))
     }
 
     #[cfg(not(target_os = "macos"))]
     fn unsupported() -> Self {
-        Self {
-            diagnostic: UNSUPPORTED_PLATFORM.to_owned(),
-        }
+        Self::Diagnostic(UNSUPPORTED_PLATFORM.to_owned())
     }
 }
 
 impl fmt::Display for CredentialError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.diagnostic)
+        match self {
+            Self::Unavailable => formatter.write_str(CREDENTIAL_REMEDIATION),
+            Self::EmptyPool => {
+                formatter.write_str("no Codex OAuth buckets found in the macOS keychain")
+            }
+            Self::ListingFailed => {
+                formatter.write_str("could not list Codex OAuth buckets in the macOS keychain")
+            }
+            Self::Exhausted(buckets) => write!(
+                formatter,
+                "no usable Codex OAuth credential in buckets {buckets:?}; {CREDENTIAL_REMEDIATION}"
+            ),
+            Self::Diagnostic(message) => formatter.write_str(message),
+        }
     }
 }
 
@@ -80,7 +92,18 @@ impl Clock for SystemClock {
 }
 
 pub(crate) trait CredentialSource: Send + Sync {
-    fn load(&self, clock: &dyn Clock) -> Result<CodexCredential, CredentialError>;
+    fn validate_policy(
+        &self,
+        _policy: &crate::profile::OAuthPolicy,
+    ) -> Result<(), CredentialError> {
+        Ok(())
+    }
+
+    fn list_accounts(&self) -> Result<Vec<String>, CredentialError> {
+        Err(CredentialError::ListingFailed)
+    }
+
+    fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError>;
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -88,7 +111,11 @@ pub(crate) struct UnsupportedCredentialSource;
 
 #[cfg(not(target_os = "macos"))]
 impl CredentialSource for UnsupportedCredentialSource {
-    fn load(&self, _clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn list_accounts(&self) -> Result<Vec<String>, CredentialError> {
+        Err(CredentialError::unsupported())
+    }
+
+    fn load(&self, _bucket: &str, _clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         Err(CredentialError::unsupported())
     }
 }

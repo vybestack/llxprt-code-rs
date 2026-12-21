@@ -85,7 +85,7 @@ struct InMemorySource {
 }
 
 impl CredentialSource for InMemorySource {
-    fn load(&self, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn load(&self, _bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         parse_credential(
             br#"{"access_token":"token-value","account_id":"account-value","expiry":1031,"token_type":"Bearer"}"#,

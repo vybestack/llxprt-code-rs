@@ -21,7 +21,17 @@ impl LocalCredentialSource {
 }
 
 impl CredentialSource for LocalCredentialSource {
-    fn load(&self, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn validate_policy(&self, policy: &crate::profile::OAuthPolicy) -> Result<(), CredentialError> {
+        // Resolving "all" would require querying the keychain, which local mode never does.
+        match policy {
+            crate::profile::OAuthPolicy::Buckets(names) if names == &["default"] => Ok(()),
+            _ => Err(CredentialError::local(
+                "--localoauth supports only the single 'default' bucket; omit auth or set auth.buckets to [\"default\"]",
+            )),
+        }
+    }
+
+    fn load(&self, _bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         let store = store::LockedStore::open(&self.root)?;
         let bytes = store.read()?.ok_or_else(|| {
             CredentialError::local("no token file; run --localoauth --oauth-login to sign in")

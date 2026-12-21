@@ -5,6 +5,7 @@ use crate::settings::DEFAULT_REQUEST_TIMEOUT;
 use serdes_ai_responses::client::OpenResponsesModel;
 
 use super::anthropic_backend::AnthropicBackend;
+use super::credentials::CredentialPool;
 use super::dependencies::{ConstructorKind, RuntimeDependencies};
 use super::model_params::apply_model_params_policy;
 use super::responses_backend::ResponsesBackend;
@@ -379,9 +380,10 @@ fn construct_codex(
         .codex
         .as_ref()
         .ok_or_else(|| "Codex Responses settings were not resolved".to_string())?;
-    let credential = dependencies
-        .credential_source()
-        .load(dependencies.clock())
+    let pool = CredentialPool::resolve(dependencies.credential_source(), profile.auth.as_ref())
+        .map_err(|error| error.to_string())?;
+    let (_, credential) = pool
+        .first_usable(dependencies.clock())
         .map_err(|error| error.to_string())?;
     let secret_values: Vec<String> = credential
         .secret_values()

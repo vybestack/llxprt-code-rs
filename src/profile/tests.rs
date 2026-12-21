@@ -1,5 +1,6 @@
 use super::*;
 
+mod auth;
 mod chat_wire_settings;
 mod codex_settings;
 mod codex_task_timeouts;
@@ -39,12 +40,6 @@ fn top_level_profile_shape_is_strict() {
             parsing::LOAD_BALANCER_UNSUPPORTED_MESSAGE
         );
     }
-
-    let auth = json!({"provider": "openai", "model": "m", "auth": {}});
-    assert_eq!(
-        parse_profile_value(&auth, "shape").unwrap_err(),
-        parsing::TOP_LEVEL_AUTH_UNSUPPORTED_MESSAGE
-    );
 }
 /// A strict profile type table: `ephemeralSettings`/`modelParams` must be JSON
 

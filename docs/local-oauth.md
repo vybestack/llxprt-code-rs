@@ -2,6 +2,8 @@
 
 `--localoauth` explicitly selects filesystem storage for Codex OAuth credentials. Without this flag, the existing platform credential source remains selected. There is no automatic storage fallback, Keychain import, or migration. Selecting local storage does not read or modify Keychain records.
 
+A Codex profile used with `--localoauth` must omit `auth` or select `{"type":"oauth","buckets":["default"]}`. Local storage holds one credential. The `all` selector requires a Keychain lookup, so local mode rejects it.
+
 Sign in with a fresh device authorization:
 
 ```sh
