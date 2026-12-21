@@ -1,8 +1,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-#[cfg(test)]
-use security_framework::item::{ItemClass, ItemSearchOptions};
+use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
 use security_framework::passwords::{generic_password, PasswordOptions};
 
 use super::credentials::{
@@ -10,7 +9,8 @@ use super::credentials::{
 };
 
 const CODEX_SERVICE: &str = "llxprt-code-oauth";
-const CODEX_ACCOUNT: &str = "codex:default";
+// Security returns errSecItemNotFound for an empty SecItemCopyMatching query.
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 const KEYCHAIN_LOAD_BOUND: Duration = Duration::from_secs(10);
 
 pub(crate) struct MacOsCredentialSource {
@@ -18,30 +18,60 @@ pub(crate) struct MacOsCredentialSource {
 }
 
 impl CredentialSource for MacOsCredentialSource {
-    fn load(&self, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn list_accounts(&self) -> Result<Vec<String>, CredentialError> {
+        read_bounded(CODEX_SERVICE, "codex:*", list_accounts, KEYCHAIN_LOAD_BOUND)
+    }
+
+    fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+        let account = format!("codex:{bucket}");
         if !self.transcript {
             eprintln!(
-                "loading macOS keychain credential (service={CODEX_SERVICE}, account={CODEX_ACCOUNT}); this can block on an authorization prompt"
+                "loading macOS keychain credential (service={CODEX_SERVICE}, account={account}); this can block on an authorization prompt"
             );
         }
+        let lookup = account.clone();
         let bytes = read_bounded(
             CODEX_SERVICE,
-            CODEX_ACCOUNT,
-            || read_generic_password(CODEX_SERVICE, CODEX_ACCOUNT),
+            &account,
+            move || read_generic_password(CODEX_SERVICE, &lookup),
             KEYCHAIN_LOAD_BOUND,
         )?;
         parse_credential(&bytes, clock)
     }
 }
 
-fn read_bounded<F>(
+fn list_accounts() -> Result<Vec<String>, CredentialError> {
+    let results = ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .service(CODEX_SERVICE)
+        .load_attributes(true)
+        .load_data(false)
+        .limit(Limit::All)
+        .search();
+    let items = match results {
+        Ok(items) => items,
+        Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => return Ok(Vec::new()),
+        Err(_) => return Err(CredentialError::ListingFailed),
+    };
+    items
+        .iter()
+        .map(|item| {
+            // The Security dictionary key for kSecAttrAccount is "acct".
+            item.simplify_dict()
+                .and_then(|mut attributes| attributes.remove("acct"))
+                .ok_or(CredentialError::ListingFailed)
+        })
+        .collect()
+}
+
+fn read_bounded<T: Send + 'static, F>(
     service: &str,
     account: &str,
     load: F,
     bound: Duration,
-) -> Result<Vec<u8>, CredentialError>
+) -> Result<T, CredentialError>
 where
-    F: FnOnce() -> Result<Vec<u8>, CredentialError> + Send + 'static,
+    F: FnOnce() -> Result<T, CredentialError> + Send + 'static,
 {
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -60,7 +90,7 @@ fn read_generic_password(service: &str, account: &str) -> Result<Vec<u8>, Creden
 
 #[cfg(test)]
 pub(crate) fn fixed_item_attributes() -> Result<(), CredentialError> {
-    item_attributes(CODEX_SERVICE, CODEX_ACCOUNT)
+    item_attributes(CODEX_SERVICE, "codex:default")
 }
 
 #[cfg(test)]
@@ -130,7 +160,7 @@ mod tests {
             "account",
             || {
                 std::thread::sleep(Duration::from_secs(2));
-                Ok(vec![])
+                Ok(())
             },
             Duration::from_millis(100),
         )
@@ -147,7 +177,7 @@ mod tests {
         let error = read_bounded(
             "service",
             "account",
-            || Err(CredentialError::remediation()),
+            || Err::<(), _>(CredentialError::remediation()),
             Duration::from_secs(1),
         )
         .unwrap_err();

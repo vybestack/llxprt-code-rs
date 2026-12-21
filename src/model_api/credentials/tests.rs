@@ -1,3 +1,5 @@
+mod pool;
+
 use super::*;
 
 struct FixedClock(i64);
@@ -11,7 +13,7 @@ impl Clock for FixedClock {
 struct InMemorySource(Vec<u8>);
 
 impl CredentialSource for InMemorySource {
-    fn load(&self, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn load(&self, _bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         parse_credential(&self.0, clock)
     }
 }
@@ -55,8 +57,8 @@ fn parses_exact_required_shape_and_redacts_debug() {
 #[test]
 fn in_memory_source_uses_injected_clock_and_exact_parser() {
     let source = InMemorySource(serde_json::to_vec(&valid_value()).unwrap());
-    assert!(source.load(&FixedClock(1_000)).is_ok());
-    assert_fixed_error(source.load(&FixedClock(1_001)));
+    assert!(source.load("default", &FixedClock(1_000)).is_ok());
+    assert_fixed_error(source.load("default", &FixedClock(1_001)));
 }
 
 #[test]
@@ -267,7 +269,7 @@ fn invalid_utf8_maps_to_the_fixed_diagnostic() {
 #[test]
 fn unsupported_source_returns_only_fixed_platform_diagnostic() {
     let error = UnsupportedCredentialSource
-        .load(&FixedClock(1_000))
+        .load("default", &FixedClock(1_000))
         .unwrap_err();
     assert_eq!(error.to_string(), UNSUPPORTED_PLATFORM);
     assert!(error.to_string().len() < 100);

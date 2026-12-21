@@ -20,6 +20,7 @@ mod codex;
 mod host;
 mod openai_responses;
 mod parsing;
+pub(crate) use parsing::{validate_bucket_name, OAuthPolicy};
 /// Provider-neutral settings carriers: read by `model_api` when it interprets a
 /// parsed profile, so the types are visible at the crate boundary but the parse
 /// itself stays private.
@@ -44,6 +45,7 @@ pub struct Profile {
     /// `model_api` owns resolution and compatibility.
     pub provider_selection: crate::target::ProviderId,
     pub api_selection: Option<crate::target::ApiSelector>,
+    pub(crate) auth: Option<OAuthPolicy>,
     /// Provider-scoped settings carried neutrally; `model_api` interprets these
     /// into backend drafts.
     pub(crate) anthropic_settings: Option<provider_settings::AnthropicSettings>,
@@ -505,6 +507,10 @@ pub fn parse_profile_value(value: &serde_json::Value, name: &str) -> Result<Prof
     let provider_value = obj
         .get("provider")
         .ok_or_else(|| format!("profile {name:?} missing 'provider'"))?;
+    let auth = obj
+        .get("auth")
+        .map(|value| parsing::parse_auth(value, provider_value))
+        .transpose()?;
     let provider_id = crate::target::ProviderId::parse(provider_value, name)?;
     let provider = provider_id.as_str().to_string();
 
@@ -549,6 +555,7 @@ pub fn parse_profile_value(value: &serde_json::Value, name: &str) -> Result<Prof
         ephemeral,
         provider_selection: selection.provider,
         api_selection: selection.api,
+        auth,
         anthropic_settings,
         codex_settings,
         openai_responses_settings,
