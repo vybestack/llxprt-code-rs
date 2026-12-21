@@ -75,24 +75,19 @@ use crate::agent::{AgentError, LlmResult};
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 
 #[derive(Default)]
-pub(super) struct CompactionFacts<'a> {
+pub(super) struct CompactionFacts {
     summaries: std::collections::HashSet<String>,
     assistant_text_digests: std::collections::HashSet<[u8; 32]>,
-    // Borrow the prompt and summary metadata already owned by the cursor.
-    turns: &'a [crate::session::HistoryTurn],
     /// Some summarized turn still has nonempty narration besides its summary.
     narration_eligible: bool,
 }
 
-impl<'a> CompactionFacts<'a> {
+impl CompactionFacts {
     fn from_history(
         store: &SessionStore,
-        history: &'a crate::session::HistoryCursor,
+        history: &crate::session::HistoryCursor,
     ) -> Result<Self, crate::session::StoreError> {
-        let mut facts = Self {
-            turns: history,
-            ..Self::default()
-        };
+        let mut facts = Self::default();
         let mut charged = 0usize;
         let mut charge = |bytes: usize| -> Result<(), crate::session::StoreError> {
             charged = charged.saturating_add(bytes);
@@ -105,14 +100,14 @@ impl<'a> CompactionFacts<'a> {
         };
         // Whole-turn folds need no archived rounds or narration digests.
         for (turn_index, turn) in history.iter().enumerate().rev().take(turns::KEEP) {
-            if turn.summary.is_empty() {
+            if turn.summary_len == 0 {
                 continue;
             }
-            charge(turn.summary.len())?;
-            facts.summaries.insert(turn.summary.clone());
+            charge(turn.summary_len)?;
+            let summary = turn.read_summary(store)?;
             for ordinal in 0..turn.round_count {
                 let round = history.read_round(store, turn_index, ordinal)?;
-                if round.continuation.is_none() && round.assistant != turn.summary {
+                if round.continuation.is_none() && round.assistant != summary {
                     facts.narration_eligible |= !round.assistant.is_empty();
                     charge(32)?;
                     facts
@@ -120,6 +115,7 @@ impl<'a> CompactionFacts<'a> {
                         .insert(Self::digest(&round.assistant));
                 }
             }
+            facts.summaries.insert(summary);
         }
         Ok(facts)
     }
@@ -334,7 +330,8 @@ impl super::Turn<'_> {
         }
         let results_changed = compact_observed_results(&mut candidate[current..], rounds, false);
         let tools = crate::tools::tool_specs(self.allow_shell);
-        let (folded, head) = turns::fold(&mut candidate, current, history.turns);
+        let (folded, head) = turns::fold(&mut candidate, current, store, &reserved.history)
+            .map_err(AgentError::from_store)?;
         let mut changed = folded || history_changed || results_changed;
         // Admitted results and completed summaries are the least destructive cut.
         // If they cannot fit (or a provider rejected an otherwise unchanged request),

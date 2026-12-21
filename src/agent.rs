@@ -345,7 +345,8 @@ impl CodingAgent {
     ) -> Result<Vec<ModelRequest>, crate::session::StoreError> {
         let mut requests = vec![self.system_message()];
         for (turn_index, history) in reserved.history.iter().enumerate() {
-            requests.push(user_request(&history.prompt));
+            requests.push(user_request(&history.read_prompt(store)?));
+            let summary = history.read_summary(store)?;
             let mut summary_in_round = false;
             for ordinal in 0..history.round_count {
                 let round = reserved.history.read_round(store, turn_index, ordinal)?;
@@ -355,14 +356,13 @@ impl CodingAgent {
                 {
                     requests.extend(persisted_round_requests(&round));
                 }
-                summary_in_round |=
-                    !history.summary.is_empty() && round.assistant == history.summary;
+                summary_in_round |= round.assistant == summary;
             }
-            if !history.summary.is_empty() && !summary_in_round {
+            if !summary.is_empty() && !summary_in_round {
                 let summary = LlmResult {
                     continuation: None,
                     thinking: String::new(),
-                    text: history.summary.clone(),
+                    text: summary,
                     calls: Vec::new(),
                     finish_reason: None,
                     usage: Default::default(),

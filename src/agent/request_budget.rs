@@ -57,8 +57,8 @@ pub fn history_within(history: &crate::session::HistoryCursor, budget: usize) ->
 pub fn estimate_history_bytes(history: &crate::session::HistoryCursor) -> usize {
     history.iter().fold(0usize, |bytes, turn| {
         bytes
-            .saturating_add(turn.prompt.len())
-            .saturating_add(turn.summary.len())
+            .saturating_add(turn.prompt_len)
+            .saturating_add(turn.summary_len)
             .saturating_add(turn.assistant_bytes)
             .saturating_add(turn.argument_bytes)
             .saturating_add(turn.result_bytes)
@@ -258,17 +258,7 @@ mod tests {
 
     #[test]
     fn oversized_history_is_outside_the_budget() {
-        let huge = crate::session::HistoryTurn {
-            turn: 1,
-            attempt: 1,
-            branch_id: "b1".into(),
-            prompt: "x".repeat(1_000),
-            round_count: 0,
-            assistant_bytes: 0,
-            argument_bytes: 0,
-            result_bytes: 0,
-            summary: String::new(),
-        };
+        let huge = crate::session::HistoryTurn::for_budget(1_000, 0);
         let history = crate::session::HistoryCursor::new(vec![huge]);
         assert!(history_needs_check(&history));
         assert!(!history_within(&history, 10));
@@ -278,17 +268,12 @@ mod tests {
 
     #[test]
     fn saved_prefix_first_call_estimates_history_without_archive_decodes() {
-        let history = crate::session::HistoryCursor::new(vec![crate::session::HistoryTurn {
-            turn: 1,
-            attempt: 1,
-            branch_id: "b1".into(),
-            prompt: "prompt".into(),
-            round_count: 3,
-            assistant_bytes: 12,
-            argument_bytes: 7,
-            result_bytes: 9,
-            summary: "summary".into(),
-        }]);
+        let mut turn = crate::session::HistoryTurn::for_budget("prompt".len(), "summary".len());
+        turn.round_count = 3;
+        turn.assistant_bytes = 12;
+        turn.argument_bytes = 7;
+        turn.result_bytes = 9;
+        let history = crate::session::HistoryCursor::new(vec![turn]);
 
         assert_eq!(
             estimate_history_bytes(&history),

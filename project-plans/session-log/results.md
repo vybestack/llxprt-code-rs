@@ -79,7 +79,7 @@ With older completed turns folded into the checkpoint, the probe no longer branc
 | OpenAI Responses | 131,072 | 270,879 | 596,127 | 763,648 | 12.9 MB |
 | OpenAI Responses | 245,760 | 529,029 | 820,122 | 994,700 | 13.0 MB |
 
-The send itself streams: the extra memory during the call stays at 168 KB to 182 KB while the body grows from 56 KB to 532 KB. Live heap before the POST grows about one byte per byte of body, because a reservation loads every earlier turn's prompt and final answer (`prior_turns`), and this fixture puts the padding in those answers. Anthropic waits for its OAuth route (#439). Codex over WebSocket sends a delta within one process, but the first send of each process builds the whole active history as one frame of at most 128 MiB.
+The send itself streams: the extra memory during the call stays at 168 KB to 182 KB while the body grows from 56 KB to 532 KB. Live heap before the POST grows about one byte per byte of body, because a reservation loads every earlier turn's prompt and final answer (`prior_turns`), and this fixture puts the padding in those answers. With those prompts and answers read on demand (`72074caf`), live heap before the POST is 306,615 B, 374,133 B and 381,986 B for Chat at the three sizes (305,163 B, 375,686 B and 380,459 B for Responses), and the call peak is 447 KB to 614 KB. The paired median growth from the smallest to the largest history fell from 471,600 B to 75,372 B. Anthropic waits for its OAuth route (#439). Codex over WebSocket sends a delta within one process, but the first send of each process builds the whole active history as one frame of at most 128 MiB.
 
 ## Known gaps
 

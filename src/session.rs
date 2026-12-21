@@ -40,16 +40,48 @@ pub struct HistoryTurn {
     pub turn: u32,
     pub attempt: u32,
     pub branch_id: String,
-    pub prompt: String,
+    pub prompt_len: usize,
+    pub summary_len: usize,
     pub round_count: usize,
     pub assistant_bytes: usize,
     pub argument_bytes: usize,
     pub result_bytes: usize,
-    pub summary: String,
+    // Offsets are meaningful only in the log that authenticated the parent links.
+    file_salt: [u8; 16],
+    start: log_file::Offset,
+    end: log_file::Offset,
 }
 
-/// Metadata-only cursor over committed turns. It never retains round payloads; callers
-/// request one archived round at a time using its branch and ordinal.
+impl HistoryTurn {
+    pub fn read_prompt(&self, store: &SessionStore) -> Result<String, StoreError> {
+        Ok(store.log()?.prior_prompt(self)?)
+    }
+
+    pub fn read_summary(&self, store: &SessionStore) -> Result<String, StoreError> {
+        Ok(store.log()?.prior_summary(self)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_budget(prompt_len: usize, summary_len: usize) -> Self {
+        Self {
+            turn: 1,
+            attempt: 1,
+            branch_id: "b1".into(),
+            prompt_len,
+            summary_len,
+            round_count: 0,
+            assistant_bytes: 0,
+            argument_bytes: 0,
+            result_bytes: 0,
+            file_salt: [0; 16],
+            start: log_file::Offset::FIRST,
+            end: log_file::Offset::FIRST,
+        }
+    }
+}
+
+/// Metadata-only cursor over committed turns. Prompts, summaries and rounds
+/// remain in the log until requested.
 #[derive(Debug, Clone, Default)]
 pub struct HistoryCursor {
     turns: Vec<HistoryTurn>,
@@ -125,7 +157,7 @@ pub struct ReservedRequest {
     pub round_count: usize,
     pub summary: String,
     pub prompt: String,
-    /// Prior-turn metadata for this branch (empty when `replay`). Round payloads are
+    /// Prior-turn metadata for this branch (empty when `replay`). Payloads are
     /// read from the log on demand. Sibling branches are never mixed in.
     pub history: HistoryCursor,
     /// The log validates this handle on each transition.
