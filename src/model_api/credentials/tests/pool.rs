@@ -188,3 +188,18 @@ fn fatal_source_errors_stop_the_search() {
     assert_eq!(error.to_string(), "timeout");
     assert_eq!(*source.reads.lock().unwrap(), ["timeout"]);
 }
+
+#[test]
+fn request_binding_stops_on_a_source_failure() {
+    use crate::adapter::buckets::{BucketControl, SelectionError};
+    use std::sync::Arc;
+    let source = Arc::new(FakeKeychain::default());
+    let pool = crate::model_api::failover::Buckets::new(
+        source.clone(),
+        Arc::new(FixedClock(1_000)),
+        strings(&["timeout", "default"]),
+    );
+    let error = pool.begin(None).unwrap_err();
+    assert!(matches!(error, SelectionError::Source(_)));
+    assert_eq!(*source.reads.lock().unwrap(), ["timeout"]);
+}

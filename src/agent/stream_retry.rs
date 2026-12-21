@@ -60,7 +60,6 @@ impl Turn<'_> {
         let (store, reserved, round) = context;
         let (epoch, trigger) = cut;
         let mut retried_unsent = false;
-        let buckets = self.backend.buckets();
         let mut retry = 0;
         let mut ordinal = 0usize;
         loop {
@@ -81,8 +80,7 @@ impl Turn<'_> {
             }
             let events = match result {
                 Err(RoundFailure::StreamInterrupted(events))
-                    if retry < super::rate_limit::MAX_RETRIES
-                        && (buckets.is_none() || events == 0) =>
+                    if retry < super::rate_limit::MAX_RETRIES =>
                 {
                     events
                 }

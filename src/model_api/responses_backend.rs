@@ -109,6 +109,9 @@ impl ResponsesBackend {
         }
         .map_err(|error| {
             if let serdes_ai::models::ModelError::StreamInterrupted { events } = &error {
+                if self.buckets.is_some() && *events > 0 {
+                    return BackendError::Message(format!("responses SSE interrupted after {events} stream events; request not replayed"));
+                }
                 self.interrupted.set(Some(*events));
             }
             let mut error = BackendError::from_model(error);

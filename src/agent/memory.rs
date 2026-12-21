@@ -137,7 +137,15 @@ impl super::Turn<'_> {
             RoundFailure::ProtocolUnsupported(message) => {
                 self.dead(store, reserved, "model-protocol-unsupported", &message, rounds)
             }
-            RoundFailure::Buckets(failures) => self.dead(store, reserved, "model", &format!("Codex OAuth buckets exhausted: {failures}"), rounds).with_envelope_code("model-buckets-exhausted"),
+            RoundFailure::Buckets(crate::adapter::buckets::SelectionError::Exhausted(failures)) => {
+                let message = format!("Codex OAuth buckets exhausted: {failures}");
+                self.dead(store, reserved, "model", &message, rounds)
+                    .with_envelope_code("model-buckets-exhausted")
+            }
+            RoundFailure::Buckets(crate::adapter::buckets::SelectionError::Source(message)) => {
+                self.dead(store, reserved, "model", &message, rounds)
+                    .with_envelope_code("model-bucket-source")
+            }
             RoundFailure::ModelTransport(failure) => {
                 let key = failure.transport_key();
                 self.dead(store, reserved, "model", &failure.diagnostic(), rounds)

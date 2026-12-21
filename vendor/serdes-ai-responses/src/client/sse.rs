@@ -718,7 +718,11 @@ mod tests {
                 "type": "error", "status_code": 429, "error": {"code": code, "message": "SECRET"}
             });
             let (message, error_code) = api_failure(&payload.to_string());
-            assert_eq!(error_code, "sse_provider_rate_limit_exceeded", "{code}");
+            let expected = match code {
+                "usage_limit_reached" | "insufficient_quota" => "sse_provider_quota",
+                _ => "sse_provider_rate_limit_exceeded",
+            };
+            assert_eq!(error_code, expected, "{code}");
             assert!(
                 message.contains("provider error (rate_limit_exceeded"),
                 "{message}"

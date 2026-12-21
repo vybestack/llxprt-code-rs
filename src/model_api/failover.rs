@@ -1,5 +1,5 @@
 use super::credentials::{Clock, CodexCredential, CredentialError, CredentialSource};
-use crate::adapter::buckets::{BucketControl, Reissue, Rejection};
+use crate::adapter::buckets::{BucketControl, Reissue, Rejection, SelectionError};
 use crate::session::buckets::{BucketFailures, Reason, ServingBucket};
 use std::{cell::RefCell, sync::Arc};
 
@@ -46,7 +46,7 @@ impl Buckets {
             .map(|b| b.credential.clone())
     }
 
-    fn advance(&self, request: &mut Request) -> Result<(), BucketFailures> {
+    fn advance(&self, request: &mut Request) -> Result<(), SelectionError> {
         while let Some(name) = request.remaining.pop() {
             match self.source.load(&name, self.clock.as_ref()) {
                 Ok(credential) => {
@@ -59,15 +59,18 @@ impl Buckets {
                     return Ok(());
                 }
                 Err(CredentialError::Expired) => request.failed.0.push((name, Reason::Expired)),
-                Err(_) => request.failed.0.push((name, Reason::Missing)),
+                Err(CredentialError::Unavailable) => request.failed.0.push((name, Reason::Missing)),
+                Err(error) => return Err(SelectionError::Source(error.to_string())),
             }
         }
-        Err(std::mem::take(&mut request.failed))
+        Err(SelectionError::Exhausted(std::mem::take(
+            &mut request.failed,
+        )))
     }
 }
 
 impl BucketControl for Buckets {
-    fn begin(&self, preferred: Option<&str>) -> Result<(), BucketFailures> {
+    fn begin(&self, preferred: Option<&str>) -> Result<(), SelectionError> {
         let mut remaining = self.names.clone();
         // Prefer the last success, then visit the other names in profile order.
         remaining.reverse();
@@ -83,7 +86,7 @@ impl BucketControl for Buckets {
         self.advance(&mut request)
     }
 
-    fn reject(&self, rejection: Rejection) -> Result<Reissue, BucketFailures> {
+    fn reject(&self, rejection: Rejection) -> Result<Reissue, SelectionError> {
         let mut request = self.request.borrow_mut();
         let active = request.active.as_mut().expect("rejected a bound attempt");
         if rejection == Rejection::Throttle && !active.throttled {

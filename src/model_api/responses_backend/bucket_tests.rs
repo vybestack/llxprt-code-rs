@@ -223,3 +223,22 @@ fn rebound_credentials_are_checked_before_admitting_output() {
     assert!(!error.message.contains("pair-two"));
     assert_eq!(f.server.join().unwrap(), ["one", "two"]);
 }
+
+#[test]
+fn refresh_can_recover_without_switching_buckets() {
+    let f = Fixture::new(vec![status(403, ""), codex_turn_sse_payload(0)]);
+    f.run(false).unwrap();
+    assert_eq!(f.server.join().unwrap(), ["one", "one-new"]);
+}
+
+#[test]
+fn partial_transport_loss_is_terminal_for_a_pool() {
+    let prefix = codex_turn_sse_payload(0)
+        .split_inclusive("\n\n")
+        .take(5)
+        .collect();
+    let f = Fixture::new(vec![prefix, codex_turn_sse_payload(0)]);
+    let error = f.run(false).unwrap_err();
+    assert!(error.message.contains("not replayed"));
+    assert_eq!(f.server.join().unwrap(), ["one"]);
+}

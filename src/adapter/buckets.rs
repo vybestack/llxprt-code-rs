@@ -21,6 +21,12 @@ impl Rejection {
     }
 }
 
+#[derive(Debug)]
+pub enum SelectionError {
+    Exhausted(BucketFailures),
+    Source(String),
+}
+
 pub enum Reissue {
     Backoff,
     Immediate,
@@ -29,7 +35,7 @@ pub enum Reissue {
 /// Selection is synchronous, outside the provider future and its runtime.
 /// The host owns every send, including same-bucket retries.
 pub trait BucketControl {
-    fn begin(&self, preferred: Option<&str>) -> Result<(), BucketFailures>;
-    fn reject(&self, rejection: Rejection) -> Result<Reissue, BucketFailures>;
+    fn begin(&self, preferred: Option<&str>) -> Result<(), SelectionError>;
+    fn reject(&self, rejection: Rejection) -> Result<Reissue, SelectionError>;
     fn serving(&self) -> ServingBucket;
 }
