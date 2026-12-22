@@ -61,23 +61,28 @@ pub fn legal_quotes_from(
         .next_request()
         .map_err(|error| super::SecurityError::Source(error.to_string()))?
     {
-        for part in &request.parts {
-            if let ModelRequestPart::ToolReturn(result) = part {
-                let envelope: EnvironmentEnvelope = if let Some(value) = result.content.as_json() {
-                    serde_json::from_value(value.clone())
-                        .map_err(|_| super::SecurityError::Quoting)?
-                } else {
-                    serde_json::from_str(
-                        result
-                            .content
-                            .as_text()
-                            .ok_or(super::SecurityError::Quoting)?,
-                    )
-                    .map_err(|_| super::SecurityError::Quoting)?
-                };
-                if !envelope.valid() {
-                    return Err(super::SecurityError::Quoting);
-                }
+        legal_quotes_in(request)?;
+    }
+    Ok(())
+}
+
+/// [`legal_quotes`] for one request.
+pub(crate) fn legal_quotes_in(request: &ModelRequest) -> Result<(), super::SecurityError> {
+    for part in &request.parts {
+        if let ModelRequestPart::ToolReturn(result) = part {
+            let envelope: EnvironmentEnvelope = if let Some(value) = result.content.as_json() {
+                serde_json::from_value(value.clone()).map_err(|_| super::SecurityError::Quoting)?
+            } else {
+                serde_json::from_str(
+                    result
+                        .content
+                        .as_text()
+                        .ok_or(super::SecurityError::Quoting)?,
+                )
+                .map_err(|_| super::SecurityError::Quoting)?
+            };
+            if !envelope.valid() {
+                return Err(super::SecurityError::Quoting);
             }
         }
     }

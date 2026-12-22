@@ -8,9 +8,9 @@
 //! made from neutral content and tool schema sizes instead.
 use super::calibration;
 use crate::adapter::{assistant_request, LlmResult};
-use crate::agent::history::{SendView, Shape, Take};
+use crate::agent::history::{Audit, Shape};
 use crate::agent::{RoundFailure, Turn};
-use crate::context_gateway as gateway;
+use crate::session::log_file::AdmittedCall;
 use crate::session::{ReservedRequest, SessionStore};
 use crate::telemetry::ModelCall;
 use serdes_ai::core::{ModelRequest, ModelRequestPart, ModelResponsePart};
@@ -207,47 +207,48 @@ impl Turn<'_> {
         });
     }
 
-    /// On a turn's first send, adopt the resumed branch's last reply as the baseline when
-    /// the stored records prove it produced the prefix this request extends.
-    pub(in crate::agent) fn restore_baseline(
+    /// On a turn's first send, the resumed branch's last reply and the number of requests
+    /// that were sent for it, when it was made under this contract.
+    pub(in crate::agent) fn resumed_call(
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        requests: &SendView<'_>,
-        basis: &SendBasis,
-    ) -> Result<(), RoundFailure> {
+        contract_hash: &str,
+    ) -> Result<Option<(usize, AdmittedCall)>, RoundFailure> {
         if self.baseline_restored.replace(true) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(parent) = reserved.history.last() else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(inherited) = store
             .inherited_prefix(&reserved.branch_id, &parent.branch_id)
             .map_err(RoundFailure::RetryStore)?
         else {
-            return Ok(());
+            return Ok(None);
         };
-        let Some(call) = store
+        let call = store
             .last_admitted_call(&parent.branch_id)
-            .map_err(RoundFailure::RetryStore)?
+            .map_err(RoundFailure::RetryStore)?;
+        Ok(call
+            .filter(|call| call.contract_hash == contract_hash)
+            .map(|call| (inherited.requests, call)))
+    }
+
+    /// Adopt the resumed reply as the baseline when the stored records prove it produced
+    /// the prefix this request extends.
+    pub(in crate::agent) fn restore_baseline(
+        &self,
+        audit: &Audit,
+        shape: &Shape,
+        basis: &SendBasis,
+    ) -> Result<(), RoundFailure> {
+        let model = |error: &dyn std::fmt::Display| RoundFailure::Model(error.to_string());
+        let Some((sent, call, replayed)) =
+            audit.resumed().filter(|(sent, ..)| shape.is_reply(*sent))
         else {
             return Ok(());
         };
-        let sent = inherited.requests;
-        let model = |error: &dyn std::fmt::Display| RoundFailure::Model(error.to_string());
-        if call.contract_hash != basis.contract_hash || !requests.shape().is_reply(sent) {
-            return Ok(());
-        }
-        let request_hash = gateway::request_hash_from(
-            &call.contract_hash,
-            &mut Take::new(requests.source(), sent),
-            basis.epoch,
-        )
-        .map_err(|e| model(&e))?;
-        if request_hash != call.request_hash {
-            return Ok(());
-        }
         let reply: LlmResult = serde_json::from_slice(&call.reply).map_err(|e| model(&e))?;
         // The ledger's reply and the telemetry call must describe the same exchange.
         if reply.usage.request_tokens != call.reported_input
@@ -258,10 +259,7 @@ impl Turn<'_> {
         let Some(input) = call.input_tokens else {
             return Ok(());
         };
-        let replayed = requests
-            .request_at(sent)
-            .map_err(RoundFailure::RetryStore)?;
-        let output = if replays(&replayed, &reply).map_err(|e| model(&e))? {
+        let output = if replays(replayed, &reply).map_err(|e| model(&e))? {
             call.output_tokens
         } else {
             None

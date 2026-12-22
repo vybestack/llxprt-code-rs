@@ -3,6 +3,7 @@ use super::{
     store::Result,
     LogFile, Offset, Record, RecordKind, Request, Store, StoreError,
 };
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 
 // Projection, size checks, prefix hashing and transport make independent passes
@@ -12,6 +13,35 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(super) struct PinnedFrames {
     bytes: usize,
     frames: BTreeMap<Offset, Arc<Record>>,
+    chain: Option<Arc<Chain>>,
+    hashed: Option<Hashed>,
+}
+
+/// The messages selected up to `tip`, whose links were authenticated earlier in this
+/// turn. The log only grows, so a later walk stops here instead of repeating them.
+struct Chain {
+    start: Offset,
+    tip: Offset,
+    offsets: Vec<Offset>,
+    encoded_bytes: usize,
+}
+
+/// The prefix digest over `offsets`, before its closing bracket.
+#[derive(Clone)]
+struct Hashed {
+    offsets: Vec<Offset>,
+    array_len: u64,
+    hash: Sha256,
+}
+
+impl Default for Hashed {
+    fn default() -> Self {
+        Self {
+            offsets: Vec::new(),
+            array_len: 2,
+            hash: Sha256::new_with_prefix(b"["),
+        }
+    }
 }
 
 impl Store {
@@ -52,11 +82,21 @@ impl Store {
     }
     pub fn history(&self, request: &Request) -> Result<History<'_>> {
         let tip = self.history_tip(request)?;
+        let known = self.pinned.borrow().chain.clone();
+        let mut base = None;
         let mut offsets = Vec::new();
         let mut encoded_bytes = 0usize;
         let mut next = Some(tip);
         let mut expected_start = Some(request.start);
         while let Some(pos) = next {
+            if let Some(chain) = known
+                .as_deref()
+                .filter(|chain| chain.tip == pos && expected_start == Some(chain.start))
+            {
+                expected_start = None;
+                base = Some(chain);
+                break;
+            }
             // Authenticate the link before following it. Never scan physical neighbors.
             let frame = self.history_record(pos)?;
             match frame.kind {
@@ -87,9 +127,14 @@ impl Store {
             return Err(StoreError::Corrupt);
         }
         offsets.reverse();
+        let checked = base.map_or(0, |chain| chain.offsets.len());
+        if let Some(chain) = base {
+            offsets.splice(0..0, chain.offsets.iter().copied());
+            encoded_bytes = encoded_bytes.saturating_add(chain.encoded_bytes);
+        }
         // A late-bound system message physically follows the root prompt.
         // Project it first for all consumers, including inherited prefixes.
-        if let [first, second, ..] = offsets.as_slice() {
+        if let ([first, second, ..], 0 | 1) = (offsets.as_slice(), checked) {
             use serdes_ai::core::ModelRequestPart::{SystemPrompt, UserPrompt};
             if matches!(
                 Message::decode(&*self.history_record(*first)?)?
@@ -104,6 +149,14 @@ impl Store {
             ) {
                 offsets.swap(0, 1);
             }
+        }
+        if base.is_none_or(|chain| chain.tip != tip) {
+            self.pinned.borrow_mut().chain = Some(Arc::new(Chain {
+                start: request.start,
+                tip,
+                offsets: offsets.clone(),
+                encoded_bytes,
+            }));
         }
         Ok(History {
             store: self,
@@ -130,19 +183,23 @@ impl Store {
 }
 impl History<'_> {
     pub(super) fn prefix(&self, epoch: u64) -> Result<super::InheritedPrefix> {
-        use sha2::{Digest, Sha256};
-        let mut array_len = 2;
-        let mut hash = Sha256::new();
-        hash.update(b"[");
-        for (i, &pos) in self.offsets.iter().enumerate() {
-            if i != 0 {
-                hash.update(b",");
+        let hashed = self.store.pinned.borrow().hashed.clone();
+        let mut hashed = hashed
+            .filter(|hashed| self.offsets.starts_with(&hashed.offsets))
+            .unwrap_or_default();
+        for &pos in &self.offsets[hashed.offsets.len()..] {
+            if !hashed.offsets.is_empty() {
+                hashed.hash.update(b",");
+                hashed.array_len += 1;
             }
             let frame = self.store.history_record(pos)?;
-            array_len += frame.body.len() as u64 + u64::from(i > 0);
-            hash.update(&frame.body);
+            hashed.array_len += frame.body.len() as u64;
+            hashed.hash.update(&frame.body);
+            hashed.offsets.push(pos);
         }
-        hash.update(b"]");
+        let array_len = hashed.array_len;
+        let hash = hashed.hash.clone().chain_update(b"]");
+        self.store.pinned.borrow_mut().hashed = Some(hashed);
         Ok(super::InheritedPrefix {
             epoch,
             requests: self.offsets.len(),

@@ -7,8 +7,11 @@
 //! since. Everything else that needs the requests as a vector (compaction, routes that
 //! still serialize from memory) collects them under the bounded adapter limit first.
 use super::*;
+use crate::context_gateway::{CallLedger, GatewayError, RequestHash};
+use crate::context_kernel::security::{legal_quotes_in, SecurityError};
 use crate::request_source::ReplayTarget;
-use crate::request_source::{RequestSource, SliceSource};
+use crate::request_source::RequestSource;
+use crate::session::log_file::AdmittedCall;
 use crate::session::messages::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
 use crate::session::StoreError;
 use serdes_ai::core::ModelRequestPart;
@@ -18,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 /// What the budget and admission checks need to know about each request, kept so they do
 /// not read the saved prefix again.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Entry {
     /// Estimated bytes of the request's quoted send projection.
     quoted: usize,
@@ -27,6 +30,8 @@ struct Entry {
     /// The request carries a model reply.
     reply: bool,
     tool_return: bool,
+    /// The host tags of each reply in the request.
+    replies: Vec<send_projection::ReplyTag>,
 }
 
 #[derive(Clone, Default)]
@@ -64,6 +69,16 @@ impl Shape {
             raw: request_budget::estimate_one_request(request),
             reply: has(|part| matches!(part, ModelRequestPart::ModelResponse(_))),
             tool_return: has(|part| matches!(part, ModelRequestPart::ToolReturn(_))),
+            replies: request
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    ModelRequestPart::ModelResponse(response) => {
+                        Some(send_projection::ReplyTag::of(response))
+                    }
+                    _ => None,
+                })
+                .collect(),
         });
     }
 
@@ -381,18 +396,19 @@ impl SavedFeed {
         target: ReplayTarget,
         context: (&SessionStore, &ReservedRequest),
         contract: &str,
+        audit: &mut Audit,
     ) -> Result<Arc<Self>, StoreError> {
         let (store, reserved) = context;
         let origin = send_projection::Origin::new(target.clone(), reserved);
         if self.target.get_or_init(|| origin.clone()) != &origin {
             return Err(StoreError::Stale);
         }
-        let plan = send_projection::Plan::scan(
-            &mut self.source(),
+        let plan = send_projection::Plan::new(
+            self.shape.entries.iter().flat_map(|entry| &entry.replies),
             target,
             &format!("{}:{}", store.session_id, store.journal_id()),
             contract,
-        )?;
+        );
         let mut feed = Self {
             target: Arc::clone(&self.target),
             plan: Some(plan),
@@ -404,6 +420,7 @@ impl SavedFeed {
         while let Some(request) = source.next_request()? {
             feed.shape
                 .push_sized(request, request_budget::estimate_one_request(request));
+            audit.push(request);
         }
         Ok(Arc::new(feed))
     }
@@ -430,32 +447,80 @@ impl RecordFeed for SavedFeed {
     }
 }
 
-/// The first `count` requests of a source.
-pub(super) struct Take<S> {
-    inner: S,
-    left: usize,
+/// The checks and hashes a send needs over its quoted requests, gathered in one pass so a
+/// saved prefix is read once for all of them.
+pub(super) struct Audit {
+    quotes: Result<(), SecurityError>,
+    calls: Result<CallLedger, GatewayError>,
+    hash: Result<RequestHash, GatewayError>,
+    len: usize,
+    epoch: u64,
+    /// The resumed branch's last reply and how many requests were sent for it.
+    resumed: Option<(usize, AdmittedCall)>,
+    /// The hash of those requests and the request that follows them.
+    replayed: Option<(String, ModelRequest)>,
 }
 
-impl<S: RequestSource> Take<S> {
-    pub(super) fn new(inner: S, count: usize) -> Self {
-        Self { inner, left: count }
-    }
-}
-
-impl<S: RequestSource> RequestSource for Take<S> {
-    type Error = S::Error;
-
-    fn advance(&mut self) -> Result<bool, Self::Error> {
-        if self.left == 0 {
-            return Ok(false);
+impl Audit {
+    pub(super) fn new(
+        contract_hash: &str,
+        epoch: u64,
+        resumed: Option<(usize, AdmittedCall)>,
+    ) -> Self {
+        Self {
+            quotes: Ok(()),
+            calls: Ok(CallLedger::default()),
+            hash: RequestHash::new(contract_hash, epoch),
+            len: 0,
+            epoch,
+            resumed,
+            replayed: None,
         }
-        let advanced = self.inner.advance()?;
-        self.left -= 1;
-        Ok(advanced)
     }
 
-    fn current(&self) -> &ModelRequest {
-        self.inner.current()
+    pub(super) fn push(&mut self, request: &ModelRequest) {
+        if let (Some((sent, _)), Ok(hash)) = (&self.resumed, &self.hash) {
+            if *sent == self.len {
+                self.replayed = Some((hash.digest(), request.clone()));
+            }
+        }
+        self.len += 1;
+        if self.quotes.is_ok() {
+            self.quotes = legal_quotes_in(request);
+        }
+        if let Err(error) = self.calls.as_mut().map_or(Ok(()), |c| c.push(request)) {
+            self.calls = Err(error);
+        }
+        if let Err(error) = self.hash.as_mut().map_or(Ok(()), |h| h.push(request)) {
+            self.hash = Err(error);
+        }
+    }
+
+    pub(super) fn quotes(&self) -> Result<(), SecurityError> {
+        self.quotes.clone()
+    }
+
+    pub(super) fn calls(&self) -> Result<(), GatewayError> {
+        self.calls.as_ref().map_err(Clone::clone)?.finish()
+    }
+
+    pub(super) fn request_hash(&self) -> Result<String, GatewayError> {
+        self.hash
+            .as_ref()
+            .map(RequestHash::digest)
+            .map_err(Clone::clone)
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The resumed call's index and record, with the reply this history replays for it,
+    /// when the requests before that reply are the ones the call was sent.
+    pub(super) fn resumed(&self) -> Option<(usize, &AdmittedCall, &ModelRequest)> {
+        let (sent, call) = self.resumed.as_ref()?;
+        let (hash, reply) = self.replayed.as_ref()?;
+        (*hash == call.request_hash).then_some((*sent, call, reply))
     }
 }
 
@@ -480,24 +545,19 @@ impl SendView<'_> {
         }
     }
 
-    /// A fresh pass over the quoted requests. A saved prefix is read and authenticated as
+    /// Runs `audit` over the quoted requests. A saved prefix is read and authenticated as
     /// the pass advances.
-    pub(super) fn source(&self) -> Box<dyn RequestSource<Error = StoreError> + '_> {
+    pub(super) fn audit(&self, audit: &mut Audit) -> Result<(), StoreError> {
         match self {
-            Self::Resident(history) => Box::new(SliceSource::with_error(history)),
-            Self::Saved(feed) => Box::new(feed.source()),
-        }
-    }
-
-    /// The quoted request at `index`.
-    pub(super) fn request_at(&self, index: usize) -> Result<ModelRequest, StoreError> {
-        let mut source = self.source();
-        for _ in 0..=index {
-            if !source.advance()? {
-                return Err(StoreError::Corrupt("request history ended early".into()));
+            Self::Resident(history) => history.iter().for_each(|request| audit.push(request)),
+            Self::Saved(feed) => {
+                let mut source = feed.source();
+                while let Some(request) = source.next_request()? {
+                    audit.push(request);
+                }
             }
         }
-        Ok(source.current().clone())
+        Ok(())
     }
 }
 
@@ -569,12 +629,15 @@ mod tests {
         );
 
         damage(2);
-        // Failure on the last requested record must not turn into a verified end.
-        let mut limited = Take::new(feed.source(), 3);
-        assert!(limited.advance().unwrap());
-        assert!(limited.advance().unwrap());
+        // A failed record must not turn into a verified end when the pass is retried.
+        let mut limited = feed.source();
+        assert!(RequestSource::advance(&mut limited).unwrap());
+        assert!(RequestSource::advance(&mut limited).unwrap());
         for _ in 0..2 {
-            assert!(matches!(limited.advance(), Err(StoreError::Corrupt(_))));
+            assert!(matches!(
+                RequestSource::advance(&mut limited),
+                Err(StoreError::Corrupt(_))
+            ));
         }
 
         let mut source = feed.open().unwrap();
