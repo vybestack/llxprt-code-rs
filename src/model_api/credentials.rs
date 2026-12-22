@@ -18,10 +18,10 @@ const MAX_UNKNOWN_STRING_BYTES: usize = 16_384;
 pub(crate) const CREDENTIAL_EXPIRY_SKEW_SECONDS: i64 = 30;
 
 const CREDENTIAL_REMEDIATION: &str =
-    "Codex OAuth credential is unavailable or invalid; sign in again with LLxprt Code using the native macOS keychain";
+    "Codex OAuth credential is unavailable or invalid; run --oauth-login to sign in again (with --localoauth for file storage)";
 #[cfg(not(target_os = "macos"))]
 const UNSUPPORTED_PLATFORM: &str =
-    "Codex OAuth credentials require the native macOS keychain on this platform";
+    "Codex OAuth keychain store requires macOS; run --localoauth --oauth-login";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CredentialError {
@@ -29,24 +29,19 @@ pub(crate) enum CredentialError {
     Expired,
     EmptyPool,
     ListingFailed,
+    /// The stored token expired and could not be renewed; another bucket may still work.
+    RefreshFailed(String),
     Exhausted(Vec<String>),
     Diagnostic(String),
 }
 
 impl CredentialError {
-    pub(crate) fn local(message: &str) -> Self {
-        Self::Diagnostic(format!("local OAuth: {message}"))
+    pub(crate) fn oauth(message: &str) -> Self {
+        Self::Diagnostic(format!("Codex OAuth: {message}"))
     }
 
     pub(crate) fn remediation() -> Self {
         Self::Unavailable
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn keychain_timeout(service: &str, account: &str) -> Self {
-        Self::Diagnostic(format!(
-            "The macOS keychain prompt for service={service}, account={account} went unanswered for 10s in a headless run. Run once from an interactive Terminal and click Always Allow, or pre-grant with security set-generic-password-partition-list.",
-        ))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -60,7 +55,7 @@ impl fmt::Display for CredentialError {
         match self {
             Self::Unavailable | Self::Expired => formatter.write_str(CREDENTIAL_REMEDIATION),
             Self::EmptyPool => {
-                formatter.write_str("no Codex OAuth buckets found in the macOS keychain")
+                formatter.write_str("no Codex OAuth buckets found in this CLI's macOS keychain items; run --oauth-login")
             }
             Self::ListingFailed => {
                 formatter.write_str("could not list Codex OAuth buckets in the macOS keychain")
@@ -69,7 +64,7 @@ impl fmt::Display for CredentialError {
                 formatter,
                 "no usable Codex OAuth credential in buckets {buckets:?}; {CREDENTIAL_REMEDIATION}"
             ),
-            Self::Diagnostic(message) => formatter.write_str(message),
+            Self::RefreshFailed(message) | Self::Diagnostic(message) => formatter.write_str(message),
         }
     }
 }
@@ -106,8 +101,8 @@ pub(crate) trait CredentialSource: Send + Sync {
 
     fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError>;
 
-    /// LLxprt Code owns Keychain refresh and rotation. Only a source that owns
-    /// its store (local OAuth) may exchange tokens instead of just re-reading.
+    /// A source that owns its store exchanges a rejected pair for a fresh one;
+    /// a read-only source just re-reads and reports whether the pair changed.
     fn recover_rejected(
         &self,
         bucket: &str,

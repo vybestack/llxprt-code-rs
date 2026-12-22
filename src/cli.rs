@@ -29,10 +29,29 @@ pub fn session_state_versions() -> serde_json::Value {
 /// Re-exported exit code type (defined in the leaf `envelope` module).
 pub use crate::envelope::Code;
 
-/// Perform an explicitly selected filesystem OAuth login without resolving a profile or prompt.
-pub fn local_oauth_login() -> Result<(), AppError> {
-    crate::model_api::local_oauth::login()
-        .map_err(|error| AppError::new(Code::Config, "local-oauth", error))
+/// Sign in to Codex without resolving a profile or prompt, and name the store used.
+pub fn oauth_login(localoauth: bool, bucket: &str) -> Result<&'static str, AppError> {
+    let usage = |message: String| AppError::new(Code::Usage, "oauth-bucket", message);
+    crate::profile::validate_bucket_name(bucket)
+        .map_err(|problem| usage(format!("--oauth-bucket {problem}")))?;
+    if localoauth {
+        if bucket != "default" {
+            return Err(usage(
+                "--localoauth supports only the single 'default' bucket".to_owned(),
+            ));
+        }
+        crate::model_api::local_oauth::login()
+            .map_err(|error| AppError::new(Code::Config, "local-oauth", error))?;
+        return Ok("local");
+    }
+    #[cfg(target_os = "macos")]
+    let result = crate::model_api::macos_keychain::login(bucket);
+    #[cfg(not(target_os = "macos"))]
+    let result =
+        Err("the keychain store requires macOS; run --localoauth --oauth-login".to_owned());
+    result
+        .map(|()| "keychain")
+        .map_err(|error| AppError::new(Code::Config, "oauth-login", error))
 }
 
 /// The maximum number of bytes read from stdin before the prompt is rejected. The cap is
@@ -113,9 +132,21 @@ pub struct Args {
     #[arg(long)]
     pub localoauth: bool,
 
-    /// Sign in using device authorization and save locally, then exit. Requires --localoauth.
-    #[arg(long, requires = "localoauth", conflicts_with_all = ["prompt", "print_config", "mem_profile"])]
+    /// Sign in using device authorization and exit. Saves to the macOS keychain
+    /// by default, or to filesystem storage with --localoauth.
+    #[arg(long, conflicts_with_all = ["prompt", "print_config", "mem_profile"])]
     pub oauth_login: bool,
+
+    /// Bucket to sign in to with --oauth-login. Defaults to 'default'. The
+    /// filesystem store supports only 'default'; the keychain supports any
+    /// valid bucket name.
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "oauth_login",
+        default_value = "default"
+    )]
+    pub oauth_bucket: String,
 
     /// Explicit opt-in to register the run_shell_command tool.
     #[arg(long)]

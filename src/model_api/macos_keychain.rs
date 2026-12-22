@@ -1,55 +1,173 @@
+//! This CLI's own Codex OAuth items in the macOS keychain. It never reads the
+//! items that belong to llxprt-code.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
-use security_framework::passwords::{generic_password, PasswordOptions};
+use security_framework::passwords::{generic_password, set_generic_password, PasswordOptions};
+use sha2::{Digest as _, Sha256};
 
 use super::credentials::{
-    parse_credential, Clock, CodexCredential, CredentialError, CredentialSource,
+    parse_credential, Clock, CodexCredential, CredentialError, CredentialSource, SystemClock,
 };
+use super::local_oauth::store::open_locked;
+use super::oauth_store::{self, TokenStore};
 
-const CODEX_SERVICE: &str = "llxprt-code-oauth";
-// Security returns errSecItemNotFound for an empty SecItemCopyMatching query.
+const CODEX_SERVICE: &str = "llxprt-code-rs-oauth";
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-const KEYCHAIN_LOAD_BOUND: Duration = Duration::from_secs(10);
+const ERR_SEC_AUTH_FAILED: i32 = -25293;
+const ERR_SEC_USER_CANCELED: i32 = -128;
+const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+const KEYCHAIN_BOUND: Duration = Duration::from_secs(10);
 
 pub(crate) struct MacOsCredentialSource {
-    pub(crate) transcript: bool,
+    transcript: bool,
+    store: KeychainStore,
+}
+
+impl MacOsCredentialSource {
+    pub(crate) fn new(root: &crate::config::ConfigHomeRoot, transcript: bool) -> Self {
+        Self {
+            transcript,
+            store: KeychainStore::new(root.as_path(), CODEX_SERVICE),
+        }
+    }
 }
 
 impl CredentialSource for MacOsCredentialSource {
     fn list_accounts(&self) -> Result<Vec<String>, CredentialError> {
-        read_bounded(CODEX_SERVICE, "codex:*", list_accounts, KEYCHAIN_LOAD_BOUND)
+        let service = self.store.service;
+        bounded(KEYCHAIN_BOUND, move || list_accounts(service))
     }
 
     fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
-        let account = format!("codex:{bucket}");
         if !self.transcript {
             eprintln!(
-                "loading macOS keychain credential (service={CODEX_SERVICE}, account={account}); this can block on an authorization prompt"
+                "loading macOS keychain credential (service={CODEX_SERVICE}, account={}); this can block on an authorization prompt",
+                account(bucket)
             );
         }
-        let lookup = account.clone();
-        let bytes = read_bounded(
-            CODEX_SERVICE,
-            &account,
-            move || read_generic_password(CODEX_SERVICE, &lookup),
-            KEYCHAIN_LOAD_BOUND,
-        )?;
-        parse_credential(&bytes, clock)
+        // Read without the lock first, so workers waiting on a prompt do not queue
+        // behind each other. Only an expired token needs the lock.
+        let bytes = self
+            .store
+            .read_item(bucket)?
+            .ok_or_else(|| self.store.missing())?;
+        match parse_credential(&bytes, clock) {
+            Err(CredentialError::Expired) => {
+                oauth_store::load(&self.store, bucket, clock, |previous| {
+                    oauth_store::exchange(previous, clock)
+                })
+            }
+            result => result,
+        }
+    }
+
+    fn recover_rejected(
+        &self,
+        bucket: &str,
+        rejected: &CodexCredential,
+        clock: &dyn Clock,
+    ) -> Result<CodexCredential, CredentialError> {
+        oauth_store::recover(&self.store, bucket, rejected, clock, |previous| {
+            oauth_store::exchange(previous, clock)
+        })
     }
 }
 
-fn list_accounts() -> Result<Vec<String>, CredentialError> {
+pub(crate) fn login(bucket: &str) -> Result<(), String> {
+    let root = crate::config::ConfigHomeRoot::discover()?;
+    let store = KeychainStore::new(root.as_path(), CODEX_SERVICE);
+    oauth_store::login(&store, bucket, &SystemClock, || {
+        oauth_store::authorize(&SystemClock)
+    })
+    .map_err(|error| error.to_string())
+}
+
+struct KeychainStore {
+    root: PathBuf,
+    service: &'static str,
+}
+
+impl KeychainStore {
+    fn new(root: &Path, service: &'static str) -> Self {
+        Self {
+            root: root.to_owned(),
+            service,
+        }
+    }
+
+    fn read_item(&self, bucket: &str) -> Result<Option<Vec<u8>>, CredentialError> {
+        let (service, name) = (self.service, bucket.to_owned());
+        bounded(KEYCHAIN_BOUND, move || {
+            let options = PasswordOptions::new_generic_password(service, &account(&name));
+            match generic_password(options) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+                Err(error) => Err(access_error(error.code(), service, &name)),
+            }
+        })
+    }
+}
+
+impl TokenStore for KeychainStore {
+    type Lock = File;
+
+    fn lock(&self, bucket: &str) -> Result<File, CredentialError> {
+        open_locked(&self.root, &lock_name(bucket)).map(|(_, lock)| lock)
+    }
+
+    fn read(&self, _lock: &File, bucket: &str) -> Result<Option<Vec<u8>>, CredentialError> {
+        self.read_item(bucket)
+    }
+
+    fn write(&self, lock: File, bucket: &str, bytes: &[u8]) -> Result<(), CredentialError> {
+        let (service, name, bytes) = (self.service, bucket.to_owned(), bytes.to_vec());
+        bounded(KEYCHAIN_BOUND, move || {
+            // An abandoned write can still land, so it keeps the lock until it ends.
+            let _lock = lock;
+            set_generic_password(service, &account(&name), &bytes)
+                .map_err(|error| access_error(error.code(), service, &name))
+        })
+    }
+}
+
+fn account(bucket: &str) -> String {
+    format!("codex:{bucket}")
+}
+
+/// Bucket names may contain path separators, so the file name uses a digest.
+fn lock_name(bucket: &str) -> String {
+    format!("keychain-{:x}.lock", Sha256::digest(bucket.as_bytes()))
+}
+
+fn access_error(code: i32, service: &str, bucket: &str) -> CredentialError {
+    CredentialError::Diagnostic(match code {
+        ERR_SEC_AUTH_FAILED | ERR_SEC_USER_CANCELED => {
+            let account = account(bucket).replace('\'', r"'\''");
+            format!(
+                "macOS refused this binary access to its Codex OAuth keychain item, which happens after a rebuild. Choose Always Allow when macOS asks, or remove the item with: security delete-generic-password -s {service} -a '{account}' and sign in again with --oauth-login"
+            )
+        }
+        ERR_SEC_INTERACTION_NOT_ALLOWED => "the macOS keychain is locked or cannot show a prompt in this session; run security unlock-keychain, or use --localoauth".to_owned(),
+        _ => format!("macOS keychain access failed with status {code}; --localoauth uses file storage instead"),
+    })
+}
+
+fn list_accounts(service: &str) -> Result<Vec<String>, CredentialError> {
     let results = ItemSearchOptions::new()
         .class(ItemClass::generic_password())
-        .service(CODEX_SERVICE)
+        .service(service)
         .load_attributes(true)
         .load_data(false)
         .limit(Limit::All)
         .search();
     let items = match results {
         Ok(items) => items,
+        // Security reports an empty result as errSecItemNotFound.
         Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => return Ok(Vec::new()),
         Err(_) => return Err(CredentialError::ListingFailed),
     };
@@ -64,128 +182,22 @@ fn list_accounts() -> Result<Vec<String>, CredentialError> {
         .collect()
 }
 
-fn read_bounded<T: Send + 'static, F>(
-    service: &str,
-    account: &str,
-    load: F,
+fn bounded<T: Send + 'static>(
     bound: Duration,
-) -> Result<T, CredentialError>
-where
-    F: FnOnce() -> Result<T, CredentialError> + Send + 'static,
-{
+    call: impl FnOnce() -> Result<T, CredentialError> + Send + 'static,
+) -> Result<T, CredentialError> {
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let _ = sender.send(load());
+        let _ = sender.send(call());
     });
     // The SecurityServer call is not cancellation-safe, so a timed-out thread is abandoned.
-    receiver
-        .recv_timeout(bound)
-        .map_err(|_| CredentialError::keychain_timeout(service, account))?
-}
-
-fn read_generic_password(service: &str, account: &str) -> Result<Vec<u8>, CredentialError> {
-    generic_password(PasswordOptions::new_generic_password(service, account))
-        .map_err(|_| CredentialError::remediation())
-}
-
-#[cfg(test)]
-pub(crate) fn fixed_item_attributes() -> Result<(), CredentialError> {
-    item_attributes(CODEX_SERVICE, "codex:default")
+    receiver.recv_timeout(bound).map_err(|_| {
+        CredentialError::Diagnostic(format!(
+            "the macOS keychain did not answer within {}s, usually because a permission prompt is waiting. Run once from an interactive Terminal and click Always Allow, or use --localoauth",
+            bound.as_secs()
+        ))
+    })?
 }
 
 #[cfg(test)]
-fn item_attributes(service: &str, account: &str) -> Result<(), CredentialError> {
-    let results = ItemSearchOptions::new()
-        .class(ItemClass::generic_password())
-        .service(service)
-        .account(account)
-        .load_attributes(true)
-        .load_data(false)
-        .limit(1)
-        .search()
-        .map_err(|_| CredentialError::remediation())?;
-    if results.is_empty() {
-        return Err(CredentialError::remediation());
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn read_generic_password_for_test(
-    service: &str,
-    account: &str,
-) -> Result<Vec<u8>, CredentialError> {
-    read_generic_password(service, account)
-}
-
-#[cfg(test)]
-pub(crate) fn item_attributes_for_test(
-    service: &str,
-    account: &str,
-) -> Result<(), CredentialError> {
-    item_attributes(service, account)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fixed_and_parameterized_helpers_compile_without_native_access() {
-        let _: fn() -> Result<(), CredentialError> = fixed_item_attributes;
-        let _: fn(&str, &str) -> Result<Vec<u8>, CredentialError> = read_generic_password_for_test;
-        let _: fn(&str, &str) -> Result<(), CredentialError> = item_attributes_for_test;
-
-        fn assert_source<T: CredentialSource>() {}
-        assert_source::<crate::model_api::PlatformCredentialSource>();
-    }
-
-    #[test]
-    fn bounded_read_passes_through_success() {
-        assert_eq!(
-            read_bounded(
-                "service",
-                "account",
-                || Ok(vec![1, 2, 3]),
-                Duration::from_secs(1)
-            ),
-            Ok(vec![1, 2, 3])
-        );
-    }
-
-    #[test]
-    fn bounded_read_times_out_with_actionable_message() {
-        let error = read_bounded(
-            "service",
-            "account",
-            || {
-                std::thread::sleep(Duration::from_secs(2));
-                Ok(())
-            },
-            Duration::from_millis(100),
-        )
-        .unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("service"));
-        assert!(message.contains("account"));
-        assert!(message.contains("Always Allow"));
-    }
-
-    #[test]
-    fn bounded_read_passes_through_error() {
-        let expected = CredentialError::remediation().to_string();
-        let error = read_bounded(
-            "service",
-            "account",
-            || Err::<(), _>(CredentialError::remediation()),
-            Duration::from_secs(1),
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), expected);
-    }
-
-    #[test]
-    fn lifecycle_line_precedes_lookup() {
-        assert_eq!(KEYCHAIN_LOAD_BOUND, Duration::from_secs(10));
-    }
-}
+mod tests;

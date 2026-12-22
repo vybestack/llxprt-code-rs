@@ -131,8 +131,9 @@ account `<name>`; the native keychain on macOS). A name neither layer holds fail
 fixed value-free refusal: the name is never treated as a path and no filesystem access is
 attempted for it. Anthropic profiles use the Messages API, append `/v1/messages` to their configured base URL,
 and authenticate with `x-api-key` plus `anthropic-version: 2023-06-01` (not bearer auth).
-Codex is separate. On macOS it loads the native Codex OAuth credential from Keychain and does
-not use API-key profile fields.
+Codex is separate and does not use API-key profile fields. Sign in with `--oauth-login`; on macOS
+the credential is stored in this CLI's own Keychain items, and `--localoauth` selects a token file
+instead. Credentials saved by llxprt-code are not read. See [Codex OAuth storage](docs/local-oauth.md).
 
 A profile with a **loopback** base URL and no `auth-key`/`auth-keyfile` is credential-less:
 local OpenAI-compatible servers (LM Studio, ollama, llama.cpp server) take any or no key,

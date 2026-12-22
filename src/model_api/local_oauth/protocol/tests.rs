@@ -123,7 +123,7 @@ fn login_failure_identifies_stage_without_replaying_exchange() {
             .block_on(protocol.login(&FixedClock))
             .unwrap_err()
             .to_string();
-        assert_eq!(error, format!("local OAuth: {stage} returned HTTP 503"));
+        assert_eq!(error, format!("Codex OAuth: {stage} returned HTTP 503"));
         assert!(!error.contains("provider-secret-marker"));
         assert_eq!(server.join().unwrap().len(), count);
     }
@@ -180,7 +180,7 @@ fn http_errors_identify_only_stage_and_status() {
         "token refresh",
     ] {
         let error = require_success(503, stage).unwrap_err().to_string();
-        assert_eq!(error, format!("local OAuth: {stage} returned HTTP 503"));
+        assert_eq!(error, format!("Codex OAuth: {stage} returned HTTP 503"));
         assert!(require_success(200, stage).is_ok());
     }
 }
@@ -391,7 +391,7 @@ fn response_failures_identify_every_stage_without_disclosing_body() {
             } else {
                 runtime.block_on(protocol.login(&FixedClock))
             }.unwrap_err().to_string();
-            assert_eq!(error, format!("local OAuth: {stage}: {diagnostic}"));
+            assert_eq!(error, format!("Codex OAuth: {stage}: {diagnostic}"));
             assert!(!error.contains("provider-secret-marker"));
             assert_eq!(server.join().unwrap().len(), count);
         }
