@@ -66,16 +66,8 @@ impl Turn<'_> {
     ) -> Result<LlmResult, RoundFailure> {
         let (store, reserved) = context;
         let epoch = audit.epoch();
-        audit
-            .quotes()
-            .map_err(|e| RoundFailure::Model(e.to_string()))?;
         let shape = requests.shape();
-        if shape.has_tool_returns() {
-            self.check_request_bound(&shape, tools)?;
-        }
-        audit
-            .calls()
-            .map_err(|e| RoundFailure::Model(e.to_string()))?;
+        self.check_projection(audit, &shape, tools)?;
         let changed = store
             .publish_render_contract(reserved, publication.clone())
             .map_err(RoundFailure::RetryStore)?;
@@ -183,6 +175,22 @@ impl Turn<'_> {
         store
             .reject_send(reserved, &identity, false)
             .map_err(RoundFailure::RetryStore)
+    }
+    fn check_projection(
+        &self,
+        audit: &Audit,
+        shape: &Shape,
+        tools: &[crate::tools::ToolSpec],
+    ) -> Result<(), RoundFailure> {
+        audit
+            .quotes()
+            .map_err(|e| RoundFailure::Model(e.to_string()))?;
+        if shape.has_tool_returns() {
+            self.check_request_bound(shape, tools)?;
+        }
+        audit
+            .calls()
+            .map_err(|e| RoundFailure::Model(e.to_string()))
     }
     fn check_request_bound(
         &self,

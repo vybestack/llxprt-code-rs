@@ -132,23 +132,8 @@ impl Store {
             offsets.splice(0..0, chain.offsets.iter().copied());
             encoded_bytes = encoded_bytes.saturating_add(chain.encoded_bytes);
         }
-        // A late-bound system message physically follows the root prompt.
-        // Project it first for all consumers, including inherited prefixes.
-        if let ([first, second, ..], 0 | 1) = (offsets.as_slice(), checked) {
-            use serdes_ai::core::ModelRequestPart::{SystemPrompt, UserPrompt};
-            if matches!(
-                Message::decode(&*self.history_record(*first)?)?
-                    .parts
-                    .as_slice(),
-                [UserPrompt(_)]
-            ) && matches!(
-                Message::decode(&*self.history_record(*second)?)?
-                    .parts
-                    .as_slice(),
-                [SystemPrompt(_)]
-            ) {
-                offsets.swap(0, 1);
-            }
+        if checked < 2 {
+            self.project_late_system(&mut offsets)?;
         }
         if base.is_none_or(|chain| chain.tip != tip) {
             self.pinned.borrow_mut().chain = Some(Arc::new(Chain {
@@ -163,6 +148,27 @@ impl Store {
             offsets,
             encoded_bytes,
         })
+    }
+    // A late-bound system message physically follows the root prompt.
+    // Project it first for all consumers, including inherited prefixes.
+    fn project_late_system(&self, offsets: &mut [Offset]) -> Result<()> {
+        use serdes_ai::core::ModelRequestPart::{SystemPrompt, UserPrompt};
+        if let [first, second, ..] = &*offsets {
+            if matches!(
+                Message::decode(&*self.history_record(*first)?)?
+                    .parts
+                    .as_slice(),
+                [UserPrompt(_)]
+            ) && matches!(
+                Message::decode(&*self.history_record(*second)?)?
+                    .parts
+                    .as_slice(),
+                [SystemPrompt(_)]
+            ) {
+                offsets.swap(0, 1);
+            }
+        }
+        Ok(())
     }
     fn history_tip(&self, r: &Request) -> Result<Offset> {
         if self.file_salt()? != r.file_salt {
