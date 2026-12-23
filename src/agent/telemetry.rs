@@ -75,7 +75,7 @@ impl Turn<'_> {
                 .zip(observed.completed_ms)
                 .map(|(first, completed)| completed.saturating_sub(first));
         }
-        self.fill_usage(&mut call, &result);
+        self.fill_usage(&*self.backend, &mut call, &result);
         result = self.validated_reply(result);
         if let Err(failure) = &result {
             call.outcome = outcome(failure).into();
@@ -85,7 +85,8 @@ impl Turn<'_> {
         if let Some(previous) = telemetry
             .rounds
             .last_mut()
-            .filter(|c| c.round == call.round)
+            // Attempt 0 is a summary call, not an earlier try of this one.
+            .filter(|c| c.round == call.round && c.attempt > 0)
         {
             let retry = previous.retry.get_or_insert_with(|| Retry {
                 error_class: previous
@@ -124,7 +125,12 @@ impl Turn<'_> {
         Ok(reply)
     }
 
-    fn fill_usage(&self, call: &mut ModelCall, result: &Result<LlmResult, RoundFailure>) {
+    pub(super) fn fill_usage(
+        &self,
+        backend: &dyn ChatBackend,
+        call: &mut ModelCall,
+        result: &Result<LlmResult, RoundFailure>,
+    ) {
         match &result {
             Ok(reply) => {
                 call.outcome = "completed".into();
@@ -141,7 +147,7 @@ impl Turn<'_> {
                 call.reasoning_tokens = reply.usage.reasoning_tokens;
                 call.cached_input_tokens = reply.usage.cache_read_tokens;
                 call.cache_creation_input_tokens = reply.usage.cache_creation_tokens;
-                if let Some(snapshot) = self.backend.cache_observation() {
+                if let Some(snapshot) = backend.cache_observation() {
                     call.input_tokens = snapshot.call.total_input_tokens;
                     call.uncached_input_tokens = snapshot.call.uncached_input_tokens;
                     if snapshot.call.input_accounting == "input_excludes_cache_reads_and_creation" {

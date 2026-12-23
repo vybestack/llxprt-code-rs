@@ -5,7 +5,8 @@ use std::ops::Range;
 /// Completed turns that stay in the context with their real tool calls.
 const KEEP_TURNS: usize = 2;
 /// Marks the message that carries the model-written summary.
-pub(super) const SUMMARY_REF: &str = "session-summary";
+/// The Anthropic adapter also reads it to cache a system prompt that has a summary.
+pub(super) const SUMMARY_REF: &str = "context-checkpoint";
 
 /// `keep[i]` is true when message `i` is carried over as it is. The rest is summarized.
 #[derive(Debug, PartialEq, Eq)]
@@ -19,7 +20,7 @@ pub(super) fn is_summary(request: &ModelRequest) -> bool {
 }
 
 /// A prompt the user wrote, as opposed to one the turn loop adds.
-fn is_user_turn(request: &ModelRequest) -> bool {
+pub(super) fn is_user_turn(request: &ModelRequest) -> bool {
     matches!(request.parts.as_slice(), [ModelRequestPart::UserPrompt(p)]
         if p.content.as_text().is_none_or(|text| !crate::agent::is_runtime_prompt(text)))
 }
