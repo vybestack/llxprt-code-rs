@@ -312,12 +312,13 @@ fn parse_max_output(
 }
 
 fn validate_effort(value: &str, name: &str) -> Result<(), String> {
-    match value {
-        "low" | "medium" | "high" => Ok(()),
-        _ => Err(format!(
-            "profile {name:?}: reasoning effort must be low, medium, or high"
-        )),
+    if super::OPENAI_REASONING_EFFORTS.contains(&value) {
+        return Ok(());
     }
+    Err(format!(
+        "profile {name:?}: reasoning effort must be one of {}",
+        super::OPENAI_REASONING_EFFORTS.join(", ")
+    ))
 }
 
 fn validate_summary(value: &str, name: &str) -> Result<(), String> {

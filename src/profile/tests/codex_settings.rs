@@ -106,7 +106,7 @@ fn codex_context_budget_rejects_zero_and_wrong_types() {
 
 #[test]
 fn codex_reasoning_preserves_valid_efforts_and_rejects_invalid_values() {
-    for effort in ["low", "medium", "high"] {
+    for effort in crate::profile::OPENAI_REASONING_EFFORTS {
         let mut value = astra();
         value["ephemeralSettings"]["reasoning.effort"] = json!(effort);
         let profile = parse_profile_value(&value, "astramedium").unwrap();
@@ -117,6 +117,8 @@ fn codex_reasoning_preserves_valid_efforts_and_rejects_invalid_values() {
     }
     for invalid in [
         json!("automatic"),
+        json!("ultra"),
+        json!("XHIGH"),
         json!(""),
         json!(1),
         json!(true),

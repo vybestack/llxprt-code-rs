@@ -95,23 +95,38 @@ pub enum PromptCacheRetention {
 }
 
 /// Reasoning effort level for reasoning models.
+///
+/// The variants are every value OpenAI documents for `reasoning.effort`; which
+/// values a given model accepts is decided by the provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReasoningEffort {
-    /// Minimal reasoning - fastest responses
+    /// No reasoning
+    None,
+    /// Minimal reasoning
+    Minimal,
+    /// Low reasoning - fastest of the reasoning levels
     Low,
     /// Balanced reasoning - default
     #[default]
     Medium,
-    /// Deep reasoning - most thorough
+    /// Deep reasoning
     High,
+    /// Extra-deep reasoning
+    XHigh,
+    /// Maximum reasoning
+    Max,
 }
 
 impl ReasoningEffort {
     fn as_str(&self) -> &'static str {
         match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 }
@@ -1476,6 +1491,14 @@ mod tests {
             serde_json::to_string(&ReasoningEffort::High).unwrap(),
             "\"high\""
         );
+        for (effort, wire) in [
+            (ReasoningEffort::None, "\"none\""),
+            (ReasoningEffort::Minimal, "\"minimal\""),
+            (ReasoningEffort::XHigh, "\"xhigh\""),
+            (ReasoningEffort::Max, "\"max\""),
+        ] {
+            assert_eq!(serde_json::to_string(&effort).unwrap(), wire);
+        }
     }
 
     #[test]

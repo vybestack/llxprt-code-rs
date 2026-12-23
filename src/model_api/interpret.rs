@@ -191,9 +191,13 @@ fn openai_responses_draft(
 /// this crate's two tables agreeing -- not a profile error.
 fn map_effort(value: &str) -> Result<serdes_ai::models::openai::ReasoningEffort, String> {
     match value {
+        "none" => Ok(serdes_ai::models::openai::ReasoningEffort::None),
+        "minimal" => Ok(serdes_ai::models::openai::ReasoningEffort::Minimal),
         "low" => Ok(serdes_ai::models::openai::ReasoningEffort::Low),
         "medium" => Ok(serdes_ai::models::openai::ReasoningEffort::Medium),
         "high" => Ok(serdes_ai::models::openai::ReasoningEffort::High),
+        "xhigh" => Ok(serdes_ai::models::openai::ReasoningEffort::XHigh),
+        "max" => Ok(serdes_ai::models::openai::ReasoningEffort::Max),
         other => Err(format!(
             "unmapped OpenAI Responses reasoning effort: {other}"
         )),
