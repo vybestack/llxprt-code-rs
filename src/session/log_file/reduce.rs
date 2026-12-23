@@ -26,6 +26,8 @@ enum Phase {
 #[derive(Clone)]
 pub(super) struct Turn {
     pub request: Request,
+    /// The file this turn appends to.
+    pub generation: u64,
     pub tip: Offset,
     pub totals: Totals,
     pub parent: Option<Offset>,
@@ -70,6 +72,7 @@ impl Store {
         };
         Ok(Turn {
             request,
+            generation: self.log.generation,
             tip: frame.offset,
             totals: Totals::default(),
             parent: s.parent,
@@ -205,7 +208,10 @@ impl Turn {
             {
                 return Err(StoreError::Transition);
             }
-            self.context.evidence_tip = Some(frame.offset);
+            self.context.evidence_tip = Some(super::EvidencePlace {
+                generation: self.generation,
+                offset: frame.offset,
+            });
             self.context
                 .apply(super::policy::Delta::Checkpoint(Box::new(
                     admission.checkpoint,

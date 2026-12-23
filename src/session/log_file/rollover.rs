@@ -131,7 +131,7 @@ impl Store {
             .policy
             .clone()
             .unwrap_or_else(|| self.head.policy.clone());
-        let mut seed = Seed {
+        let seed = Seed {
             predecessor: log_name(&self.log.name, self.log.generation)?,
             tag: self.log.previous,
             start,
@@ -157,9 +157,7 @@ impl Store {
         head.policy = policy;
         head.progress = Some((r.branch_id.clone(), seed.rounds.len(), messages.len()));
         let mut batch = Batch::fresh();
-        seed.context.evidence_tip = None;
         batch.push(&seed)?;
-        head.context.evidence_tip = self.carry_spans(&mut batch)?;
         for message in messages {
             batch.push(&message)?;
             batch.check_budget(Offset::FIRST)?;
@@ -195,6 +193,7 @@ impl Store {
         ownership::sync_dir(&next.dir).map_err(LogError::Io)?;
         point(4)?;
         turn.request.file_salt = FileHeader::decode(next.codec.header)?.salt;
+        turn.generation = next.generation;
         turn.request.start = Offset::FIRST;
         turn.request.round_count = turn.totals.rounds;
         turn.tip = tip;

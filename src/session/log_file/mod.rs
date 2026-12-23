@@ -1,5 +1,6 @@
 //! Append-only session logs, format 16.
 mod evidence;
+pub use evidence::EvidencePlace;
 pub mod format;
 mod frame;
 mod generations;
