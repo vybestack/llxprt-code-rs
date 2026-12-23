@@ -32,6 +32,7 @@ use serdes_ai_models::ModelError;
 use serdes_ai_streaming::websocket::{
     TextFragment, WebSocketConfig, WebSocketStream, WsStreamMessage,
 };
+use serdes_ai_streaming::StreamError;
 use serdes_ai_tools::ToolDefinition;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
@@ -358,6 +359,31 @@ enum RetryKind {
     Reconnect,
 }
 
+/// A failed handshake in the same shape the HTTP transport reports.
+fn connect_error(error: StreamError) -> ModelError {
+    use serdes_ai_models::error::{cause::TerminalCause, TransportDetail, TransportOrigin};
+
+    ModelError::Transport(match error {
+        StreamError::HandshakeRefused {
+            status,
+            headers,
+            body_prefix,
+            body_bytes,
+        } => TransportDetail::from_refusal(status, &headers, &body_prefix, body_bytes),
+        error => TransportDetail {
+            origin: match error {
+                StreamError::ConnectTimeout(_) => TransportOrigin::Timeout,
+                _ => TransportOrigin::Connect,
+            },
+            url_class: None,
+            body_prefix: None,
+            body_bytes: 0,
+            retry_after: None,
+            terminal_cause: TerminalCause::from_error(&error),
+        },
+    })
+}
+
 /// Advance the continuation skip point past the assistant echo.
 ///
 /// After a completed turn the caller appends the response to its local
@@ -444,7 +470,7 @@ async fn run_ws_turn(
             session.socket = Some(
                 WebSocketStream::connect(config)
                     .await
-                    .map_err(|e| ModelError::Connection(e.to_string()))?,
+                    .map_err(connect_error)?,
             );
             session.previous_response_id = None;
             session.sent_requests = 0;

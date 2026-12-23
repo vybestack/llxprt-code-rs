@@ -41,6 +41,31 @@ pub enum StreamError {
     #[error("Connection error: {0}")]
     Connection(String),
 
+    /// The server answered the websocket upgrade with an HTTP status.
+    #[cfg(feature = "websocket")]
+    #[error("websocket handshake refused with HTTP status {status}")]
+    HandshakeRefused {
+        /// HTTP status of the refusal.
+        status: u16,
+        /// Only `Retry-After`, when the server sent one.
+        headers: tokio_tungstenite::tungstenite::http::HeaderMap,
+        /// The start of the response body that arrived with the refusal.
+        body_prefix: Vec<u8>,
+        /// Byte length of the body the prefix was taken from.
+        body_bytes: usize,
+    },
+
+    /// The websocket connection was not established in time.
+    #[cfg(feature = "websocket")]
+    #[error("websocket connect timed out after {0}s")]
+    ConnectTimeout(u64),
+
+    /// The websocket connection could not be established. The source can name
+    /// the endpoint, so it is not part of the message.
+    #[cfg(feature = "websocket")]
+    #[error("websocket connect failed")]
+    ConnectFailed(#[source] Box<tokio_tungstenite::tungstenite::Error>),
+
     /// Send error.
     #[error("Send error: {0}")]
     Send(String),

@@ -137,6 +137,31 @@ fn build_request(
     Ok(request)
 }
 
+/// The most refusal body kept from a handshake.
+const MAX_REFUSAL_BODY_BYTES: usize = 4096;
+
+fn connect_error(error: tokio_tungstenite::tungstenite::Error) -> StreamError {
+    use tokio_tungstenite::tungstenite::{http, Error};
+
+    let Error::Http(response) = error else {
+        return StreamError::ConnectFailed(Box::new(error));
+    };
+    let (parts, body) = response.into_parts();
+    let mut headers = http::HeaderMap::new();
+    if let Some(value) = parts.headers.get(http::header::RETRY_AFTER) {
+        headers.insert(http::header::RETRY_AFTER, value.clone());
+    }
+    let mut body_prefix = body.unwrap_or_default();
+    let body_bytes = body_prefix.len();
+    body_prefix.truncate(MAX_REFUSAL_BODY_BYTES);
+    StreamError::HandshakeRefused {
+        status: parts.status.as_u16(),
+        headers,
+        body_prefix,
+        body_bytes,
+    }
+}
+
 /// Fragments of one UTF-8 message. Code points may span fragment boundaries.
 pub enum TextFragment {
     /// First payload, with the text opcode.
@@ -171,13 +196,8 @@ impl WebSocketStream {
         let connect = connect_async_tls_with_config(request, None, false, Some(connector));
         let (ws_stream, _) = tokio::time::timeout(timeout, connect)
             .await
-            .map_err(|_| {
-                StreamError::Connection(format!(
-                    "websocket connect timed out after {}s",
-                    config.timeout
-                ))
-            })?
-            .map_err(|e| StreamError::Connection(e.to_string()))?;
+            .map_err(|_| StreamError::ConnectTimeout(config.timeout))?
+            .map_err(connect_error)?;
 
         Ok(Self {
             inner: ws_stream,
