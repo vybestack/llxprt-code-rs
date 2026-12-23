@@ -105,7 +105,13 @@ fn run(root: &Path, provider: &str) -> Value {
 
 #[test]
 fn local_server_chat_profile_sends_sampling_and_effort_on_the_wire() {
-    for provider in ["openai", "openai-compatible"] {
+    for provider in [
+        "openai",
+        "openai-compatible",
+        "OpenRouter",
+        "LM Studio",
+        "Fireworks",
+    ] {
         let root = tempfile::tempdir().unwrap();
         assert_local_server_body(&run(root.path(), provider));
     }
@@ -128,6 +134,56 @@ fn assert_local_server_body(body: &Value) {
             .to_string()
             .contains("reasoning effort requested by profile"),
         "{body}"
+    );
+}
+
+#[test]
+fn openrouter_profile_forwards_provider_and_reasoning_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let profile = json!({
+        "version": 1,
+        "provider": "OpenRouter",
+        "model": "qwen-r9700",
+        "modelParams": { "provider": { "sort": "price" } },
+        "ephemeralSettings": {
+            "base-url": format!("http://{address}/v1"),
+            "auth-key": "loopback-key",
+            "maxOutputTokens": 32768,
+            "reasoning.enabled": true,
+            "reasoning.enabledWireFormat": "openrouter",
+            "reasoning.includeInResponse": true,
+            "reasoning.includeInContext": true,
+            "reasoning.stripFromContext": "none",
+            "reasoning.effortWireFormat": "openrouter"
+        }
+    });
+    std::fs::create_dir(root.path().join("profiles")).unwrap();
+    std::fs::write(root.path().join("profiles/local.json"), profile.to_string()).unwrap();
+    let server = loopback::spawn(listener, serve_one);
+    let output = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"))
+        .env("LLXPRT_CONFIG_HOME", root.path())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args(["--session", "local", "--profile", "local", "--cwd"])
+        .arg(root.path())
+        .args(["-p", "say done"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("reasoning.effortWireFormat"), "{stderr}");
+    assert!(stderr.contains("reasoning.enabledWireFormat"), "{stderr}");
+    let body = server.join().unwrap();
+    assert_eq!(body["provider"], json!({"sort": "price"}));
+    assert_eq!(body["max_tokens"], 32768);
+    assert!(
+        body.get("reasoning").is_none(),
+        "ignored reasoning settings reached the wire: {body}"
     );
 }
 

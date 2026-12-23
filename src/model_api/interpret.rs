@@ -106,7 +106,11 @@ fn resolve_target(profile: &Profile) -> Result<ModelTarget, String> {
             ));
         }
         (
-            ProviderId::OpenAiVercel | ProviderId::OpenAiCompatible,
+            ProviderId::OpenAiVercel
+            | ProviderId::OpenAiCompatible
+            | ProviderId::OpenRouter
+            | ProviderId::LmStudio
+            | ProviderId::Fireworks,
             Some(crate::target::ApiSelector::Responses),
         ) => {
             return Err(unsupported_target(
@@ -116,7 +120,11 @@ fn resolve_target(profile: &Profile) -> Result<ModelTarget, String> {
             ));
         }
         (
-            ProviderId::OpenAiVercel | ProviderId::OpenAiCompatible,
+            ProviderId::OpenAiVercel
+            | ProviderId::OpenAiCompatible
+            | ProviderId::OpenRouter
+            | ProviderId::LmStudio
+            | ProviderId::Fireworks,
             Some(crate::target::ApiSelector::Chat) | None,
         ) => ModelApi::ChatCompletions,
         (ProviderId::Codex, Some(crate::target::ApiSelector::Chat)) => {

@@ -36,6 +36,9 @@ fn provider_spellings_are_exact() {
         ("openai-responses", ProviderId::OpenAiResponses),
         ("openaivercel", ProviderId::OpenAiVercel),
         ("openai-compatible", ProviderId::OpenAiCompatible),
+        ("OpenRouter", ProviderId::OpenRouter),
+        ("LM Studio", ProviderId::LmStudio),
+        ("Fireworks", ProviderId::Fireworks),
         ("anthropic", ProviderId::Anthropic),
         ("codex", ProviderId::Codex),
     ] {
@@ -44,7 +47,17 @@ fn provider_spellings_are_exact() {
             expected
         );
     }
-    for unsupported in ["openai-vercel", "OpenAI", " openai", "bedrock", ""] {
+    for unsupported in [
+        "openai-vercel",
+        "OpenAI",
+        " openai",
+        "bedrock",
+        "",
+        "openrouter",
+        "lm-studio",
+        "lmstudio",
+        "fireworks",
+    ] {
         assert!(
             ProviderId::parse(&json!(unsupported), "selection").is_err(),
             "{unsupported:?}"
@@ -102,9 +115,17 @@ fn response_metadata_does_not_select_an_api() {
 
 #[test]
 fn provider_defaults_and_api_surfaces_are_typed() {
-    for provider in ["openai", "openaivercel", "openai-compatible"] {
+    for provider in [
+        "openai",
+        "openaivercel",
+        "openai-compatible",
+        "OpenRouter",
+        "LM Studio",
+        "Fireworks",
+    ] {
         let target = resolve(provider, json!({})).unwrap();
         assert_eq!(target.api, ModelApi::ChatCompletions, "{provider}");
+        assert_eq!(target.provider.as_str(), provider, "{provider}");
     }
     let responses = resolve(
         "openai-responses",
@@ -152,6 +173,15 @@ fn provider_defaults_and_api_surfaces_are_typed() {
     assert!(resolve("openai-responses", json!({"apiMode": "chat"})).is_err());
     assert!(resolve("openaivercel", json!({"apiMode": "responses"})).is_err());
     assert!(resolve("openai-compatible", json!({"apiMode": "responses"})).is_err());
+    for provider in ["OpenRouter", "LM Studio", "Fireworks"] {
+        let error = resolve(provider, json!({"apiMode": "responses"})).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "profile \"selection\": provider \"{provider}\" does not support API \"responses\""
+            )
+        );
+    }
     assert!(resolve("codex", json!({"apiMode": "chat"})).is_err());
 }
 

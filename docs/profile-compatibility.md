@@ -333,12 +333,10 @@ provider policy reassigns request or turn deadlines.
 | `gptfirst.json` | fixed unsupported-load-balancing diagnostic |
 | `opusfirst.json` | fixed unsupported-load-balancing diagnostic |
 
-## Unsupported-provider shapes (5 groups; exact provider-resolution rejection)
+## Unsupported-provider shapes (3 groups; exact provider-resolution rejection)
 
 | provider | files | reason |
 | --- | --- | --- |
-| `Fireworks` | `fireworkskimi.json`, `fireworkskimioai.json` | exact provider-resolution rejection |
-| `LM Studio` | `ollamanorth.json`, `ornith-lmstudio.json`, `smol3-mlx-lmstudio.json`, `smol3.json` | exact provider-resolution rejection |
 | `claudecode` | `opus5.json`, `opusthinking.json`, `opusthinkingbucketed.json` | exact provider-resolution rejection |
 | `gemini` | `flash3.json`, `geminimaria.json` | exact provider-resolution rejection |
 | `google` | `google-profile.json`, `test-env.json` | exact provider-resolution rejection |
@@ -369,8 +367,8 @@ provider policy reassigns request or turn deadlines.
 | `ollamakimi.without-auth-key-name.synthetic.json` | named-staged-case | named plan disposition per profile-compatibility.md |
 | `unsupported.bedrock.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
 | `unsupported.claudecode.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
-| `unsupported.fireworks.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
+| `supported.fireworks.synthetic.json` | supported-chat-provider-shape | Fireworks Chat Completions target resolves offline |
 | `unsupported.gemini.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
 | `unsupported.google.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
-| `unsupported.lm-studio.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
+| `supported.lm-studio.synthetic.json` | supported-chat-provider-shape | LM Studio Chat Completions target resolves offline |
 | `zai.anthropic.synthetic.json` | anthropic-messages-shape | Anthropic Messages target resolves offline |

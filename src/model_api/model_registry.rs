@@ -36,6 +36,9 @@ const PROVIDER_OVERRIDES: &[(ProviderId, &[&str])] = &[
     (ProviderId::OpenAiResponses, &["logprobs"]),
     (ProviderId::OpenAiVercel, &[]),
     (ProviderId::OpenAiCompatible, &[]),
+    (ProviderId::OpenRouter, &[]),
+    (ProviderId::LmStudio, &[]),
+    (ProviderId::Fireworks, &[]),
     (ProviderId::Codex, &[]),
 ];
 

@@ -1,5 +1,6 @@
 mod api_selection;
 mod ephemeral_policy;
+mod providers;
 
 use crate::model::{check_http_policy, classify_loopback, parse_base_url, validate_base_url};
 use crate::profile::parse_profile_value;
@@ -800,38 +801,6 @@ fn openai_responses_uses_the_openai_settings_keyfile_fallback() {
         super::resolve_api_key(&profile, false, dir.path()).unwrap(),
         "sk-responses"
     );
-}
-
-/// A loopback endpoint accepts a profile with no credentials at all: local
-/// OpenAI-compatible servers (LM Studio, ollama, llama.cpp server) take any or no
-/// key, so the resolver resolves to the empty key and no keyfile is read.
-#[test]
-fn loopback_profile_without_credentials_resolves_an_empty_key() {
-    for (from_file, endpoint) in [
-        (true, "http://127.0.0.1:1234/v1"),
-        (true, "http://localhost:1234/v1"),
-        (false, "http://[::1]:1234/v1"),
-    ] {
-        let profile = parse_profile_value(
-            &serde_json::json!({
-                "provider": "openai",
-                "model": "qwen/lm-studio",
-                "ephemeralSettings": { "base-url": endpoint }
-            }),
-            "loopback",
-        )
-        .unwrap();
-        let config = crate::model::ModelConfig::from_profile_in(
-            &profile,
-            from_file,
-            false,
-            std::path::Path::new("/definitely-no-settings"),
-        )
-        .unwrap_or_else(|e| panic!("{endpoint}: {e}"));
-        assert!(config.api_key.is_empty(), "{endpoint}");
-        assert!(config.keyfile_path.is_none(), "{endpoint}");
-        assert!(config.secret_values().is_empty(), "{endpoint}");
-    }
 }
 
 /// A loopback base URL never changes the refusal for a *missing* keyfile: the

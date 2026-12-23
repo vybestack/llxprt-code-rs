@@ -66,6 +66,24 @@ static PRODUCTION_REGISTRATIONS: &[ModelRegistration] = &[
         ConstructorKind::OpenAiChat,
     ),
     registration(
+        ProviderId::OpenRouter,
+        ModelApi::ChatCompletions,
+        TransportKind::Http,
+        ConstructorKind::OpenAiChat,
+    ),
+    registration(
+        ProviderId::LmStudio,
+        ModelApi::ChatCompletions,
+        TransportKind::Http,
+        ConstructorKind::OpenAiChat,
+    ),
+    registration(
+        ProviderId::Fireworks,
+        ModelApi::ChatCompletions,
+        TransportKind::Http,
+        ConstructorKind::OpenAiChat,
+    ),
+    registration(
         ProviderId::Anthropic,
         ModelApi::AnthropicMessages,
         TransportKind::Http,

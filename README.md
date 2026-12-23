@@ -113,8 +113,8 @@ Key precedence (matches llxprt-code):
 
 1. `ephemeralSettings.auth-key` (inline),
 2. `ephemeralSettings.auth-keyfile` (`~` is expanded),
-3. `settings.json` → `providerKeyfiles[provider]` (OpenAI and Anthropic; `openaivercel`
-   also falls back to `openai`).
+3. `settings.json` → `providerKeyfiles[provider]` (OpenAI, Anthropic, OpenRouter,
+   LM Studio, and Fireworks; `openaivercel` also falls back to `openai`).
 
 `settings.json` is a **shared, multi-tool file**: the TypeScript llxprt-code app writes its
 own top-level keys into it (`ui`, `oauthEnabledProviders`, `providerKeyfiles`, ...), so the
