@@ -151,10 +151,10 @@ it writes the new `Seed`, selected messages, policy and `Head`, then syncs the
 successor and directory before switching. Earlier rounds and older tool output
 are not copied. The successor refers to them by generation and offset, so a
 session needs all of its log files and reports the name of a missing one when
-it has to read it. Older generations stay on disk, unchanged. The seed must match the
-predecessor's name and final tag. A writer can discard an unfinished successor
-without a `Head` when the predecessor is available. Transcript reads report the
-incomplete rollover rather than repairing it.
+it has to read it. Older generations stay on disk, unchanged. The seed must
+match the predecessor's name and final tag. A writer can discard an unfinished
+successor without a `Head` when the predecessor is available. Transcript reads
+report the incomplete rollover rather than repairing it.
 
 [Recovery](../src/session/log_file/recovery.rs) checks the tail and scans back
 to `Head`. A backward scan is bounded by two maximum frames, or
