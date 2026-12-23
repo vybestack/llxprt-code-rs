@@ -200,6 +200,8 @@ fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
                 old.read_round(&reserved.branch_id, 0).unwrap().calls.len(),
                 1
             );
+            // Reading the new log opens the old file again, and its lock is exclusive.
+            drop(old);
             let mut retry = current.log().unwrap().inspect().unwrap();
             assert_eq!(retry.len(), 1);
             assert_eq!(retry[0].branch, owner.branch_id);
