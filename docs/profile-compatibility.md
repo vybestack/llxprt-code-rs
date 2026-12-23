@@ -43,7 +43,8 @@ Omitted `prompt-caching`, `1h`, and `24h` send the validated session label as
 the process in cached mode and must not contain project or secret information. The literal
 `default` is used when the CLI session option is omitted. OpenAI Chat and Codex also
 use the session label as a cache routing key unless caching is `off`, without using it
-for response continuation. Codex also sends the label as the `session_id` header, and sends no retention request.
+for response continuation. Codex also sends the label as the `session_id` header, and sends
+no retention request.
 See [stateless prompt caching](prompt-caching.md) for prefix invariants and truthful usage
 accounting. Provider/model selection and the configured context/reasoning policy are unchanged.
 
