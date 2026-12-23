@@ -7,14 +7,13 @@ pub(super) use summarize::is_summary_call;
 
 use super::*;
 use crate::context_policy::cache::CutTrigger;
-use crate::model_api::registry::ConstructedBackend;
 use crate::profile::CompressionSettings;
 use serdes_ai::core::ModelRequestPart;
 
 /// The model that writes summaries when the profile names one other than the session's own.
-struct Summarizer {
-    backend: std::sync::Arc<dyn ChatBackend>,
-    context_limit: Option<u64>,
+pub(crate) struct Summarizer {
+    pub(crate) backend: std::sync::Arc<dyn ChatBackend>,
+    pub(crate) context_limit: Option<u64>,
 }
 
 pub(super) struct Compression {
@@ -34,21 +33,15 @@ impl Default for Compression {
 
 impl super::CodingAgent {
     /// Set when to compress and, when it is not the session's own model, which model writes
-    /// the summary. Its credentials join the values scrubbed from output.
+    /// the summary.
     pub(crate) fn with_compression(
         mut self,
         threshold: f64,
-        summarizer: Option<ConstructedBackend>,
+        summarizer: Option<Summarizer>,
     ) -> Self {
         self.compression = Compression {
             threshold,
-            summarizer: summarizer.map(|constructed| {
-                self.secrets.extend(constructed.secret_values);
-                Summarizer {
-                    backend: constructed.backend.into(),
-                    context_limit: constructed.context_limit,
-                }
-            }),
+            summarizer,
         };
         self
     }

@@ -26,6 +26,7 @@ use serde_json::Value as JsonValue;
 use serdes_ai::core::ModelRequest;
 
 mod compression;
+pub(crate) use compression::Summarizer;
 mod deadline;
 mod gateway;
 mod provider_recovery;

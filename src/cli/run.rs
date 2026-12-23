@@ -57,7 +57,7 @@ pub fn run_guarded(
     let mut profile = resolve_run_profile(&args, settings.paths.config_root.value.as_path())?;
     apply_runtime_settings(&mut profile, &settings)?;
     profile_event(&profiler, "profile_parsed", Default::default())?;
-    let constructed = construct_backend(
+    let mut constructed = construct_backend(
         &profile,
         &session_id,
         &dependencies,
@@ -67,6 +67,14 @@ pub fn run_guarded(
     )
     .map_err(|error| AppError::new(Code::Config, "model-config", error))?;
     let summarizer = construct_summarizer(&args, &profile, &session_id, &dependencies, &settings)?;
+    // The summary model's credentials are scrubbed from output like the session's own.
+    let summarizer = summarizer.map(|summary| {
+        constructed.secret_values.extend(summary.secret_values);
+        crate::agent::Summarizer {
+            backend: summary.backend.into(),
+            context_limit: summary.context_limit,
+        }
+    });
     let agent = build_agent(
         &args,
         &profile,
