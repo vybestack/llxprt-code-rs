@@ -195,3 +195,61 @@ fn busy_then_all_read_views_leave_a_crash_suffix_and_key_untouched() {
     drop(s);
     assert_eq!(inventory(root), before);
 }
+
+#[test]
+fn journal_transcript_finds_a_journal_several_generations_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let mut journals = Vec::new();
+    journals.push(s.journal_id().to_owned());
+    let r = start(&mut s, root);
+    finish(&mut s, &r);
+    for _ in 0..3 {
+        let mut next = start(&mut s, root);
+        send(&mut s, &next, "call", &reply(&["a"]));
+        s.complete_tool(&next, &tool("a")).unwrap();
+        next = s
+            .promote(
+                &next,
+                vec![crate::session::conversation::user_request("short")],
+                SeedCarry::default(),
+            )
+            .unwrap();
+        journals.push(s.journal_id().to_owned());
+        finish(&mut s, &next);
+    }
+    assert_eq!(s.generation(), 3);
+    drop(s);
+    let s = read(root);
+    assert_eq!(
+        s.journal_transcript(&journals[0], All).unwrap().journal_id,
+        "initial"
+    );
+    let oldest = s.journal_transcript(&journals[0], All).unwrap();
+    assert_eq!(oldest.generation, 0);
+    assert_eq!(labels(&oldest), ["b1", "b2"]);
+    let middle = s.journal_transcript(&journals[1], Selected).unwrap();
+    assert_eq!(middle.generation, 1);
+    assert_eq!(middle.journal_id, journals[1]);
+    let current = s.journal_transcript(&journals[3], Selected).unwrap();
+    assert_eq!(current.generation, 3);
+    assert!(matches!(
+        s.journal_transcript("missing", Selected),
+        Err(StoreError::Invalid("journal not retained"))
+    ));
+    drop(s);
+    verify(root, "chat").unwrap();
+}
+
+#[test]
+fn an_unknown_journal_in_a_single_generation_is_not_retained() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let r = start(&mut s, dir.path());
+    finish(&mut s, &r);
+    assert!(matches!(
+        s.journal_transcript("missing", Selected),
+        Err(StoreError::Invalid("journal not retained"))
+    ));
+}

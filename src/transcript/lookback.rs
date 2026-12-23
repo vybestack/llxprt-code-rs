@@ -52,8 +52,8 @@ pub struct Options {
     /// Maximum bytes displayed per result in human output only; never changes storage.
     #[arg(long, default_value_t = 4096)]
     pub max_bytes: usize,
-    /// Read an older journal of this session by its ID. Without it only the active
-    /// journal is read.
+    /// Read an older journal of this session by its ID, from any
+    /// retained generation. Without it only the active journal is read.
     #[arg(long)]
     pub journal: Option<String>,
     /// Read the immediately preceding retained generation.
@@ -83,13 +83,10 @@ impl Options {
             .branch
             .as_deref()
             .map_or(TranscriptSelection::All, TranscriptSelection::Branch);
-        let mut read = if self.previous
-            || self
-                .journal
-                .as_deref()
-                .is_some_and(|id| id != log.journal_id())
-        {
+        let mut read = if self.previous {
             log.previous_transcript(selection)
+        } else if let Some(journal) = &self.journal {
+            log.journal_transcript(journal, selection)
         } else {
             log.transcript(selection)
         }

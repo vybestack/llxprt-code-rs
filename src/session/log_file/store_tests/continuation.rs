@@ -7,7 +7,7 @@ fn round(s: &mut Store, r: &Request, id: &str) {
     s.complete_tool(r, &tool(id)).unwrap();
 }
 #[test]
-fn three_cuts_keep_two_files_and_the_completed_frontier() {
+fn three_cuts_keep_every_file_and_the_completed_frontier() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut s = open(root);
@@ -23,7 +23,10 @@ fn three_cuts_keep_two_files_and_the_completed_frontier() {
         r = s.promote(&old, candidate, SeedCarry::default()).unwrap();
         assert_eq!(s.generation(), n);
         assert_eq!(s.seed_progress(&r), Some((n as usize, 1)));
-        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            usize::try_from(n).unwrap() + 2
+        );
         assert_eq!(s.history(&r).unwrap().offsets().len(), 1);
         assert!(s.history(&old).is_err());
         assert_eq!(s.seed_rounds().unwrap().len(), n as usize);

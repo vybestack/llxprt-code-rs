@@ -37,11 +37,17 @@ pub(super) fn list(dir: &Dir, name: &str) -> Result<Vec<u64>, LogError> {
 }
 
 fn retained(dir: &Dir, name: &str) -> Result<(Option<u64>, u64), LogError> {
-    match list(dir, name)?.as_slice() {
-        [n] => Ok((None, *n)),
-        [a, b] if b - a == 1 => Ok((Some(*a), *b)),
-        _ => Err(LogError::Generation),
+    let generations = list(dir, name)?;
+    let Some(&latest) = generations.last() else {
+        return Err(LogError::Generation);
+    };
+    for pair in generations.windows(2) {
+        if pair[1] != pair[0].checked_add(1).ok_or(LogError::Generation)? {
+            return Err(LogError::Generation);
+        }
     }
+    let previous = (generations.len() > 1).then_some(latest - 1);
+    Ok((previous, latest))
 }
 
 fn remove_locked(dir: &Dir, path: &str, file: &std::fs::File) -> Result<(), LogError> {
@@ -51,24 +57,18 @@ fn remove_locked(dir: &Dir, path: &str, file: &std::fs::File) -> Result<(), LogE
     Ok(())
 }
 
-/// Keep the predecessor alive until the caller has appended Seed and Head and synced.
 pub fn create_next(prev: &LogFile) -> Result<LogFile, LogError> {
     prev.check_writer()?;
     let dir = &prev.dir;
     let name = &prev.name;
-    let (older, n) = retained(dir, name)?;
+    let (previous, n) = retained(dir, name)?;
     if n != prev.generation {
         return Err(LogError::Stale);
     }
     let next = n.checked_add(1).ok_or(LogError::Generation)?;
     ownership::revalidate(dir, &log_name(name, n)?, &prev.file)?;
-    if let Some(old) = older {
-        if prev.scan_back_to(RecordKind::Head)?.found.is_none() {
-            return Err(LogError::IncompleteRollover(n));
-        }
-        let path = log_name(name, old)?;
-        let file = ownership::acquire(dir, &path, false)?;
-        remove_locked(dir, &path, &file)?;
+    if previous.is_some() && prev.scan_back_to(RecordKind::Head)?.found.is_none() {
+        return Err(LogError::IncompleteRollover(n));
     }
     LogFile::create_in(dir.try_clone()?, name, next)
 }
