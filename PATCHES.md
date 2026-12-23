@@ -1,5 +1,33 @@
 # Vendored local patches on serdes-ai 0.2.6
 
+## Codex over WebSocket with HTTP fallback
+
+`codex()` selects the Codex wire contract on either transport; `codex_http()` remains as
+another name for it. Attempts made with `codex_attempt` share one socket and its
+continuation while the handshake headers are unchanged. A header or scope change drops
+both, because a socket stays authenticated as whoever opened it.
+
+A turn chains on the previous response only when the record after the sent prefix is that
+reply. The response id decides when the reply carries one. Otherwise the reply must hold
+the same tool call ids in the same order. A reply with neither sends the full history.
+
+Each call is sent once. The general reconnect loop is gone: a lost socket returns
+`StreamInterrupted` with the count of delivered events, and the host decides on a retry.
+The client resends only after `previous_response_not_found` or
+`websocket_connection_limit_reached` before any output, at most once for each. Provider
+errors use the SSE classification.
+
+A refused handshake is `StreamError::HandshakeRefused` with the status, `Retry-After` and
+a bounded body prefix, and reaches the host as `ModelError::Transport`. For Codex,
+statuses 401 to 403 surface. Status 429 moves that call to HTTP, because tungstenite drops
+refusal body bytes that arrive after the head and the body is what separates quota from
+throttling. Any other handshake failure keeps the model and its attempts on HTTP.
+This replaces the reconnect policy described in Patch 8 and Patch 14.
+
+Loopback tests are in `tests/client_ws.rs` and its `ws_chain`, `ws_codex`, `ws_errors`,
+`ws_fallback` and `ws_resend` modules; the host covers the agent loop in
+`src/model_api/responses_backend/websocket_tests.rs`.
+
 ## Public Responses reasoning effort levels
 
 `serdes_ai::models::openai::ReasoningEffort` now names every value OpenAI documents for
@@ -308,7 +336,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `0a69dc15ed66c5c9f7ed7aa6622f7b5b1c08fb4dd7ae0fe9cc71fe1f8007922e`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `5561bfb3ec591dc57bafe55eb1387c06a5a468cefb03efd9a082076ba335c9c2`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:

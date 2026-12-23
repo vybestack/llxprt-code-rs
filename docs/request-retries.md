@@ -36,6 +36,14 @@ output/persistence boundaries; structured transport fields are not raw output.
 Body-provided reset epochs are not treated as Retry-After. HTTP request timeouts
 belong to the transport through the body; the Responses host wrapper only times
 WebSocket requests, avoiding a competing timer that loses received HTTP status.
+A call that starts on the WebSocket keeps that timer through its HTTP fallback.
+
+Codex WebSocket requests follow the same rules. A socket lost after the request was
+sent is a stream interruption: it is recorded, then reissued on a new socket with the
+full history. With several credential buckets, loss after partial output is terminal,
+as it is over SSE. The client itself resends only when the server refuses a request
+before any output because the previous response is unknown or the connection has
+reached its lifetime, at most once for each reason.
 
 The final success envelope has a required unsigned `retry_attempts` field. A
 live-turn failure has `error.retry_attempts`, including zero for immediate

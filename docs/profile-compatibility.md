@@ -41,9 +41,9 @@ decides which efforts a model accepts. Optional `text.verbosity` is `low`, `medi
 Omitted `prompt-caching`, `1h`, and `24h` send the validated session label as
 `prompt_cache_key` with retention `24h`; `off` omits both fields. Session labels therefore leave
 the process in cached mode and must not contain project or secret information. The literal
-`default` is used when the CLI session option is omitted. OpenAI Chat and Codex HTTP also
+`default` is used when the CLI session option is omitted. OpenAI Chat and Codex also
 use the session label as a cache routing key unless caching is `off`, without using it
-for response continuation. Codex sends neither a session header nor a retention request.
+for response continuation. Codex also sends the label as the `session_id` header, and sends no retention request.
 See [stateless prompt caching](prompt-caching.md) for prefix invariants and truthful usage
 accounting. Provider/model selection and the configured context/reasoning policy are unchanged.
 
@@ -81,7 +81,7 @@ TypeScript inputs, not aliases accepted by this Rust runtime.
 Codex `context-limit` is a positive JSON integer, preserved as the agent's configured
 context budget rather than constrained to a single model window. Zero and other types
 reject. Enabled reasoning accepts the same effort levels as public OpenAI Responses;
-the configured value is projected onto the Codex HTTP request with
+the configured value is projected onto the Codex request with
 summary `auto`. Disabled reasoning still requires effort and summary to be omitted.
 
 The current `astramedium` shape includes host image-resize settings.

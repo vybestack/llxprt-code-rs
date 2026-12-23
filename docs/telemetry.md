@@ -97,7 +97,8 @@ Chat Completions, Responses and Anthropic, tools, truncation/refusal, 429 retry,
 timeout, missing/zero/inconsistent usage, persistence, replay, recovered tails,
 actual store reads and JSONL ownership. The Codex HTTP route is exercised through
 its production backend/assembler with a delayed SSE test in
-`src/model_api/responses_backend/telemetry_tests.rs`; no production endpoint
+`src/model_api/responses_backend/telemetry_tests.rs`, and the WebSocket route through
+the agent loop in `src/model_api/responses_backend/websocket_tests.rs`; no production endpoint
 override was added. Public services, billing accuracy and network conditions
 outside these deterministic loopback workloads are not established by those tests.
 
