@@ -48,10 +48,21 @@ fn pressure(f: Fixture) -> (Fixture, std::path::PathBuf, String) {
     (f, old, id)
 }
 #[test]
-fn pressure_publishes_portable_seed_only() {
+fn missing_older_log_is_named_and_the_session_continues_once_it_is_back() {
     let (f, old, id) = pressure(Fixture::new());
     let root = f.root.path();
-    fs::rename(old, root.join("unavailable")).unwrap();
+    let active = root.join("code-rs-sessions/effective-native.0002.log");
+    let before = fs::read(&active).unwrap();
+    let away = root.join("unavailable");
+    fs::rename(&old, &away).unwrap();
+    let refused = transcript(root, &[], 4);
+    let error = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        error.contains("session log effective-native.0001.log is missing"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&active).unwrap(), before);
+    fs::rename(&away, &old).unwrap();
     f.run(
         "2",
         "Verify restored task.py; preserve session permissions.",

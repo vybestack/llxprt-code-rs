@@ -45,6 +45,8 @@ pub enum LogError {
     Reserved,
     #[error("invalid log generation")]
     Generation,
+    #[error("session log {0} is missing; a session needs every one of its log files")]
+    MissingLog(String),
     #[error("invalid record offset")]
     Offset,
     #[error("unknown record kind {0}")]

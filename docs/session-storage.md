@@ -82,7 +82,7 @@ back link points to an earlier record in the same file. For example, a
 The physical authentication chain always follows append order, across branches.
 
 [Key derivation](../src/session/log_file/key.rs) uses HKDF-SHA256 with the
-32-byte user key, the file salt and the info bytes `llxprt/session-log/v15`
+32-byte user key, the file salt and the info bytes `llxprt/session-log/v17`
 followed by a zero byte and the session name. Each record gets a new OS-random
 nonce. [The codec](../src/session/log_file/frame.rs) authenticates the file
 header, record header, absolute record offset (`u64`) and preceding physical
@@ -144,12 +144,14 @@ resolve what reached disk before attempting more work.
 
 ## Compression and restart
 
-A successful history reduction creates a self-contained successor. Ordinary
-appends and ineffective reductions do not rotate the log. The writer syncs the
-current file and syncs the directory before creating the successor. It retains
-the current lock while it writes the new `Seed`, selected messages, relinked
-evidence, policy and `Head`, then syncs the successor and directory before
-switching. Older generations stay on disk, unchanged. The seed must match the
+A successful compression creates a successor. Ordinary appends and ineffective
+reductions do not rotate the log. The writer syncs the current file and syncs
+the directory before creating the successor. It retains the current lock while
+it writes the new `Seed`, selected messages, policy and `Head`, then syncs the
+successor and directory before switching. Earlier rounds and older tool output
+are not copied. The successor refers to them by generation and offset, so a
+session needs all of its log files and reports the name of a missing one when
+it has to read it. Older generations stay on disk, unchanged. The seed must match the
 predecessor's name and final tag. A writer can discard an unfinished successor
 without a `Head` when the predecessor is available. Transcript reads report the
 incomplete rollover rather than repairing it.
