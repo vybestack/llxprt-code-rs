@@ -23,10 +23,10 @@ fn main() {
         return;
     }
     if args.oauth_login {
-        match cli::local_oauth_login() {
-            Ok(()) => println!(
+        match cli::oauth_login(args.localoauth, &args.oauth_bucket) {
+            Ok(storage) => println!(
                 "{}",
-                serde_json::json!({"session_id": args.session, "status": "ok", "oauth_storage": "local"})
+                serde_json::json!({"session_id": args.session, "status": "ok", "oauth_storage": storage})
             ),
             Err(error) => {
                 let outcome = Err(error);

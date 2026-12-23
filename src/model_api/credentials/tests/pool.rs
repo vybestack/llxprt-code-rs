@@ -22,6 +22,7 @@ impl CredentialSource for FakeKeychain {
             "missing" => return Err(CredentialError::remediation()),
             "expired" => value["expiry"] = 900.into(),
             "timeout" => return Err(CredentialError::Diagnostic("timeout".into())),
+            "stale" => return Err(CredentialError::RefreshFailed("HTTP 401".into())),
             _ => {}
         }
         parse_credential(&serde_json::to_vec(&value).unwrap(), clock)
@@ -202,4 +203,38 @@ fn request_binding_stops_on_a_source_failure() {
     let error = pool.begin(None).unwrap_err();
     assert!(matches!(error, SelectionError::Source(_)));
     assert_eq!(*source.reads.lock().unwrap(), ["timeout"]);
+}
+
+#[test]
+fn failed_refresh_moves_to_the_next_bucket_but_is_reported_for_a_single_one() {
+    use crate::adapter::buckets::{BucketControl, SelectionError};
+    use std::sync::Arc;
+    let source = Arc::new(FakeKeychain::default());
+    let bind = |names: &[&str]| {
+        crate::model_api::failover::Buckets::new(
+            source.clone(),
+            Arc::new(FixedClock(1_000)),
+            strings(names),
+        )
+    };
+    let first_usable = |names: &[&str]| {
+        let policy = OAuthPolicy::Buckets(strings(names));
+        CredentialPool::resolve(source.as_ref(), Some(&policy))
+            .unwrap()
+            .first_usable(&FixedClock(1_000))
+            .map(|(bucket, _)| bucket.to_owned())
+    };
+    assert_eq!(first_usable(&["stale", "default"]).unwrap(), "default");
+    assert_eq!(
+        first_usable(&["stale"]).unwrap_err().to_string(),
+        "HTTP 401"
+    );
+    let pool = bind(&["stale", "default"]);
+    pool.begin(None).unwrap();
+    assert_eq!(pool.serving().name, "default");
+    assert_eq!(pool.serving().failed.to_string(), "stale: expired");
+    let Err(SelectionError::Source(message)) = bind(&["stale"]).begin(None) else {
+        panic!("a single bucket must report its refresh failure");
+    };
+    assert_eq!(message, "HTTP 401");
 }

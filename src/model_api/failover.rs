@@ -59,6 +59,10 @@ impl Buckets {
                     return Ok(());
                 }
                 Err(CredentialError::Expired) => request.failed.0.push((name, Reason::Expired)),
+                // With a single bucket the refresh failure itself is the useful error.
+                Err(CredentialError::RefreshFailed(_)) if self.names.len() > 1 => {
+                    request.failed.0.push((name, Reason::Expired))
+                }
                 Err(CredentialError::Unavailable) => request.failed.0.push((name, Reason::Missing)),
                 Err(error) => return Err(SelectionError::Source(error.to_string())),
             }

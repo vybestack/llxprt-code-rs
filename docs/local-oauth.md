@@ -1,8 +1,41 @@
-# Filesystem OAuth storage
+# Codex OAuth storage
 
-`--localoauth` explicitly selects filesystem storage for Codex OAuth credentials. Without this flag, the existing platform credential source remains selected. There is no automatic storage fallback, Keychain import, or migration. Selecting local storage does not read or modify Keychain records.
+This CLI signs in to Codex itself and keeps its own credentials. It has two stores:
 
-A Codex profile used with `--localoauth` must omit `auth` or select `{"type":"oauth","buckets":["default"]}`. Local storage holds one credential. The `all` selector requires a Keychain lookup, so local mode rejects it.
+| Store | Selected by | Buckets |
+| --- | --- | --- |
+| macOS Keychain | default on macOS | any number, one item each |
+| Token file | `--localoauth` | `default` only |
+
+Neither store reads the Keychain items that llxprt-code (the TypeScript CLI) creates. There is no import, migration or automatic fallback between stores, so the first run after upgrading from a version that shared llxprt-code's items needs a new sign-in. On other platforms only the token file is available.
+
+## Keychain storage
+
+```sh
+llxprt-code-rs --oauth-login
+llxprt-code-rs --oauth-login --oauth-bucket work
+```
+
+Each bucket is a generic password with service `llxprt-code-rs-oauth` and account `codex:<bucket>`. `--oauth-bucket` defaults to `default`. A profile selects buckets with `auth.buckets`, or every bucket this CLI has signed in to with `"bucketSelector": "all"`.
+
+A token that is still valid is read without a lock. An expired or rejected token is refreshed under a per-bucket lock file in `<configuration root>/oauth/`, named `keychain-<SHA-256 of the bucket name>.lock`. The lock is held from the read through the token exchange and the Keychain write, so other workers use the new token instead of sending the old refresh token again. These lock files contain no credentials. Workers that use different configuration roots do not share locks.
+
+If a refresh fails and the profile names more than one bucket, the worker tries the next bucket. With one bucket it reports the refresh error.
+
+Each Keychain call is bounded to 10 seconds. macOS ties an item to the binary that created it, so an unsigned binary can lose access when it is rebuilt. macOS then asks for permission, and a headless run fails with an error. Choose Always Allow from an interactive Terminal, or remove the item and sign in again:
+
+```sh
+security delete-generic-password -s llxprt-code-rs-oauth -a codex:default
+llxprt-code-rs --oauth-login
+```
+
+Login reads the existing item before it opens device authorization, so a refused item is reported before the browser step.
+
+## File storage
+
+`--localoauth` selects the token file. It does not read or modify Keychain items.
+
+A Codex profile used with `--localoauth` must omit `auth` or select `{"type":"oauth","buckets":["default"]}`. Local storage holds one credential. Local mode rejects the `all` selector and any `--oauth-bucket` other than `default`.
 
 Sign in with a fresh device authorization:
 
@@ -21,7 +54,7 @@ llxprt-code-rs --localoauth --profile-load /absolute/path/gpt-sol-high-rs.json \
 
 The token lives at `<configuration root>/oauth/codex.json`. Configuration-root resolution is shared with profiles, including `LLXPRT_CONFIG_HOME`. The `oauth` directory is owned by the current user with mode `0700`; token and lock files are single-link regular files owned by that user with mode `0600`. Symlinks in the configuration path or store, FIFOs, directories used as files, hard-linked files and unsafe permissions are rejected. Use a real absolute configuration path, not a symlink. Existing unsafe files are never chmod-repaired or overwritten automatically. Token reads and OAuth response bodies are bounded to 65,536 bytes.
 
-## Concurrent instances
+## Concurrent instances with file storage
 
 All cooperating processes use the stable `oauth/codex.lock` file. The lock is independent of the token inode, so atomic replacement does not split synchronization. Lock acquisition has a 120-second bound and the OS releases it when the descriptor closes or the process exits. Do not remove or replace the lock file while workers are running.
 
@@ -40,5 +73,5 @@ Failures identify one of four stages: `device-code request`, `device authorizati
 read/JSON/size diagnostic. Response bodies, tokens and reqwest details are never printed.
 HTTP 503 is terminal; it does not trigger exchange replay, credential import, Keychain access,
 or an automatic provider/storage switch. A failed explicit login emits a typed `local-oauth`
-error with exit 3 and does not publish a credential. After resolving provider availability,
+error (`oauth-login` for the Keychain store) with exit 3 and does not publish a credential. After resolving provider availability,
 start a fresh explicit login rather than treating failed polling as authorization success.

@@ -49,6 +49,8 @@ impl<'a> CredentialPool<'a> {
                 Err(CredentialError::Unavailable | CredentialError::Expired) if !self.implicit => {
                     continue
                 }
+                // With a single bucket the refresh failure itself is the useful error.
+                Err(CredentialError::RefreshFailed(_)) if self.buckets.len() > 1 => continue,
                 Err(error) => return Err(error),
             }
         }
