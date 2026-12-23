@@ -225,7 +225,7 @@ impl Store {
     }
 
     /// Opens an older generation. `seed` comes from the file that follows it.
-    fn ancestor(&self, generation: u64, seed: &Seed) -> Result<Self> {
+    pub(super) fn ancestor(&self, generation: u64, seed: &Seed) -> Result<Self> {
         let mut old = LogFile::locked(
             self.log.dir.try_clone().map_err(LogError::Io)?,
             &self.log.name,

@@ -29,7 +29,7 @@ fn three_cuts_keep_every_file_and_the_completed_frontier() {
         );
         assert_eq!(s.history(&r).unwrap().offsets().len(), 1);
         assert!(s.history(&old).is_err());
-        assert_eq!(s.seed_rounds().unwrap().len(), n as usize);
+        assert_eq!(s.rounds(&r).unwrap().len(), n as usize);
         assert!(s
             .promote(&r, vec![user_request("hello")], SeedCarry::default())
             .is_err());
