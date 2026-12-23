@@ -104,10 +104,7 @@ struct ResponseCreateFrame<'a, T> {
     response: &'a T,
 }
 
-/// How many times a turn may be retried internally (continuation replay
-/// after `previous_response_not_found`, reconnect after a connection
-/// failure or the server's connection lifetime limit) before the error
-/// surfaces.
+/// How many times an HTTP turn may be sent before the error surfaces.
 const MAX_ATTEMPTS: usize = 3;
 
 /// Connection-local session state.
@@ -344,19 +341,20 @@ impl OpenResponsesModel {
 /// Outcome of one websocket attempt.
 enum AttemptOutcome {
     /// The turn reached a terminal event; carries the final response object.
-    Finished(Box<ResponseObject>, FinishReason),
-    /// Recoverable before any event escaped; retry with adjusted session.
-    Retry(RetryKind),
+    Finished(Box<ResponseObject>),
+    /// The server refused the request before any output and named a remedy.
+    /// The error surfaces if that remedy was already tried.
+    Refused(Refusal, ModelError),
     /// Terminal failure; carries the error to surface.
     Failed(ModelError),
 }
 
-/// Recoverable failure modes.
-enum RetryKind {
-    /// Stale `previous_response_id`: clear continuation, replay everything.
+/// Refusals that are safe to answer by sending the full history.
+enum Refusal {
+    /// Stale `previous_response_id`: send again on the same socket.
     StaleContinuation,
-    /// Socket is dead or rejected: reconnect and replay.
-    Reconnect,
+    /// The socket reached its lifetime limit: send again on a new one.
+    ConnectionLimit,
 }
 
 /// A failed handshake in the same shape the HTTP transport reports.
@@ -442,23 +440,23 @@ async fn send_ws_upload(
         } else {
             TextFragment::Continue(chunk)
         };
-        if let Err(error) = socket.send_text_fragment(fragment).await {
+        if socket.send_text_fragment(fragment).await.is_err() {
             upload.abort().await?;
-            return Err(ModelError::Connection(error.to_string()));
+            return Err(ModelError::StreamInterrupted { events: 0 });
         }
         first = false;
     }
     socket
         .send_text_fragment(TextFragment::Finish)
         .await
-        .map_err(|error| ModelError::Connection(error.to_string()))
+        .map_err(|_| ModelError::StreamInterrupted { events: 0 })
 }
 
 /// Run one turn over the websocket transport.
 ///
-/// `sink` receives every model event; events are only emitted once the turn
-/// is committed (never across internal retries), so a caller-visible event
-/// implies no further replay. Returns the final response object.
+/// `sink` receives every model event. The request is sent once unless the server
+/// refuses it before any output; a lost socket surfaces to the caller, which
+/// owns retries. Returns the final response object.
 async fn run_ws_turn(
     inner: &Arc<Inner>,
     feed: Arc<dyn RecordFeed>,
@@ -479,10 +477,10 @@ async fn run_ws_turn(
         session.sent_requests = 0;
         session.scope = scope.map(str::to_owned);
     }
-    let mut streamed_any = false;
-    let mut last_cause: Option<String> = None;
+    let mut resent_stale = false;
+    let mut resent_on_new_socket = false;
 
-    for _attempt in 0..MAX_ATTEMPTS {
+    loop {
         serdes_ai_models::telemetry::request_sent();
         // Reconnect if needed. A fresh socket means a fresh server-side
         // session, so continuation state from the old socket is void.
@@ -516,18 +514,10 @@ async fn run_ws_turn(
         };
         let upload = records_upload(inner, Arc::clone(&feed), settings, params, turn);
         cancel.set(upload.canceller());
-        let outcome = match send_ws_upload(&mut socket, upload).await {
-            Ok(()) => read_ws_events(&mut socket, sink, &mut streamed_any).await,
-            Err(ModelError::Connection(cause)) if !streamed_any => {
-                tracing::warn!(error = %cause, "send failed before any event; reconnecting");
-                last_cause = Some(cause);
-                AttemptOutcome::Retry(RetryKind::Reconnect)
-            }
-            Err(error) => return Err(error),
-        };
+        send_ws_upload(&mut socket, upload).await?;
 
-        match outcome {
-            AttemptOutcome::Finished(response, _reason) => {
+        match read_ws_events(&mut socket, sink).await {
+            AttemptOutcome::Finished(response) => {
                 serdes_ai_models::telemetry::completed_usage(
                     response.usage.as_ref().and_then(|u| u.total_tokens),
                     response
@@ -541,57 +531,29 @@ async fn run_ws_turn(
                 session.socket = Some(socket);
                 return Ok(*response);
             }
-            AttemptOutcome::Retry(RetryKind::StaleContinuation) => {
+            AttemptOutcome::Refused(Refusal::StaleContinuation, _) if !resent_stale => {
+                resent_stale = true;
                 session.socket = Some(socket);
-                session.sent_requests = 0;
             }
-            AttemptOutcome::Retry(RetryKind::Reconnect) => continue,
-            AttemptOutcome::Failed(error) => return Err(error),
+            AttemptOutcome::Refused(Refusal::ConnectionLimit, _) if !resent_on_new_socket => {
+                resent_on_new_socket = true;
+            }
+            AttemptOutcome::Refused(_, error) | AttemptOutcome::Failed(error) => return Err(error),
         }
     }
-
-    Err(ModelError::Connection(match last_cause {
-        Some(cause) => {
-            format!("websocket turn exhausted retries; last cause: {cause}")
-        }
-        None => "websocket turn exhausted retries".to_string(),
-    }))
 }
 
 /// Read frames for one attempt, translating events into the sink until the
-/// turn reaches a terminal event, a recoverable error, or a failure. The
-/// caller owns the session and applies the retry adjustment.
-async fn read_ws_events(
-    socket: &mut WebSocketStream,
-    sink: &mut dyn EventSink,
-    streamed_any: &mut bool,
-) -> AttemptOutcome {
+/// turn reaches a terminal event, a refusal, or a failure. The caller owns
+/// the session.
+async fn read_ws_events(socket: &mut WebSocketStream, sink: &mut dyn EventSink) -> AttemptOutcome {
     let mut lifecycle = lifecycle::Lifecycle::default();
+    // Model events the sink has accepted.
+    let mut events = 0;
     loop {
         let message = match socket.next_message().await {
-            Some(Ok(message)) => message,
-            Some(Err(e)) => {
-                if !*streamed_any {
-                    tracing::warn!(error = %e, "socket error before any event; reconnecting");
-                }
-                return if *streamed_any {
-                    AttemptOutcome::Failed(ModelError::Connection(e.to_string()))
-                } else {
-                    AttemptOutcome::Retry(RetryKind::Reconnect)
-                };
-            }
-            None => {
-                if !*streamed_any {
-                    tracing::warn!("socket closed by peer before any event; reconnecting");
-                }
-                return if *streamed_any {
-                    AttemptOutcome::Failed(ModelError::Connection(
-                        "connection closed mid-turn".to_string(),
-                    ))
-                } else {
-                    AttemptOutcome::Retry(RetryKind::Reconnect)
-                };
-            }
+            Some(Ok(message)) if !matches!(message, WsStreamMessage::Close) => message,
+            _ => return AttemptOutcome::Failed(ModelError::StreamInterrupted { events }),
         };
         let text = match message {
             WsStreamMessage::Text(text) => {
@@ -600,19 +562,7 @@ async fn read_ws_events(
                 }
                 text
             }
-            WsStreamMessage::Close => {
-                if !*streamed_any {
-                    tracing::warn!("close frame before any event; reconnecting");
-                }
-                return if *streamed_any {
-                    AttemptOutcome::Failed(ModelError::Connection(
-                        "connection closed mid-turn".to_string(),
-                    ))
-                } else {
-                    AttemptOutcome::Retry(RetryKind::Reconnect)
-                };
-            }
-            WsStreamMessage::Ping | WsStreamMessage::Pong | WsStreamMessage::Binary(_) => continue,
+            _ => continue,
         };
 
         let event = match serde_json::from_str::<StreamEvent>(&text) {
@@ -620,11 +570,13 @@ async fn read_ws_events(
             Err(event_error) => match serde_json::from_str::<WsErrorEnvelope>(&text) {
                 Ok(envelope) => {
                     let code = envelope.error.code.as_str();
-                    if code == codes::PREVIOUS_RESPONSE_NOT_FOUND && !*streamed_any {
-                        return AttemptOutcome::Retry(RetryKind::StaleContinuation);
-                    }
-                    if code == codes::WEBSOCKET_CONNECTION_LIMIT_REACHED && !*streamed_any {
-                        return AttemptOutcome::Retry(RetryKind::Reconnect);
+                    let refusal = match code {
+                        codes::PREVIOUS_RESPONSE_NOT_FOUND => Some(Refusal::StaleContinuation),
+                        codes::WEBSOCKET_CONNECTION_LIMIT_REACHED => Some(Refusal::ConnectionLimit),
+                        _ => None,
+                    };
+                    if let Some(refusal) = refusal.filter(|_| events == 0) {
+                        return AttemptOutcome::Refused(refusal, envelope_error(&envelope));
                     }
                     return AttemptOutcome::Failed(envelope_error(&envelope));
                 }
@@ -642,13 +594,11 @@ async fn read_ws_events(
 
         // Capture the terminal response object before translation consumes
         // the event; the terminal model event must be the last one sent.
-        let mut terminal: Option<(ResponseObject, FinishReason)> = None;
+        let mut terminal: Option<ResponseObject> = None;
         match &event {
-            StreamEvent::ResponseCompleted { response, .. } => {
-                terminal = Some((response.clone(), FinishReason::Stop));
-            }
-            StreamEvent::ResponseIncomplete { response, .. } => {
-                terminal = Some((response.clone(), FinishReason::Length));
+            StreamEvent::ResponseCompleted { response, .. }
+            | StreamEvent::ResponseIncomplete { response, .. } => {
+                terminal = Some(response.clone());
             }
             StreamEvent::ResponseFailed { response, .. } => {
                 return AttemptOutcome::Failed(assembler::failure(response));
@@ -666,14 +616,14 @@ async fn read_ws_events(
                     if sink.send(event).await.is_err() {
                         return AttemptOutcome::Failed(ModelError::Cancelled);
                     }
-                    *streamed_any = true;
+                    events += 1;
                 }
                 Err(error) => return AttemptOutcome::Failed(error),
             }
         }
 
-        if let Some((response, reason)) = terminal {
-            return AttemptOutcome::Finished(Box::new(response), reason);
+        if let Some(response) = terminal {
+            return AttemptOutcome::Finished(Box::new(response));
         }
     }
 }
