@@ -6,7 +6,7 @@ fn production_endpoint_identity_is_exact() {
         CodexResponsesSettingsDraft::new("gpt-5.6-sol".to_string(), Some("high".to_owned()));
     assert_eq!(
         draft.endpoint().responses_url(),
-        "https://chatgpt.com/backend-api/codex/responses"
+        "wss://chatgpt.com/backend-api/codex/responses"
     );
     assert_eq!(draft.model(), "gpt-5.6-sol");
 }

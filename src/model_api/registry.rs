@@ -390,7 +390,7 @@ fn construct_codex(
         != Some(crate::profile::provider_settings::PromptCachingSetting::Off))
     .then(|| session_id.id.clone());
     let mut model = OpenResponsesModel::new(draft.model(), draft.endpoint().responses_url())
-        .codex_http()
+        .codex()
         .with_prompt_cache_key(cache_key.clone())
         .header("OpenAI-Beta", CODEX_RESPONSES_BETA)
         .header("originator", ORIGINATOR)

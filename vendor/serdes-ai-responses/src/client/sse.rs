@@ -11,8 +11,35 @@ pub(super) enum Frame {
     Event(Box<StreamEvent>),
 }
 
-fn invalid(reason: &str) -> ModelError {
-    ModelError::ProtocolUnsupported(format!("responses SSE: {reason}"))
+/// The transport a frame arrived on. It names diagnostics and admits the websocket
+/// error envelope; classification is the same for both.
+#[derive(Clone, Copy, PartialEq)]
+enum Carrier {
+    Sse,
+    WebSocket,
+}
+
+impl Carrier {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sse => "SSE",
+            Self::WebSocket => "websocket",
+        }
+    }
+}
+
+fn invalid(carrier: Carrier, reason: &str) -> ModelError {
+    ModelError::ProtocolUnsupported(format!("responses {}: {reason}", carrier.name()))
+}
+
+/// A payload that cannot be read as an event at all.
+fn unparsed(carrier: Carrier, reason: &str) -> ModelError {
+    match carrier {
+        Carrier::Sse => invalid(carrier, reason),
+        Carrier::WebSocket => {
+            ModelError::InvalidResponse(format!("responses {}: {reason}", carrier.name()))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -35,7 +62,7 @@ impl Decoder {
         }
         self.bytes += 1;
         if self.bytes > MAX_FRAME_BYTES {
-            return Err(invalid("frame exceeds byte limit"));
+            return Err(invalid(Carrier::Sse, "frame exceeds byte limit"));
         }
         if byte != b'\n' && byte != b'\r' {
             self.line.push(byte);
@@ -43,7 +70,8 @@ impl Decoder {
         }
         self.after_cr = byte == b'\r';
         let bytes = std::mem::take(&mut self.line);
-        let line = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid UTF-8"))?;
+        let line =
+            std::str::from_utf8(&bytes).map_err(|_| invalid(Carrier::Sse, "invalid UTF-8"))?;
         if line.is_empty() {
             self.bytes = 0;
             let name = self.name.take();
@@ -69,19 +97,19 @@ impl Decoder {
             }
             "event" => {
                 if self.name.replace(value.to_string()).is_some() {
-                    return Err(invalid("duplicate event name"));
+                    return Err(invalid(Carrier::Sse, "duplicate event name"));
                 }
             }
             "id" if !value.contains('\0') => {}
             "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {}
-            _ => return Err(invalid("unsupported or malformed SSE field")),
+            _ => return Err(invalid(Carrier::Sse, "unsupported or malformed SSE field")),
         }
         Ok(None)
     }
 
     pub(super) fn finish(&self) -> Result<(), ModelError> {
         if !self.line.is_empty() || self.has_data || self.name.is_some() {
-            Err(invalid("unterminated frame at EOF"))
+            Err(invalid(Carrier::Sse, "unterminated frame at EOF"))
         } else {
             Ok(())
         }
@@ -104,30 +132,39 @@ fn decode(name: Option<&str>, data: &str, has_data: bool) -> Result<Frame, Model
     }
     if data == "[DONE]" {
         if name.is_some() {
-            return Err(invalid("named DONE frame"));
+            return Err(invalid(Carrier::Sse, "named DONE frame"));
         }
         return Ok(Frame::Done);
     }
+    decode_payload(Carrier::Sse, name, data)
+}
+
+/// Decode the text of one websocket message.
+pub(super) fn socket_frame(text: &str) -> Result<Frame, ModelError> {
+    decode_payload(Carrier::WebSocket, None, text)
+}
+
+fn decode_payload(carrier: Carrier, name: Option<&str>, data: &str) -> Result<Frame, ModelError> {
     let value: serde_json::Value = serde_json::from_str::<super::sse_json::Unique>(data)
-        .map_err(|_| invalid("malformed or duplicate-key JSON payload"))?
+        .map_err(|_| unparsed(carrier, "malformed or duplicate-key JSON payload"))?
         .0;
     let object = value
         .as_object()
-        .ok_or_else(|| invalid("payload is not an object"))?;
+        .ok_or_else(|| unparsed(carrier, "payload is not an object"))?;
     let kind = object
         .get("type")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| invalid("missing or invalid event type"))?
+        .ok_or_else(|| unparsed(carrier, "missing or invalid event type"))?
         .to_string();
     // Type names are untrusted input too. Never log arbitrary prose, URLs,
     // control characters or an unbounded string from the provider.
     if !valid_event_type(&kind) {
-        return Err(invalid("invalid event type identifier"));
+        return Err(unparsed(carrier, "invalid event type identifier"));
     }
     let result = if name.is_some_and(|name| name != kind) {
-        Err(invalid("event name disagrees with payload type"))
+        Err(invalid(carrier, "event name disagrees with payload type"))
     } else {
-        decode_event(&kind, value)
+        decode_event(carrier, &kind, value)
     };
     result.map_err(|error| match error {
         ModelError::ProtocolUnsupported(detail) => {
@@ -167,7 +204,11 @@ fn semantic_event_type(kind: &str) -> bool {
     .any(|prefix| kind.starts_with(prefix))
 }
 
-fn decode_event(kind: &str, mut value: serde_json::Value) -> Result<Frame, ModelError> {
+fn decode_event(
+    carrier: Carrier,
+    kind: &str,
+    mut value: serde_json::Value,
+) -> Result<Frame, ModelError> {
     let object = value
         .as_object_mut()
         .expect("object checked at envelope boundary");
@@ -179,7 +220,7 @@ fn decode_event(kind: &str, mut value: serde_json::Value) -> Result<Frame, Model
                 .get("sequence_number")
                 .is_some_and(|v| v.as_u64().is_none())
         {
-            return Err(invalid("ambiguous keepalive payload"));
+            return Err(invalid(carrier, "ambiguous keepalive payload"));
         }
         return Ok(Frame::Control);
     }
@@ -198,7 +239,7 @@ fn decode_event(kind: &str, mut value: serde_json::Value) -> Result<Frame, Model
                 .is_some_and(|v| v.as_u64().is_none())
             || object.get("response_id").is_some_and(|v| !v.is_string())
         {
-            return Err(invalid("ambiguous metadata event"));
+            return Err(invalid(carrier, "ambiguous metadata event"));
         }
         return Ok(Frame::Control);
     }
@@ -206,23 +247,34 @@ fn decode_event(kind: &str, mut value: serde_json::Value) -> Result<Frame, Model
         object.remove("type");
         if let Some(sequence) = object.remove("sequence_number") {
             if sequence.as_u64().is_none() {
-                return Err(invalid("invalid error sequence number"));
+                return Err(invalid(carrier, "invalid error sequence number"));
             }
         }
-        let status = object
-            .remove("status_code")
-            .map(|value| error_status(&value))
+        let mut status = object.remove("status_code");
+        if carrier == Carrier::WebSocket {
+            status = status.or_else(|| object.remove("status"));
+        }
+        let status = status
+            .map(|value| error_status(carrier, &value))
             .transpose()?;
-        let body = if let Some(body) = object.remove("error") {
-            if !object.is_empty() {
-                return Err(invalid("ambiguous error envelope"));
+        let mut body = if let Some(body) = object.remove("error") {
+            // Websocket envelopes carry fields SSE ones do not, such as response
+            // headers. They are dropped unread, here and inside the error.
+            if carrier == Carrier::Sse && !object.is_empty() {
+                return Err(invalid(carrier, "ambiguous error envelope"));
             }
             body
         } else {
             value
         };
-        let error: ProviderError =
-            serde_json::from_value(body).map_err(|_| invalid("malformed provider error"))?;
+        if carrier == Carrier::WebSocket {
+            if let Some(fields) = body.as_object_mut() {
+                fields
+                    .retain(|key, _| matches!(key.as_str(), "code" | "message" | "param" | "type"));
+            }
+        }
+        let error: ProviderError = serde_json::from_value(body)
+            .map_err(|_| invalid(carrier, "malformed provider error"))?;
         // Provider prose/params can echo prompts, tokens or URLs, so they are
         // never retained. The code/type identifiers are sanitized before use.
         let _ = (error.message, error.param);
@@ -230,23 +282,27 @@ fn decode_event(kind: &str, mut value: serde_json::Value) -> Result<Frame, Model
             error.code.as_deref(),
             error.kind.as_deref(),
             status,
+            carrier,
         ));
     }
     if kind == "response.failed" {
         let status = object
             .remove("status_code")
-            .map(|value| error_status(&value))
+            .map(|value| error_status(carrier, &value))
             .transpose()?;
-        let event: StreamEvent =
-            serde_json::from_value(value).map_err(|_| invalid("malformed failed response"))?;
+        let event: StreamEvent = serde_json::from_value(value)
+            .map_err(|_| invalid(carrier, "malformed failed response"))?;
         let StreamEvent::ResponseFailed { response, .. } = event else {
             unreachable!("closed enum deserialized with response.failed tag")
         };
         if response.status != ResponseStatus::Failed {
-            return Err(invalid("failed event has non-failed response status"));
+            return Err(invalid(
+                carrier,
+                "failed event has non-failed response status",
+            ));
         }
         let code = response.error.map(|error| error.code);
-        return Err(provider_failure(code.as_deref(), None, status));
+        return Err(provider_failure(code.as_deref(), None, status, carrier));
     }
     if !semantic_event_type(kind) {
         // This rule is intentionally name-based, not a payload heuristic. An
@@ -255,16 +311,21 @@ fn decode_event(kind: &str, mut value: serde_json::Value) -> Result<Frame, Model
             .get("sequence_number")
             .is_some_and(|v| v.as_u64().is_none())
         {
-            return Err(invalid("invalid informational sequence number"));
+            return Err(invalid(carrier, "invalid informational sequence number"));
         }
         tracing::warn!(
             event_type = kind,
-            "ignoring informational Responses SSE event"
+            "ignoring informational Responses {} event",
+            carrier.name()
         );
         return Ok(Frame::Control);
     }
-    let event: StreamEvent = serde_json::from_value(value)
-        .map_err(|_| invalid("unknown semantic or malformed known Responses event"))?;
+    let event: StreamEvent = serde_json::from_value(value).map_err(|_| {
+        invalid(
+            carrier,
+            "unknown semantic or malformed known Responses event",
+        )
+    })?;
     match &event {
         // These lifecycle objects are discarded by the assembler. Validate
         // their nonterminal status/error first so contradictions cannot vanish.
@@ -274,34 +335,34 @@ fn decode_event(kind: &str, mut value: serde_json::Value) -> Result<Frame, Model
                 ResponseStatus::Queued | ResponseStatus::InProgress
             ) || response.error.is_some() =>
         {
-            return Err(invalid("ambiguous created response"))
+            return Err(invalid(carrier, "ambiguous created response"))
         }
         StreamEvent::ResponseInProgress { response, .. }
             if response.status != ResponseStatus::InProgress || response.error.is_some() =>
         {
-            return Err(invalid("ambiguous in-progress response"))
+            return Err(invalid(carrier, "ambiguous in-progress response"))
         }
         StreamEvent::ResponseCompleted { response, .. }
             if response.status != ResponseStatus::Completed || response.error.is_some() =>
         {
-            return Err(invalid("ambiguous completed response"))
+            return Err(invalid(carrier, "ambiguous completed response"))
         }
         StreamEvent::ResponseIncomplete { response, .. }
             if response.status != ResponseStatus::Incomplete || response.error.is_some() =>
         {
-            return Err(invalid("ambiguous incomplete response"))
+            return Err(invalid(carrier, "ambiguous incomplete response"))
         }
         _ => {}
     }
     Ok(Frame::Event(Box::new(event)))
 }
 
-fn error_status(value: &serde_json::Value) -> Result<u16, ModelError> {
+fn error_status(carrier: Carrier, value: &serde_json::Value) -> Result<u16, ModelError> {
     value
         .as_u64()
         .filter(|n| (400..=599).contains(n))
         .and_then(|n| u16::try_from(n).ok())
-        .ok_or_else(|| invalid("invalid error status code"))
+        .ok_or_else(|| invalid(carrier, "invalid error status code"))
 }
 
 const MAX_PROVIDER_CODE_CHARS: usize = 64;
@@ -339,7 +400,12 @@ fn known_category(code: &str) -> Option<&'static str> {
     }
 }
 
-fn provider_failure(code: Option<&str>, kind: Option<&str>, status: Option<u16>) -> ModelError {
+fn provider_failure(
+    code: Option<&str>,
+    kind: Option<&str>,
+    status: Option<u16>,
+    carrier: Carrier,
+) -> ModelError {
     let category = [code, kind]
         .into_iter()
         .flatten()
@@ -357,7 +423,10 @@ fn provider_failure(code: Option<&str>, kind: Option<&str>, status: Option<u16>)
         detail.push_str(&format!("; status={status}"));
     }
     ModelError::api_with_code(
-        format!("responses SSE: provider error ({detail}); request not replayed"),
+        format!(
+            "responses {}: provider error ({detail}); request not replayed",
+            carrier.name()
+        ),
         if [code, kind].into_iter().flatten().any(|id| {
             matches!(
                 id,
@@ -567,7 +636,10 @@ mod tests {
             };
             assert!(detail.contains("provider error"));
             assert!(code.unwrap().starts_with("sse_provider_"));
-            assert!(!provider_failure(Some("rate_limit_exceeded"), None, None).is_retryable());
+            assert!(
+                !provider_failure(Some("rate_limit_exceeded"), None, None, Carrier::Sse)
+                    .is_retryable()
+            );
             assert!(!detail.contains("SECRET"));
             assert!(detail.len() < 160);
         }

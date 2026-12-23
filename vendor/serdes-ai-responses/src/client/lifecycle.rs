@@ -95,6 +95,17 @@ impl Lifecycle {
         Ok(adopted)
     }
 
+    /// The call ids of the streamed tool items, in output order.
+    pub(super) fn call_ids(&self) -> Vec<String> {
+        self.items
+            .values()
+            .filter_map(|item| match &item.start {
+                OutputItem::FunctionCall { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn start(&mut self, index: u64, start: &OutputItem) -> Result<(), ModelError> {
         if index != self.items.len() as u64
             || self.items.contains_key(&index)
