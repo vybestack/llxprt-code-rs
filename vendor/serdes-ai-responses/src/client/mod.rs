@@ -406,6 +406,28 @@ fn is_assistant_echo(request: &ModelRequest) -> bool {
         .all(|part| matches!(part, ModelRequestPart::ModelResponse(_)))
 }
 
+/// Whether the record after the sent prefix is the reply the chain continues from. A
+/// host that rejects a reply sends again without it, and the server's memory of that
+/// reply must then not be reused.
+fn reply_in_history(
+    feed: &dyn RecordFeed,
+    sent: usize,
+    response_id: &str,
+) -> Result<bool, ModelError> {
+    let mut source = feed.open().map_err(history_error)?;
+    for _ in 0..=sent {
+        if !source.advance().map_err(history_error)? {
+            return Ok(false);
+        }
+    }
+    let request = source.current();
+    Ok(is_assistant_echo(request)
+        && request.parts.iter().any(|part| {
+            matches!(part, ModelRequestPart::ModelResponse(reply)
+                if reply.vendor_id.as_deref() == Some(response_id))
+        }))
+}
+
 /// An empty final continuation commits only a verified end of input. This avoids
 /// holding a chunk back or guessing whether a full chunk was the last one.
 async fn send_ws_upload(
@@ -474,6 +496,13 @@ async fn run_ws_turn(
             );
             session.previous_response_id = None;
             session.sent_requests = 0;
+        }
+
+        if let Some(previous) = &session.previous_response_id {
+            if !reply_in_history(feed.as_ref(), session.sent_requests, previous)? {
+                session.previous_response_id = None;
+                session.sent_requests = 0;
+            }
         }
 
         // Own the socket throughout the attempt. Cancellation or a failed producer
@@ -1057,7 +1086,7 @@ impl RecordState {
 struct RecordInputs<'a> {
     source: std::cell::RefCell<Box<dyn RecordSource>>,
     state: &'a RecordState,
-    sent: Option<usize>,
+    skip: usize,
     collect_instructions: bool,
     empty_string: bool,
 }
@@ -1069,7 +1098,6 @@ impl Serialize for RecordInputs<'_> {
         let mut serializer = Some(serializer);
         let mut seq = None;
         let mut source = self.source.borrow_mut();
-        let mut sent = self.sent;
         let mut count = 0;
         while source
             .advance()
@@ -1080,11 +1108,8 @@ impl Serialize for RecordInputs<'_> {
             if self.collect_instructions {
                 self.state.add_instructions(request);
             }
-            if let Some(prefix) = sent {
-                if count <= prefix || is_assistant_echo(request) {
-                    continue;
-                }
-                sent = None;
+            if count <= self.skip {
+                continue;
             }
             emit_request(
                 request,
@@ -1189,24 +1214,25 @@ fn records_upload(
     Upload::start(move |writer| {
         let source = writer.records(feed).open()?;
         let state = RecordState::default();
-        let (previous, sent, count) = match turn {
+        let (previous, skip, count) = match turn {
             RecordTurn::CodexHttp { instructions } => {
                 state.instructions.replace(instructions);
-                (None, None, None)
+                (None, 0, None)
             }
             RecordTurn::WebSocket {
                 previous,
                 sent,
                 count,
             } => {
-                let skip = previous.is_some() && !inner.codex_http;
-                (previous, skip.then_some(sent), Some(count))
+                // A chain also leaves out the reply that follows the sent prefix.
+                let chained = previous.is_some() && !inner.codex_http;
+                (previous, if chained { sent + 1 } else { 0 }, Some(count))
             }
         };
         let inputs = HttpInput::Records(RecordInputs {
             source: std::cell::RefCell::new(source),
             state: &state,
-            sent,
+            skip,
             collect_instructions: count.is_some(),
             empty_string: !inner.codex_http,
         });
@@ -1777,8 +1803,17 @@ mod tests {
         let mut history = sample_history();
         history[1].add_user_prompt("🦀abc".repeat(24000));
         history[3].add_system_prompt("late instructions");
+        let ModelRequestPart::ModelResponse(reply) = &mut history[2].parts[0] else {
+            panic!("sample reply")
+        };
+        reply.vendor_id = Some("one".into());
+        let mut reply = ModelResponse::with_parts(Vec::new());
+        reply.vendor_id = Some("two".into());
+        let mut echo = ModelRequest::new();
+        echo.add_part(ModelRequestPart::ModelResponse(Box::new(reply)));
+        history.push(echo);
         let mut expected = Vec::new();
-        for (len, skip, previous) in [(2, 0, None), (4, 3, Some("one")), (4, 4, Some("two"))] {
+        for (len, skip, previous) in [(2, 0, None), (4, 3, Some("one")), (5, 5, Some("two"))] {
             let messages = &history[..len];
             let request = build_request(
                 &model.inner,

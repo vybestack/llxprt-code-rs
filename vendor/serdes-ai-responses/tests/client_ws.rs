@@ -548,6 +548,8 @@ mod ws_records;
 
 mod ws_errors;
 
+mod ws_chain;
+
 #[tokio::test]
 async fn records_are_one_fragmented_text_message_with_the_original_digest() {
     use serdes_ai_models::telemetry::{Collector, RequestDigest};
