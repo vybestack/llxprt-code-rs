@@ -93,13 +93,19 @@ impl Turn<'_> {
         let fixed =
             REQUEST_FIXED_OVERHEAD_BYTES + crate::adapter::estimate_tool_schema_bytes(tools);
         let mut limit = self.compression_ceiling().saturating_sub(fixed);
-        if trigger == CutTrigger::BudgetPressure {
-            // A request can be refused on the provider's token counts while its byte
-            // estimate is under the ceiling. It still has to shrink.
-            let current = sizes.iter().sum::<usize>() as f64;
-            limit = limit.min((current * self.compression.threshold) as usize);
+        let current = sizes.iter().sum::<usize>();
+        // A request can be refused on the provider's token counts while its byte
+        // estimate is under the ceiling. The whole request, tool schemas included, still
+        // has to shrink, or a summary call would not help.
+        let refused_on_tokens = trigger == CutTrigger::BudgetPressure && current <= limit;
+        if refused_on_tokens {
+            let whole = (current + fixed) as f64;
+            limit = ((whole * self.compression.threshold) as usize).saturating_sub(fixed);
         }
         let plan = plan::Plan::new(requests, &sizes, limit / 2, limit);
+        if refused_on_tokens && plan.as_ref().is_none_or(|plan| plan.kept(&sizes) > limit) {
+            return Ok(None);
+        }
         let mut candidate: Vec<ModelRequest> = requests
             .iter()
             .enumerate()

@@ -70,6 +70,12 @@ fn tool_rounds(requests: &[ModelRequest], span: Range<usize>) -> Vec<Range<usize
 }
 
 impl Plan {
+    /// Estimated bytes of the messages that stay.
+    pub(super) fn kept(&self, sizes: &[usize]) -> usize {
+        let kept = self.keep.iter().zip(sizes).filter(|(keep, _)| **keep);
+        kept.map(|(_, size)| size).sum()
+    }
+
     /// `sizes` holds the estimated bytes of each message, `target` the bytes a compression
     /// aims for and `limit` the bytes the kept messages may use. Returns `None` when there
     /// is nothing to summarize.

@@ -143,3 +143,53 @@ fn prompts_added_by_the_turn_loop_do_not_start_a_turn() {
     let expected: Vec<usize> = [0, 1].into_iter().chain(5..=15).collect();
     assert_eq!(kept(&requests, usize::MAX), Some(expected));
 }
+
+/// A round with two calls: one reply and two results.
+fn double_round(n: usize) -> Vec<ModelRequest> {
+    let call = |id: String| ToolCallRecord {
+        id,
+        name: "read_file".into(),
+        args: "{}".into(),
+        ok: true,
+        refused: false,
+        result: "result".into(),
+        result_live: "result".into(),
+    };
+    let requests = persisted_round_requests(&RoundRecord {
+        thinking: String::new(),
+        continuation: None,
+        assistant: String::new(),
+        calls: vec![call(format!("{n}-a")), call(format!("{n}-b"))],
+    });
+    assert_eq!(requests.len(), 3, "one reply and two results");
+    requests
+}
+
+#[test]
+fn a_call_and_all_of_its_results_stay_or_go_together() {
+    let mut requests = vec![system_request("system")];
+    let mut rounds = Vec::new();
+    for n in 0..4 {
+        requests.push(user_request(&format!("prompt {n}")));
+        for part in 0..2 {
+            let start = requests.len();
+            requests.extend(double_round(n * 2 + part));
+            rounds.push(start..requests.len());
+        }
+    }
+    let sizes = vec![10; requests.len()];
+    let total = 10 * requests.len();
+    for limit in (0..=total).step_by(10) {
+        for target in [limit / 2, limit] {
+            let Some(plan) = Plan::new(&requests, &sizes, target, limit) else {
+                continue;
+            };
+            for round in &rounds {
+                let kept = plan.keep[round.clone()].iter().filter(|keep| **keep);
+                assert!([0, 3].contains(&kept.count()), "{limit} {target} {round:?}");
+            }
+            let newest = rounds.last().unwrap().clone();
+            assert!(plan.keep[newest].iter().all(|keep| *keep));
+        }
+    }
+}
