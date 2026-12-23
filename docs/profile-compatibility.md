@@ -56,10 +56,10 @@ Every provider reads the same two `ephemeralSettings` besides `context-limit`:
   the session's own profile and model.
 
 A named profile that is missing, malformed or without the key its endpoint needs stops
-the run at startup with the error code `compression-profile`. A summary call that fails stops the turn, and
-the session stays as it was. `compression.strategy` and the `compression.density.*` keys
-have no effect here. See [session storage](session-storage.md) for what a compression
-writes to disk.
+the run at startup with the error code `compression-profile`. A summary call that fails
+stops the turn, and the session stays as it was. `compression.strategy` and the
+`compression.density.*` keys have no effect here. See
+[session storage](session-storage.md) for what a compression writes to disk.
 
 ## Disabled tool settings (issue 253)
 
