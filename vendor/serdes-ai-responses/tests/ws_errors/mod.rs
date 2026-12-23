@@ -94,3 +94,144 @@ async fn refused_connection_is_a_connect_failure_with_its_cause() {
     assert_eq!(detail.terminal_cause, TerminalCause::ConnectionRefused);
     assert_eq!(detail.body_prefix, None);
 }
+
+/// Send `frames` in reply to one turn and return the resulting error.
+async fn failed_turn(frames: Vec<String>) -> ModelError {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        read_turn(&mut ws).await;
+        for frame in frames {
+            ws.send(Message::Text(frame.into())).await.unwrap();
+        }
+        // Hold the socket until the client drops it, so only the frames decide.
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+    let client = OpenResponsesModel::new("test-model", format!("ws://{addr}/v1/responses"));
+    let error = client
+        .request(&[user_turn("hello")], &settings(), &params())
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    error
+}
+
+fn output_frames() -> Vec<String> {
+    let added = StreamEvent::OutputItemAdded {
+        sequence_number: 1,
+        output_index: 0,
+        item: OutputItem::Message {
+            phase: None,
+            id: "msg".to_string(),
+            role: "assistant".to_string(),
+            status: serdes_ai_responses::types::OutputItemStatus::InProgress,
+            content: Vec::new(),
+        },
+    };
+    vec![serde_json::to_string(&added).unwrap()]
+}
+
+/// The error frame as the live backend spells it, with a secret in every free field.
+fn provider_frame(status: u16, kind: &str, code: Option<&str>) -> String {
+    serde_json::json!({
+        "type": "error",
+        "status": status,
+        "headers": {"x-private": "SECRET"},
+        "error": {"type": kind, "code": code, "message": "SECRET", "plan_type": "SECRET"}
+    })
+    .to_string()
+}
+
+fn api_parts(error: ModelError) -> (String, String) {
+    match error {
+        ModelError::Api { message, code } => {
+            assert!(!message.contains("SECRET"), "{message}");
+            (message, code.unwrap())
+        }
+        other => panic!("expected a provider error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn provider_errors_use_the_sse_categories() {
+    for (status, kind, code, expected) in [
+        (
+            429,
+            "usage_limit_reached",
+            None,
+            "sse_provider_quota_before_output",
+        ),
+        (
+            429,
+            "error",
+            Some("rate_limit_exceeded"),
+            "sse_provider_rate_limit_exceeded",
+        ),
+        (
+            400,
+            "invalid_request_error",
+            Some("context_length_exceeded"),
+            "sse_provider_context_length_exceeded",
+        ),
+    ] {
+        let error = failed_turn(vec![provider_frame(status, kind, code)]).await;
+        let (message, category) = api_parts(error);
+        assert_eq!(category, expected);
+        assert!(message.starts_with("responses websocket: provider error"));
+    }
+}
+
+#[tokio::test]
+async fn quota_after_output_is_a_rate_limit() {
+    let mut frames = output_frames();
+    frames.push(provider_frame(429, "usage_limit_reached", None));
+    let (_, category) = api_parts(failed_turn(frames).await);
+    assert_eq!(category, "sse_provider_rate_limit_exceeded");
+}
+
+#[tokio::test]
+async fn failed_response_matches_the_sse_category() {
+    let request: CreateResponseRequest =
+        serde_json::from_value(serde_json::json!({"model": "fixture", "input": []})).unwrap();
+    let mut response = ResponseObject::in_progress("r", 1, "fixture", &request);
+    response.status = ResponseStatus::Failed;
+    response.error = Some(
+        serde_json::from_value(
+            serde_json::json!({"code": "insufficient_quota", "message": "SECRET"}),
+        )
+        .unwrap(),
+    );
+    let frame = serde_json::to_string(&StreamEvent::ResponseFailed {
+        sequence_number: 1,
+        response,
+    })
+    .unwrap();
+    let (_, category) = api_parts(failed_turn(vec![frame]).await);
+    assert_eq!(category, "sse_provider_quota_before_output");
+}
+
+#[tokio::test]
+async fn informational_events_are_ignored_and_reserved_ones_fail() {
+    let error = failed_turn(vec![
+        r#"{"type":"codex.rate_limits","detail":"SECRET"}"#.to_string(),
+        r#"{"type":"response.output_future.delta","detail":"SECRET"}"#.to_string(),
+    ])
+    .await;
+    let ModelError::ProtocolUnsupported(detail) = error else {
+        panic!("expected a protocol error, got {error:?}")
+    };
+    assert!(detail.contains("event_type=response.output_future.delta"));
+    assert!(!detail.contains("SECRET"));
+}
+
+#[tokio::test]
+async fn malformed_frames_are_invalid_responses_without_their_content() {
+    for frame in ["SECRET{", "[DONE]", r#"{"detail":"SECRET"}"#] {
+        let error = failed_turn(vec![frame.to_string()]).await;
+        let ModelError::InvalidResponse(detail) = error else {
+            panic!("expected an invalid response, got {error:?}")
+        };
+        assert!(!detail.contains("SECRET"), "{detail}");
+    }
+}

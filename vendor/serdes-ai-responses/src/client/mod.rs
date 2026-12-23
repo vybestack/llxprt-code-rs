@@ -13,7 +13,7 @@ mod sse_json;
 use crate::convert::{
     emit_request, tool_choice_to_wire, tool_to_wire, validate_user_part, WireInputs,
 };
-use crate::error::{codes, WsErrorEnvelope};
+use crate::error::codes;
 use crate::types::{
     CreateResponseRequest, ReasoningSettings, ResponseObject, ResponseStatus, StreamEvent,
 };
@@ -543,6 +543,20 @@ async fn run_ws_turn(
     }
 }
 
+/// The remedy an already classified error frame names, if any.
+fn refusal(text: &str) -> Option<Refusal> {
+    let frame: serde_json::Value = serde_json::from_str(text).ok()?;
+    if frame["type"] != "error" {
+        return None;
+    }
+    let error = frame.get("error").unwrap_or(&frame);
+    match error["code"].as_str().or_else(|| error["type"].as_str())? {
+        codes::PREVIOUS_RESPONSE_NOT_FOUND => Some(Refusal::StaleContinuation),
+        codes::WEBSOCKET_CONNECTION_LIMIT_REACHED => Some(Refusal::ConnectionLimit),
+        _ => None,
+    }
+}
+
 /// Read frames for one attempt, translating events into the sink until the
 /// turn reaches a terminal event, a refusal, or a failure. The caller owns
 /// the session.
@@ -565,26 +579,16 @@ async fn read_ws_events(socket: &mut WebSocketStream, sink: &mut dyn EventSink) 
             _ => continue,
         };
 
-        let event = match serde_json::from_str::<StreamEvent>(&text) {
-            Ok(event) => event,
-            Err(event_error) => match serde_json::from_str::<WsErrorEnvelope>(&text) {
-                Ok(envelope) => {
-                    let code = envelope.error.code.as_str();
-                    let refusal = match code {
-                        codes::PREVIOUS_RESPONSE_NOT_FOUND => Some(Refusal::StaleContinuation),
-                        codes::WEBSOCKET_CONNECTION_LIMIT_REACHED => Some(Refusal::ConnectionLimit),
-                        _ => None,
-                    };
-                    if let Some(refusal) = refusal.filter(|_| events == 0) {
-                        return AttemptOutcome::Refused(refusal, envelope_error(&envelope));
-                    }
-                    return AttemptOutcome::Failed(envelope_error(&envelope));
-                }
-                Err(envelope_error) => {
-                    tracing::warn!(frame = %text, event_error = %event_error, envelope_error = %envelope_error, "unparseable websocket frame");
-                    continue;
-                }
-            },
+        let event = match sse::socket_frame(&text) {
+            Ok(sse::Frame::Event(event)) => *event,
+            Ok(_) => continue,
+            Err(error) => {
+                let error = retain_sse_evidence(error, events);
+                return match refusal(&text).filter(|_| events == 0) {
+                    Some(refusal) => AttemptOutcome::Refused(refusal, error),
+                    None => AttemptOutcome::Failed(error),
+                };
+            }
         };
 
         let adopted = match lifecycle.validate(&event) {
@@ -599,9 +603,6 @@ async fn read_ws_events(socket: &mut WebSocketStream, sink: &mut dyn EventSink) 
             StreamEvent::ResponseCompleted { response, .. }
             | StreamEvent::ResponseIncomplete { response, .. } => {
                 terminal = Some(response.clone());
-            }
-            StreamEvent::ResponseFailed { response, .. } => {
-                return AttemptOutcome::Failed(assembler::failure(response));
             }
             _ => {}
         }
@@ -726,12 +727,7 @@ fn client_error(error: crate::error::ResponsesError) -> ModelError {
     response_error(error.code(), error.to_string())
 }
 
-/// Map an error envelope onto the retained Serdes model-error surface.
-fn envelope_error(envelope: &WsErrorEnvelope) -> ModelError {
-    response_error(&envelope.error.code, envelope.error.message.clone())
-}
-
-pub(super) fn response_error(code: &str, message: String) -> ModelError {
+fn response_error(code: &str, message: String) -> ModelError {
     match code {
         codes::WEBSOCKET_CONNECTION_LIMIT_REACHED => ModelError::rate_limited(None),
         codes::NOT_FOUND_ERROR | codes::PREVIOUS_RESPONSE_NOT_FOUND => {
@@ -1416,7 +1412,7 @@ impl OpenResponsesModel {
     }
 }
 
-/// The streaming API preserves already delivered events verbatim. The folded
+/// The streaming API preserves already delivered events verbatim, over SSE and websocket. The folded
 /// request API cannot return a successful partial response on failure; preserve
 /// its progress count in the terminal diagnostic instead of erasing that evidence.
 fn retain_sse_evidence(error: ModelError, events: usize) -> ModelError {
@@ -1430,7 +1426,7 @@ fn retain_sse_evidence(error: ModelError, events: usize) -> ModelError {
         )),
         ModelError::Api { message, code } => ModelError::Api {
             message: format!("{message}; accumulated {events} stream events (partial response is not completion)"),
-            // Only folded HTTP attempts know whether any output preceded the error.
+            // Folded HTTP and websocket attempts know whether any output preceded the error.
             code: match code.as_deref() {
                 Some("sse_provider_quota") if events == 0 => Some("sse_provider_quota_before_output".into()),
                 Some("sse_provider_quota") => Some("sse_provider_rate_limit_exceeded".into()),

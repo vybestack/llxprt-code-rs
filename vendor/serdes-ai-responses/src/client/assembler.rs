@@ -129,7 +129,9 @@ pub(super) fn translate(event: StreamEvent) -> Vec<Result<ModelResponseStreamEve
             ))]
         }
 
-        StreamEvent::ResponseFailed { response, .. } => vec![Err(failure(&response))],
+        StreamEvent::ResponseFailed { .. } => {
+            unreachable!("the frame decoder classifies response.failed")
+        }
     }
 }
 
@@ -172,19 +174,6 @@ pub(super) fn stream_complete(
             .and_then(|usage| usage.input_tokens_details.as_ref())
             .and_then(|details| details.cached_tokens),
     }
-}
-
-/// Map a `response.failed` object onto a model error.
-pub(super) fn failure(response: &ResponseObject) -> ModelError {
-    let body = response.error.as_ref();
-    let code = body
-        .map(|error| error.code.clone())
-        .unwrap_or_else(|| "response_failed".to_string());
-    super::response_error(
-        &code,
-        body.map(|error| error.message.clone())
-            .unwrap_or_else(|| "response failed".to_string()),
-    )
 }
 
 #[cfg(test)]
