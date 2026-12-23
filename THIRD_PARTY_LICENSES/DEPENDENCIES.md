@@ -45,6 +45,7 @@ authoritative list. The crate's own license is `Apache-2.0` (see `LICENSE`).
 | aes-gcm                       | 0.10.3     | runtime      | Apache-2.0 OR MIT | registry (locked in `Cargo.lock`) |
 | tempfile                      | 3.27.0     | dev-only     | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | jsonschema                    | 0.33.0     | dev-only     | MIT       | registry (locked in `Cargo.lock`) |
+| tungstenite                   | 0.28.0     | dev-only     | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 
 `vendor/serdes-ai*` (runtime, `path`): serdes-ai-core, serdes-ai-models,
 serdes-ai-agent, serdes-ai-output, serdes-ai-providers, serdes-ai-retries,

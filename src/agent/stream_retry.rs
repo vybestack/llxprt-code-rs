@@ -168,8 +168,9 @@ impl Turn<'_> {
         requests: &SendView<'_>,
         failure: &TransportFailure,
     ) -> bool {
-        // The stateless production routes use single POSTs with redirects disabled.
-        // A connect failure after a redirect would not prove the first POST was unsent.
+        // A refused connect proves the provider accepted nothing because no route follows
+        // redirects: HTTP routes send single POSTs with redirects disabled, and the Codex
+        // WebSocket reconnects within a call only after the server refused the request.
         failure.connection_refused_before_send()
             && self.backend.provider_class()
                 == crate::context_gateway::ProviderClass::StatelessAttested

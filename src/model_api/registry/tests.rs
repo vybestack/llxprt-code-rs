@@ -102,7 +102,7 @@ fn codex_transport_identity_is_fixed() {
     );
     assert_eq!(
         draft.endpoint().responses_url(),
-        "https://chatgpt.com/backend-api/codex/responses"
+        "wss://chatgpt.com/backend-api/codex/responses"
     );
     assert_eq!(CODEX_RESPONSES_BETA, "responses=experimental");
     assert_eq!(ORIGINATOR, "llxprt-code");

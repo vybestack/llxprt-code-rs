@@ -80,7 +80,8 @@ impl ResponsesBackend {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let request = self.request_async(input, tools);
             // HTTP owns its timeout through the diagnostic body. Only WebSocket
-            // needs a host deadline, including when writing from a saved feed.
+            // needs a host deadline, including when writing from a saved feed. A
+            // call that starts there keeps it through its HTTP fallback.
             if let Some(limit) = self.model_settings.timeout.filter(|_| self.websocket()) {
                 tokio::time::timeout(limit, request)
                     .await
@@ -138,7 +139,7 @@ impl ResponsesBackend {
         .map_err(|error| {
             if let serdes_ai::models::ModelError::StreamInterrupted { events } = &error {
                 if self.buckets.is_some() && *events > 0 {
-                    return BackendError::Message(format!("responses SSE interrupted after {events} stream events; request not replayed"));
+                    return BackendError::Message(format!("responses stream interrupted after {events} stream events; request not replayed"));
                 }
                 self.interrupted.set(Some(*events));
             }
@@ -168,12 +169,8 @@ impl ChatBackend for ResponsesBackend {
         self.buckets.as_ref().map(|pool| pool as _)
     }
     fn provider_class(&self) -> crate::context_gateway::ProviderClass {
-        // Codex WebSocket state is not attested stateless; HTTP requests are complete.
-        if !self.websocket() {
-            crate::context_gateway::ProviderClass::StatelessAttested
-        } else {
-            crate::context_gateway::ProviderClass::AtMostOneAttempt
-        }
+        // A chained turn continues only from a reply in the supplied history.
+        crate::context_gateway::ProviderClass::StatelessAttested
     }
 
     fn set_context_epoch(&self, epoch: u64) {
@@ -238,6 +235,8 @@ mod stream_retry_tests;
 mod telemetry_tests;
 #[cfg(test)]
 mod transport_tests;
+#[cfg(test)]
+mod websocket_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -297,7 +296,7 @@ pub(super) mod tests {
         assert!(!backend.needs_resident_frame());
         assert_eq!(
             backend.provider_class(),
-            crate::context_gateway::ProviderClass::AtMostOneAttempt
+            crate::context_gateway::ProviderClass::StatelessAttested
         );
         let feed = std::sync::Arc::new(SharedHistory::new(vec![ModelRequest::default()]).lease());
         let started = std::time::Instant::now();
