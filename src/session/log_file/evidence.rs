@@ -11,8 +11,9 @@ use crate::context_store::spine::{Page, SpineFrame};
 use std::ops::Range;
 
 /// Where a span is stored. Later spans always compare greater.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct EvidencePlace {
     pub(super) generation: u64,
     pub(super) offset: Offset,

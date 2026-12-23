@@ -17,6 +17,8 @@ pub(crate) const RESPONSE_SHAPE_KEYS: &[&str] = &["n", "best_of"];
 mod anthropic;
 mod chat;
 mod codex;
+mod compression;
+pub use compression::CompressionSettings;
 mod host;
 mod openai_responses;
 mod parsing;
@@ -313,6 +315,7 @@ pub struct EphemeralSettings {
     /// The raw inline `auth-key` bytes, preserved for the transport. Never rendered.
     pub auth_key: Option<String>,
     pub context_limit: Option<u64>,
+    pub compression: CompressionSettings,
     pub shell_timeouts: crate::tools::ShellTimeoutPolicy,
     pub host_image_resize: HostImageResizeSettings,
     pub max_output_tokens: Option<u64>,
@@ -388,6 +391,7 @@ impl std::fmt::Debug for EphemeralSettings {
             .field("auth_key", &"[redacted]")
             .field("auth_keyfile_orig", &"[redacted keyfile]")
             .field("context_limit", &self.context_limit)
+            .field("compression", &self.compression)
             .field("shell_timeouts", &self.shell_timeouts)
             .field("host_image_resize", &self.host_image_resize)
             .field("max_output_tokens", &self.max_output_tokens)
@@ -528,13 +532,20 @@ pub fn parse_profile_value(value: &serde_json::Value, name: &str) -> Result<Prof
     // resolves the backend target and interprets those settings.
     let selection = selection::parse(provider_id, obj.get("ephemeralSettings"), name)?;
     let provider_settings::ParsedProviderSettings {
-        ephemeral,
+        mut ephemeral,
         model_params,
         anthropic_settings,
         codex_settings,
         openai_responses_settings,
         chat_missing_discriminator,
     } = provider_settings::parse(obj, name, &selection)?;
+    ephemeral.compression = compression::parse(
+        obj.get("ephemeralSettings").and_then(|v| v.as_object()),
+        name,
+    )?;
+    ephemeral
+        .unsupported
+        .retain(|key| !compression::is_key(key));
     let shell_default = ephemeral
         .shell_default_timeout_seconds
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS);
