@@ -66,6 +66,7 @@ pub fn run_guarded(
         settings.provider.model_params_mode.value,
     )
     .map_err(|error| AppError::new(Code::Config, "model-config", error))?;
+    let summarizer = construct_summarizer(&args, &profile, &session_id, &dependencies, &settings)?;
     let agent = build_agent(
         &args,
         &profile,
@@ -74,6 +75,7 @@ pub fn run_guarded(
         &cwd,
         profiler.clone(),
     )?
+    .with_compression(profile.ephemeral.compression.threshold, summarizer)
     .with_cache_output(cache_output);
     let store = open_session(guard, &session_id, &dependencies, &cwd, &settings, &agent)?;
     profile_event(&profiler, "session_store_opened", Default::default())?;
@@ -178,6 +180,46 @@ fn resolve_cwd(args: &Args) -> Result<PathBuf, AppError> {
         ));
     }
     Ok(cwd.canonicalize().unwrap_or(cwd))
+}
+
+/// Build the model that writes compression summaries when the profile names one. It is
+/// built before the turn is reserved, so a bad setting stops the run at startup.
+fn construct_summarizer(
+    args: &Args,
+    profile: &Profile,
+    session_id: &SessionId,
+    dependencies: &RuntimeDependencies,
+    settings: &Settings,
+) -> Result<Option<crate::model_api::registry::ConstructedBackend>, AppError> {
+    let Some(name) = profile.ephemeral.compression.profile.as_deref() else {
+        return Ok(None);
+    };
+    let failed = |error: String| {
+        AppError::new(
+            Code::Config,
+            "compression-profile",
+            format!("compression.profile {name:?}: {error}"),
+        )
+    };
+    let mut summary = match ProfileResolver.load_in(name, &settings.paths.config_root.value) {
+        Ok(ResolveOutcome::Loaded(summary)) => *summary,
+        Ok(ResolveOutcome::Missing(_)) => return Err(failed("profile not found".into())),
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    summary.ephemeral.timeout_ms = summary
+        .ephemeral
+        .timeout_ms
+        .or(profile.ephemeral.timeout_ms);
+    construct_backend(
+        &summary,
+        session_id,
+        dependencies,
+        false,
+        args.allow_insecure_http,
+        settings.provider.model_params_mode.value,
+    )
+    .map(Some)
+    .map_err(failed)
 }
 
 fn build_agent(

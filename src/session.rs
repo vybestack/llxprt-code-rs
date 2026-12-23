@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-pub const STORE_VERSION: u32 = 16;
+pub const STORE_VERSION: u32 = 17;
 pub mod buckets;
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
 pub const MAX_BRANCHES: usize = 4096;

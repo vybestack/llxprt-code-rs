@@ -1,4 +1,4 @@
-# Session storage format 16
+# Session storage format 17
 
 A session has one encrypted, append-only log per generation. Every generation
 stays on disk, unchanged, after a compression. For example, after one
@@ -17,7 +17,7 @@ read the session. When a log already exists, a missing key is an error. The
 writer does not silently generate a replacement.
 
 Use `llxprt-code-rs --session-state-versions` to check support without opening
-a session. This build reads and writes only format 16. It refuses an existing
+a session. This build reads and writes only format 17. It refuses an existing
 session directory before creating a key or repairing a log. Use a matching
 build to read older sessions, or start a fresh session under another name.
 There is no conversion on open. The envelope's `session_dir` remains the
@@ -54,7 +54,7 @@ integers. Each file begins with this 64-byte header:
 | Byte offsets, inclusive | Contents |
 | --- | --- |
 | 0..7 | ASCII `LLXSLOG` and a zero byte |
-| 8..9 | Version 16 (`u16`) |
+| 8..9 | Version 17 (`u16`) |
 | 10..15 | Zero |
 | 16..31 | Random 16-byte file salt |
 | 32..39 | File generation (`u64`, nonzero) |
