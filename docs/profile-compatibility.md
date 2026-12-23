@@ -365,10 +365,10 @@ provider policy reassigns request or turn deadlines.
 | `loadbalancer.opusfirst.synthetic.json` | load-balancer-shape | fixed unsupported-load-balancing diagnostic |
 | `ollamakimi.standard-summary.synthetic.json` | named-staged-case | named plan disposition per profile-compatibility.md |
 | `ollamakimi.without-auth-key-name.synthetic.json` | named-staged-case | named plan disposition per profile-compatibility.md |
+| `supported.fireworks.synthetic.json` | supported-chat-provider-shape | Fireworks Chat Completions target resolves offline |
+| `supported.lm-studio.synthetic.json` | supported-chat-provider-shape | LM Studio Chat Completions target resolves offline |
 | `unsupported.bedrock.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
 | `unsupported.claudecode.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
-| `supported.fireworks.synthetic.json` | supported-chat-provider-shape | Fireworks Chat Completions target resolves offline |
 | `unsupported.gemini.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
 | `unsupported.google.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
-| `supported.lm-studio.synthetic.json` | supported-chat-provider-shape | LM Studio Chat Completions target resolves offline |
 | `zai.anthropic.synthetic.json` | anthropic-messages-shape | Anthropic Messages target resolves offline |
