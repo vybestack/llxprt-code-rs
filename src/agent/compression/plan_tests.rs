@@ -1,0 +1,121 @@
+use super::plan::{Plan, SUMMARY_REF};
+use crate::adapter::{persisted_round_requests, system_request, user_request};
+use crate::session::{RoundRecord, ToolCallRecord};
+use serdes_ai::core::{ModelRequest, ModelRequestPart};
+
+fn tool_round(id: &str) -> Vec<ModelRequest> {
+    let requests = persisted_round_requests(&RoundRecord {
+        thinking: String::new(),
+        continuation: None,
+        assistant: format!("calling {id}"),
+        calls: vec![ToolCallRecord {
+            id: id.into(),
+            name: "read_file".into(),
+            args: "{}".into(),
+            ok: true,
+            refused: false,
+            result: format!("result of {id}"),
+            result_live: format!("result of {id}"),
+        }],
+    });
+    assert_eq!(requests.len(), 2, "one reply and one result");
+    requests
+}
+
+fn reply(text: &str) -> Vec<ModelRequest> {
+    persisted_round_requests(&RoundRecord {
+        thinking: String::new(),
+        continuation: None,
+        assistant: text.into(),
+        calls: Vec::new(),
+    })
+}
+
+fn summary(text: &str) -> ModelRequest {
+    let mut request = system_request(text);
+    let [ModelRequestPart::SystemPrompt(part)] = request.parts.as_mut_slice() else {
+        panic!("a system request has one system part");
+    };
+    part.dynamic_ref = Some(SUMMARY_REF.into());
+    request
+}
+
+/// A turn of four messages: prompt, tool call, tool result, reply.
+fn turn(n: usize) -> Vec<ModelRequest> {
+    let mut requests = vec![user_request(&format!("prompt {n}"))];
+    requests.extend(tool_round(&format!("call-{n}")));
+    requests.extend(reply(&format!("answer {n}")));
+    assert_eq!(requests.len(), 4);
+    requests
+}
+
+fn kept(requests: &[ModelRequest], target: usize) -> Option<Vec<usize>> {
+    let sizes = vec![10; requests.len()];
+    Plan::new(requests, &sizes, target).map(|plan| {
+        (0..requests.len())
+            .filter(|&at| plan.keep[at])
+            .collect::<Vec<_>>()
+    })
+}
+
+#[test]
+fn keeps_the_first_message_two_finished_turns_and_the_current_turn() {
+    let mut requests = vec![system_request("system")];
+    (1..=4).for_each(|n| requests.extend(turn(n)));
+    requests.push(user_request("prompt 5"));
+    // Turn 1 is 1..5, turn 2 is 5..9, turn 3 is 9..13, turn 4 is 13..17.
+    let expected: Vec<usize> = [0, 1].into_iter().chain(9..=17).collect();
+    assert_eq!(kept(&requests, usize::MAX), Some(expected));
+}
+
+#[test]
+fn an_earlier_summary_is_folded_into_the_next_one() {
+    let mut requests = vec![system_request("system"), user_request("prompt 1")];
+    requests.push(summary("earlier"));
+    (2..=4).for_each(|n| requests.extend(turn(n)));
+    requests.push(user_request("prompt 5"));
+    // Turn 2 (3..7) joins the earlier summary at 2.
+    let expected: Vec<usize> = [0, 1].into_iter().chain(7..=15).collect();
+    assert_eq!(kept(&requests, usize::MAX), Some(expected));
+}
+
+#[test]
+fn an_earlier_summary_alone_is_not_summarized_again() {
+    let mut requests = vec![system_request("system"), user_request("prompt 1")];
+    requests.push(summary("earlier"));
+    (2..=3).for_each(|n| requests.extend(turn(n)));
+    requests.push(user_request("prompt 4"));
+    assert_eq!(kept(&requests, usize::MAX), None);
+}
+
+#[test]
+fn a_long_current_turn_gives_up_its_older_tool_calls_in_pairs() {
+    let mut requests = vec![system_request("system"), user_request("prompt 1")];
+    (0..4).for_each(|n| requests.extend(tool_round(&format!("call-{n}"))));
+    // 100 bytes in total; two rounds of 20 have to go to reach 60.
+    assert_eq!(kept(&requests, 60), Some(vec![0, 1, 6, 7, 8, 9]));
+    // The newest round stays even when the target cannot be met.
+    assert_eq!(kept(&requests, 1), Some(vec![0, 1, 8, 9]));
+}
+
+#[test]
+fn finished_turns_keep_their_prompts_and_replies_when_their_tool_calls_go() {
+    let mut requests = vec![system_request("system")];
+    (1..=2).for_each(|n| requests.extend(turn(n)));
+    requests.push(user_request("prompt 3"));
+    // Turn 1 is 1..5, turn 2 is 5..9. The oldest round goes first.
+    assert_eq!(kept(&requests, 80), Some(vec![0, 1, 4, 5, 6, 7, 8, 9]));
+    assert_eq!(kept(&requests, 60), Some(vec![0, 1, 4, 5, 8, 9]));
+}
+
+#[test]
+fn prompts_added_by_the_turn_loop_do_not_start_a_turn() {
+    let mut requests = vec![system_request("system")];
+    (1..=3).for_each(|n| requests.extend(turn(n)));
+    requests.push(user_request("prompt 4"));
+    requests.push(user_request(crate::agent::truncation::NUDGE));
+    requests.push(crate::agent::final_summary_request());
+    // Turn 2 starts at 5 and is one of the two finished turns that stay.
+    let expected: Vec<usize> = [0, 1].into_iter().chain(5..=15).collect();
+    assert_eq!(kept(&requests, usize::MAX), Some(expected));
+}
