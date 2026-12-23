@@ -48,19 +48,35 @@ fn pressure(f: Fixture) -> (Fixture, std::path::PathBuf, String) {
     (f, old, id)
 }
 #[test]
-fn pressure_publishes_portable_seed_only() {
+fn missing_older_log_is_named_and_the_session_continues_once_it_is_back() {
     let (f, old, id) = pressure(Fixture::new());
     let root = f.root.path();
-    fs::rename(old, root.join("unavailable")).unwrap();
+    let active = root.join("code-rs-sessions/effective-native.0002.log");
+    let before = fs::read(&active).unwrap();
+    let away = root.join("unavailable");
+    fs::rename(&old, &away).unwrap();
+    let refused = transcript(root, &[], 4);
+    let error = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        error.contains("session log effective-native.0001.log is missing"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&active).unwrap(), before);
+    fs::rename(&away, &old).unwrap();
     f.run(
         "2",
         "Verify restored task.py; preserve session permissions.",
     );
     compaction_output::assert_restored_transcript(root);
     assert_eq!(transcript(root, &[], 0)["journal_id"], id);
-    let bodies = f.server.join().unwrap();
-    assert_eq!(bodies.len(), 8);
-    assert!(String::from_utf8_lossy(&bodies[6]).contains("Context checkpoint:"));
+    let served = f.server.join().unwrap();
+    assert_eq!(served.turns.len(), 8);
+    let restored: Value = serde_json::from_slice(&served.turns[6]).unwrap();
+    assert!(restored["messages"].as_array().unwrap().iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|text| text.contains(fixture::SUMMARY))
+    }));
 }
 #[test]
 fn successor_lock_excludes_another_owner() {

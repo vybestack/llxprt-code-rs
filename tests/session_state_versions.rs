@@ -41,7 +41,7 @@ fn assert_probe(output: Output) {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value, json!({"session_state_versions": [16]}));
+    assert_eq!(value, json!({"session_state_versions": [17]}));
     assert_eq!(output.stdout, format!("{value}\n").as_bytes());
 }
 
@@ -284,7 +284,7 @@ fn format_v10_is_refused_without_changing_bytes() {
         .unwrap()
         .to_string();
     assert!(
-        error.contains("storage format 10, but this build supports only format 16"),
+        error.contains("storage format 10, but this build supports only format 17"),
         "format 10 accepted: {error}"
     );
     assert!(
@@ -294,7 +294,7 @@ fn format_v10_is_refused_without_changing_bytes() {
     assert_eq!(tree(root.path()), before);
 }
 
-const REFUSAL: &str = "Session uses storage format 11, but this build supports only format 16. Start a new session or use a format-11 build to open this session. No files were changed.";
+const REFUSAL: &str = "Session uses storage format 11, but this build supports only format 17. Start a new session or use a format-11 build to open this session. No files were changed.";
 
 fn install_v11(root: &Path, with_lock: bool) {
     fn copy(from: &Path, to: &Path, with_lock: bool) {

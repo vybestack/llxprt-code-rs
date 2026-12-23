@@ -150,106 +150,159 @@ fn requests(evidence: &str) -> Vec<ModelRequest> {
 }
 
 #[test]
-fn base_wire_prefix_and_intents_survive_retry_and_bound_recovery() {
-    for recover in [false, true] {
-        let (root, store, reserved) = setup("projection-fixture");
-        let seen = Seen::default();
-        let agent = CodingAgent::with_backend(
-            Box::new(Wire {
-                seen: seen.clone(),
-                first: if recover {
-                    First::Bound
-                } else {
-                    First::Interrupted
-                },
-                interrupted: Cell::new(false),
-            }),
-            root.path().into(),
-            false,
-        );
-        let turn = Turn::new(&agent).unwrap();
-        let rt = turn.runtime.as_ref().unwrap();
-        rt.block_on(async { tokio::time::pause() });
-        let _entered = rt.enter();
-        let evidence = "raw \"evidence\"\n\t\0".repeat(if recover { 48 } else { 1 });
-        let mut requests = requests(&evidence);
-        record_durable_read(&turn, &store, &reserved, evidence.clone());
-        let raw = serde_json::to_vec(&requests).unwrap();
-        if recover {
-            requests = recover_bound(&turn, &store, &reserved, requests, evidence);
-        } else {
-            assert!(
-                crate::agent::history::through_history(&mut requests, |h| turn.retry_stream(
-                    h,
-                    &[],
-                    (&store, &reserved, 2)
-                ))
-                .is_ok()
-            );
-            assert_eq!(serde_json::to_vec(&requests).unwrap(), raw);
-        }
-        let active = turn.active(&store, &reserved);
-        let (current, owner) = active.pair();
-        let records = if recover {
-            assert_eq!(current.generation(), 1);
-            let old = current.log().unwrap().previous_store().unwrap();
-            assert_ne!(old.journal_id(), current.journal_id());
-            let mut source = old.inspect().unwrap();
-            assert_eq!(source.len(), 2);
-            assert_eq!(
-                old.read_round(&reserved.branch_id, 0).unwrap().calls.len(),
-                1
-            );
-            let mut retry = current.log().unwrap().inspect().unwrap();
-            assert_eq!(retry.len(), 1);
-            assert_eq!(retry[0].branch, owner.branch_id);
-            vec![source.pop().unwrap(), retry.pop().unwrap()]
-        } else {
-            let mut sends = store.log().unwrap().inspect().unwrap();
-            assert_eq!(sends.len(), 3);
-            assert_eq!(sends.remove(0).executions, ["read"]);
-            sends
-        };
-        assert_eq!(records.len(), 2);
-        assert!(matches!(
-            records[0].status,
-            crate::context_gateway::Status::Rejected
-        ));
-        assert!(matches!(
-            records[1].status,
-            crate::context_gateway::Status::Admitted
-        ));
-        let seen = seen.borrow();
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0].2 == seen[1].2, !recover);
-        let prefix = serde_json::to_vec(&requests).unwrap();
+fn base_wire_prefix_and_intents_survive_retry() {
+    let (root, store, reserved) = setup("projection-fixture");
+    let seen = Seen::default();
+    let agent = CodingAgent::with_backend(
+        Box::new(Wire {
+            seen: seen.clone(),
+            first: First::Interrupted,
+            interrupted: Cell::new(false),
+        }),
+        root.path().into(),
+        false,
+    );
+    let turn = Turn::new(&agent).unwrap();
+    let rt = turn.runtime.as_ref().unwrap();
+    rt.block_on(async { tokio::time::pause() });
+    let _entered = rt.enter();
+    let evidence = "raw \"evidence\"\n\t\0";
+    let mut requests = requests(evidence);
+    record_durable_read(&turn, &store, &reserved, evidence.into());
+    let raw = serde_json::to_vec(&requests).unwrap();
+    assert!(
+        crate::agent::history::through_history(&mut requests, |h| turn.retry_stream(
+            h,
+            &[],
+            (&store, &reserved, 2)
+        ))
+        .is_ok()
+    );
+    assert_eq!(serde_json::to_vec(&requests).unwrap(), raw);
+    let mut records = store.log().unwrap().inspect().unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records.remove(0).executions, ["read"]);
+    assert_eq!(records[0].status, crate::context_gateway::Status::Rejected);
+    assert_eq!(records[1].status, crate::context_gateway::Status::Admitted);
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].2, seen[1].2);
 
-        assert_base_fixture(recover, &requests, &records, &prefix, &seen[1].2);
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/stream-retry.json")).unwrap();
+    assert_eq!(
+        seen[1].2,
+        fixture["second_body"].as_str().unwrap().as_bytes()
+    );
+    assert_eq!(raw, fixture["prefix"].as_str().unwrap().as_bytes());
+    for (record, intent) in records.iter().zip(fixture["intents"].as_array().unwrap()) {
+        assert_eq!(record.intent.request_hash, intent.as_str().unwrap());
     }
 }
 
-fn recover_bound(
-    turn: &Turn<'_>,
-    store: &SessionStore,
-    reserved: &ReservedRequest,
-    requests: Vec<ModelRequest>,
-    evidence: String,
-) -> Vec<ModelRequest> {
-    let mut attempt = bound_attempt(requests, evidence);
+/// One recorded `read_file` round, with its call and result added to `history`.
+fn read_round(name: &str, history: &mut Vec<ModelRequest>) -> RoundRecord {
+    let call = ToolCall {
+        id: name.into(),
+        name: "read_file".into(),
+        args_json: format!(r#"{{"path":"{name}.txt"}}"#),
+    };
+    let evidence = format!("{name} evidence\n").repeat(100);
+    history.push(assistant_request(&reply(vec![call.clone()])));
+    history.push(tool_return_request("read_file", name, true, &evidence));
+    RoundRecord {
+        assistant: "healthy".into(),
+        thinking: String::new(),
+        continuation: None,
+        calls: vec![crate::session::ToolCallRecord {
+            id: call.id,
+            name: call.name,
+            args: call.args_json,
+            ok: true,
+            refused: false,
+            result: "digest".into(),
+            result_live: evidence,
+        }],
+    }
+}
+
+#[test]
+fn a_refused_send_is_compressed_and_sent_again_from_the_next_file() {
+    let (root, store, reserved) = setup("projection-bound");
+    let seen = Seen::default();
+    let agent = CodingAgent::with_backend(
+        Box::new(Wire {
+            seen: seen.clone(),
+            first: First::Bound,
+            interrupted: Cell::new(false),
+        }),
+        root.path().into(),
+        false,
+    );
+    let turn = Turn::new(&agent).unwrap();
+    let _entered = turn.runtime.as_ref().unwrap().enter();
+    let publication = turn
+        .render_publication(&[])
+        .unwrap_or_else(|_| panic!("invalid fixture publication"));
+    store
+        .publish_render_contract(&reserved, publication)
+        .unwrap();
+    let mut history = vec![system_request("fixture instructions"), user_request("P")];
+    let mut attempt = bound_attempt(Vec::new(), String::new());
+    attempt.rounds.clear();
+    for name in ["older", "latest"] {
+        attempt.rounds.push(read_round(name, &mut history));
+    }
+    use crate::log_fixture::Fixture;
+    store.publish(&reserved, &attempt.rounds).unwrap();
+    attempt.requests = crate::agent::history::History::resident(history);
     turn.provider_round_with_recovery(
-        store,
-        reserved,
+        &store,
+        &reserved,
         &[],
         &mut attempt,
         ("model_call_before", "model_call_after"),
     )
     .unwrap();
-    std::mem::take(
-        attempt
-            .requests
-            .requests()
-            .expect("a resident history is readable"),
-    )
+
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 3, "the refusal, the summary and the resend");
+    let [refused, summary, resent] =
+        [0, 1, 2].map(|at| String::from_utf8(seen[at].2.clone()).unwrap());
+    assert!(refused.contains("older evidence"));
+    assert!(summary.contains("older evidence"));
+    assert!(!summary.contains("latest evidence"));
+    assert!(resent.contains("latest evidence"));
+    assert!(!resent.contains("older evidence"));
+    let resent: serde_json::Value = serde_json::from_str(&resent).unwrap();
+    let roles: Vec<_> = resent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["system", "user", "system", "assistant", "tool"]);
+    // The scripted model answers every call, the summary included, with this text.
+    assert!(resent["messages"][2]["content"]
+        .as_str()
+        .unwrap()
+        .ends_with("healthy"));
+
+    let active = turn.active(&store, &reserved);
+    let (current, owner) = active.pair();
+    assert_eq!(current.generation(), 1);
+    let old = current.log().unwrap().previous_store().unwrap();
+    assert_ne!(old.journal_id(), current.journal_id());
+    assert_eq!(
+        old.inspect().unwrap().last().unwrap().status,
+        crate::context_gateway::Status::Rejected
+    );
+    // Reading the new log opens the old file again, and its lock is exclusive.
+    drop(old);
+    let sent = current.log().unwrap().inspect().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].branch, owner.branch_id);
+    assert_eq!(sent[0].status, crate::context_gateway::Status::Admitted);
 }
 
 fn bound_attempt(requests: Vec<ModelRequest>, evidence: String) -> AttemptState {
@@ -304,58 +357,6 @@ fn record_durable_read(
     let attempt = bound_attempt(Vec::new(), evidence);
     use crate::log_fixture::Fixture;
     store.publish(reserved, &attempt.rounds[..1]).unwrap();
-}
-
-fn assert_base_fixture(
-    recover: bool,
-    requests: &[ModelRequest],
-    records: &[crate::session::log_file::ProviderTurn],
-    prefix: &[u8],
-    second_body: &[u8],
-) {
-    // Captured on 484e2be3. Only the clock-created checkpoint timestamp varies.
-    let fixture: serde_json::Value = serde_json::from_str(if recover {
-        include_str!("fixtures/bound-recovery.json")
-    } else {
-        include_str!("fixtures/stream-retry.json")
-    })
-    .unwrap();
-    assert_eq!(
-        second_body,
-        fixture["second_body"].as_str().unwrap().as_bytes()
-    );
-    assert_eq!(
-        records[0].intent.request_hash,
-        fixture["intents"][0].as_str().unwrap()
-    );
-    let expected_prefix = fixture["prefix"].as_str().unwrap();
-    if recover {
-        let ModelRequestPart::SystemPrompt(checkpoint) = &requests[2].parts[0] else {
-            panic!("expected checkpoint head");
-        };
-        let stamp = serde_json::to_value(checkpoint.timestamp).unwrap();
-        let expected = expected_prefix.replace("@checkpoint-time@", stamp.as_str().unwrap());
-        assert_eq!(prefix, expected.as_bytes());
-        let raw: Vec<ModelRequest> = serde_json::from_str(&expected).unwrap();
-        let quoted = crate::context_kernel::security::quote_requests(&raw);
-        let expected_intent = serde_json::to_vec(&(
-            "context-request",
-            &records[0].intent.contract_hash,
-            0, // The child starts its own epoch sequence.
-            &quoted,
-        ))
-        .unwrap();
-        assert_eq!(
-            records[1].intent.request_hash,
-            crate::context_gateway::digest(&expected_intent)
-        );
-    } else {
-        assert_eq!(prefix, expected_prefix.as_bytes());
-        assert_eq!(
-            records[1].intent.request_hash,
-            fixture["intents"][1].as_str().unwrap()
-        );
-    }
 }
 
 #[test]

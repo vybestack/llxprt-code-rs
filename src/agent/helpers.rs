@@ -36,10 +36,22 @@ pub(super) fn refused_call_record(call: &ToolCall, result: String) -> ToolCallRe
     }
 }
 
+const FINAL_SUMMARY: &str = "Provide your final plain-text summary now (no tool calls).";
+
 pub(super) fn final_summary_request() -> serdes_ai::core::ModelRequest {
     let mut request = serdes_ai::core::ModelRequest::new();
-    request.add_user_prompt("Provide your final plain-text summary now (no tool calls).");
+    request.add_user_prompt(FINAL_SUMMARY);
     request
+}
+
+/// Whether the turn loop, not the user, wrote this prompt.
+pub(super) fn is_runtime_prompt(text: &str) -> bool {
+    [
+        FINAL_SUMMARY,
+        super::truncation::NUDGE,
+        super::provider_validation::CORRECTION,
+    ]
+    .contains(&text)
 }
 
 impl super::CodingAgent {

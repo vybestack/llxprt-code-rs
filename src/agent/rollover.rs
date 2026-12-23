@@ -56,40 +56,27 @@ impl Turn<'_> {
         if store.seed_progress(reserved) == Some((rounds.len(), history.shape().len())) {
             return Ok(false);
         }
+        if !store.can_cut(reserved).map_err(AgentError::from_store)? {
+            return Err(AgentError::from_store(crate::session::StoreError::Corrupt(
+                "compression was requested while a send is unsettled".into(),
+            )));
+        }
         let original = history.shape().total_bytes(tools);
-        let original_requests = history.requests().map_err(AgentError::from_store)?.clone();
-        if !self.compact_history(
-            store,
-            reserved,
-            history,
-            rounds,
-            trigger == CutTrigger::BudgetPressure,
-        )? {
+        let requests = history.requests().map_err(AgentError::from_store)?;
+        let Some(records) = self.compress(store, reserved, requests, rounds, tools, trigger)?
+        else {
             return Ok(false);
-        }
-        self.checkpoint_pending.set(None);
-        let records = history.requests().map_err(AgentError::from_store)?;
-        for part in records.iter_mut().flat_map(|request| &mut request.parts) {
-            if let serdes_ai::core::ModelRequestPart::ModelResponse(response) = part {
-                send_projection::public_only(response).map_err(AgentError::from_store)?;
-            }
-        }
-        history.reindex();
-
-        if history.shape().total_bytes(tools) >= original {
-            *history = History::resident(original_requests);
-            return Ok(false);
-        }
-        // A smaller but still oversized candidate is the basis for the terminal
-        // diagnostic. It never replaces the pinned log input or authorizes a send.
-        if history.over_budget(tools, self.context_limit) {
+        };
+        let total = over_limit::request_total_bytes(&records, tools);
+        if total >= original || total > materialization_budget(self.context_limit) {
             return Ok(false);
         }
         self.check_time_limit(store, reserved, rounds)?;
-        let records = history.requests().map_err(AgentError::from_store)?;
         let promoted = store
             .promote(reserved, records.clone(), trigger)
             .map_err(AgentError::from_store)?;
+        *requests = records;
+        history.reindex();
         self.promoted.replace(Some(promoted));
         self.checkpoint_pending.set(Some(trigger));
         self.calibration.borrow_mut().clear();

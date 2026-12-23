@@ -6,10 +6,7 @@ use super::{
     writer::log_name,
     *,
 };
-use crate::{
-    context_policy::cache::{CheckpointCut, CutTrigger, EpochCache},
-    session::RoundRecord,
-};
+use crate::context_policy::cache::{CheckpointCut, CutTrigger, EpochCache};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -38,9 +35,8 @@ pub(super) struct Seed {
     pub totals: Totals,
     pub ids: BTreeSet<String>,
     pub sends: BTreeSet<String>,
-    pub rounds: Vec<RoundRecord>,
-    #[serde(default)]
-    pub retries: Vec<crate::session::StreamRetryRecord>,
+    /// Where this turn starts in the predecessor, which still holds its earlier rounds.
+    pub origin: Offset,
     requests: usize,
     context: ContextState,
     policy: Policy,
@@ -68,15 +64,12 @@ impl Store {
     pub fn journal_id(&self) -> &str {
         &self.head.journal_id
     }
+    pub fn can_cut(&self, r: &Request) -> Result<bool> {
+        Ok(self.current(r)?.can_cut())
+    }
     pub fn seed_progress(&self, r: &Request) -> Option<(usize, usize)> {
         let (branch, rounds, requests) = self.head.progress.as_ref()?;
         (branch == &r.branch_id).then_some((*rounds, *requests))
-    }
-    pub fn seed_rounds(&self) -> Result<Vec<RoundRecord>> {
-        if self.generation() == 0 {
-            return Ok(vec![]);
-        }
-        Ok(Seed::decode(&self.log.read_at(Offset::FIRST)?)?.rounds)
     }
     pub(super) fn check_link(&self) -> Result<()> {
         if self.head.generation != self.log.generation - 1 {
@@ -124,22 +117,20 @@ impl Store {
             return Err(StoreError::Transition);
         }
         let cache = cut(&messages, prior.array_len, carry)?;
-        let view = self.project(r.start, false)?;
-        let mut start = view.start;
+        let mut start = self.read_start(&self.log.read_at(r.start)?)?;
         start.parent = None;
         let policy = turn
             .policy
             .clone()
             .unwrap_or_else(|| self.head.policy.clone());
-        let mut seed = Seed {
+        let seed = Seed {
             predecessor: log_name(&self.log.name, self.log.generation)?,
             tag: self.log.previous,
             start,
             totals: turn.totals.clone(),
             ids: turn.ids.clone(),
             sends: turn.sends.clone(),
-            rounds: view.rounds,
-            retries: view.retries,
+            origin: r.start,
             requests: messages.len(),
             context: turn.context.clone(),
             policy: policy.clone(),
@@ -155,11 +146,9 @@ impl Store {
         head.context = turn.context.clone();
         head.context.epochs = cache.clone();
         head.policy = policy;
-        head.progress = Some((r.branch_id.clone(), seed.rounds.len(), messages.len()));
+        head.progress = Some((r.branch_id.clone(), turn.totals.rounds, messages.len()));
         let mut batch = Batch::fresh();
-        seed.context.evidence_tip = None;
         batch.push(&seed)?;
-        head.context.evidence_tip = self.carry_spans(&mut batch)?;
         for message in messages {
             batch.push(&message)?;
             batch.check_budget(Offset::FIRST)?;
@@ -195,6 +184,7 @@ impl Store {
         ownership::sync_dir(&next.dir).map_err(LogError::Io)?;
         point(4)?;
         turn.request.file_salt = FileHeader::decode(next.codec.header)?.salt;
+        turn.generation = next.generation;
         turn.request.start = Offset::FIRST;
         turn.request.round_count = turn.totals.rounds;
         turn.tip = tip;

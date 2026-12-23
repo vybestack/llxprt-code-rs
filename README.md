@@ -194,7 +194,7 @@ Example success object:
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[15]}
+# {"session_state_versions":[17]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading
@@ -216,7 +216,7 @@ Keep `session::STORE_VERSION` and the file header version in sync. Bump both
 for incompatible layout changes. `tests/session_format_guard.rs` pins the
 storage sources including the framed log codecs, context, reasoning and
 telemetry. The guard deliberately detects even compatible source changes.
-This build reads and writes **format 16**. Use a matching build to open an
+This build reads and writes **format 17**. Use a matching build to open an
 older session or start a new one. There is no migration on open.
 
 ## `--session` and `--turn` semantics (documented current behavior)
@@ -237,8 +237,9 @@ older session or start a new one. There is no migration on open.
   and does not corrupt the other turns' transcripts. Turn 0 is a usage error; a gap above
   `latest+1` is rejected.
 - Use `--branch` to select another lineage. `transcript --session ID --previous`
-  reads the retained predecessor. `verify --session ID` checks all retained logs
-  without changing them. The envelope's `session_dir` is a logical path.
+  reads the immediate predecessor. `transcript --session ID --journal ID` finds
+  a journal in any older generation. `verify --session ID` checks every
+  generation without changing them. The envelope's `session_dir` is a logical path.
 - `--cwd` is pinned to the session on its first turn; subsequent turns on the same session
   with a different cwd are rejected. `-p`/`--prompt` sets the prompt; when it is
   omitted the entire stdin is the prompt.

@@ -17,7 +17,8 @@ use serdes_ai::core::FinishReason;
 
 /// Terse reminder appended for the single re-issue: the discarded reply was cut by the
 /// output cap, so the replacement must stay short and act.
-const NUDGE: &str = "Your previous reply hit the maxOutputTokens cap and was discarded. \
+pub(super) const NUDGE: &str =
+    "Your previous reply hit the maxOutputTokens cap and was discarded. \
                      Reply again, much shorter: no preamble and no restating of the plan; \
                      call a tool, or give the final summary.";
 

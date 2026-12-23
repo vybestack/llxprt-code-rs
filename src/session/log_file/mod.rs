@@ -1,5 +1,6 @@
-//! Append-only session logs, format 16.
+//! Append-only session logs, format 17.
 mod evidence;
+pub use evidence::EvidencePlace;
 pub mod format;
 mod frame;
 mod generations;
@@ -44,6 +45,8 @@ pub enum LogError {
     Reserved,
     #[error("invalid log generation")]
     Generation,
+    #[error("session log {0} is missing; a session needs every one of its log files")]
+    MissingLog(String),
     #[error("invalid record offset")]
     Offset,
     #[error("unknown record kind {0}")]

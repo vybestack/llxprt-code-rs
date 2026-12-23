@@ -91,7 +91,7 @@ impl Default for ContextCheckpoint {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ContextState {
     #[serde(default)]
-    pub(crate) evidence_tip: Option<super::Offset>,
+    pub(crate) evidence_tip: Option<super::EvidencePlace>,
     pub rules: Vec<FilterRules>,
     pub vocabularies: Vec<VocabularySnapshot>,
     pub checkpoint: ContextCheckpoint,

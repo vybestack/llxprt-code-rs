@@ -77,16 +77,27 @@ pub(crate) fn receive(r: &mut impl BufRead, provider: &str, hold: impl FnOnce())
     }
 }
 
+/// What the scripted model answers when it is asked to summarize the session.
+pub(crate) const SUMMARY: &str = "## Working on\nRead fixture.txt and report each id.";
+
+/// Request bodies in arrival order. Summary requests are kept apart from the turn's own.
+#[derive(Default)]
+pub(crate) struct Served {
+    pub(crate) posts: Vec<Vec<u8>>,
+    pub(crate) summaries: Vec<Vec<u8>>,
+}
+
 pub(crate) fn serve(
     peer: loopback::Listener,
     provider: &str,
     home: &Path,
     output: Option<&Path>,
     replies: &[Value],
-) -> Vec<Vec<u8>> {
+) -> Served {
     peer.keep_framing.set(true);
-    let mut posts = Vec::new();
-    for (call, reply) in replies.iter().enumerate() {
+    let mut served = Served::default();
+    while let Some(reply) = replies.get(served.posts.len()) {
+        let call = served.posts.len();
         let connection = match peer.accept() {
             Ok((connection, _)) => connection,
             // Keep the typed CLI error and status for preflight failures.
@@ -104,26 +115,37 @@ pub(crate) fn serve(
                 .unwrap();
             }
         });
-        let reply = reply.to_string();
-        if let Some(path) = output {
+        let summary = std::str::from_utf8(&body)
+            .unwrap()
+            .contains("You are summarizing a coding session");
+        let reply = if summary {
+            self::reply(provider, "summary", false, SUMMARY).to_string()
+        } else {
+            reply.to_string()
+        };
+        if let Some(path) = output.filter(|_| !summary) {
             fs::write(path.join(format!("post-{call}")), &body).unwrap();
             fs::write(path.join(format!("reply-{call}")), &reply).unwrap();
             inventory(home, &path.join(format!("received-{call}.json")));
             let phases = read_events(&path.join("memory.jsonl"));
             let held = phases.last().unwrap();
             assert_eq!(held["phase"], "model_call_before");
-            assert_eq!(held["call_index"], call);
+            assert_eq!(held["call_index"], call + served.summaries.len());
             println!(
                 "{path:?} POST {call} bytes={} sha256={}",
                 body.len(),
                 digest(&body)
             );
         }
-        posts.push(body);
+        if summary {
+            served.summaries.push(body);
+        } else {
+            served.posts.push(body);
+        }
         write!(stream.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).unwrap();
     }
     peer.expect_no_more_requests();
-    posts
+    served
 }
 
 pub(crate) fn reply(provider: &str, id: &str, tool: bool, text: &str) -> Value {

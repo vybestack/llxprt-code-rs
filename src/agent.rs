@@ -15,16 +15,18 @@
 //! validated before any side effect; unknown or disabled tools return charged failures.
 //! Malformed argument JSON is a hard error, not a normalized `{}` that could execute.
 
+#[cfg(test)]
+use crate::adapter::persisted_round_requests;
 use crate::adapter::{
     assistant_request, make_adapter, system_request, user_request, ChatBackend, LlmResult, ToolCall,
 };
-#[cfg(test)]
-use crate::adapter::{persisted_round_requests, tool_return_request};
 use crate::model::ModelConfig;
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 use serde_json::Value as JsonValue;
 use serdes_ai::core::ModelRequest;
 
+mod compression;
+pub(crate) use compression::Summarizer;
 mod deadline;
 mod gateway;
 mod provider_recovery;
@@ -149,6 +151,7 @@ pub struct CodingAgent {
     /// The profile's estimated context budget for materialized history.
     pub context_limit: Option<u64>,
     checkpoint_requested: bool,
+    compression: compression::Compression,
     pub shell_timeouts: crate::tools::ShellTimeoutPolicy,
     emitter: std::sync::Mutex<crate::transcript::Emitter>,
     profiler: Option<crate::memory_profile::Profiler>,
@@ -163,7 +166,10 @@ pub use error::AgentError;
 mod helpers;
 use crate::transport::TransportFailure;
 pub(crate) use helpers::budget_notice;
-use helpers::{final_summary_request, refuse_over_budget, split_over_budget, tool_call_record};
+use helpers::{
+    final_summary_request, is_runtime_prompt, refuse_over_budget, split_over_budget,
+    tool_call_record,
+};
 mod config;
 pub use config::{coding_system_prompt, round_limit_message};
 
@@ -222,6 +228,7 @@ impl CodingAgent {
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
             context_limit: config.context_limit,
             checkpoint_requested: false,
+            compression: Default::default(),
             emitter: Default::default(),
             profiler: None,
             cache_output: None,
@@ -257,6 +264,7 @@ impl CodingAgent {
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
             context_limit: None,
             checkpoint_requested: false,
+            compression: Default::default(),
             emitter: Default::default(),
             profiler: None,
             cache_output: None,
@@ -288,6 +296,7 @@ impl CodingAgent {
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
             context_limit: None,
             checkpoint_requested: false,
+            compression: Default::default(),
             emitter: Default::default(),
             profiler: None,
             cache_output: None,

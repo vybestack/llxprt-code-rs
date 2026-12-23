@@ -66,11 +66,7 @@ pub(super) fn over_limit_message(
     let after = super::request_total_bytes(requests, tools);
     let budget = crate::agent::materialization_budget(context_limit);
     let reduction = original.saturating_sub(after);
-    let reason = if after < original {
-        "compaction reduced the request but retained content still exceeds the guard"
-    } else {
-        "compaction did not shrink the request: no eligible history or observed tool results could be removed"
-    };
+    let reason = "compaction did not shrink the request: the messages that must be kept do not fit";
     let retained = RetainedBytes::measure(requests, tools).describe();
     format!(
         "estimated request would be {original} bytes ({} bytes over the {budget}-byte heuristic guard); after one compaction attempt, still {after} bytes ({} bytes over guard); reduced by {reduction} bytes; {reason}; {retained}; no request sent",

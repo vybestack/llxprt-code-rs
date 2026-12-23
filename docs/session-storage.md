@@ -1,8 +1,8 @@
-# Session storage format 16
+# Session storage format 17
 
-A session has one encrypted, append-only log per generation. The CLI keeps the
-current generation and at most its immediate predecessor. For example, after
-one successful compression the configuration home contains:
+A session has one encrypted, append-only log per generation. Every generation
+stays on disk, unchanged, after a compression. For example, after one
+successful compression the configuration home contains:
 
 ```text
 code-rs-sessions/
@@ -17,7 +17,7 @@ read the session. When a log already exists, a missing key is an error. The
 writer does not silently generate a replacement.
 
 Use `llxprt-code-rs --session-state-versions` to check support without opening
-a session. This build reads and writes only format 16. It refuses an existing
+a session. This build reads and writes only format 17. It refuses an existing
 session directory before creating a key or repairing a log. Use a matching
 build to read older sessions, or start a fresh session under another name.
 There is no conversion on open. The envelope's `session_dir` remains the
@@ -28,7 +28,7 @@ logical path `<config>/code-rs-sessions/demo`; the CLI does not create it.
 A CLI session name is 1 to 64 ASCII letters, digits, hyphens or underscores.
 File generation numbers start at 1, in decimal with at least four digits. The
 store discovers files by name, checks the spelling and numeric order, and
-accepts a single generation or two consecutive ones. A file's header must
+accepts any run of one or more consecutive generations. A file's header must
 agree with its name. The request's logical generation starts at zero. Journal
 IDs, branch labels such as `b3` and provider tool IDs are independent of byte
 offsets.
@@ -54,7 +54,7 @@ integers. Each file begins with this 64-byte header:
 | Byte offsets, inclusive | Contents |
 | --- | --- |
 | 0..7 | ASCII `LLXSLOG` and a zero byte |
-| 8..9 | Version 16 (`u16`) |
+| 8..9 | Version 17 (`u16`) |
 | 10..15 | Zero |
 | 16..31 | Random 16-byte file salt |
 | 32..39 | File generation (`u64`, nonzero) |
@@ -74,7 +74,7 @@ length. There is no padding between frames.
 | 16..27 | Random 12-byte nonce |
 | Next `N` | Encrypted JSON body |
 | Next 16 | AES-256-GCM authentication tag |
-| Last 8 | `N` again (`u32`), then ASCII `SL15` |
+| Last 8 | `N` again (`u32`), then ASCII `SL17` |
 
 The repeated length and magic allow a backward walk from the end. A nonzero
 back link points to an earlier record in the same file. For example, a
@@ -82,7 +82,7 @@ back link points to an earlier record in the same file. For example, a
 The physical authentication chain always follows append order, across branches.
 
 [Key derivation](../src/session/log_file/key.rs) uses HKDF-SHA256 with the
-32-byte user key, the file salt and the info bytes `llxprt/session-log/v15`
+32-byte user key, the file salt and the info bytes `llxprt/session-log/v17`
 followed by a zero byte and the session name. Each record gets a new OS-random
 nonce. [The codec](../src/session/log_file/frame.rs) authenticates the file
 header, record header, absolute record offset (`u64`) and preceding physical
@@ -144,14 +144,15 @@ resolve what reached disk before attempting more work.
 
 ## Compression and restart
 
-A successful history reduction creates a self-contained successor. Ordinary
-appends and ineffective reductions do not rotate the log. The writer syncs the
-current file, removes any older predecessor under lock and syncs the directory
-before creating the successor. It retains the current lock while it writes the
-new `Seed`, selected messages, relinked evidence, policy and `Head`, then syncs
-the successor and directory before switching. The new file can continue even
-when its predecessor is no longer retained. If both exist, the seed must match
-the predecessor's name and final tag. A writer can discard an unfinished
+A successful compression creates a successor. Ordinary appends and ineffective
+reductions do not rotate the log. The writer syncs the current file and syncs
+the directory before creating the successor. It retains the current lock while
+it writes the new `Seed`, selected messages, policy and `Head`, then syncs the
+successor and directory before switching. Earlier rounds and older tool output
+are not copied. The successor refers to them by generation and offset, so a
+session needs all of its log files and reports the name of a missing one when
+it has to read it. Older generations stay on disk, unchanged. The seed must
+match the predecessor's name and final tag. A writer can discard an unfinished
 successor without a `Head` when the predecessor is available. Transcript reads
 report the incomplete rollover rather than repairing it.
 
@@ -187,12 +188,13 @@ tail, head, recovery suffix and applicable generation link. Request history
 follows the selected chain and authenticates messages as it reads them. A
 random read uses the preceding tag bytes without recursively reading every
 earlier body. Damage in an unselected branch can therefore go unnoticed.
-Listing all attempts can read branches a normal turn skips. `--previous` and
-`--journal ID` are alternative selectors for retained history.
+Listing all attempts can read branches a normal turn skips. `--previous` reads
+the immediate predecessor. `--journal ID` searches every older generation for
+the journal with that ID.
 
-[`verify`](../src/session/log_file/verify.rs) walks every retained file from
+[`verify`](../src/session/log_file/verify.rs) walks every generation from
 byte 64 in physical order. It checks framing, lengths, kinds, reserved bytes,
-all authentication tags, back links to known earlier frame starts and retained
+all authentication tags, back links to known earlier frame starts and
 generation links. It rechecks the file list and reports incomplete tails rather
 than repairing them. It checks physical integrity, not every application-level
 transition or the effects of a command. Changed, moved, swapped or missing

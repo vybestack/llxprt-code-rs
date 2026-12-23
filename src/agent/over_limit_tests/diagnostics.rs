@@ -102,43 +102,40 @@ fn no_eligible_history_reports_actual_excess_and_retained_prompt() {
     assert_measurements(&error.message, before, after, 30_000);
     assert!(error
         .message
-        .contains("no eligible history or observed tool results could be removed"));
+        .contains("the messages that must be kept do not fit"));
     assert!(!error.message.contains(&prompt));
     assert_eq!(agent.model_calls(), 0);
 }
 
 #[test]
-fn reduced_but_oversized_preflight_names_both_estimates() {
+fn an_oversized_prompt_fails_before_any_summary_call() {
     let (cwd, store, reserved) = recovery_store_with_prior(
         "diagnostic-reduced",
         &"x".repeat(60_000),
         "Full completed summary retained",
         &[super::compactable_round()],
     );
-    let agent = CodingAgent::with_backend(
-        Box::new(RecoveryBackend::new(vec![])),
-        cwd.path().into(),
-        false,
-    )
-    .with_context_limit(Some(10_000));
+    let backend = std::sync::Arc::new(RecoveryBackend::new(vec![]));
+    let agent = CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().into(), false)
+        .with_context_limit(Some(10_000));
     let turn = Turn::new(&agent).unwrap();
     let Err(error) = turn.preflight_recovery(&store, &reserved) else {
         panic!("the history stays over the limit after compaction");
     };
     let (before, after) = reported_estimates(&error.message);
-    assert!(after < before);
+    assert_eq!(after, before);
+    assert!(backend.summary_calls.lock().unwrap().is_empty());
     assert!(after > reserved.prompt.len());
     assert_eq!(error.key, "context-limit");
     assert_measurements(&error.message, before, after, 30_000);
     assert!(error
         .message
-        .contains("compaction reduced the request but retained content still exceeds the guard"));
-    assert!(!error.message.contains("no eligible history"));
+        .contains("the messages that must be kept do not fit"));
     assert_eq!(agent.model_calls(), 0);
 }
 
 #[test]
-fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
+fn an_oversized_live_request_is_left_unchanged() {
     let (cwd, store, reserved) = recovery_store("diagnostic-live");
     let agent = CodingAgent::with_backend(
         Box::new(RecoveryBackend::new(vec![])),
@@ -163,15 +160,15 @@ fn reduced_but_oversized_live_request_keeps_latest_result_and_checkpoint() {
     })
     .unwrap_err();
     let after = request_total_bytes(&requests, &tools);
-    assert!(after < before);
+    assert_eq!(after, before);
     assert_measurements(&error.message, before, after, 30_000);
     assert!(error
         .message
-        .contains("compaction reduced the request but retained content still exceeds the guard"));
+        .contains("the messages that must be kept do not fit"));
     let returns: Vec<_> = requests.iter().flat_map(|r| r.tool_returns()).collect();
     assert_eq!(
         returns[0].content.as_text(),
-        Some(rounds[0].calls[0].result.as_str())
+        Some(rounds[0].calls[0].result_live.as_str())
     );
     assert_eq!(
         returns[1].content.as_text(),

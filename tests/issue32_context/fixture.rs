@@ -10,6 +10,16 @@ use std::process::Command;
 pub const GUARD: usize = 262_144 * 3;
 const SESSION: &str = "task-ae84342303192f1edb23fae74512cf66";
 
+/// What the scripted model answers when it is asked to summarize the session.
+pub const SUMMARY: &str = "## Working on\nRun the bounded test transcripts.";
+
+/// Requests in arrival order. Summary requests are kept apart from the turns' own.
+#[derive(Default)]
+pub struct Served {
+    pub turns: Vec<Value>,
+    pub summaries: Vec<Value>,
+}
+
 pub struct Fixture {
     pub root: tempfile::TempDir,
     listener: TcpListener,
@@ -49,12 +59,13 @@ impl Fixture {
         &self,
         replies: Vec<Value>,
         live_before: Option<usize>,
-    ) -> loopback::Server<Vec<Value>> {
+    ) -> loopback::Server<Served> {
         let listener = self.listener.try_clone().unwrap();
         let progress = self.root.path().join("large.stderr");
         loopback::spawn(listener, move |listener| {
-            let mut requests = Vec::new();
-            for (index, message) in replies.into_iter().enumerate() {
+            let mut served = Served::default();
+            let mut replies = replies.into_iter().peekable();
+            while replies.peek().is_some() {
                 let mut socket = listener.accept().unwrap().0;
 
                 let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
@@ -78,8 +89,20 @@ impl Fixture {
                 assert!(length <= GUARD, "oversized wire request: {length}");
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                requests.push(serde_json::from_slice(&body).unwrap());
-                if live_before == Some(index) {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let index = served.turns.len();
+                let summary = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("You are summarizing a coding session");
+                let message = if summary {
+                    served.summaries.push(body);
+                    json!({"role":"assistant","content":SUMMARY})
+                } else {
+                    served.turns.push(body);
+                    replies.next().unwrap()
+                };
+                if !summary && live_before == Some(index) {
                     let events = read_events(&progress);
                     let results: Vec<_> = events
                         .iter()
@@ -103,7 +126,7 @@ impl Fixture {
                     "choices":[{"index":0,"message":message,"finish_reason":finish}]}).to_string();
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
             }
-            requests
+            served
         })
     }
 
