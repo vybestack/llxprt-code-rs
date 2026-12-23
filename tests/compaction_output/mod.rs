@@ -3,7 +3,13 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
-pub(super) fn assert_streams(root: &Path, turn: &str, stderr: &[u8], envelope: &Value) {
+pub(super) fn assert_streams(
+    root: &Path,
+    turn: &str,
+    summary_calls: usize,
+    stderr: &[u8],
+    envelope: &Value,
+) {
     let cache = std::fs::read_to_string(root.join(format!("cache-{turn}.jsonl"))).unwrap();
     let observations: Vec<Value> = cache
         .lines()
@@ -13,8 +19,9 @@ pub(super) fn assert_streams(root: &Path, turn: &str, stderr: &[u8], envelope: &
         .iter()
         .filter(|e| e["event"] == "prompt_cache_call")
         .collect();
-    // Turn 1 sends six requests of its own and one for the summary.
-    assert_eq!(calls.len(), if turn == "1" { 7 } else { 2 });
+    // Turn 1 sends six requests of its own, besides those for the summary.
+    let expected = if turn == "1" { 6 + summary_calls } else { 2 };
+    assert_eq!(calls.len(), expected);
     for (index, call) in calls.iter().enumerate() {
         assert_eq!(call["reported_input_tokens"], 100);
         assert_eq!(call["cached_input_tokens"], 20);

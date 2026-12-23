@@ -46,6 +46,21 @@ for response continuation. Codex sends neither a session header nor a retention 
 See [stateless prompt caching](prompt-caching.md) for prefix invariants and truthful usage
 accounting. Provider/model selection and the configured context/reasoning policy are unchanged.
 
+## Compression settings
+
+Every provider reads the same two `ephemeralSettings` besides `context-limit`:
+
+- `compression-threshold` is the share of the context limit a request may reach before
+  the session is compressed. It is a number above 0 and at most 1. The default is 0.85.
+- `compression.profile` names the profile whose model writes the summary. The default is
+  the session's own profile and model.
+
+A named profile that is missing, malformed or without the key its endpoint needs stops
+the run at startup with the error code `compression-profile`. A summary call that fails stops the turn, and
+the session stays as it was. `compression.strategy` and the `compression.density.*` keys
+have no effect here. See [session storage](session-storage.md) for what a compression
+writes to disk.
+
 ## Disabled tool settings (issue 253)
 
 Codex accepts only `tools.disabled`: a string array of nonempty names, at most

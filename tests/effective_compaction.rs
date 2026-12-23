@@ -119,3 +119,19 @@ fn compiled_tool_workload_compacts_and_remains_productive_after_restore() {
         .to_string()
         .contains("Fixed addition; the native tool test passed."));
 }
+
+#[test]
+fn another_profile_writes_the_summary_when_one_is_named() {
+    let mut fixture = Fixture::scripted(6);
+    fixture.summary_model = Some("summary-writer");
+    fixture.run("1", "Inspect bounded evidence, repair add, run its test.");
+    let served = fixture.server.join().unwrap();
+    let models = |bodies: &[Vec<u8>]| -> Vec<String> {
+        bodies
+            .iter()
+            .map(|body| serde_json::from_slice::<Value>(body).unwrap()["model"].to_string())
+            .collect()
+    };
+    assert_eq!(models(&served.summaries), ["\"summary-writer\""]);
+    assert_eq!(models(&served.turns), ["\"fixture\""; 6]);
+}

@@ -21,6 +21,8 @@ pub(super) struct Served {
 pub(super) struct Fixture {
     pub(super) root: tempfile::TempDir,
     pub(super) server: loopback::Server<Served>,
+    /// Model of a second profile that writes the summary. The session's own when absent.
+    pub(super) summary_model: Option<&'static str>,
     address: std::net::SocketAddr,
 }
 
@@ -149,15 +151,25 @@ impl Fixture {
         Self {
             root,
             server,
+            summary_model: None,
             address,
         }
     }
 
     pub(super) fn run(&self, turn: &str, prompt: &str) -> Value {
         let profile = self.root.path().join("loopback.json");
-        std::fs::write(&profile, json!({"provider":"openai","model":"fixture","ephemeralSettings":{
+        let mut settings = json!({"provider":"openai","model":"fixture","ephemeralSettings":{
             "base-url":format!("http://{}/v1", self.address),"auth-key":"public-loopback-marker","context-limit":300000,
-        }}).to_string()).unwrap();
+        }});
+        if let Some(model) = self.summary_model {
+            let mut writer = settings.clone();
+            writer["model"] = model.into();
+            let profiles = self.root.path().join("profiles");
+            std::fs::create_dir_all(&profiles).unwrap();
+            std::fs::write(profiles.join("writer.json"), writer.to_string()).unwrap();
+            settings["ephemeralSettings"]["compression.profile"] = "writer".into();
+        }
+        std::fs::write(&profile, settings.to_string()).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"))
             .env("LLXPRT_CONFIG_HOME", self.root.path())
             .env("NO_PROXY", "127.0.0.1,localhost")
@@ -194,7 +206,15 @@ impl Fixture {
         let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(envelope["status"], "ok");
         assert_eq!(envelope["replayed"], false);
-        compaction_output::assert_streams(self.root.path(), turn, &output.stderr, &envelope);
+        // Cache output covers the session's own model only.
+        let summary_calls = usize::from(self.summary_model.is_none());
+        compaction_output::assert_streams(
+            self.root.path(),
+            turn,
+            summary_calls,
+            &output.stderr,
+            &envelope,
+        );
         envelope
     }
 }
