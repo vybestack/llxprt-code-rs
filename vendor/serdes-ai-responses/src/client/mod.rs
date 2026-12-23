@@ -120,9 +120,17 @@ struct Session {
     /// The handshake headers of the socket. They carry the credential, so
     /// they must never be printed.
     headers: Vec<(String, String)>,
-    previous_response_id: Option<String>,
+    previous: Option<PreviousResponse>,
     sent_requests: usize,
     scope: Option<String>,
+}
+
+/// The completed response the next turn may chain on.
+struct PreviousResponse {
+    id: String,
+    /// Its tool call ids in output order. A host that does not keep the response id
+    /// with its reply still keeps these.
+    call_ids: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -378,8 +386,9 @@ impl OpenResponsesModel {
 
 /// Outcome of one websocket attempt.
 enum AttemptOutcome {
-    /// The turn reached a terminal event; carries the final response object.
-    Finished(Box<ResponseObject>),
+    /// The turn reached a terminal event; carries the final response object and the
+    /// ids of the tool calls it streamed.
+    Finished(Box<ResponseObject>, Vec<String>),
     /// The server refused the request before any output and named a remedy.
     /// The error surfaces if that remedy was already tried.
     Refused(Refusal, ModelError),
@@ -474,7 +483,7 @@ fn is_assistant_echo(request: &ModelRequest) -> bool {
 fn reply_in_history(
     feed: &dyn RecordFeed,
     sent: usize,
-    response_id: &str,
+    previous: &PreviousResponse,
 ) -> Result<bool, ModelError> {
     let mut source = feed.open().map_err(history_error)?;
     for _ in 0..=sent {
@@ -484,10 +493,26 @@ fn reply_in_history(
     }
     let request = source.current();
     Ok(is_assistant_echo(request)
-        && request.parts.iter().any(|part| {
-            matches!(part, ModelRequestPart::ModelResponse(reply)
-                if reply.vendor_id.as_deref() == Some(response_id))
-        }))
+        && request.parts.iter().any(
+            |part| matches!(part, ModelRequestPart::ModelResponse(reply) if previous.is(reply)),
+        ))
+}
+
+impl PreviousResponse {
+    /// Another response id never matches. Without one, only the calls can tell, so a
+    /// reply that made none is not recognized.
+    fn is(&self, reply: &ModelResponse) -> bool {
+        match reply.vendor_id.as_deref() {
+            Some(id) => id == self.id,
+            None => {
+                !self.call_ids.is_empty()
+                    && reply
+                        .tool_call_parts()
+                        .map(|call| call.tool_call_id.as_deref())
+                        .eq(self.call_ids.iter().map(|id| Some(id.as_str())))
+            }
+        }
+    }
 }
 
 /// An empty final continuation commits only a verified end of input. This avoids
@@ -543,7 +568,7 @@ async fn run_ws_turn(
     // A socket stays authenticated as whoever opened it.
     if session.scope.as_deref() != scope || session.headers != inner.headers {
         session.socket = None;
-        session.previous_response_id = None;
+        session.previous = None;
         session.sent_requests = 0;
         session.scope = scope.map(str::to_owned);
     }
@@ -566,13 +591,13 @@ async fn run_ws_turn(
                 Err(error) => return Err(connect_error(error)),
             });
             session.headers = inner.headers.clone();
-            session.previous_response_id = None;
+            session.previous = None;
             session.sent_requests = 0;
         }
 
-        if let Some(previous) = &session.previous_response_id {
+        if let Some(previous) = &session.previous {
             if !reply_in_history(feed.as_ref(), session.sent_requests, previous)? {
-                session.previous_response_id = None;
+                session.previous = None;
                 session.sent_requests = 0;
             }
         }
@@ -582,7 +607,7 @@ async fn run_ws_turn(
         let mut socket = session.socket.take().expect("socket ensured above");
         let (count, sent) = tokio::sync::oneshot::channel();
         let turn = RecordTurn::WebSocket {
-            previous: session.previous_response_id.take(),
+            previous: session.previous.take().map(|previous| previous.id),
             sent: session.sent_requests,
             count,
         };
@@ -592,7 +617,7 @@ async fn run_ws_turn(
         send_ws_upload(&mut socket, upload).await?;
 
         match read_ws_events(&mut socket, sink).await {
-            AttemptOutcome::Finished(response) => {
+            AttemptOutcome::Finished(response, call_ids) => {
                 serdes_ai_models::telemetry::completed_usage(
                     response.usage.as_ref().and_then(|u| u.total_tokens),
                     response
@@ -601,7 +626,10 @@ async fn run_ws_turn(
                         .and_then(|u| u.output_tokens_details.as_ref())
                         .and_then(|d| d.reasoning_tokens),
                 );
-                session.previous_response_id = Some(response.id.clone());
+                session.previous = Some(PreviousResponse {
+                    id: response.id.clone(),
+                    call_ids,
+                });
                 session.sent_requests = sent.await.map_err(|_| ModelError::Cancelled)?;
                 session.socket = Some(socket);
                 return Ok(Some(*response));
@@ -700,7 +728,7 @@ async fn read_ws_events(socket: &mut WebSocketStream, sink: &mut dyn EventSink) 
         }
 
         if let Some(response) = terminal {
-            return AttemptOutcome::Finished(Box::new(response));
+            return AttemptOutcome::Finished(Box::new(response), lifecycle.call_ids());
         }
     }
 }
@@ -1419,13 +1447,16 @@ impl OpenResponsesModel {
         let mut session = inner.session.lock().await;
 
         for _attempt in 0..MAX_ATTEMPTS {
-            let chained = session.previous_response_id.is_some();
+            let chained = session.previous.is_some();
             let skip = if chained {
                 continuation_skip(messages, session.sent_requests)
             } else {
                 0
             };
-            let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
+            let previous = session
+                .previous
+                .as_ref()
+                .map(|previous| previous.id.clone());
             let upload = http_upload(
                 inner,
                 history.lease(),
@@ -1460,7 +1491,7 @@ impl OpenResponsesModel {
                     .map(|envelope| envelope.error.code)
                     .unwrap_or_default();
                 if code == codes::PREVIOUS_RESPONSE_NOT_FOUND && chained {
-                    session.previous_response_id = None;
+                    session.previous = None;
                     session.sent_requests = 0;
                     continue;
                 }
@@ -1474,7 +1505,10 @@ impl OpenResponsesModel {
                     ModelError::InvalidResponse("responses HTTP: invalid response JSON".into())
                 }
             })?;
-            session.previous_response_id = Some(object.id.clone());
+            session.previous = Some(PreviousResponse {
+                id: object.id.clone(),
+                call_ids: Vec::new(),
+            });
             session.sent_requests = messages.len();
             return Ok(ModelResponse {
                 parts: crate::convert::parts_from_output(&object.output),
@@ -1553,13 +1587,16 @@ async fn run_http_stream(
     let mut session = inner.session.lock().await;
 
     let response = loop {
-        let chained = session.previous_response_id.is_some();
+        let chained = session.previous.is_some();
         let skip = if chained {
             continuation_skip(messages, session.sent_requests)
         } else {
             0
         };
-        let previous = chained.then(|| session.previous_response_id.clone().expect("checked"));
+        let previous = session
+            .previous
+            .as_ref()
+            .map(|previous| previous.id.clone());
         let upload = http_upload(
             inner,
             history.clone(),
@@ -1583,7 +1620,7 @@ async fn run_http_stream(
             .map(|envelope| envelope.error.code)
             .unwrap_or_default();
         if code == codes::PREVIOUS_RESPONSE_NOT_FOUND && chained {
-            session.previous_response_id = None;
+            session.previous = None;
             session.sent_requests = 0;
             continue;
         }
@@ -1593,7 +1630,10 @@ async fn run_http_stream(
     let terminal_id = read_http_stream(response, tx).await?;
     if let Some(id) = &terminal_id {
         if !inner.codex {
-            session.previous_response_id = Some(id.clone());
+            session.previous = Some(PreviousResponse {
+                id: id.clone(),
+                call_ids: Vec::new(),
+            });
             session.sent_requests = messages.len();
         }
     }
