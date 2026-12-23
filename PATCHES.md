@@ -17,6 +17,11 @@ The client resends only after `previous_response_not_found` or
 `websocket_connection_limit_reached` before any output, at most once for each. Provider
 errors use the SSE classification.
 
+Before each send the client reads what arrived while the socket was idle. A close, an
+error or any event other than a control message replaces the socket, and the turn sends
+the full history. The host does not poll the socket while tools run, and in live runs
+Codex had dropped it after a 120-second command.
+
 A refused handshake is `StreamError::HandshakeRefused` with the status, `Retry-After` and
 a bounded body prefix, and reaches the host as `ModelError::Transport`. For Codex,
 statuses 401 to 403 surface. Status 429 moves that call to HTTP, because tungstenite drops
@@ -336,7 +341,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `5561bfb3ec591dc57bafe55eb1387c06a5a468cefb03efd9a082076ba335c9c2`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `f2b874f0ec452f0f005693150d8439702996de3045d764c1f9718298473b837d`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:

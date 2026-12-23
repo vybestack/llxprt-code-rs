@@ -58,6 +58,9 @@ previous reply only sends the *new* input items:
 - When the server enforces its connection lifetime
   (`websocket_connection_limit_reached`) the client reconnects and replays the
   turn once.
+- Before each turn the client reads what arrived while the socket was idle. If
+  the server closed it or reported an error, the turn opens a new socket and
+  sends the full input.
 - Both recoveries apply only before any output, so partial output is never
   duplicated. A socket that dies after the request was sent surfaces as
   `StreamInterrupted`, and the caller decides whether to retry.

@@ -18,7 +18,7 @@ use crate::types::{
     CreateResponseRequest, ReasoningSettings, ResponseObject, ResponseStatus, StreamEvent,
 };
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use serde::ser::SerializeSeq as _;
 use serde::{Serialize, Serializer};
 use serdes_ai_core::messages::{ModelRequest, ModelRequestPart, ModelResponseStreamEvent};
@@ -515,6 +515,23 @@ impl PreviousResponse {
     }
 }
 
+/// Whether a socket that sat idle can carry another turn. Servers close idle sockets,
+/// and a host that runs tools between turns does not poll this one meanwhile, so a turn
+/// sent without looking would be lost.
+async fn still_open(socket: &mut WebSocketStream) -> bool {
+    // Let the runtime notice what arrived since it last ran.
+    tokio::task::yield_now().await;
+    while let Some(message) = socket.next_message().now_or_never() {
+        match message {
+            Some(Ok(WsStreamMessage::Ping | WsStreamMessage::Pong)) => {}
+            Some(Ok(WsStreamMessage::Text(text)))
+                if matches!(sse::socket_frame(&text), Ok(sse::Frame::Control)) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// An empty final continuation commits only a verified end of input. This avoids
 /// holding a chunk back or guessing whether a full chunk was the last one.
 async fn send_ws_upload(
@@ -571,6 +588,9 @@ async fn run_ws_turn(
         session.previous = None;
         session.sent_requests = 0;
         session.scope = scope.map(str::to_owned);
+    }
+    if let Some(mut socket) = session.socket.take() {
+        session.socket = still_open(&mut socket).await.then_some(socket);
     }
     let mut resent_stale = false;
     let mut resent_on_new_socket = false;

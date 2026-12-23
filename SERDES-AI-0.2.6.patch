@@ -29498,7 +29498,7 @@ index 0000000..fe61a2b
 +OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 +SOFTWARE.
 diff --git a/vendor/serdes-ai-responses/README.md b/vendor/serdes-ai-responses/README.md
-index e9c9376..8a05dfe 100644
+index e9c9376..3bb1c3d 100644
 --- a/vendor/serdes-ai-responses/README.md
 +++ b/vendor/serdes-ai-responses/README.md
 @@ -14,11 +14,12 @@ use serdes_ai_responses::client::OpenResponsesModel;
@@ -29525,7 +29525,7 @@ index e9c9376..8a05dfe 100644
    stream (`output_item.added`, `output_text.delta`,
    `reasoning_summary_text.delta`, `function_call_arguments.delta`, …) onto
    `ModelResponseStreamEvent`s, ending with exactly one terminal
-@@ -37,22 +38,29 @@ let agent = Agent::new(model).build()?;
+@@ -37,22 +38,32 @@ let agent = Agent::new(model).build()?;
  - **HTTP** (`https://`/`http://`): `POST` per turn with `store: true` and
    `previous_response_id` chaining; `"stream": true` requests are served by
    an SSE parser (`data: {...}` frames terminated by `data: [DONE]`).
@@ -29557,13 +29557,16 @@ index e9c9376..8a05dfe 100644
 -  output is never duplicated.
 +  (`websocket_connection_limit_reached`) the client reconnects and replays the
 +  turn once.
++- Before each turn the client reads what arrived while the socket was idle. If
++  the server closed it or reported an error, the turn opens a new socket and
++  sends the full input.
 +- Both recoveries apply only before any output, so partial output is never
 +  duplicated. A socket that dies after the request was sent surfaces as
 +  `StreamInterrupted`, and the caller decides whether to retry.
  - Turns are sequential: the protocol has no way to match interleaved
    responses, so concurrent `request`/`request_stream` calls on one model
    instance are serialized by the session lock.
-@@ -69,8 +77,9 @@ HTTP chaining follows the same shape with `store: true`.
+@@ -69,8 +80,9 @@ HTTP chaining follows the same shape with `store: true`.
  | `model_error` | backing model failed |
  | `internal_error` | server-side failure |
  
@@ -30231,7 +30234,7 @@ index 0000000..4e78901
 +    }
 +}
 diff --git a/vendor/serdes-ai-responses/src/client/mod.rs b/vendor/serdes-ai-responses/src/client/mod.rs
-index f90cc22..5ff03f7 100644
+index f90cc22..623b23d 100644
 --- a/vendor/serdes-ai-responses/src/client/mod.rs
 +++ b/vendor/serdes-ai-responses/src/client/mod.rs
 @@ -6,27 +6,66 @@
@@ -30253,7 +30256,7 @@ index f90cc22..5ff03f7 100644
  };
  use async_trait::async_trait;
 -use serde::Serialize;
-+use futures::StreamExt;
++use futures::{FutureExt, StreamExt};
 +use serde::ser::SerializeSeq as _;
 +use serde::{Serialize, Serializer};
  use serdes_ai_core::messages::{ModelRequest, ModelRequestPart, ModelResponseStreamEvent};
@@ -30598,7 +30601,7 @@ index f90cc22..5ff03f7 100644
  }
  
  /// Advance the continuation skip point past the assistant echo.
-@@ -260,209 +464,283 @@ enum RetryKind {
+@@ -260,209 +464,303 @@ enum RetryKind {
  /// output included.
  fn continuation_skip(messages: &[ModelRequest], sent: usize) -> usize {
      let mut skip = sent;
@@ -30657,6 +30660,23 @@ index f90cc22..5ff03f7 100644
 +            }
 +        }
 +    }
++}
++
++/// Whether a socket that sat idle can carry another turn. Servers close idle sockets,
++/// and a host that runs tools between turns does not poll this one meanwhile, so a turn
++/// sent without looking would be lost.
++async fn still_open(socket: &mut WebSocketStream) -> bool {
++    // Let the runtime notice what arrived since it last ran.
++    tokio::task::yield_now().await;
++    while let Some(message) = socket.next_message().now_or_never() {
++        match message {
++            Some(Ok(WsStreamMessage::Ping | WsStreamMessage::Pong)) => {}
++            Some(Ok(WsStreamMessage::Text(text)))
++                if matches!(sse::socket_frame(&text), Ok(sse::Frame::Control)) => {}
++            _ => return false,
++        }
++    }
++    true
 +}
 +
 +/// An empty final continuation commits only a verified end of input. This avoids
@@ -30723,6 +30743,9 @@ index f90cc22..5ff03f7 100644
 +        session.previous = None;
 +        session.sent_requests = 0;
 +        session.scope = scope.map(str::to_owned);
++    }
++    if let Some(mut socket) = session.socket.take() {
++        session.socket = still_open(&mut socket).await.then_some(socket);
 +    }
 +    let mut resent_stale = false;
 +    let mut resent_on_new_socket = false;
@@ -31020,7 +31043,7 @@ index f90cc22..5ff03f7 100644
  fn build_request(
      inner: &Inner,
      messages: &[ModelRequest],
-@@ -472,7 +750,34 @@ fn build_request(
+@@ -472,7 +770,34 @@ fn build_request(
      previous_response_id: Option<String>,
      store: bool,
  ) -> Result<CreateResponseRequest, ModelError> {
@@ -31056,7 +31079,7 @@ index f90cc22..5ff03f7 100644
      let tools: Option<Vec<_>> = if params.tools.is_empty() {
          None
      } else {
-@@ -484,19 +789,36 @@ fn build_request(
+@@ -484,19 +809,36 @@ fn build_request(
                  .collect(),
          )
      };
@@ -31100,7 +31123,7 @@ index f90cc22..5ff03f7 100644
          stream: None,
          background: None,
          store: Some(store),
-@@ -506,42 +828,15 @@ fn build_request(
+@@ -506,42 +848,15 @@ fn build_request(
          metadata: None,
          user: None,
          truncation: None,
@@ -31147,7 +31170,7 @@ index f90cc22..5ff03f7 100644
  }
  
  #[async_trait]
-@@ -559,19 +854,60 @@ impl Model for OpenResponsesModel {
+@@ -559,19 +874,60 @@ impl Model for OpenResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -31161,9 +31184,17 @@ index f90cc22..5ff03f7 100644
 +        history: &SharedHistory,
 +        settings: &ModelSettings,
 +        params: &ModelRequestParameters,
-+    ) -> Result<ModelResponse, ModelError> {
-+        match self.inner.transport {
-+            Transport::WebSocket => {
+     ) -> Result<ModelResponse, ModelError> {
+         match self.inner.transport {
+             Transport::WebSocket => {
+-                let mut sink = CollectSink(Vec::new());
+-                let response =
+-                    run_ws_turn(&self.inner, messages, settings, params, &mut sink).await?;
+-                Ok(response_from_events(
+-                    sink.0,
+-                    &self.inner.model_name,
+-                    &response.id,
+-                ))
 +                let feed = Arc::new(history.lease());
 +                match self.run_ws_records(feed, settings, params).await? {
 +                    Some(response) => Ok(response),
@@ -31173,7 +31204,8 @@ index f90cc22..5ff03f7 100644
 +                            .await
 +                    }
 +                }
-+            }
+             }
+-            Transport::Http => self.run_http_turn(messages, settings, params).await,
 +            Transport::Http if self.inner.codex => {
 +                self.run_codex_http_turn(history, settings, params).await
 +            }
@@ -31186,17 +31218,9 @@ index f90cc22..5ff03f7 100644
 +        feed: Arc<dyn RecordFeed>,
 +        settings: &ModelSettings,
 +        params: &ModelRequestParameters,
-     ) -> Result<ModelResponse, ModelError> {
-         match self.inner.transport {
-             Transport::WebSocket => {
--                let mut sink = CollectSink(Vec::new());
--                let response =
--                    run_ws_turn(&self.inner, messages, settings, params, &mut sink).await?;
--                Ok(response_from_events(
--                    sink.0,
--                    &self.inner.model_name,
--                    &response.id,
--                ))
++    ) -> Result<ModelResponse, ModelError> {
++        match self.inner.transport {
++            Transport::WebSocket => {
 +                match self
 +                    .run_ws_records(Arc::clone(&feed), settings, params)
 +                    .await?
@@ -31211,13 +31235,12 @@ index f90cc22..5ff03f7 100644
 +            }
 +            Transport::Http if self.inner.codex => {
 +                self.run_codex_http_records(feed, settings, params).await
-             }
--            Transport::Http => self.run_http_turn(messages, settings, params).await,
++            }
 +            _ => Err(ModelError::not_supported("request records")),
          }
      }
  
-@@ -580,33 +916,79 @@ impl Model for OpenResponsesModel {
+@@ -580,33 +936,79 @@ impl Model for OpenResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -31306,7 +31329,7 @@ index f90cc22..5ff03f7 100644
      }
  
      fn profile(&self) -> &ModelProfile {
-@@ -620,7 +1002,7 @@ fn response_from_events(
+@@ -620,7 +1022,7 @@ fn response_from_events(
      model_name: &str,
      response_id: &str,
  ) -> ModelResponse {
@@ -31315,7 +31338,7 @@ index f90cc22..5ff03f7 100644
  
      let mut parts: Vec<serdes_ai_core::messages::ModelResponsePart> = Vec::new();
      let mut finish_reason = None;
-@@ -654,8 +1036,8 @@ fn response_from_events(
+@@ -654,8 +1056,8 @@ fn response_from_events(
                      request_tokens: complete.input_tokens,
                      response_tokens: complete.output_tokens,
                      total_tokens: match (complete.input_tokens, complete.output_tokens) {
@@ -31326,7 +31349,7 @@ index f90cc22..5ff03f7 100644
                      },
                      cache_creation_tokens: complete.cache_creation_tokens,
                      cache_read_tokens: complete.cache_read_tokens,
-@@ -665,6 +1047,40 @@ fn response_from_events(
+@@ -665,6 +1067,40 @@ fn response_from_events(
          }
      }
  
@@ -31367,7 +31390,7 @@ index f90cc22..5ff03f7 100644
      ModelResponse {
          parts,
          model_name: Some(model_name.to_string()),
-@@ -677,58 +1093,422 @@ fn response_from_events(
+@@ -677,58 +1113,422 @@ fn response_from_events(
      }
  }
  
@@ -31812,7 +31835,7 @@ index f90cc22..5ff03f7 100644
              session.sent_requests = messages.len();
              return Ok(ModelResponse {
                  parts: crate::convert::parts_from_output(&object.output),
-@@ -744,7 +1524,9 @@ impl OpenResponsesModel {
+@@ -744,7 +1544,9 @@ impl OpenResponsesModel {
                      response_tokens: usage.output_tokens,
                      total_tokens: usage.total_tokens,
                      cache_creation_tokens: None,
@@ -31823,7 +31846,7 @@ index f90cc22..5ff03f7 100644
                      details: None,
                  }),
                  vendor_id: Some(object.id),
-@@ -759,83 +1541,199 @@ impl OpenResponsesModel {
+@@ -759,83 +1561,199 @@ impl OpenResponsesModel {
      }
  }
  
@@ -32063,7 +32086,7 @@ index f90cc22..5ff03f7 100644
                  match translated {
                      Ok(event) => {
                          tx.send(Ok(event))
-@@ -846,14 +1744,289 @@ async fn run_http_stream(
+@@ -846,14 +1764,289 @@ async fn run_http_stream(
                          // Error delivered as a stream item; returning Ok
                          // avoids the task re-sending it.
                          let _ = tx.send(Err(error)).await;
@@ -40045,10 +40068,10 @@ index 0000000..c52baf2
 +}
 diff --git a/vendor/serdes-ai-responses/tests/ws_resend/mod.rs b/vendor/serdes-ai-responses/tests/ws_resend/mod.rs
 new file mode 100644
-index 0000000..66f84f4
+index 0000000..afbe353
 --- /dev/null
 +++ b/vendor/serdes-ai-responses/tests/ws_resend/mod.rs
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,230 @@
 +//! A call sends once; only explicit refusals before output are answered by sending again.
 +
 +use super::*;
@@ -40144,6 +40167,84 @@ index 0000000..66f84f4
 +            lost_socket(partial, close_frame).await;
 +        }
 +    }
++}
++
++/// End the first turn with `farewell`, let the client's runtime stand still as it does
++/// while the host runs tools, then check whether the second call reuses the socket.
++fn idle_socket(farewell: Vec<Message>, hang_up: bool, reused: bool) {
++    let runtime = || {
++        tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap()
++    };
++    let (address, bound) = std::sync::mpsc::channel();
++    let (idle, waiting) = std::sync::mpsc::channel();
++    let server = std::thread::spawn(move || {
++        runtime().block_on(async move {
++            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++            address.send(listener.local_addr().unwrap()).unwrap();
++            let mut ws = accept_ws(&listener).await;
++            let first = read_turn(&mut ws).await;
++            send_completed_turn(&mut ws, "resp_1", &first).await;
++            for message in farewell {
++                ws.send(message).await.unwrap();
++            }
++            let mut open = (!hang_up).then_some(ws);
++            idle.send(()).unwrap();
++            let mut ws = match open.take_if(|_| reused) {
++                Some(ws) => ws,
++                None => accept_ws(&listener).await,
++            };
++            let second = read_turn(&mut ws).await;
++            send_completed_turn(&mut ws, "resp_2", &second).await;
++            second
++        })
++    });
++    let addr = bound.recv().unwrap();
++    let client = OpenResponsesModel::new("test-model", format!("ws://{addr}/v1/responses"));
++    let runtime = runtime();
++    let mut history = vec![user_turn("first")];
++    let first = runtime
++        .block_on(client.request(&history, &settings(), &params()))
++        .unwrap();
++    history.push(ModelRequest::with_parts(vec![
++        ModelRequestPart::ModelResponse(Box::new(first)),
++    ]));
++    history.push(user_turn("second"));
++    waiting.recv().unwrap();
++    runtime
++        .block_on(client.request(&history, &settings(), &params()))
++        .unwrap();
++    let second = server.join().unwrap();
++    assert_eq!(
++        second.previous_response_id.as_deref(),
++        reused.then_some("resp_1")
++    );
++    match &second.input {
++        ResponseInput::Items(items) => assert_eq!(items.len(), if reused { 1 } else { 3 }),
++        other => panic!("expected items, got {other:?}"),
++    }
++}
++
++#[test]
++fn a_socket_that_ended_while_idle_is_replaced_before_the_send() {
++    let limit = r#"{"type":"error","status_code":429,"error":{"code":"websocket_connection_limit_reached","message":"over"}}"#;
++    idle_socket(vec![], true, false);
++    idle_socket(vec![Message::Close(None)], true, false);
++    idle_socket(vec![Message::Text(limit.into())], false, false);
++}
++
++#[test]
++fn control_messages_while_idle_keep_the_socket_and_its_chain() {
++    idle_socket(
++        vec![
++            Message::Ping(Vec::new().into()),
++            Message::Text(r#"{"type":"keepalive"}"#.into()),
++        ],
++        false,
++        true,
++    );
 +}
 +
 +async fn send_refusal(ws: &mut FakeWs, status: u16, code: &str) {

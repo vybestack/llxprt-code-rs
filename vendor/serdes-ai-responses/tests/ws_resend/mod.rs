@@ -95,6 +95,84 @@ async fn lost_socket_is_an_interruption_and_the_next_call_starts_over() {
     }
 }
 
+/// End the first turn with `farewell`, let the client's runtime stand still as it does
+/// while the host runs tools, then check whether the second call reuses the socket.
+fn idle_socket(farewell: Vec<Message>, hang_up: bool, reused: bool) {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (address, bound) = std::sync::mpsc::channel();
+    let (idle, waiting) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        runtime().block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            address.send(listener.local_addr().unwrap()).unwrap();
+            let mut ws = accept_ws(&listener).await;
+            let first = read_turn(&mut ws).await;
+            send_completed_turn(&mut ws, "resp_1", &first).await;
+            for message in farewell {
+                ws.send(message).await.unwrap();
+            }
+            let mut open = (!hang_up).then_some(ws);
+            idle.send(()).unwrap();
+            let mut ws = match open.take_if(|_| reused) {
+                Some(ws) => ws,
+                None => accept_ws(&listener).await,
+            };
+            let second = read_turn(&mut ws).await;
+            send_completed_turn(&mut ws, "resp_2", &second).await;
+            second
+        })
+    });
+    let addr = bound.recv().unwrap();
+    let client = OpenResponsesModel::new("test-model", format!("ws://{addr}/v1/responses"));
+    let runtime = runtime();
+    let mut history = vec![user_turn("first")];
+    let first = runtime
+        .block_on(client.request(&history, &settings(), &params()))
+        .unwrap();
+    history.push(ModelRequest::with_parts(vec![
+        ModelRequestPart::ModelResponse(Box::new(first)),
+    ]));
+    history.push(user_turn("second"));
+    waiting.recv().unwrap();
+    runtime
+        .block_on(client.request(&history, &settings(), &params()))
+        .unwrap();
+    let second = server.join().unwrap();
+    assert_eq!(
+        second.previous_response_id.as_deref(),
+        reused.then_some("resp_1")
+    );
+    match &second.input {
+        ResponseInput::Items(items) => assert_eq!(items.len(), if reused { 1 } else { 3 }),
+        other => panic!("expected items, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_socket_that_ended_while_idle_is_replaced_before_the_send() {
+    let limit = r#"{"type":"error","status_code":429,"error":{"code":"websocket_connection_limit_reached","message":"over"}}"#;
+    idle_socket(vec![], true, false);
+    idle_socket(vec![Message::Close(None)], true, false);
+    idle_socket(vec![Message::Text(limit.into())], false, false);
+}
+
+#[test]
+fn control_messages_while_idle_keep_the_socket_and_its_chain() {
+    idle_socket(
+        vec![
+            Message::Ping(Vec::new().into()),
+            Message::Text(r#"{"type":"keepalive"}"#.into()),
+        ],
+        false,
+        true,
+    );
+}
+
 async fn send_refusal(ws: &mut FakeWs, status: u16, code: &str) {
     let envelope = serde_json::json!({
         "type": "error",
