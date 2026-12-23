@@ -176,15 +176,12 @@ fn openrouter_profile_forwards_provider_and_reasoning_settings() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("reasoning.effortWireFormat"), "{stderr}");
-    assert!(stderr.contains("reasoning.enabledWireFormat"), "{stderr}");
+    assert!(!stderr.contains("WireFormat"), "{stderr}");
     let body = server.join().unwrap();
     assert_eq!(body["provider"], json!({"sort": "price"}));
     assert_eq!(body["max_tokens"], 32768);
-    assert!(
-        body.get("reasoning").is_none(),
-        "ignored reasoning settings reached the wire: {body}"
-    );
+    assert_eq!(body["reasoning"], json!({"enabled": true}));
+    assert!(body.get("reasoning_effort").is_none(), "{body}");
 }
 
 /// The installed degima profile fixture, pointed only at this loopback server,

@@ -369,8 +369,14 @@ signed/redacted blocks and compatible Chat `reasoning_content` are retained for 
 continuation; no opaque fields enter transcript display. Public Responses also supports
 validated text verbosity. OpenAI Chat sends non-streaming Chat Completions. With
 `reasoning.effortWireFormat: "openai"` it sends `reasoning.effort` (one of `none`, `minimal`,
-`low`, `medium`, `high`, `xhigh`, `max`) as the top-level `reasoning_effort` field; otherwise it
-sets no reasoning field and the effort is a local prompt note. `socket-timeout` (milliseconds)
+`low`, `medium`, `high`, `xhigh`, `max`) as the top-level `reasoning_effort` field. With
+`reasoning.effortWireFormat: "openrouter"` it sends the same values as `reasoning: {"effort": ...}`,
+unless `reasoning.enabled` is false. With `reasoning.enabledWireFormat: "openrouter"` it sends
+`reasoning.enabled` as `reasoning: {"enabled": ...}`, leaving out `true` when an effort is sent.
+A profile that needs this object and also sets `modelParams.reasoning` is refused. Otherwise it
+sets no reasoning field and the effort is a local prompt note. Thinking is read from
+`reasoning_content`, or from a string `reasoning` field when `reasoning_content` has no text, and
+is sent back as `reasoning_content`. `socket-timeout` (milliseconds)
 sets the provider request timeout and must agree with `stream-first-response-timeout-ms` when
 both are present.
 Request-side keys the Chat path cannot apply are rejected unless existing `dsflash` compatibility
@@ -379,7 +385,8 @@ requires retaining them as local flags. Those compatibility-only fields are not 
 `reasoning.maxTokens`, `reasoning.budgetTokens`, `autokimi-style`, `sandbox-base-url`,
 `default-tools`, `tool-format`, `reasoning.enabled`, `reasoning.includeInResponse`,
 `reasoning.includeInContext`, `reasoning.stripFromContext`, `reasoning.effortWireFormat`
-(other than `"openai"`), `reasoning.enabledWireFormat`, `reasoning.enabledMap`, `reasoning.effortMap`,
+(other than `"openai"` or `"openrouter"`), `reasoning.enabledWireFormat` (other than
+`"openrouter"`), `reasoning.enabledMap`, `reasoning.effortMap`,
 `reasoning.format`, `reasoning.fieldName`, `reasoning.update`, and `reasoning.display`.
 An `ephemeralSettings` key the port does not recognize never refuses the profile on any
 provider: it loads as inert metadata and one value-free stderr warning per profile load
@@ -593,7 +600,8 @@ all pass.
   truncation flag from the bounded runner; a captured stream larger than the cap is
   truncated, never spliced.
 - OpenAI Chat does not forward Responses reasoning; it forwards `reasoning_effort` only with
-  `reasoning.effortWireFormat: "openai"`. Responses targets forward only
+  `reasoning.effortWireFormat: "openai"`, and a `reasoning` object only with the `"openrouter"`
+  wire formats. Responses targets forward only
   their validated reasoning fields. Chat-compatible `dsflash` flags remain prompt notes or
   documented local compatibility fields.
 
