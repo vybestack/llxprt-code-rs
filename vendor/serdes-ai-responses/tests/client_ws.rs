@@ -68,10 +68,16 @@ async fn read_turn(ws: &mut FakeWs) -> CreateResponseRequest {
     }
 }
 
-/// Run a minimal-but-realistic turn: item added, text delta, item done,
+async fn send_completed_turn(ws: &mut FakeWs, id: &str, request: &CreateResponseRequest) {
+    for event in &completed_turn(id, request) {
+        send_event(ws, event).await;
+    }
+}
+
+/// A minimal-but-realistic turn: item added, text delta, item done,
 /// completed. The client assembles parts from the streamed item events, so
 /// a bare `response.completed` would leave the folded response empty.
-async fn send_completed_turn(ws: &mut FakeWs, id: &str, request: &CreateResponseRequest) {
+fn completed_turn(id: &str, request: &CreateResponseRequest) -> Vec<StreamEvent> {
     let mut response = ResponseObject::in_progress(id, 0, request.model.clone(), request);
     response.status = ResponseStatus::Completed;
     response.output = vec![OutputItem::Message {
@@ -92,7 +98,7 @@ async fn send_completed_turn(ws: &mut FakeWs, id: &str, request: &CreateResponse
         total_tokens: Some(2),
     });
 
-    let events = vec![
+    vec![
         StreamEvent::OutputItemAdded {
             sequence_number: 1,
             output_index: 0,
@@ -120,10 +126,7 @@ async fn send_completed_turn(ws: &mut FakeWs, id: &str, request: &CreateResponse
             sequence_number: 4,
             response,
         },
-    ];
-    for event in &events {
-        send_event(ws, event).await;
-    }
+    ]
 }
 
 async fn send_event(ws: &mut FakeWs, event: &StreamEvent) {
@@ -551,6 +554,8 @@ mod ws_errors;
 mod ws_chain;
 
 mod ws_codex;
+
+mod ws_fallback;
 
 mod ws_resend;
 

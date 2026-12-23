@@ -34,6 +34,7 @@ use serdes_ai_streaming::websocket::{
 };
 use serdes_ai_streaming::StreamError;
 use serdes_ai_tools::ToolDefinition;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
@@ -137,6 +138,9 @@ struct Inner {
     http: reqwest::Client,
     profile: ModelProfile,
     session: Arc<Mutex<Session>>,
+    /// Set once the websocket proved unusable. Shared like the session, and
+    /// beside it so that `uses_http` can read it without awaiting.
+    http_only: Arc<AtomicBool>,
 }
 
 /// A serdesAI [`Model`] that talks to an OpenAI Responses API endpoint.
@@ -222,6 +226,7 @@ impl OpenResponsesModel {
                     .expect("model HTTP client construction must succeed"),
                 profile: openai_gpt4o_profile(),
                 session: Arc::default(),
+                http_only: Arc::default(),
             }),
         }
     }
@@ -229,7 +234,7 @@ impl OpenResponsesModel {
     /// Whether HTTP owns the complete request timeout (headers and body).
     #[must_use]
     pub fn uses_http(&self) -> bool {
-        self.inner.transport == Transport::Http
+        self.inner.transport == Transport::Http || self.inner.http_only.load(Ordering::Relaxed)
     }
 
     /// Override the transport inferred from the URL scheme.
@@ -248,7 +253,10 @@ impl OpenResponsesModel {
     /// `max_output_tokens`. Over HTTP the reply is streamed with SSE and the
     /// full input is replayed every turn, because the backend stores nothing.
     /// Over websockets a turn chains on `previous_response_id` and sends only
-    /// the new input.
+    /// the new input, and a failed handshake moves the call to codex HTTP on
+    /// the matching URL. Statuses 401, 402 and 403 surface instead, 429 moves
+    /// only that call, and any other failure keeps this model and its attempts
+    /// on HTTP.
     #[must_use]
     pub fn codex(mut self) -> Self {
         Arc::get_mut(&mut self.inner)
@@ -282,6 +290,43 @@ impl OpenResponsesModel {
         }
         .bearer(bearer)
         .header("chatgpt-account-id", account)
+    }
+
+    /// This websocket model as the codex HTTP endpoint beside its URL, for
+    /// calls that cannot use the websocket. Codex HTTP is stateless, so these
+    /// calls do not queue on the shared session.
+    fn over_http(&self) -> Self {
+        let mut inner = Inner::clone(&self.inner);
+        if let Some(rest) = inner.endpoint.strip_prefix("ws") {
+            inner.endpoint = format!("http{rest}");
+        }
+        inner.transport = Transport::Http;
+        inner.session = Arc::default();
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// One websocket turn folded into a complete response, or `None` when the
+    /// call goes over HTTP instead.
+    async fn run_ws_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<Option<ModelResponse>, ModelError> {
+        let mut sink = CollectSink(Vec::new());
+        let response = run_ws_turn(
+            &self.inner,
+            feed,
+            &CancelSlot::default(),
+            settings,
+            params,
+            &mut sink,
+        )
+        .await?;
+        Ok(response
+            .map(|response| response_from_events(sink.0, &self.inner.model_name, &response.id)))
     }
 
     /// Authenticate with a bearer token (HTTP `Authorization` header, or the
@@ -377,6 +422,32 @@ fn connect_error(error: StreamError) -> ModelError {
     })
 }
 
+/// Let codex HTTP carry a call whose handshake failed, or surface the failure.
+/// Nothing of the call may have been sent.
+fn allow_http_fallback(inner: &Inner, error: StreamError) -> Result<(), ModelError> {
+    if !inner.codex {
+        return Err(connect_error(error));
+    }
+    let failure = match &error {
+        // The host refreshes or changes the credential on these.
+        StreamError::HandshakeRefused {
+            status: 401..=403, ..
+        } => return Err(connect_error(error)),
+        // Tungstenite drops refusal body bytes that arrive after the response
+        // head, so only the HTTP reply reliably tells quota from throttling.
+        StreamError::HandshakeRefused { status: 429, .. } => return Ok(()),
+        StreamError::HandshakeRefused { status, .. } => format!("status {status}"),
+        StreamError::ConnectFailed(_) => "connect failure".to_string(),
+        StreamError::ConnectTimeout(_) => "connect timeout".to_string(),
+        // Not a handshake: the URL or a header cannot form a request.
+        _ => return Err(connect_error(error)),
+    };
+    if !inner.http_only.swap(true, Ordering::Relaxed) {
+        tracing::warn!(%failure, "codex websocket unavailable; using HTTP from now on");
+    }
+    Ok(())
+}
+
 /// Advance the continuation skip point past the assistant echo.
 ///
 /// After a completed turn the caller appends the response to its local
@@ -451,7 +522,8 @@ async fn send_ws_upload(
 ///
 /// `sink` receives every model event. The request is sent once unless the server
 /// refuses it before any output; a lost socket surfaces to the caller, which
-/// owns retries. Returns the final response object.
+/// owns retries. Returns the final response object, or `None` when nothing was
+/// sent and the call goes over codex HTTP. The session lock is released by then.
 async fn run_ws_turn(
     inner: &Arc<Inner>,
     feed: Arc<dyn RecordFeed>,
@@ -459,8 +531,12 @@ async fn run_ws_turn(
     settings: &ModelSettings,
     params: &ModelRequestParameters,
     sink: &mut dyn EventSink,
-) -> Result<ResponseObject, ModelError> {
+) -> Result<Option<ResponseObject>, ModelError> {
     let mut session = inner.session.lock().await;
+    // Read under the lock: the call ahead of this one may have switched.
+    if inner.http_only.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let scope = settings
         .extra
         .as_ref()
@@ -477,17 +553,20 @@ async fn run_ws_turn(
     let mut resent_on_new_socket = false;
 
     loop {
-        serdes_ai_models::telemetry::request_sent();
         // Reconnect if needed. A fresh socket means a fresh server-side
         // session, so continuation state from the old socket is void.
         if session.socket.is_none() {
             let mut config = WebSocketConfig::new(inner.endpoint.clone());
             config.headers = inner.headers.clone();
-            session.socket = Some(
-                WebSocketStream::connect(config)
-                    .await
-                    .map_err(connect_error)?,
-            );
+            session.socket = Some(match WebSocketStream::connect(config).await {
+                Ok(socket) => socket,
+                // A resend on a new socket is no longer an unsent call.
+                Err(error) if !resent_on_new_socket => {
+                    allow_http_fallback(inner, error)?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(connect_error(error)),
+            });
             session.headers = inner.headers.clone();
             session.previous_response_id = None;
             session.sent_requests = 0;
@@ -510,6 +589,7 @@ async fn run_ws_turn(
             count,
         };
         let upload = records_upload(inner, Arc::clone(&feed), settings, params, turn);
+        serdes_ai_models::telemetry::request_sent();
         cancel.set(upload.canceller());
         send_ws_upload(&mut socket, upload).await?;
 
@@ -526,7 +606,7 @@ async fn run_ws_turn(
                 session.previous_response_id = Some(response.id.clone());
                 session.sent_requests = sent.await.map_err(|_| ModelError::Cancelled)?;
                 session.socket = Some(socket);
-                return Ok(*response);
+                return Ok(Some(*response));
             }
             AttemptOutcome::Refused(Refusal::StaleContinuation, _) if !resent_stale => {
                 resent_stale = true;
@@ -761,8 +841,15 @@ impl Model for OpenResponsesModel {
     ) -> Result<ModelResponse, ModelError> {
         match self.inner.transport {
             Transport::WebSocket => {
-                self.request_records(Arc::new(history.lease()), settings, params)
-                    .await
+                let feed = Arc::new(history.lease());
+                match self.run_ws_records(feed, settings, params).await? {
+                    Some(response) => Ok(response),
+                    None => {
+                        self.over_http()
+                            .run_codex_http_turn(history, settings, params)
+                            .await
+                    }
+                }
             }
             Transport::Http if self.inner.codex => {
                 self.run_codex_http_turn(history, settings, params).await
@@ -779,21 +866,17 @@ impl Model for OpenResponsesModel {
     ) -> Result<ModelResponse, ModelError> {
         match self.inner.transport {
             Transport::WebSocket => {
-                let mut sink = CollectSink(Vec::new());
-                let response = run_ws_turn(
-                    &self.inner,
-                    feed,
-                    &CancelSlot::default(),
-                    settings,
-                    params,
-                    &mut sink,
-                )
-                .await?;
-                Ok(response_from_events(
-                    sink.0,
-                    &self.inner.model_name,
-                    &response.id,
-                ))
+                match self
+                    .run_ws_records(Arc::clone(&feed), settings, params)
+                    .await?
+                {
+                    Some(response) => Ok(response),
+                    None => {
+                        self.over_http()
+                            .run_codex_http_records(feed, settings, params)
+                            .await
+                    }
+                }
             }
             Transport::Http if self.inner.codex => {
                 self.run_codex_http_records(feed, settings, params).await
@@ -819,7 +902,7 @@ impl Model for OpenResponsesModel {
         params: &ModelRequestParameters,
     ) -> Result<StreamedResponse, ModelError> {
         let (tx, rx) = mpsc::channel::<Result<ModelResponseStreamEvent, ModelError>>(64);
-        let inner = Arc::clone(&self.inner);
+        let model = self.clone();
         let history = history.lease();
         let settings = settings.clone();
         let params = params.clone();
@@ -828,22 +911,36 @@ impl Model for OpenResponsesModel {
 
         let collector = serdes_ai_models::telemetry::current();
         let run = async move {
+            let inner = &model.inner;
             let result = match inner.transport {
                 Transport::WebSocket => {
                     let mut sink = ChannelSink(&tx);
-                    run_ws_turn(
-                        &inner,
-                        Arc::new(history),
+                    let turn = run_ws_turn(
+                        inner,
+                        Arc::new(history.clone()),
                         &task_upload,
                         &settings,
                         &params,
                         &mut sink,
                     )
-                    .await
-                    .map(|_| ())
+                    .await;
+                    match turn {
+                        Ok(Some(_)) => Ok(()),
+                        Ok(None) => run_http_stream(
+                            &model.over_http().inner,
+                            &history,
+                            &settings,
+                            &params,
+                            &tx,
+                            &task_upload,
+                        )
+                        .await
+                        .map(|_| ()),
+                        Err(error) => Err(error),
+                    }
                 }
                 Transport::Http => {
-                    run_http_stream(&inner, &history, &settings, &params, &tx, &task_upload)
+                    run_http_stream(inner, &history, &settings, &params, &tx, &task_upload)
                         .await
                         .map(|_| ())
                 }
