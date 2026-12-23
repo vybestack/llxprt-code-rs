@@ -50,7 +50,12 @@ fn compiled_tool_workload_compacts_and_remains_productive_after_restore() {
     assert!(std::fs::read_to_string(fixture.root.path().join("task.py"))
         .unwrap()
         .contains("return a + b"));
-    let bodies = fixture.server.join().unwrap();
+    let served = fixture.server.join().unwrap();
+    assert_eq!(served.summaries.len(), 1);
+    let summarized = String::from_utf8_lossy(&served.summaries[0]);
+    assert!(summarized.contains("Inspect bounded evidence, repair add"));
+    assert!(summarized.contains("record: bounded public evidence"));
+    let bodies = served.turns;
     let values: Vec<Value> = bodies
         .iter()
         .map(|b| serde_json::from_slice(b).unwrap())
@@ -65,16 +70,11 @@ fn compiled_tool_workload_compacts_and_remains_productive_after_restore() {
     );
     let messages = values[3]["messages"].as_array().unwrap();
     let returns: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
-    assert_eq!(returns.len(), 3);
+    assert_eq!(returns.len(), 1, "older reads are in the summary");
+    assert!(messages.iter().any(|m| m["content"]
+        .as_str()
+        .is_some_and(|text| text.contains(fixture::SUMMARY))));
     assert!(returns[0]["content"]
-        .as_str()
-        .unwrap()
-        .contains("CTXDIGEST v1"));
-    assert!(returns[1]["content"]
-        .as_str()
-        .unwrap()
-        .contains("CTXDIGEST v1"));
-    assert!(returns[2]["content"]
         .as_str()
         .unwrap()
         .contains("bounded public evidence"));

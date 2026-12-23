@@ -103,13 +103,18 @@ fn a_long_current_turn_gives_up_its_older_tool_calls_in_pairs() {
 }
 
 #[test]
-fn finished_turns_keep_their_prompts_and_replies_when_their_tool_calls_go() {
+fn finished_turns_give_up_tool_calls_only_when_they_cannot_fit() {
     let mut requests = vec![system_request("system")];
     (1..=2).for_each(|n| requests.extend(turn(n)));
     requests.push(user_request("prompt 3"));
-    // Turn 1 is 1..5, turn 2 is 5..9. The oldest round goes first.
-    assert_eq!(kept(&requests, 80), Some(vec![0, 1, 4, 5, 6, 7, 8, 9]));
-    assert_eq!(kept(&requests, 60), Some(vec![0, 1, 4, 5, 8, 9]));
+    // Turn 1 is 1..5, turn 2 is 5..9. All 100 bytes fit the limit, so nothing goes.
+    assert_eq!(kept_within(&requests, 60, 100), None);
+    // The oldest round goes first. Prompts and replies stay.
+    assert_eq!(
+        kept_within(&requests, 80, 90),
+        Some(vec![0, 1, 4, 5, 6, 7, 8, 9])
+    );
+    assert_eq!(kept_within(&requests, 60, 90), Some(vec![0, 1, 4, 5, 8, 9]));
 }
 
 #[test]

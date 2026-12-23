@@ -58,9 +58,14 @@ fn pressure_publishes_portable_seed_only() {
     );
     compaction_output::assert_restored_transcript(root);
     assert_eq!(transcript(root, &[], 0)["journal_id"], id);
-    let bodies = f.server.join().unwrap();
-    assert_eq!(bodies.len(), 8);
-    assert!(String::from_utf8_lossy(&bodies[6]).contains("Context checkpoint:"));
+    let served = f.server.join().unwrap();
+    assert_eq!(served.turns.len(), 8);
+    let restored: Value = serde_json::from_slice(&served.turns[6]).unwrap();
+    assert!(restored["messages"].as_array().unwrap().iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|text| text.contains(fixture::SUMMARY))
+    }));
 }
 #[test]
 fn successor_lock_excludes_another_owner() {

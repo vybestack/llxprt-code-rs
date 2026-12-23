@@ -74,7 +74,7 @@ length. There is no padding between frames.
 | 16..27 | Random 12-byte nonce |
 | Next `N` | Encrypted JSON body |
 | Next 16 | AES-256-GCM authentication tag |
-| Last 8 | `N` again (`u32`), then ASCII `SL15` |
+| Last 8 | `N` again (`u32`), then ASCII `SL17` |
 
 The repeated length and magic allow a backward walk from the end. A nonzero
 back link points to an earlier record in the same file. For example, a

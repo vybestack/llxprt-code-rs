@@ -29,7 +29,7 @@ fn inventory(home: &Path, generation: u64) {
             continue;
         }
         let bytes = fs::read(entry.path()).unwrap();
-        assert_eq!(&bytes[..10], b"LLXSLOG\0\x10\0");
+        assert_eq!(&bytes[..10], b"LLXSLOG\0\x11\0");
         let n = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
         assert_eq!(
             entry.file_name().to_str().unwrap(),
@@ -43,7 +43,7 @@ fn inventory(home: &Path, generation: u64) {
             let end = pos + 52 + len;
             assert!(end <= bytes.len());
             assert_eq!(bytes[pos..pos + 4], bytes[end - 8..end - 4]);
-            assert_eq!(&bytes[end - 4..end], b"SL16");
+            assert_eq!(&bytes[end - 4..end], b"SL17");
             records += 1;
             payload += len;
             pos = end;
@@ -113,13 +113,14 @@ fn only_durable_turn_boundaries_sync() {
             replies.push(wire::reply("openai", "sync", true, "reading"));
         }
         replies.push(wire::reply("openai", "sync", false, "answer"));
-        let (output, posts) =
+        let (output, served) =
             loopback::run_listener(f.listener.try_clone().unwrap(), &mut cmd, |peer, _| {
                 wire::serve(peer, "openai", home, None, &replies)
             })
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(posts.len(), replies.len());
+        assert_eq!(served.posts.len(), replies.len());
+        assert!(served.summaries.is_empty());
         let events = read_events(&path);
         let calls: Vec<_> = events
             .iter()

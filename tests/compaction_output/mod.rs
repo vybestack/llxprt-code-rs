@@ -13,7 +13,8 @@ pub(super) fn assert_streams(root: &Path, turn: &str, stderr: &[u8], envelope: &
         .iter()
         .filter(|e| e["event"] == "prompt_cache_call")
         .collect();
-    assert_eq!(calls.len(), if turn == "1" { 6 } else { 2 });
+    // Turn 1 sends six requests of its own and one for the summary.
+    assert_eq!(calls.len(), if turn == "1" { 7 } else { 2 });
     for (index, call) in calls.iter().enumerate() {
         assert_eq!(call["reported_input_tokens"], 100);
         assert_eq!(call["cached_input_tokens"], 20);

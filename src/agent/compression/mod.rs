@@ -147,6 +147,9 @@ impl Turn<'_> {
         if matches!(failure, RoundFailure::TurnTime) {
             return self.time_exhausted(store, reserved, rounds);
         }
+        if matches!(failure, RoundFailure::CacheOutput(_)) {
+            return self.round_failure(store, reserved, failure, rounds);
+        }
         let mut error = self.round_failure(store, reserved, failure, rounds);
         error.message = crate::redact::scrub_and_bound(
             &format!(

@@ -194,7 +194,7 @@ Example success object:
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[15]}
+# {"session_state_versions":[17]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading

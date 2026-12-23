@@ -33,6 +33,7 @@ pub struct Sample {
     pub events: Vec<Value>,
     pub telemetry: Value,
     pub posts: Vec<Vec<u8>>,
+    pub summaries: Vec<Vec<u8>>,
 }
 
 pub type Pair = (Sample, Sample);
@@ -46,7 +47,8 @@ impl Sample {
     }
 
     fn validate(&self) {
-        assert_eq!(self.telemetry["model_calls"], 2);
+        let summaries = self.summaries.len();
+        assert_eq!(self.telemetry["model_calls"], 2 + summaries);
         assert_eq!(self.telemetry["dropped_records"], 0);
         assert_eq!(self.events[0]["phase"], "startup_observed");
         assert_eq!(self.events.last().unwrap()["phase"], "profile_complete");
@@ -87,7 +89,7 @@ impl Sample {
             let calls = self.phase(name);
             assert_eq!(calls.len(), 2);
             for (i, c) in calls.iter().enumerate() {
-                assert_eq!(c["call_index"], i);
+                assert_eq!(c["call_index"], i + summaries);
             }
         }
     }
@@ -197,7 +199,7 @@ impl Fixture {
             wire::reply(self.provider, id, false, answer),
         ];
         let start = std::time::Instant::now();
-        let (output, posts) =
+        let (output, wire::Served { posts, summaries }) =
             loopback::run_listener(self.listener.try_clone().unwrap(), &mut cmd, |peer, _| {
                 wire::serve(peer, self.provider, home, dest.as_deref(), &replies)
             })
@@ -237,6 +239,7 @@ impl Fixture {
             events,
             telemetry,
             posts,
+            summaries,
         };
         if dest.is_some() {
             sample.validate();

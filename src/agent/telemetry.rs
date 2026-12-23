@@ -115,6 +115,12 @@ impl Turn<'_> {
             crate::redact::scrub_secrets(&reply.thinking, &self.secrets),
             MAX_TURN_ASSISTANT_BYTES,
         );
+        self.publish_cache_observation()?;
+        Ok(reply)
+    }
+
+    /// Write the cache use of the session model's latest completed call.
+    pub(super) fn publish_cache_observation(&self) -> Result<(), RoundFailure> {
         if let (Some(output), Some(snapshot)) =
             (&self.cache_output, self.backend.cache_observation())
         {
@@ -122,7 +128,7 @@ impl Turn<'_> {
                 .publish(&snapshot)
                 .map_err(RoundFailure::CacheOutput)?;
         }
-        Ok(reply)
+        Ok(())
     }
 
     pub(super) fn fill_usage(

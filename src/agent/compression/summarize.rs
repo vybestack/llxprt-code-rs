@@ -187,6 +187,10 @@ impl Turn<'_> {
             )
             .and_then(|reply| {
                 provider_validation::validate(&reply, &self.secrets)?;
+                // The output counts the session model's calls, so another model's stay out.
+                if self.compression.summarizer.is_none() {
+                    self.publish_cache_observation()?;
+                }
                 Ok(reply)
             });
         let observed = collector.take_observation();

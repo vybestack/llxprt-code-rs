@@ -8,9 +8,19 @@ use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
 
+/// What the scripted model answers when it is asked to summarize the session.
+pub(super) const SUMMARY: &str = "## Working on\nRepair add in task.py and run its test.";
+
+/// Request bodies in arrival order. Summary requests are kept apart from the turns' own.
+#[derive(Default)]
+pub(super) struct Served {
+    pub(super) turns: Vec<Vec<u8>>,
+    pub(super) summaries: Vec<Vec<u8>>,
+}
+
 pub(super) struct Fixture {
     pub(super) root: tempfile::TempDir,
-    pub(super) server: loopback::Server<Vec<Vec<u8>>>,
+    pub(super) server: loopback::Server<Served>,
     address: std::net::SocketAddr,
 }
 
@@ -51,9 +61,18 @@ fn replies() -> Vec<Value> {
     messages
 }
 
-fn serve(listener: loopback::Listener, script: Vec<Value>) -> Vec<Vec<u8>> {
-    let mut bodies = Vec::new();
-    for (round, message) in script.into_iter().enumerate() {
+fn is_summary_request(body: &[u8]) -> bool {
+    let body: Value = serde_json::from_slice(body).unwrap();
+    body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("You are summarizing a coding session")
+}
+
+fn serve(listener: loopback::Listener, script: Vec<Value>) -> Served {
+    let mut served = Served::default();
+    let mut script = script.into_iter().peekable();
+    while script.peek().is_some() {
         let mut socket = listener.accept().unwrap().0;
 
         let mut reader = std::io::BufReader::new(&mut socket);
@@ -75,7 +94,14 @@ fn serve(listener: loopback::Listener, script: Vec<Value>) -> Vec<Vec<u8>> {
         );
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).unwrap();
-        bodies.push(bytes);
+        let round = served.turns.len() + served.summaries.len();
+        let message = if is_summary_request(&bytes) {
+            served.summaries.push(bytes);
+            json!({"role":"assistant","content":SUMMARY})
+        } else {
+            served.turns.push(bytes);
+            script.next().unwrap()
+        };
         let finish = if message.get("tool_calls").is_some() {
             "tool_calls"
         } else {
@@ -89,7 +115,7 @@ fn serve(listener: loopback::Listener, script: Vec<Value>) -> Vec<Vec<u8>> {
     }
     // A request beyond the script is a real failure, not a reply the test forgot.
     listener.expect_no_more_requests();
-    bodies
+    served
 }
 
 impl Fixture {
