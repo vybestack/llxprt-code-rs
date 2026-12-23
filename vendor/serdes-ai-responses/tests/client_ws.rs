@@ -550,6 +550,8 @@ mod ws_errors;
 
 mod ws_chain;
 
+mod ws_codex;
+
 mod ws_resend;
 
 #[tokio::test]

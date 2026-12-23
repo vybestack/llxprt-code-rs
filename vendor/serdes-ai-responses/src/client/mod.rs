@@ -124,7 +124,8 @@ struct Inner {
     model_name: String,
     endpoint: String,
     transport: Transport,
-    codex_http: bool,
+    /// The ChatGPT codex wire contract, on either transport.
+    codex: bool,
     headers: Vec<(String, String)>,
     reasoning: Option<ReasoningSettings>,
     prompt_cache_key: Option<String>,
@@ -206,7 +207,7 @@ impl OpenResponsesModel {
                 model_name,
                 endpoint,
                 transport,
-                codex_http: false,
+                codex: false,
                 headers: Vec::new(),
                 reasoning: None,
                 prompt_cache_key: None,
@@ -243,24 +244,30 @@ impl OpenResponsesModel {
         self
     }
 
-    /// Switch the HTTP transport to the ChatGPT codex wire contract:
-    /// `store: false`, SSE streaming, no `max_output_tokens`, and full
-    /// input replay every turn (the backend stores nothing, so turns cannot
-    /// chain on `previous_response_id`). No effect on the websocket
-    /// transport.
+    /// Switch to the ChatGPT codex wire contract: `store: false` and no
+    /// `max_output_tokens`. Over HTTP the reply is streamed with SSE and the
+    /// full input is replayed every turn, because the backend stores nothing.
+    /// Over websockets a turn chains on `previous_response_id` and sends only
+    /// the new input.
     #[must_use]
-    pub fn codex_http(mut self) -> Self {
+    pub fn codex(mut self) -> Self {
         Arc::get_mut(&mut self.inner)
             .expect("model already in use; configure before sharing")
-            .codex_http = true;
+            .codex = true;
         self
+    }
+
+    /// [`Self::codex`] under the name HTTP callers use.
+    #[must_use]
+    pub fn codex_http(self) -> Self {
+        self.codex()
     }
 
     /// Bind one stateless Codex HTTP attempt without mutating shared headers.
     #[must_use]
     pub fn codex_attempt(&self, bearer: &str, account: &str) -> Self {
         let base = &self.inner;
-        assert!(base.codex_http && self.uses_http());
+        assert!(base.codex && self.uses_http());
         let mut headers = base.headers.clone();
         headers.retain(|(name, _)| {
             !name.eq_ignore_ascii_case("authorization")
@@ -271,7 +278,7 @@ impl OpenResponsesModel {
                 model_name: base.model_name.clone(),
                 endpoint: base.endpoint.clone(),
                 transport: Transport::Http,
-                codex_http: true,
+                codex: true,
                 headers,
                 reasoning: base.reasoning.clone(),
                 prompt_cache_key: base.prompt_cache_key.clone(),
@@ -629,6 +636,13 @@ async fn read_ws_events(socket: &mut WebSocketStream, sink: &mut dyn EventSink) 
         }
     }
 }
+impl Inner {
+    /// Codex over HTTP has no stored conversation to chain on.
+    fn replays_history(&self) -> bool {
+        self.codex && self.transport == Transport::Http
+    }
+}
+
 /// Build the request body for a turn.
 #[cfg(test)]
 fn build_request(
@@ -642,10 +656,10 @@ fn build_request(
 ) -> Result<CreateResponseRequest, ModelError> {
     // The codex contract replays the full input: nothing is stored, so no
     // turn can be skipped as already-sent.
-    let skip = if inner.codex_http { 0 } else { skip };
+    let skip = if inner.replays_history() { 0 } else { skip };
     let (instructions, items) =
         crate::convert::history_to_wire(messages, skip).map_err(client_error)?;
-    let input = if items.is_empty() && !inner.codex_http {
+    let input = if items.is_empty() && !inner.codex {
         crate::types::ResponseInput::Text(String::new())
     } else {
         crate::types::ResponseInput::Items(items)
@@ -679,13 +693,14 @@ fn request_fields<I, P>(
                 .collect(),
         )
     };
-    let (store, previous_response_id, max_output_tokens) = if inner.codex_http {
-        // The ChatGPT codex backend stores nothing and rejects the output
-        // cap parameter outright.
-        (false, None, None)
+    // The ChatGPT codex backend stores nothing and rejects the output cap
+    // parameter outright.
+    let (store, max_output_tokens) = if inner.codex {
+        (false, None)
     } else {
-        (store, previous_response_id, settings.max_tokens)
+        (store, settings.max_tokens)
     };
+    let previous_response_id = previous_response_id.filter(|_| !inner.replays_history());
     CreateResponseRequest {
         model: inner.model_name.clone(),
         prompt_cache_key: inner.prompt_cache_key.as_ref().map(|key| {
@@ -759,7 +774,7 @@ impl Model for OpenResponsesModel {
                 self.request_records(Arc::new(history.lease()), settings, params)
                     .await
             }
-            Transport::Http if self.inner.codex_http => {
+            Transport::Http if self.inner.codex => {
                 self.run_codex_http_turn(history, settings, params).await
             }
             Transport::Http => self.run_http_turn(history, settings, params).await,
@@ -790,7 +805,7 @@ impl Model for OpenResponsesModel {
                     &response.id,
                 ))
             }
-            Transport::Http if self.inner.codex_http => {
+            Transport::Http if self.inner.codex => {
                 self.run_codex_http_records(feed, settings, params).await
             }
             _ => Err(ModelError::not_supported("request records")),
@@ -1106,9 +1121,13 @@ fn http_request<'a>(
 ) -> Result<CreateResponseRequest<HttpInput<'a>>, ModelError> {
     // The codex contract replays the full input: nothing is stored, so no turn can be
     // skipped as already-sent.
-    let skip = if inner.codex_http { 0 } else { turn.skip };
+    let skip = if inner.replays_history() {
+        0
+    } else {
+        turn.skip
+    };
     let (instructions, inputs) = WireInputs::new(messages, skip).map_err(client_error)?;
-    let input = if inputs.is_empty() && !inner.codex_http {
+    let input = if inputs.is_empty() && !inner.codex {
         HttpInput::Empty
     } else {
         HttpInput::Items(inputs)
@@ -1162,8 +1181,8 @@ fn records_upload(
                 count,
             } => {
                 // A chain also leaves out the reply that follows the sent prefix.
-                let chained = previous.is_some() && !inner.codex_http;
-                (previous, if chained { sent + 1 } else { 0 }, Some(count))
+                let skip = if previous.is_some() { sent + 1 } else { 0 };
+                (previous, skip, Some(count))
             }
         };
         let inputs = HttpInput::Records(RecordInputs {
@@ -1171,7 +1190,7 @@ fn records_upload(
             state: &state,
             skip,
             collect_instructions: count.is_some(),
-            empty_string: !inner.codex_http,
+            empty_string: !inner.codex,
         });
         let mut request = request_fields(
             &inner,
@@ -1488,7 +1507,7 @@ async fn run_http_stream(
 
     let terminal_id = read_http_stream(response, tx).await?;
     if let Some(id) = &terminal_id {
-        if !inner.codex_http {
+        if !inner.codex {
             session.previous_response_id = Some(id.clone());
             session.sent_requests = messages.len();
         }
