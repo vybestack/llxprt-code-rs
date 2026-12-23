@@ -87,7 +87,7 @@ fn a_refused_connect_keeps_every_round_on_http() {
 }
 
 #[test]
-fn the_websocket_clock_also_bounds_the_fallback_post_of_that_call() {
+fn the_websocket_clock_also_bounds_the_http_post_of_that_call() {
     const LIMIT: Duration = Duration::from_secs(3);
     // Each delay is inside the limit, so the POST's own clock would let it through.
     const DELAY: Duration = Duration::from_secs(2);

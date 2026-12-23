@@ -7,7 +7,7 @@ use crate::test_loopback as loopback;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::net::TcpListener;
-use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response};
 use tungstenite::http::HeaderMap;
 use tungstenite::{Message, WebSocket};
 
@@ -16,34 +16,44 @@ mod fallback;
 
 type Socket = WebSocket<loopback::Connection>;
 
-/// Accept one upgrade and keep its handshake headers.
-// The callback's error type is fixed by tungstenite.
-#[allow(clippy::result_large_err)]
+/// Answers one upgrade and keeps its handshake headers.
+struct Upgrade<'a> {
+    headers: &'a mut HeaderMap,
+    refusal: Option<ErrorResponse>,
+}
+
+impl Callback for Upgrade<'_> {
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        *self.headers = request.headers().clone();
+        self.refusal.map_or(Ok(response), Err)
+    }
+}
+
+/// Accept one upgrade and return its handshake headers.
 fn upgrade(listener: &loopback::Listener) -> (Socket, HeaderMap) {
     listener.keep_framing.set(true);
     let (stream, _) = listener.accept().unwrap();
     let mut headers = HeaderMap::new();
-    let socket = tungstenite::accept_hdr(stream, |request: &Request, response: Response| {
-        headers = request.headers().clone();
-        Ok(response)
-    })
-    .unwrap();
+    let answer = Upgrade {
+        headers: &mut headers,
+        refusal: None,
+    };
+    let socket = tungstenite::accept_hdr(stream, answer).unwrap();
     (socket, headers)
 }
 
-/// Refuse one upgrade and keep its handshake headers.
-#[allow(clippy::result_large_err)]
+/// Refuse one upgrade and return its handshake headers.
 fn refuse(listener: &loopback::Listener, status: u16, body: &str) -> HeaderMap {
     listener.keep_framing.set(true);
     let (stream, _) = listener.accept().unwrap();
     let mut headers = HeaderMap::new();
-    tungstenite::accept_hdr(stream, |request: &Request, _: Response| {
-        headers = request.headers().clone();
-        let mut refusal = ErrorResponse::new(Some(body.to_owned()));
-        *refusal.status_mut() = status.try_into().unwrap();
-        Err(refusal)
-    })
-    .expect_err("refused upgrade");
+    let mut refusal = ErrorResponse::new(Some(body.to_owned()));
+    *refusal.status_mut() = status.try_into().unwrap();
+    let answer = Upgrade {
+        headers: &mut headers,
+        refusal: Some(refusal),
+    };
+    tungstenite::accept_hdr(stream, answer).expect_err("refused upgrade");
     headers
 }
 
