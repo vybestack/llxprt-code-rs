@@ -293,15 +293,13 @@ impl OpenResponsesModel {
     }
 
     /// This websocket model as the codex HTTP endpoint beside its URL, for
-    /// calls that cannot use the websocket. Codex HTTP is stateless, so these
-    /// calls do not queue on the shared session.
+    /// calls that cannot use the websocket.
     fn over_http(&self) -> Self {
         let mut inner = Inner::clone(&self.inner);
         if let Some(rest) = inner.endpoint.strip_prefix("ws") {
             inner.endpoint = format!("http{rest}");
         }
         inner.transport = Transport::Http;
-        inner.session = Arc::default();
         Self {
             inner: Arc::new(inner),
         }
@@ -368,7 +366,7 @@ impl OpenResponsesModel {
         self
     }
 
-    /// Use a custom HTTP client (HTTP transport only).
+    /// Use a custom HTTP client (HTTP transport and the codex fallback).
     #[must_use]
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         Arc::get_mut(&mut self.inner)
@@ -1940,6 +1938,18 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_http_form_keeps_the_url_and_swaps_the_scheme() {
+        use super::*;
+        for (socket, http) in [
+            ("wss://host/responses?a=ws", "https://host/responses?a=ws"),
+            ("ws://host/responses", "http://host/responses"),
+        ] {
+            let model = OpenResponsesModel::new("fixture", socket).codex();
+            assert_eq!(model.over_http().inner.endpoint, http);
         }
     }
 
