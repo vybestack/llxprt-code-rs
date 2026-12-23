@@ -584,7 +584,8 @@ async fn read_ws_events(socket: &mut WebSocketStream, sink: &mut dyn EventSink) 
             Ok(_) => continue,
             Err(error) => {
                 let error = retain_sse_evidence(error, events);
-                return match refusal(&text).filter(|_| events == 0) {
+                let explicit = events == 0 && matches!(error, ModelError::Api { .. });
+                return match refusal(&text).filter(|_| explicit) {
                     Some(refusal) => AttemptOutcome::Refused(refusal, error),
                     None => AttemptOutcome::Failed(error),
                 };
@@ -724,17 +725,7 @@ fn request_fields<I, P>(
 
 /// Map a protocol error onto the retained Serdes model-error surface.
 fn client_error(error: crate::error::ResponsesError) -> ModelError {
-    response_error(error.code(), error.to_string())
-}
-
-fn response_error(code: &str, message: String) -> ModelError {
-    match code {
-        codes::WEBSOCKET_CONNECTION_LIMIT_REACHED => ModelError::rate_limited(None),
-        codes::NOT_FOUND_ERROR | codes::PREVIOUS_RESPONSE_NOT_FOUND => {
-            ModelError::NotFound(message)
-        }
-        _ => ModelError::api_with_code(message, code),
-    }
+    ModelError::api_with_code(error.to_string(), error.code())
 }
 
 #[async_trait]

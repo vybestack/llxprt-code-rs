@@ -48,7 +48,7 @@ pub enum StreamError {
         /// HTTP status of the refusal.
         status: u16,
         /// Only `Retry-After`, when the server sent one.
-        headers: tokio_tungstenite::tungstenite::http::HeaderMap,
+        headers: Box<tokio_tungstenite::tungstenite::http::HeaderMap>,
         /// The start of the response body that arrived with the refusal.
         body_prefix: Vec<u8>,
         /// Byte length of the body the prefix was taken from.

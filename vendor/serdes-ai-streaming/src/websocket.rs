@@ -147,7 +147,7 @@ fn connect_error(error: tokio_tungstenite::tungstenite::Error) -> StreamError {
         return StreamError::ConnectFailed(Box::new(error));
     };
     let (parts, body) = response.into_parts();
-    let mut headers = http::HeaderMap::new();
+    let mut headers = Box::<http::HeaderMap>::default();
     if let Some(value) = parts.headers.get(http::header::RETRY_AFTER) {
         headers.insert(http::header::RETRY_AFTER, value.clone());
     }
