@@ -13,8 +13,10 @@ const MIN_INPUT_BYTES: usize = 4096;
 
 #[cfg(test)]
 pub(in crate::agent) fn is_summary_call(requests: &[ModelRequest]) -> bool {
-    matches!(requests[0].parts.as_slice(),
-        [serdes_ai::core::ModelRequestPart::SystemPrompt(system)] if system.content == PROMPT)
+    match requests[0].parts.as_slice() {
+        [serdes_ai::core::ModelRequestPart::SystemPrompt(system)] => system.content == PROMPT,
+        _ => false,
+    }
 }
 
 /// The dropped messages and every user prompt, as JSON lines in pieces of at most `limit`

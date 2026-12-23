@@ -200,6 +200,32 @@ fn base_wire_prefix_and_intents_survive_retry() {
     }
 }
 
+/// One recorded `read_file` round, with its call and result added to `history`.
+fn read_round(name: &str, history: &mut Vec<ModelRequest>) -> RoundRecord {
+    let call = ToolCall {
+        id: name.into(),
+        name: "read_file".into(),
+        args_json: format!(r#"{{"path":"{name}.txt"}}"#),
+    };
+    let evidence = format!("{name} evidence\n").repeat(100);
+    history.push(assistant_request(&reply(vec![call.clone()])));
+    history.push(tool_return_request("read_file", name, true, &evidence));
+    RoundRecord {
+        assistant: "healthy".into(),
+        thinking: String::new(),
+        continuation: None,
+        calls: vec![crate::session::ToolCallRecord {
+            id: call.id,
+            name: call.name,
+            args: call.args_json,
+            ok: true,
+            refused: false,
+            result: "digest".into(),
+            result_live: evidence,
+        }],
+    }
+}
+
 #[test]
 fn a_refused_send_is_compressed_and_sent_again_from_the_next_file() {
     let (root, store, reserved) = setup("projection-bound");
@@ -225,28 +251,7 @@ fn a_refused_send_is_compressed_and_sent_again_from_the_next_file() {
     let mut attempt = bound_attempt(Vec::new(), String::new());
     attempt.rounds.clear();
     for name in ["older", "latest"] {
-        let call = ToolCall {
-            id: name.into(),
-            name: "read_file".into(),
-            args_json: format!(r#"{{"path":"{name}.txt"}}"#),
-        };
-        let evidence = format!("{name} evidence\n").repeat(100);
-        attempt.rounds.push(RoundRecord {
-            assistant: "healthy".into(),
-            thinking: String::new(),
-            continuation: None,
-            calls: vec![crate::session::ToolCallRecord {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                args: call.args_json.clone(),
-                ok: true,
-                refused: false,
-                result: "digest".into(),
-                result_live: evidence.clone(),
-            }],
-        });
-        history.push(assistant_request(&reply(vec![call])));
-        history.push(tool_return_request("read_file", name, true, &evidence));
+        attempt.rounds.push(read_round(name, &mut history));
     }
     use crate::log_fixture::Fixture;
     store.publish(&reserved, &attempt.rounds).unwrap();
@@ -265,8 +270,10 @@ fn a_refused_send_is_compressed_and_sent_again_from_the_next_file() {
     let [refused, summary, resent] =
         [0, 1, 2].map(|at| String::from_utf8(seen[at].2.clone()).unwrap());
     assert!(refused.contains("older evidence"));
-    assert!(summary.contains("older evidence") && !summary.contains("latest evidence"));
-    assert!(resent.contains("latest evidence") && !resent.contains("older evidence"));
+    assert!(summary.contains("older evidence"));
+    assert!(!summary.contains("latest evidence"));
+    assert!(resent.contains("latest evidence"));
+    assert!(!resent.contains("older evidence"));
     let resent: serde_json::Value = serde_json::from_str(&resent).unwrap();
     let roles: Vec<_> = resent["messages"]
         .as_array()

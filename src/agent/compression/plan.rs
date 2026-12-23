@@ -15,20 +15,30 @@ pub(super) struct Plan {
 }
 
 pub(super) fn is_summary(request: &ModelRequest) -> bool {
-    matches!(request.parts.as_slice(), [ModelRequestPart::SystemPrompt(p)]
-        if p.dynamic_ref.as_deref() == Some(SUMMARY_REF))
+    match request.parts.as_slice() {
+        [ModelRequestPart::SystemPrompt(p)] => p.dynamic_ref.as_deref() == Some(SUMMARY_REF),
+        _ => false,
+    }
 }
 
 /// A prompt the user wrote, as opposed to one the turn loop adds.
 pub(super) fn is_user_turn(request: &ModelRequest) -> bool {
-    matches!(request.parts.as_slice(), [ModelRequestPart::UserPrompt(p)]
-        if p.content.as_text().is_none_or(|text| !crate::agent::is_runtime_prompt(text)))
+    match request.parts.as_slice() {
+        [ModelRequestPart::UserPrompt(p)] => p
+            .content
+            .as_text()
+            .is_none_or(|text| !crate::agent::is_runtime_prompt(text)),
+        _ => false,
+    }
 }
 
 fn has_calls(request: &ModelRequest) -> bool {
-    request.parts.iter().any(|part| {
-        matches!(part, ModelRequestPart::ModelResponse(response)
-            if response.parts.iter().any(|part| matches!(part, ModelResponsePart::ToolCall(_))))
+    request.parts.iter().any(|part| match part {
+        ModelRequestPart::ModelResponse(response) => response
+            .parts
+            .iter()
+            .any(|part| matches!(part, ModelResponsePart::ToolCall(_))),
+        _ => false,
     })
 }
 

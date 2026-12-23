@@ -92,14 +92,16 @@ fn a_correction_reaches_the_summary_and_recent_tool_calls_stay() {
     ] {
         assert!(context.contains(text), "the next context needs {text:?}");
     }
-    assert!(!context.contains("call-1") && !context.contains("call-2"));
+    assert!(!context.contains("call-1"));
+    assert!(!context.contains("call-2"));
     let results: Vec<_> = sent[0]
         .iter()
         .flat_map(|request| request.tool_returns())
         .map(|result| result.tool_call_id.clone().unwrap())
         .collect();
     assert_eq!(results, ["call-3", "call-4"]);
-    assert!(context.contains("evidence from call-3") && context.contains("evidence from call-4"));
+    assert!(context.contains("evidence from call-3"));
+    assert!(context.contains("evidence from call-4"));
 }
 
 #[test]
