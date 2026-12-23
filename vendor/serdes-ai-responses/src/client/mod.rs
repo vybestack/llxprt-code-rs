@@ -113,13 +113,18 @@ const MAX_ATTEMPTS: usize = 3;
 /// state (`previous_response_id`, how many requests were already sent) lives
 /// here, which is what makes delta-only continuation turns possible. Turns
 /// are sequential: the protocol has no way to match interleaved responses.
+#[derive(Default)]
 struct Session {
     socket: Option<WebSocketStream>,
+    /// The handshake headers of the socket. They carry the credential, so
+    /// they must never be printed.
+    headers: Vec<(String, String)>,
     previous_response_id: Option<String>,
     sent_requests: usize,
     scope: Option<String>,
 }
 
+#[derive(Clone)]
 struct Inner {
     model_name: String,
     endpoint: String,
@@ -131,7 +136,7 @@ struct Inner {
     prompt_cache_key: Option<String>,
     http: reqwest::Client,
     profile: ModelProfile,
-    session: Mutex<Session>,
+    session: Arc<Mutex<Session>>,
 }
 
 /// A serdesAI [`Model`] that talks to an OpenAI Responses API endpoint.
@@ -216,12 +221,7 @@ impl OpenResponsesModel {
                     .build()
                     .expect("model HTTP client construction must succeed"),
                 profile: openai_gpt4o_profile(),
-                session: Mutex::new(Session {
-                    socket: None,
-                    previous_response_id: None,
-                    sent_requests: 0,
-                    scope: None,
-                }),
+                session: Arc::default(),
             }),
         }
     }
@@ -263,34 +263,22 @@ impl OpenResponsesModel {
         self.codex()
     }
 
-    /// Bind one stateless Codex HTTP attempt without mutating shared headers.
+    /// Bind one Codex attempt to a credential without mutating shared headers.
+    /// Websocket attempts share this model's socket and continuation; HTTP
+    /// attempts are stateless.
     #[must_use]
     pub fn codex_attempt(&self, bearer: &str, account: &str) -> Self {
-        let base = &self.inner;
-        assert!(base.codex && self.uses_http());
-        let mut headers = base.headers.clone();
-        headers.retain(|(name, _)| {
+        assert!(self.inner.codex);
+        let mut inner = Inner::clone(&self.inner);
+        inner.headers.retain(|(name, _)| {
             !name.eq_ignore_ascii_case("authorization")
                 && !name.eq_ignore_ascii_case("chatgpt-account-id")
         });
+        if inner.transport == Transport::Http {
+            inner.session = Arc::default();
+        }
         Self {
-            inner: Arc::new(Inner {
-                model_name: base.model_name.clone(),
-                endpoint: base.endpoint.clone(),
-                transport: Transport::Http,
-                codex: true,
-                headers,
-                reasoning: base.reasoning.clone(),
-                prompt_cache_key: base.prompt_cache_key.clone(),
-                http: base.http.clone(),
-                profile: base.profile.clone(),
-                session: Mutex::new(Session {
-                    socket: None,
-                    previous_response_id: None,
-                    sent_requests: 0,
-                    scope: None,
-                }),
-            }),
+            inner: Arc::new(inner),
         }
         .bearer(bearer)
         .header("chatgpt-account-id", account)
@@ -478,7 +466,8 @@ async fn run_ws_turn(
         .as_ref()
         .and_then(|extra| extra.get("continuation_scope"))
         .and_then(serde_json::Value::as_str);
-    if session.scope.as_deref() != scope {
+    // A socket stays authenticated as whoever opened it.
+    if session.scope.as_deref() != scope || session.headers != inner.headers {
         session.socket = None;
         session.previous_response_id = None;
         session.sent_requests = 0;
@@ -499,6 +488,7 @@ async fn run_ws_turn(
                     .await
                     .map_err(connect_error)?,
             );
+            session.headers = inner.headers.clone();
             session.previous_response_id = None;
             session.sent_requests = 0;
         }
