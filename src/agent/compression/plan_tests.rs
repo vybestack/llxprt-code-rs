@@ -50,8 +50,12 @@ fn turn(n: usize) -> Vec<ModelRequest> {
 }
 
 fn kept(requests: &[ModelRequest], target: usize) -> Option<Vec<usize>> {
+    kept_within(requests, target, usize::MAX)
+}
+
+fn kept_within(requests: &[ModelRequest], target: usize, limit: usize) -> Option<Vec<usize>> {
     let sizes = vec![10; requests.len()];
-    Plan::new(requests, &sizes, target).map(|plan| {
+    Plan::new(requests, &sizes, target, limit).map(|plan| {
         (0..requests.len())
             .filter(|&at| plan.keep[at])
             .collect::<Vec<_>>()
@@ -106,6 +110,21 @@ fn finished_turns_keep_their_prompts_and_replies_when_their_tool_calls_go() {
     // Turn 1 is 1..5, turn 2 is 5..9. The oldest round goes first.
     assert_eq!(kept(&requests, 80), Some(vec![0, 1, 4, 5, 6, 7, 8, 9]));
     assert_eq!(kept(&requests, 60), Some(vec![0, 1, 4, 5, 8, 9]));
+}
+
+#[test]
+fn finished_turns_go_whole_only_when_they_cannot_fit() {
+    let mut requests = vec![system_request("system")];
+    (1..=3).for_each(|n| requests.extend(turn(n)));
+    requests.push(user_request("prompt 4"));
+    // Without their tool rounds, turns 2 (5..9) and 3 (9..13) leave 70 bytes.
+    assert_eq!(
+        kept_within(&requests, 0, 70),
+        Some(vec![0, 1, 5, 8, 9, 12, 13])
+    );
+    assert_eq!(kept_within(&requests, 0, 60), Some(vec![0, 1, 9, 12, 13]));
+    // The first message and the current turn stay whatever the limit is.
+    assert_eq!(kept_within(&requests, 0, 0), Some(vec![0, 1, 13]));
 }
 
 #[test]

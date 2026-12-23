@@ -11,6 +11,12 @@ const LINE_BYTES: usize = 64 * 1024;
 /// Smallest history share of a summary request worth sending.
 const MIN_INPUT_BYTES: usize = 4096;
 
+#[cfg(test)]
+pub(in crate::agent) fn is_summary_call(requests: &[ModelRequest]) -> bool {
+    matches!(requests[0].parts.as_slice(),
+        [serdes_ai::core::ModelRequestPart::SystemPrompt(system)] if system.content == PROMPT)
+}
+
 /// The dropped messages and every user prompt, as JSON lines in pieces of at most `limit`
 /// serialized bytes.
 fn pieces(requests: &[ModelRequest], keep: &[bool], limit: usize) -> Vec<String> {

@@ -56,9 +56,15 @@ impl Turn<'_> {
         if store.seed_progress(reserved) == Some((rounds.len(), history.shape().len())) {
             return Ok(false);
         }
+        if !store.can_cut(reserved).map_err(AgentError::from_store)? {
+            return Err(AgentError::from_store(crate::session::StoreError::Corrupt(
+                "compression was requested while a send is unsettled".into(),
+            )));
+        }
         let original = history.shape().total_bytes(tools);
         let requests = history.requests().map_err(AgentError::from_store)?;
-        let Some(records) = self.compress(store, reserved, requests, rounds, tools)? else {
+        let Some(records) = self.compress(store, reserved, requests, rounds, tools, trigger)?
+        else {
             return Ok(false);
         };
         let total = over_limit::request_total_bytes(&records, tools);

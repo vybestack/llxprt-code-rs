@@ -64,6 +64,9 @@ impl Store {
     pub fn journal_id(&self) -> &str {
         &self.head.journal_id
     }
+    pub fn can_cut(&self, r: &Request) -> Result<bool> {
+        Ok(self.current(r)?.can_cut())
+    }
     pub fn seed_progress(&self, r: &Request) -> Option<(usize, usize)> {
         let (branch, rounds, requests) = self.head.progress.as_ref()?;
         (branch == &r.branch_id).then_some((*rounds, *requests))

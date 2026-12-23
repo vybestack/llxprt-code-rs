@@ -2,8 +2,11 @@
 mod plan;
 mod render;
 mod summarize;
+#[cfg(test)]
+pub(super) use summarize::is_summary_call;
 
 use super::*;
+use crate::context_policy::cache::CutTrigger;
 use crate::model_api::registry::ConstructedBackend;
 use crate::profile::CompressionSettings;
 use serdes_ai::core::ModelRequestPart;
@@ -86,6 +89,7 @@ impl Turn<'_> {
         requests: &[ModelRequest],
         rounds: &[RoundRecord],
         tools: &[crate::tools::ToolSpec],
+        trigger: CutTrigger,
     ) -> Result<Option<Vec<ModelRequest>>, AgentError> {
         let sizes: Vec<usize> = requests
             .iter()
@@ -95,8 +99,14 @@ impl Turn<'_> {
             .collect();
         let fixed =
             REQUEST_FIXED_OVERHEAD_BYTES + crate::adapter::estimate_tool_schema_bytes(tools);
-        let target = (self.compression_ceiling() / 2).saturating_sub(fixed);
-        let plan = plan::Plan::new(requests, &sizes, target);
+        let mut limit = self.compression_ceiling().saturating_sub(fixed);
+        if trigger == CutTrigger::BudgetPressure {
+            // A request can be refused on the provider's token counts while its byte
+            // estimate is under the ceiling. It still has to shrink.
+            let current = sizes.iter().sum::<usize>() as f64;
+            limit = limit.min((current * self.compression.threshold) as usize);
+        }
+        let plan = plan::Plan::new(requests, &sizes, limit / 2, limit);
         let mut candidate: Vec<ModelRequest> = requests
             .iter()
             .enumerate()

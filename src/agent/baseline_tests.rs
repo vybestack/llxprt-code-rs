@@ -43,6 +43,9 @@ impl ChatBackend for Arc<Scripted> {
         _: &'a [crate::tools::ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
         Box::pin(async move {
+            if compression::is_summary_call(requests) {
+                return Ok(stop("scripted summary", usage(None, None)));
+            }
             self.sent.lock().unwrap().push(requests.len());
             Ok(self
                 .replies
@@ -234,11 +237,11 @@ fn a_fork_uses_the_branch_it_resumes_not_the_newest_call() {
 
 /// A finished turn whose first round narrated before a tool call, so a later
 /// compaction can rewrite the sent prefix.
-fn narrated_parent(f: &Fixture, final_input: u64) {
+fn narrated_parent(f: &Fixture, call: &str, final_input: u64) {
     let backend = f.backend(vec![
         tool(
             &"narration".repeat(400),
-            "c1",
+            call,
             usage(Some(20_000), Some(50)),
         ),
         stop("final summary", usage(Some(final_input), Some(7))),
@@ -249,13 +252,17 @@ fn narrated_parent(f: &Fixture, final_input: u64) {
 #[test]
 fn a_compaction_that_rewrites_the_prefix_invalidates_the_baseline() {
     let f = fixture("baseline-compaction");
-    narrated_parent(&f, 20_100);
+    for call in ["c1", "c2", "c3"] {
+        narrated_parent(&f, call, 20_100);
+    }
     let backend = Scripted::new(vec![stop("again", usage(Some(5_000), Some(5)))]);
     let agent = f.agent(&backend).with_checkpoint_request();
     let run = f.run(&agent, "second prompt");
     let calls = calls(&run);
-    assert_eq!(calls[0].request_token_estimate, neutral(&calls[0]));
-    assert!(calls[0].request_token_estimate < 20_000);
+    // The first call wrote the summary.
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].request_token_estimate, neutral(&calls[1]));
+    assert!(calls[1].request_token_estimate < 20_000);
 }
 
 #[test]
@@ -272,7 +279,7 @@ fn a_compaction_probe_that_changes_nothing_keeps_the_baseline() {
 #[test]
 fn local_pressure_refusal_compacts_then_resends_from_a_fresh_estimate() {
     let f = fixture("baseline-pressure").limited(40_000, 1_000);
-    narrated_parent(&f, 35_000);
+    narrated_parent(&f, "c1", 35_000);
     let backend = f.backend(vec![stop("again", usage(Some(5_000), Some(5)))]);
     let agent = f.agent(&backend);
     let run = f.run(&agent, "second prompt");
@@ -282,12 +289,12 @@ fn local_pressure_refusal_compacts_then_resends_from_a_fresh_estimate() {
     // neutral estimate with the same margin fits.
     assert_eq!(backend.request_calls(), 1);
     let calls = calls(&run);
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3, "the refusal, the summary and the resend");
     assert!(calls[0].request_token_estimate >= 35_007, "{calls:?}");
     assert_ne!(calls[0].outcome, "completed");
     assert!(calls[0].reported_input_tokens.is_none());
-    assert_eq!(calls[1].request_token_estimate, neutral(&calls[1]));
-    assert_eq!(calls[1].outcome, "completed");
+    assert_eq!(calls[2].request_token_estimate, neutral(&calls[2]));
+    assert_eq!(calls[2].outcome, "completed");
 }
 
 #[test]
@@ -369,7 +376,7 @@ fn a_server_context_rejection_is_returned_after_admission() {
         }
     }
     let f = fixture("baseline-server-rejection");
-    narrated_parent(&f, 20_100);
+    narrated_parent(&f, "c1", 20_100);
     let backend = Scripted::new(vec![]);
     let agent = CodingAgent::with_backend(
         Box::new(Rejecting(backend.clone())),

@@ -52,7 +52,7 @@ fn unchanged_oversized_cli_request_explains_retained_mass_without_sending() {
         total - 30_000
     )));
     assert!(message.contains("reduced by 0 bytes"));
-    assert!(message.contains("no eligible history or observed tool results could be removed"));
+    assert!(message.contains("the messages that must be kept do not fit"));
     assert!(message.contains("retained estimated bytes: system/instructions="));
     assert!(message.contains("prompts/notices="));
     assert!(message.contains("tool schemas="));

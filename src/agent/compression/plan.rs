@@ -66,13 +66,22 @@ impl Plan {
     /// Tool rounds leave the kept turns only when those turns are over `target`: the
     /// current turn gives up its older rounds while it holds more than half of the target,
     /// then the completed turns do, oldest first. The newest round always stays.
-    pub(super) fn new(requests: &[ModelRequest], sizes: &[usize], target: usize) -> Option<Self> {
+    ///
+    /// Completed turns are summarized whole, oldest first, only when the kept messages are
+    /// still over `limit`, since the session could not continue otherwise.
+    pub(super) fn new(
+        requests: &[ModelRequest],
+        sizes: &[usize],
+        target: usize,
+        limit: usize,
+    ) -> Option<Self> {
         debug_assert_eq!(requests.len(), sizes.len());
         let turns: Vec<usize> = (0..requests.len())
             .filter(|&at| is_user_turn(&requests[at]))
             .collect();
         let (&first, &current) = (turns.first()?, turns.last()?);
-        let recent = turns[turns.len().saturating_sub(KEEP_TURNS + 1)];
+        let recent_turns = &turns[turns.len().saturating_sub(KEEP_TURNS + 1)..];
+        let recent = recent_turns[0];
         let mut keep: Vec<bool> = (0..requests.len())
             .map(|at| (at <= first || at >= recent) && !is_summary(&requests[at]))
             .collect();
@@ -101,6 +110,16 @@ impl Plan {
             }
             total -= freed;
             keep[round].fill(false);
+        }
+        for turn in recent_turns.windows(2) {
+            if total <= limit {
+                break;
+            }
+            for at in (turn[0]..turn[1]).filter(|&at| at > first) {
+                if std::mem::replace(&mut keep[at], false) {
+                    total -= sizes[at];
+                }
+            }
         }
         // An earlier summary alone is not worth another model call.
         let worthwhile = (0..requests.len()).any(|at| !keep[at] && !is_summary(&requests[at]));

@@ -15,11 +15,11 @@
 //! validated before any side effect; unknown or disabled tools return charged failures.
 //! Malformed argument JSON is a hard error, not a normalized `{}` that could execute.
 
+#[cfg(test)]
+use crate::adapter::persisted_round_requests;
 use crate::adapter::{
     assistant_request, make_adapter, system_request, user_request, ChatBackend, LlmResult, ToolCall,
 };
-#[cfg(test)]
-use crate::adapter::{persisted_round_requests, tool_return_request};
 use crate::model::ModelConfig;
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 use serde_json::Value as JsonValue;

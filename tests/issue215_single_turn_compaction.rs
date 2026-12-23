@@ -231,7 +231,7 @@ fn issue215_single_turn_latest_result_cannot_fit_reports_identical_measured_size
     )));
     assert!(message.contains("reduced by 0 bytes"));
     assert!(message.contains("compaction did not shrink the request"));
-    assert!(message.contains("no eligible history or observed tool results could be removed"));
+    assert!(message.contains("the messages that must be kept do not fit"));
     assert!(message.contains("latest tool evidence are retained"));
     assert!(message.contains("no request sent"));
     assert!(
