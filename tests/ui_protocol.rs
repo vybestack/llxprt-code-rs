@@ -332,7 +332,7 @@ fn headless_cli_unchanged() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "{\"session_state_versions\":[14]}"
+        "{\"session_state_versions\":[18]}"
     );
     let out = bin().arg("--bad-flag").output().unwrap();
     assert_ne!(out.status.code(), Some(0));
