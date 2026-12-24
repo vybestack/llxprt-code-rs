@@ -135,7 +135,7 @@ jobs:
   test:
     name: ${{ matrix.os }} (Rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
-    # Intel macOS takes about 26 minutes, twice as long as arm64.
+    # Intel macOS has taken 26 to 35 minutes; arm64 took about 12.
     timeout-minutes: 45
     env:
       CARGO_NET_OFFLINE: true
