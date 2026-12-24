@@ -261,7 +261,7 @@ fn active_pairs(provider: &'static str, targets: &[u64], repeats: usize) {
 fn reduced_active_control() {
     require_release();
     for provider in ["openai", "openai-responses", "anthropic"] {
-        active_pairs(provider, &[8192, 32768], 1);
+        active_pairs(provider, &[32768, 65536], 1);
     }
 }
 
