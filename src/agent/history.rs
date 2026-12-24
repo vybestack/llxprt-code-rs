@@ -616,7 +616,8 @@ mod tests {
             shape.reply_tags().cloned().eq(wanted)
         };
         assert_eq!(shape.tags.len(), 2);
-        assert!(!shape.is_reply(0) && shape.is_reply(4));
+        assert!(!shape.is_reply(0));
+        assert!(shape.is_reply(4));
         assert!(matches(&shape, &["a", "a", "b", "a"]));
         shape.pop();
         assert!(matches(&shape, &["a", "a", "b"]));
