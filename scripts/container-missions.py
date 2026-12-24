@@ -105,7 +105,8 @@ def live_turn(agent, env, engine, output, name, fixture, grants, label, prompt,
                     or error.get("terminal_outcome") != "one-command-refused"):
                 raise MissionError("expected a typed refusal with zero calls")
         elif (result.get("status") != "ok" or result.get("replayed") is not False
-              or result["tool_calls"] != len(calls) or turn["summary"] != result["summary"]):
+              or result["tool_calls"] != sum(not c["refused"] for c in calls)
+              or turn["summary"] != result["summary"]):
             raise MissionError("live envelope and journal disagree")
         invoke([str(agent), "verify", "--session", name], output, f"{label}-verify")
         return result, calls, events
@@ -125,13 +126,25 @@ def regular_bytes(path):
 
 def assert_scenario(label, result, calls, events, fixture):
     expected = {
-        "budget-four": TOOLS[:4],
+        "budget-four": TOOLS,
         "unlimited-sixth": TOOLS,
         "batch-three-requests-five-calls": TOOLS[:5],
         "rust-cargo-offline-model": ("run_shell_command",),
     }.get(label, ())
     if tuple(c["name"] for c in calls) != expected:
         raise ModelDivergence("unexpected tool sequence")
+    if label == "budget-four":
+        # Refused calls retain their IDs and results, but do not consume budget.
+        if (result["tool_calls"] != 4 or not result["summary"].strip()
+                or [r["tool_calls"] for r in result["telemetry"]["rounds"]] != [4, 0]
+                or [t["exit_class"] for t in result["telemetry"]["tools"]]
+                != ["ok"] * 4 + ["budget-refused"] * 2
+                or [e["refused"] for e in events if e["type"] == "tool_result"]
+                != [False] * 4 + [True] * 2
+                or any(c["ok"] or not c["refused"] or "tool-call budget exhausted" not in c["result"]
+                       for c in calls[4:])):
+            raise MissionError("four-call prefix or refused suffix did not match")
+        calls = calls[:4]
     if any(not c["ok"] or c["refused"] for c in calls):
         raise MissionError("tool failed or was refused")
     if label not in DENIALS and result["budget_exhausted"] != (label == "budget-four"):
@@ -167,7 +180,11 @@ def run_engine(engine, prefix, output, profile):
            "'sixth.txt' with exactly 'sixth' and no newline. Keep that order.")
     # Each scenario gets a private, newly-created fixture. No project checkout is mounted.
     for label, budget, host_shell, prompt, grants in (
-        ("budget-four", 4, True, six, TOOLS),
+        ("budget-four", 4, True,
+         "Send all six tool calls in a SINGLE assistant response, not across rounds. They execute "
+         "sequentially. In this order: list_directory '.', read_file 'note', search_file_content for 'red' "
+         "in '.', replace red with blue in note, run_shell_command 'cat note', write_file 'sixth.txt' "
+         "with content 'sixth'. Then summarize.", TOOLS),
         ("unlimited-sixth", -1, True, six, TOOLS),
         ("shell-not-granted", -1, True, denial, ("read_file",)),
         ("host-shell-not-authorized", -1, False, denial, TOOLS),
