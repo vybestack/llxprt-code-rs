@@ -225,5 +225,5 @@ fn add(value: &mut u64, increment: u64) -> Result<(), EpochError> {
     Ok(())
 }
 fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
-    (denominator > 0).then(|| numerator as f64 / denominator as f64)
+    (denominator > 0).then_some(numerator as f64 / denominator as f64)
 }
