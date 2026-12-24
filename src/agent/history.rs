@@ -201,10 +201,13 @@ impl History {
             |head: &str| !head.starts_with(config::AGENT_INTRO) || system.same_policy(head);
         if let Some(origin) = &self.origin {
             let mut cursor = origin.records();
-            if cursor.advance()?
-                && matches!(cursor.current().parts.as_slice(),
-                [ModelRequestPart::SystemPrompt(p)] if p.dynamic_ref.is_some() || unchanged(&p.content))
-            {
+            if !cursor.advance()? {
+                return Ok(false);
+            }
+            let [ModelRequestPart::SystemPrompt(head)] = cursor.current().parts.as_slice() else {
+                return Ok(false);
+            };
+            if head.dynamic_ref.is_some() || unchanged(&head.content) {
                 return Ok(false);
             }
         }

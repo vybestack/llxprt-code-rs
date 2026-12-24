@@ -202,25 +202,29 @@ fn codex_resumed_prefix_tracks_saved_tool_policy_switches() {
         for (item, (prompt, _, _)) in user_items.iter().zip(&turns[..=index]) {
             assert!(item.to_string().contains(prompt));
         }
-        match index {
-            0 | 3 => {
-                assert!(instructions.contains("Tools are disabled for this discussion"));
-                assert!(instructions.contains("Tool budget: at most 0 tool calls"));
-                assert!(tool_names.is_empty());
-            }
-            1 => {
-                assert!(instructions.contains("Shell execution is disabled"));
-                assert!(instructions.contains("Tool budget: no fixed tool-call limit"));
-                assert!(tool_names.contains(&"read_file"));
-                assert!(!tool_names.contains(&"run_shell_command"));
-            }
-            2 => {
-                assert!(instructions.contains("You may run shells"));
-                assert!(instructions.contains("Tool budget: no fixed tool-call limit"));
-                assert!(tool_names.contains(&"read_file"));
-                assert!(tool_names.contains(&"run_shell_command"));
-            }
-            _ => unreachable!(),
+        assert_policy(index, instructions, &tool_names);
+    }
+}
+
+fn assert_policy(index: usize, instructions: &str, tool_names: &[&str]) {
+    match index {
+        0 | 3 => {
+            assert!(instructions.contains("Tools are disabled for this discussion"));
+            assert!(instructions.contains("Tool budget: at most 0 tool calls"));
+            assert!(tool_names.is_empty());
         }
+        1 => {
+            assert!(instructions.contains("Shell execution is disabled"));
+            assert!(instructions.contains("Tool budget: no fixed tool-call limit"));
+            assert!(tool_names.contains(&"read_file"));
+            assert!(!tool_names.contains(&"run_shell_command"));
+        }
+        2 => {
+            assert!(instructions.contains("You may run shells"));
+            assert!(instructions.contains("Tool budget: no fixed tool-call limit"));
+            assert!(tool_names.contains(&"read_file"));
+            assert!(tool_names.contains(&"run_shell_command"));
+        }
+        _ => unreachable!(),
     }
 }

@@ -146,16 +146,7 @@ impl Store {
             offsets.splice(0..0, chain.offsets.iter().copied());
             encoded_bytes = encoded_bytes.saturating_add(chain.encoded_bytes);
         }
-        if checked < 2 {
-            self.project_late_system(&mut offsets)?;
-        }
-        if let Some(head) = replacement {
-            let first = offsets.first_mut().ok_or(StoreError::Corrupt)?;
-            encoded_bytes = encoded_bytes
-                .saturating_sub(self.history_record(*first)?.body.len())
-                .saturating_add(self.history_record(head)?.body.len());
-            *first = head;
-        }
+        encoded_bytes = self.project_head(&mut offsets, checked, replacement, encoded_bytes)?;
         if base.is_none_or(|chain| chain.tip != tip) {
             self.pinned.borrow_mut().chain = Some(Arc::new(Chain {
                 start: request.start,
@@ -169,6 +160,25 @@ impl Store {
             offsets,
             encoded_bytes,
         })
+    }
+    fn project_head(
+        &self,
+        offsets: &mut [Offset],
+        checked: usize,
+        replacement: Option<Offset>,
+        mut encoded_bytes: usize,
+    ) -> Result<usize> {
+        if checked < 2 {
+            self.project_late_system(offsets)?;
+        }
+        if let Some(head) = replacement {
+            let first = offsets.first_mut().ok_or(StoreError::Corrupt)?;
+            encoded_bytes = encoded_bytes
+                .saturating_sub(self.history_record(*first)?.body.len())
+                .saturating_add(self.history_record(head)?.body.len());
+            *first = head;
+        }
+        Ok(encoded_bytes)
     }
     // A late-bound system message physically follows the root prompt.
     // Project it first for all consumers, including inherited prefixes.

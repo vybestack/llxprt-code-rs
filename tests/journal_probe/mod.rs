@@ -271,7 +271,7 @@ pub const DEPTHS: &[usize] = &[1, 40, 80, 161, 310, 640];
 
 pub fn check_files(home: &Path) -> u64 {
     let root = home.join("code-rs-sessions");
-    assert_eq!(llxprt_code_rs::session::STORE_VERSION, 17);
+    assert_eq!(llxprt_code_rs::session::STORE_VERSION, 18);
     let logs = llxprt_code_rs::session::log_file::discover(&root, "journal").unwrap();
     assert!(!logs.is_empty());
     assert!(root.join(".key").is_file());
