@@ -167,7 +167,7 @@ fn bound(response: &ModelResponse) -> Option<&str> {
 }
 
 /// The host tags of one recorded reply that decide whether its private parts may replay.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct ReplyTag {
     binding: Option<String>,
     contract: Option<String>,

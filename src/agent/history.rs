@@ -21,22 +21,24 @@ use std::sync::{Arc, OnceLock};
 
 /// What the budget and admission checks need to know about each request, kept so they do
 /// not read the saved prefix again.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Entry {
     /// Estimated bytes of the request's quoted send projection.
     quoted: usize,
     /// Estimated bytes of the unquoted request, as the memory profile reports them.
     raw: usize,
-    /// The request carries a model reply.
-    reply: bool,
+    /// How many model replies the request carries.
+    replies: usize,
     tool_return: bool,
-    /// The host tags of each reply in the request.
-    replies: Vec<send_projection::ReplyTag>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Shape {
     entries: Vec<Entry>,
+    /// The position in `tags` of each reply's host tags, in history order.
+    replies: Vec<usize>,
+    /// Each distinct tag once: a long history repeats a few of them.
+    tags: Vec<send_projection::ReplyTag>,
 }
 
 impl Shape {
@@ -63,23 +65,40 @@ impl Shape {
     }
 
     fn push_sized(&mut self, request: &ModelRequest, quoted: usize) {
-        let has = |wanted: fn(&ModelRequestPart) -> bool| request.parts.iter().any(wanted);
+        let known = self.replies.len();
+        for part in &request.parts {
+            if let ModelRequestPart::ModelResponse(response) = part {
+                self.push_tag(send_projection::ReplyTag::of(response));
+            }
+        }
         self.entries.push(Entry {
             quoted,
             raw: request_budget::estimate_one_request(request),
-            reply: has(|part| matches!(part, ModelRequestPart::ModelResponse(_))),
-            tool_return: has(|part| matches!(part, ModelRequestPart::ToolReturn(_))),
-            replies: request
+            replies: self.replies.len() - known,
+            tool_return: request
                 .parts
                 .iter()
-                .filter_map(|part| match part {
-                    ModelRequestPart::ModelResponse(response) => {
-                        Some(send_projection::ReplyTag::of(response))
-                    }
-                    _ => None,
-                })
-                .collect(),
+                .any(|part| matches!(part, ModelRequestPart::ToolReturn(_))),
         });
+    }
+
+    fn push_tag(&mut self, tag: send_projection::ReplyTag) {
+        let known = self.tags.iter().position(|seen| *seen == tag);
+        self.replies.push(known.unwrap_or(self.tags.len()));
+        if known.is_none() {
+            self.tags.push(tag);
+        }
+    }
+
+    fn pop(&mut self) {
+        if let Some(entry) = self.entries.pop() {
+            self.replies.truncate(self.replies.len() - entry.replies);
+        }
+    }
+
+    /// The host tags of every reply, in history order.
+    fn reply_tags(&self) -> impl Iterator<Item = &send_projection::ReplyTag> {
+        self.replies.iter().map(|&index| &self.tags[index])
     }
 
     pub(super) fn len(&self) -> usize {
@@ -111,7 +130,9 @@ impl Shape {
     }
 
     pub(super) fn is_reply(&self, index: usize) -> bool {
-        self.entries.get(index).is_some_and(|entry| entry.reply)
+        self.entries
+            .get(index)
+            .is_some_and(|entry| entry.replies > 0)
     }
 
     pub(super) fn quoted_at(&self, index: usize) -> usize {
@@ -239,7 +260,7 @@ impl History {
     /// Takes back the newest request while it is still unsaved.
     pub(super) fn pop_pending(&mut self) {
         if self.pending.pop().is_some() {
-            self.shape.entries.pop();
+            self.shape.pop();
         }
     }
 
@@ -452,7 +473,7 @@ impl SavedFeed {
             return Err(StoreError::Stale);
         }
         let plan = send_projection::Plan::new(
-            self.shape.entries.iter().flat_map(|entry| &entry.replies),
+            self.shape.reply_tags(),
             target,
             &format!("{}:{}", store.session_id, store.journal_id()),
             contract,
@@ -647,6 +668,35 @@ mod tests {
                 crate::adapter::user_request(&format!("prompt {index} {}", "x".repeat(64)))
             })
             .collect()
+    }
+
+    fn tagged_reply(contract: &str) -> ModelRequest {
+        let mut response = serdes_ai::core::ModelResponse::text("answer");
+        response.vendor_details = Some(serde_json::json!({ "host_render_contract": contract }));
+        let mut request = ModelRequest::new();
+        request
+            .parts
+            .push(ModelRequestPart::ModelResponse(response.into()));
+        request
+    }
+
+    #[test]
+    fn a_shape_keeps_each_distinct_reply_tag_once_and_in_order() {
+        let mut requests = prompts(1);
+        requests.extend(["a", "a", "b", "a"].map(tagged_reply));
+        let mut shape = Shape::of(&requests);
+        let matches = |shape: &Shape, contracts: &[&str]| {
+            let wanted = contracts
+                .iter()
+                .map(|contract| Shape::of(&[tagged_reply(contract)]).tags.remove(0));
+            shape.reply_tags().cloned().eq(wanted)
+        };
+        assert_eq!(shape.tags.len(), 2);
+        assert!(!shape.is_reply(0));
+        assert!(shape.is_reply(4));
+        assert!(matches(&shape, &["a", "a", "b", "a"]));
+        shape.pop();
+        assert!(matches(&shape, &["a", "a", "b"]));
     }
 
     fn texts(source: &mut dyn RecordSource) -> Result<Vec<String>, SourceError> {
