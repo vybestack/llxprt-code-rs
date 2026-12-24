@@ -3,7 +3,7 @@ fn explicit_local_source_failure_does_not_load_native_keychain() {
     let root = tempfile::tempdir().unwrap();
     let home = ConfigHomeRoot::for_test(root.path().canonicalize().unwrap()).unwrap();
     let error = select_credential_source(&home, true, false)
-        .load(&FixedClock(1_000))
+        .load("default", &FixedClock(1_000))
         .unwrap_err();
     assert!(error.to_string().contains("--localoauth --oauth-login"));
     assert!(!error.to_string().contains("keychain"));
@@ -38,7 +38,7 @@ struct InMemorySource {
 }
 
 impl CredentialSource for InMemorySource {
-    fn load(&self, _clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn load(&self, _bucket: &str, _clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Err(CredentialError::remediation())
     }
@@ -76,7 +76,7 @@ fn production_registration_slice_is_exact_and_typed() {
         .iter()
         .map(|registration| registration.target)
         .collect::<Vec<_>>();
-    assert_eq!(targets.len(), 7);
+    assert_eq!(targets.len(), 10);
     assert!(targets.contains(&ModelTarget {
         provider: ProviderId::Anthropic,
         api: ModelApi::AnthropicMessages,
@@ -87,6 +87,17 @@ fn production_registration_slice_is_exact_and_typed() {
         api: ModelApi::Responses,
         transport: TransportKind::Http,
     }));
+    for provider in [
+        ProviderId::OpenRouter,
+        ProviderId::LmStudio,
+        ProviderId::Fireworks,
+    ] {
+        assert!(targets.contains(&ModelTarget {
+            provider,
+            api: ModelApi::ChatCompletions,
+            transport: TransportKind::Http,
+        }));
+    }
     assert!(targets.contains(&ModelTarget {
         provider: ProviderId::OpenAiResponses,
         api: ModelApi::Responses,
@@ -116,7 +127,7 @@ fn test_constructor_injects_all_dependencies_and_one_root() {
     assert_eq!(dependencies.registrations(), TEST_REGISTRATIONS);
     assert!(dependencies
         .credential_source()
-        .load(dependencies.clock())
+        .load("default", dependencies.clock())
         .is_err());
 }
 

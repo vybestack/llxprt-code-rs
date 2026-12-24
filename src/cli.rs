@@ -11,15 +11,15 @@ use crate::model::{ProfileResolver, ResolveOutcome};
 use crate::model_api::dependencies::RuntimeDependencies;
 use crate::model_api::registry::construct_backend;
 use crate::profile::{Profile, RedactedUrl};
-use crate::session::load_session_store_in;
 use crate::session::SessionId;
+use crate::session::SessionStore;
 use crate::settings::Settings;
 use clap::Parser;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
 pub(crate) mod run;
-pub use run::{run_discussion, run_profiled};
+pub use run::{run_discussion, run_guarded, run_profiled};
 
 /// Read-only capability document. This build loads only the current store format.
 pub fn session_state_versions() -> serde_json::Value {
@@ -29,10 +29,29 @@ pub fn session_state_versions() -> serde_json::Value {
 /// Re-exported exit code type (defined in the leaf `envelope` module).
 pub use crate::envelope::Code;
 
-/// Perform an explicitly selected filesystem OAuth login without resolving a profile or prompt.
-pub fn local_oauth_login() -> Result<(), AppError> {
-    crate::model_api::local_oauth::login()
-        .map_err(|error| AppError::new(Code::Config, "local-oauth", error))
+/// Sign in to Codex without resolving a profile or prompt, and name the store used.
+pub fn oauth_login(localoauth: bool, bucket: &str) -> Result<&'static str, AppError> {
+    let usage = |message: String| AppError::new(Code::Usage, "oauth-bucket", message);
+    crate::profile::validate_bucket_name(bucket)
+        .map_err(|problem| usage(format!("--oauth-bucket {problem}")))?;
+    if localoauth {
+        if bucket != "default" {
+            return Err(usage(
+                "--localoauth supports only the single 'default' bucket".to_owned(),
+            ));
+        }
+        crate::model_api::local_oauth::login()
+            .map_err(|error| AppError::new(Code::Config, "local-oauth", error))?;
+        return Ok("local");
+    }
+    #[cfg(target_os = "macos")]
+    let result = crate::model_api::macos_keychain::login(bucket);
+    #[cfg(not(target_os = "macos"))]
+    let result =
+        Err("the keychain store requires macOS; run --localoauth --oauth-login".to_owned());
+    result
+        .map(|()| "keychain")
+        .map_err(|error| AppError::new(Code::Config, "oauth-login", error))
 }
 
 /// The maximum number of bytes read from stdin before the prompt is rejected. The cap is
@@ -113,9 +132,21 @@ pub struct Args {
     #[arg(long)]
     pub localoauth: bool,
 
-    /// Sign in using device authorization and save locally, then exit. Requires --localoauth.
-    #[arg(long, requires = "localoauth", conflicts_with_all = ["prompt", "print_config", "mem_profile"])]
+    /// Sign in using device authorization and exit. Saves to the macOS keychain
+    /// by default, or to filesystem storage with --localoauth.
+    #[arg(long, conflicts_with_all = ["prompt", "print_config", "mem_profile"])]
     pub oauth_login: bool,
+
+    /// Bucket to sign in to with --oauth-login. Defaults to 'default'. The
+    /// filesystem store supports only 'default'; the keychain supports any
+    /// valid bucket name.
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "oauth_login",
+        default_value = "default"
+    )]
+    pub oauth_bucket: String,
 
     /// Explicit opt-in to register the run_shell_command tool.
     #[arg(long)]
@@ -337,80 +368,28 @@ fn profile_event(
     }
 }
 
-/// Durable context facts re-read from the session directory after the run.
-struct ContextDeclaration {
-    terminal_outcome: Option<String>,
-    preserved: Vec<String>,
-}
-
-/// Best-effort re-read of `context/manifest.json`, published by the session store.
-///
-/// The agent owns the run; the envelope only reports what the store already committed,
-/// so a missing or unreadable manifest changes nothing about the reported outcome.
-fn context_declaration(session_dir: &std::path::Path) -> ContextDeclaration {
-    let mut declared = ContextDeclaration {
-        terminal_outcome: None,
-        preserved: Vec::new(),
-    };
-    // Both readable locations are consulted independently: the manifest keeps
-    // supplying `preserved`, while the best-effort marker the store drops beside
-    // the session when only `context/` is unwritable wins for `quiesce`.
-    // Both live in the active journal, which a pressure rollover may have replaced
-    // during the run. An unreadable locator declares nothing.
-    let read = |path: std::path::PathBuf| {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-    };
-    let journal_dir = crate::session::active_journal_dir(session_dir);
-    let manifest = journal_dir
-        .as_deref()
-        .and_then(|dir| read(crate::session::context_artifact_dir(dir).join("manifest.json")));
-    let marker = journal_dir
-        .as_deref()
-        .and_then(|dir| read(dir.join("context-quiesce.json")));
-    if let Some(value) = &marker {
-        if let Some(outcome) = value.get("quiesce").and_then(serde_json::Value::as_str) {
-            if !outcome.is_empty() {
-                declared.terminal_outcome = Some(outcome.to_string());
-            }
+/// Kept separate from RunOutcome so errors retain the same lock through stdout.
+#[derive(Default)]
+pub struct RunGuard(Option<SessionStore>);
+impl RunGuard {
+    pub fn profile_sample(&self) -> crate::memory_profile::EventData {
+        crate::memory_profile::EventData {
+            journal_io: self.0.as_ref().map(SessionStore::io),
+            ..Default::default()
         }
     }
-    // Without a marker the manifest's own quiesce verdict still counts.
-    if declared.terminal_outcome.is_none() {
-        if let Some(value) = &manifest {
-            if let Some(outcome) = value.get("quiesce").and_then(serde_json::Value::as_str) {
-                if !outcome.is_empty() {
-                    declared.terminal_outcome = Some(outcome.to_string());
-                }
-            }
-        }
+    pub fn json(
+        &self,
+        outcome: &Result<RunOutcome, AppError>,
+        session_id: &str,
+    ) -> serde_json::Value {
+        let checkpoint = self.0.as_ref().and_then(|s| {
+            s.log()
+                .ok()
+                .map(|log| log.head().context.checkpoint.clone())
+        });
+        envelope_with_context(outcome, session_id, checkpoint.unwrap_or_default()).to_value()
     }
-    // A normal policy terminal is considered only after both quiesce locations.
-    if declared.terminal_outcome.is_none() {
-        for value in [&marker, &manifest].into_iter().flatten() {
-            if let Some(outcome) = value
-                .get("terminal_outcome")
-                .and_then(serde_json::Value::as_str)
-            {
-                if !outcome.is_empty() {
-                    declared.terminal_outcome = Some(outcome.to_string());
-                    break;
-                }
-            }
-        }
-    }
-    let preserved_from = manifest.as_ref().or(marker.as_ref());
-    if let Some(value) = preserved_from {
-        if let Some(spans) = value.get("preserved").and_then(serde_json::Value::as_array) {
-            declared.preserved = spans
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect();
-        }
-    }
-    declared
 }
 
 /// Construct a typed outcome envelope with the final session identity.
@@ -418,10 +397,31 @@ fn context_declaration(session_dir: &std::path::Path) -> ContextDeclaration {
 /// `error_session_id` supplies identity only when `outcome` is an error. For successful
 /// outcomes a debug-only assertion checks that it agrees with [`RunOutcome`]'s validated session.
 pub fn envelope(outcome: &Result<RunOutcome, AppError>, error_session_id: &str) -> Envelope {
+    envelope_with_context(outcome, error_session_id, Default::default())
+}
+fn profiling_envelope(error_session_id: &str, error: &AppError) -> Envelope {
+    let mut envelope = Envelope::profiling_error(
+        error_session_id,
+        error.message.clone(),
+        error.profiling_stage.unwrap_or("sample"),
+        error.session_status.as_deref().unwrap_or("ok"),
+    );
+    if let Envelope::Error(detail) = &mut envelope {
+        detail.error.retry_attempts = error.retry_attempts();
+        detail.telemetry = error.telemetry().cloned().map(Box::new);
+    }
+    envelope
+}
+
+fn envelope_with_context(
+    outcome: &Result<RunOutcome, AppError>,
+    error_session_id: &str,
+    declared: crate::session::log_file::ContextCheckpoint,
+) -> Envelope {
+    use crate::context_policy::progress::TerminalOutcome;
     let mut envelope = match outcome {
         Ok(o) => {
             debug_assert_eq!(error_session_id, o.session.id);
-            let declared = context_declaration(&o.session_dir);
             let summary = if declared.preserved.is_empty() {
                 o.run.summary.clone()
             } else {
@@ -450,22 +450,19 @@ pub fn envelope(outcome: &Result<RunOutcome, AppError>, error_session_id: &str) 
                 retry_attempts: o.run.retry_attempts,
                 prompt_digest: o.run.prompt_digest.clone(),
                 output_caps: o.output_caps,
-                terminal_outcome: declared.terminal_outcome,
+                terminal_outcome: declared.quiesce.or_else(|| {
+                    declared.terminal.map(|t| {
+                        match t {
+                            TerminalOutcome::Disarmed => "disarmed",
+                            TerminalOutcome::WrapUp => "wrap_up",
+                            TerminalOutcome::Quiesced => "quiesced",
+                        }
+                        .to_owned()
+                    })
+                }),
             })
         }
-        Err(error) if error.code == Code::Profiling => {
-            let mut envelope = Envelope::profiling_error(
-                error_session_id,
-                error.message.clone(),
-                error.profiling_stage.unwrap_or("sample"),
-                error.session_status.as_deref().unwrap_or("ok"),
-            );
-            if let Envelope::Error(detail) = &mut envelope {
-                detail.error.retry_attempts = error.retry_attempts();
-                detail.telemetry = error.telemetry().cloned().map(Box::new);
-            }
-            envelope
-        }
+        Err(error) if error.code == Code::Profiling => profiling_envelope(error_session_id, error),
         Err(error) => {
             let mut envelope = Envelope::error(
                 error_session_id,

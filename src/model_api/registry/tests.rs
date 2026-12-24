@@ -85,7 +85,7 @@ struct InMemorySource {
 }
 
 impl CredentialSource for InMemorySource {
-    fn load(&self, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn load(&self, _bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         parse_credential(
             br#"{"access_token":"token-value","account_id":"account-value","expiry":1031,"token_type":"Bearer"}"#,
@@ -102,10 +102,19 @@ fn codex_transport_identity_is_fixed() {
     );
     assert_eq!(
         draft.endpoint().responses_url(),
-        "https://chatgpt.com/backend-api/codex/responses"
+        "wss://chatgpt.com/backend-api/codex/responses"
     );
     assert_eq!(CODEX_RESPONSES_BETA, "responses=experimental");
     assert_eq!(ORIGINATOR, "llxprt-code");
+}
+
+#[test]
+fn codex_cache_key_is_also_sent_as_the_session_id_header() {
+    assert_eq!(
+        super::codex_cache_affinity(Some("session-a".into())),
+        Some(("session_id", "session-a".to_string()))
+    );
+    assert_eq!(super::codex_cache_affinity(None), None);
 }
 
 #[test]
@@ -434,7 +443,7 @@ fn codex_settings_forward_the_profile_output_bound() {
     assert_eq!(settings.top_p, profile.model_params.top_p);
     assert_eq!(settings.timeout, Some(std::time::Duration::from_secs(900)));
     crate::limits::validate_timeout(settings.timeout)
-        .expect("900s Codex timeout must clear the lease bound");
+        .expect("900s Codex timeout must fit the request limit");
 }
 
 #[test]
@@ -475,17 +484,20 @@ fn request_timeout_codex_consumes_provider_timeout_data() {
     let settings = codex_model_settings(&profile);
     assert_eq!(settings.timeout, Some(std::time::Duration::from_secs(120)));
     crate::limits::validate_timeout(settings.timeout)
-        .expect("120s Codex timeout must clear the lease bound");
+        .expect("120s Codex timeout must fit the request limit");
 }
 
 #[test]
-fn request_timeout_at_lease_margin_still_fails_validation() {
-    // A resolved timeout at/above lease minus the margin is refused by the leaf the
-    // registry enforces for every provider.
-    let high = std::time::Duration::from_secs(3600);
-    let error =
-        crate::limits::validate_timeout(Some(high)).expect_err("3600s must exceed the lease bound");
-    assert!(error.contains("session lease"), "{error}");
+fn request_timeout_at_explicit_limit_fails_validation() {
+    use crate::limits::validate_timeout;
+    use std::time::Duration;
+    // A stock local profile waits an hour for a slow first token.
+    validate_timeout(Some(Duration::from_secs(3600))).unwrap();
+    validate_timeout(Some(Duration::from_secs(86_399))).unwrap();
+    assert_eq!(
+        validate_timeout(Some(Duration::from_secs(86_400))).unwrap_err(),
+        "request timeout 86400s must be below 86400s"
+    );
 }
 
 #[test]

@@ -21,7 +21,7 @@ fn forced_summary_reclaims_observed_results_without_releasing_latest() {
     ]));
     let agent =
         CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().to_path_buf(), false)
-            .with_context_limit(Some(16_000));
+            .with_context_limit(Some(20_000));
     assert_eq!(agent.run(&store, &reserved).unwrap().tool_count, 3);
     let requests = backend.requests.lock().unwrap();
     let final_request = requests.last().unwrap();
@@ -29,8 +29,13 @@ fn forced_summary_reclaims_observed_results_without_releasing_latest() {
         .iter()
         .flat_map(|r| r.tool_returns())
         .collect();
-    assert!(super::quoted_payload(returns[0]).contains("CTXDIGEST v1"));
-    assert!(super::quoted_payload(returns[2]).contains("evidence line"));
+    assert!(returns.len() < 3, "older reads are in the summary");
+    let latest = returns.last().unwrap();
+    assert_eq!(latest.tool_call_id.as_deref(), Some("r3"));
+    assert!(super::quoted_payload(latest).contains("evidence line"));
+    assert!(serde_json::to_string(final_request)
+        .unwrap()
+        .contains("scripted summary"));
     assert!(serde_json::to_string(final_request)
         .unwrap()
         .contains("Provide your final plain-text summary"));
@@ -53,17 +58,19 @@ fn compaction_does_not_refund_live_output_usage_under_backpressure() {
     ]));
     let agent =
         CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().to_path_buf(), false)
-            .with_context_limit(Some(16_000))
+            .with_context_limit(Some(20_000))
             .with_output_caps(OutputCaps {
                 shell: 16_000,
                 tool: 16_000,
                 turn: 45_000,
             });
+    let original_id = store.journal_id();
     let run = agent.run(&store, &reserved).unwrap();
     assert_eq!(run.tool_count, 4);
+    drop(store);
     let active =
         SessionStore::load(&SessionId::parse("compaction-output-backpressure").unwrap()).unwrap();
-    assert_ne!(active.journal_id(), store.journal_id());
+    assert_ne!(active.journal_id(), original_id);
     assert_eq!(active.generation(), 1);
     let store = active;
     let state = store.snapshot().unwrap();

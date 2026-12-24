@@ -162,7 +162,7 @@ fn emission_matches_model_ingress_and_read_only_lookback() {
         .find(|message| message["role"] == "tool")
         .unwrap();
     assert_eq!(environment_result(model_result), result);
-    let session_dir = temp.path().join("code-rs-sessions/demo");
+    let session_dir = temp.path().join("code-rs-sessions");
     let before = snapshot(&session_dir);
     let lookback = bin(temp.path())
         .args(["transcript", "--session", "demo", "--json"])
@@ -270,7 +270,7 @@ fn bulk_live_result_is_exact_quoted_payload_while_lookback_is_durable() {
     let live = event["result"].as_str().unwrap();
     assert!(!live.starts_with("CTXDIGEST"));
     assert!(live.contains("hello [redacted]"));
-    let session_dir = root.path().join("code-rs-sessions/demo");
+    let session_dir = root.path().join("code-rs-sessions");
     let before = snapshot(&session_dir);
     let lookback = bin(root.path())
         .args(["transcript", "--session", "demo", "--json"])
@@ -410,7 +410,7 @@ fn charged_naming_then_bulk_read_match_wire_and_durable_order() {
         assert_eq!(event["id"], message["tool_call_id"]);
         assert_eq!(event["result"], environment_result(message));
     }
-    let directory = root.path().join("code-rs-sessions/demo");
+    let directory = root.path().join("code-rs-sessions");
     let before = snapshot(&directory);
     let look = bin(root.path())
         .args(["transcript", "--session", "demo", "--json"])

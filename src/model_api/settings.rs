@@ -1,6 +1,6 @@
 use serdes_ai_responses::types::ReasoningSettings;
 
-const CODEX_RESPONSES_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
+const CODEX_RESPONSES_ENDPOINT: &str = "wss://chatgpt.com/backend-api/codex/responses";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CodexEndpointIdentity {
@@ -8,9 +8,9 @@ pub(crate) enum CodexEndpointIdentity {
 }
 
 impl CodexEndpointIdentity {
-    /// The scheme of this URL selects the vendored client's transport; the
-    /// WebSocket transport stays available by switching the registration row
-    /// and this constant back to `wss://`.
+    /// The `wss` scheme selects the vendored client's WebSocket transport, which
+    /// falls back to HTTP on the same path when a handshake fails for a reason
+    /// other than authorization.
     pub(crate) fn responses_url(self) -> &'static str {
         match self {
             Self::Production => CODEX_RESPONSES_ENDPOINT,

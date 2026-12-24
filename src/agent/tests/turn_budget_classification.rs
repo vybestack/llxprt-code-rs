@@ -49,6 +49,16 @@ fn turn_byte_caps_keep_their_keys_messages_and_exit_status() {
         let error = turn
             .enforce_turn_caps(assistant, args, output, &store, &reserved, &[])
             .unwrap_err();
+        // The driver owns the terminal append, including failure telemetry.
+        let error = agent
+            .close_run(
+                &store,
+                &reserved,
+                Err(error),
+                turn.snapshot_observations(&store),
+                None,
+            )
+            .unwrap_err();
         assert_eq!(error.key, "turn-budget");
         assert_eq!(error.message, message);
         assert_eq!(error.code, Code::Turn);

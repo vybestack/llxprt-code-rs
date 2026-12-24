@@ -54,7 +54,9 @@ fn mixed_naming_and_bulk_read_keep_live_bytes_but_reopen_digest_only() {
     );
     assert!(!live.contains("CTXDIGEST"));
     drop(batches);
-    let state = SessionStore::load(&id).unwrap().snapshot().unwrap();
+    drop(store);
+    let store = SessionStore::load(&id).unwrap();
+    let state = store.snapshot().unwrap();
     let records = &store
         .read_archived_round(&state.branches[0].branch_id, 0)
         .unwrap()
@@ -97,7 +99,9 @@ fn output_exhaustion_keeps_charged_naming_prefix_and_never_executes_suffix() {
     assert_eq!(agent.run(&store, &reserved).unwrap_err().key, "limit");
     assert_eq!(agent.model_calls(), 1);
     assert!(!cwd.path().join("must-not-exist").exists());
-    let state = SessionStore::load(&id).unwrap().snapshot().unwrap();
+    drop(store);
+    let store = SessionStore::load(&id).unwrap();
+    let state = store.snapshot().unwrap();
     let branch = &state.branches[0];
     assert_eq!(branch.lifecycle, Lifecycle::Failed);
     assert_eq!(branch.round_count, 1);

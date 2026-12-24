@@ -620,23 +620,16 @@ fn rate_and_unwritable_quiesce_are_distinct_terminals_and_both_recover() {
         "the rate terminal must differ from the write-failure terminal"
     );
 
-    // Both terminals survive the recovery mapping unchanged.
-    assert_eq!(
-        crate::session::context_recover::recover_terminal_outcome(Some("quiesce_rate".to_string())),
-        Some("quiesce_rate")
-    );
-    assert_eq!(
-        crate::session::context_recover::recover_terminal_outcome(Some(
-            "quiesce_unwritable".to_string()
-        )),
-        Some("quiesce_unwritable")
-    );
-    // A name nobody records is left unset rather than rewritten.
-    assert_eq!(
-        crate::session::context_recover::recover_terminal_outcome(Some("made-up".to_string())),
-        None
-    );
-
+    // The two distinct reasons must survive checkpoint encoding.
+    for reason in ["quiesce_rate", "quiesce_unwritable"] {
+        let checkpoint = crate::session::log_file::ContextCheckpoint {
+            quiesce: Some(reason.into()),
+            ..Default::default()
+        };
+        let decoded: crate::session::log_file::ContextCheckpoint =
+            serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        assert_eq!(decoded.quiesce.as_deref(), Some(reason));
+    }
     // wrap_up refuses only the unwritable branch: a session that hit the rate
     // ceiling can still be finalized when the store is writable and the
     // wrap-up fits, which is what makes the two terminals honest.

@@ -14,6 +14,8 @@ pub fn coding_system_prompt(
     agent_prompt(cwd, reasoning, shell_on, tool_budget).text
 }
 
+pub(super) const AGENT_INTRO: &str = "You are a coding agent working in ";
+
 pub(crate) struct AgentPrompt {
     pub text: String,
     policy_end: usize,
@@ -55,10 +57,7 @@ Git worktree safety: worktree creation requires confirmed terminal success; a ti
         ),
         None => "\nTool budget: no fixed tool-call limit this task (round and size caps still apply).".to_string(),
     };
-    let mut text = format!(
-        "You are a coding agent working in {}.\n{shell_note}",
-        cwd.display()
-    );
+    let mut text = format!("{AGENT_INTRO}{}.\n{shell_note}", cwd.display());
     let policy_end = text.len();
     text.push_str(&reasoning_note);
     text.push_str(&budget_note);

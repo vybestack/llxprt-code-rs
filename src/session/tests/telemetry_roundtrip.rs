@@ -25,8 +25,10 @@ fn failed_turn_float_telemetry_reopens_retries_and_reads_transcript() {
         telemetry.rounds[0].tok_s.unwrap().to_bits(),
         24.665257223396758_f64.to_bits()
     );
-    store.record_telemetry(&reserved, &telemetry).unwrap();
-    store.fail(&reserved, "server_is_overloaded", &[]).unwrap();
+
+    store
+        .fail(&reserved, "server_is_overloaded", &telemetry)
+        .unwrap();
     drop(store);
 
     let reader = SessionStore::load_at(&session, root.path()).unwrap();
@@ -41,7 +43,7 @@ fn failed_turn_float_telemetry_reopens_retries_and_reads_transcript() {
         .unwrap();
     assert!(retry.retry);
     reader
-        .finalize(
+        .finish(
             &retry,
             "recovered",
             &[RoundRecord {
@@ -63,3 +65,6 @@ fn failed_turn_float_telemetry_reopens_retries_and_reads_transcript() {
         serde_json::to_vec(&telemetry).unwrap()
     );
 }
+
+#[cfg(test)]
+use crate::log_fixture::Fixture;

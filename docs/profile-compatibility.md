@@ -35,16 +35,33 @@ transcript on every round, force `store: false`, and never send `previous_respon
 paths are limited to an origin, `/v1`, `/responses`, or `/v1/responses`, with one optional trailing
 slash.
 
-Responses reasoning requires `reasoning.enabled: true`, effort `low`, `medium`, or `high`, and
-summary `concise`, `detailed`, or `auto`. Optional `text.verbosity` uses the same three levels.
+Responses reasoning requires `reasoning.enabled: true`, effort `none`, `minimal`, `low`,
+`medium`, `high`, `xhigh`, or `max`, and summary `concise`, `detailed`, or `auto`. The provider
+decides which efforts a model accepts. Optional `text.verbosity` is `low`, `medium`, or `high`.
 Omitted `prompt-caching`, `1h`, and `24h` send the validated session label as
 `prompt_cache_key` with retention `24h`; `off` omits both fields. Session labels therefore leave
 the process in cached mode and must not contain project or secret information. The literal
-`default` is used when the CLI session option is omitted. OpenAI Chat and Codex HTTP also
+`default` is used when the CLI session option is omitted. OpenAI Chat and Codex also
 use the session label as a cache routing key unless caching is `off`, without using it
-for response continuation. Codex sends neither a session header nor a retention request.
+for response continuation. Codex also sends the label as the `session_id` header, and sends
+no retention request.
 See [stateless prompt caching](prompt-caching.md) for prefix invariants and truthful usage
 accounting. Provider/model selection and the configured context/reasoning policy are unchanged.
+
+## Compression settings
+
+Every provider reads the same two `ephemeralSettings` besides `context-limit`:
+
+- `compression-threshold` is the share of the context limit a request may reach before
+  the session is compressed. It is a number above 0 and at most 1. The default is 0.85.
+- `compression.profile` names the profile whose model writes the summary. The default is
+  the session's own profile and model.
+
+A named profile that is missing, malformed or without the key its endpoint needs stops
+the run at startup with the error code `compression-profile`. A summary call that fails
+stops the turn, and the session stays as it was. `compression.strategy` and the
+`compression.density.*` keys have no effect here. See
+[session storage](session-storage.md) for what a compression writes to disk.
 
 ## Disabled tool settings (issue 253)
 
@@ -64,8 +81,8 @@ TypeScript inputs, not aliases accepted by this Rust runtime.
 
 Codex `context-limit` is a positive JSON integer, preserved as the agent's configured
 context budget rather than constrained to a single model window. Zero and other types
-reject. Enabled reasoning accepts `low`, `medium`, or `high` (the existing Responses
-effort levels); the configured value is projected onto the Codex HTTP request with
+reject. Enabled reasoning accepts the same effort levels as public OpenAI Responses;
+the configured value is projected onto the Codex request with
 summary `auto`. Disabled reasoning still requires effort and summary to be omitted.
 
 The current `astramedium` shape includes host image-resize settings.
@@ -316,12 +333,10 @@ provider policy reassigns request or turn deadlines.
 | `gptfirst.json` | fixed unsupported-load-balancing diagnostic |
 | `opusfirst.json` | fixed unsupported-load-balancing diagnostic |
 
-## Unsupported-provider shapes (5 groups; exact provider-resolution rejection)
+## Unsupported-provider shapes (3 groups; exact provider-resolution rejection)
 
 | provider | files | reason |
 | --- | --- | --- |
-| `Fireworks` | `fireworkskimi.json`, `fireworkskimioai.json` | exact provider-resolution rejection |
-| `LM Studio` | `ollamanorth.json`, `ornith-lmstudio.json`, `smol3-mlx-lmstudio.json`, `smol3.json` | exact provider-resolution rejection |
 | `claudecode` | `opus5.json`, `opusthinking.json`, `opusthinkingbucketed.json` | exact provider-resolution rejection |
 | `gemini` | `flash3.json`, `geminimaria.json` | exact provider-resolution rejection |
 | `google` | `google-profile.json`, `test-env.json` | exact provider-resolution rejection |
@@ -350,10 +365,10 @@ provider policy reassigns request or turn deadlines.
 | `loadbalancer.opusfirst.synthetic.json` | load-balancer-shape | fixed unsupported-load-balancing diagnostic |
 | `ollamakimi.standard-summary.synthetic.json` | named-staged-case | named plan disposition per profile-compatibility.md |
 | `ollamakimi.without-auth-key-name.synthetic.json` | named-staged-case | named plan disposition per profile-compatibility.md |
+| `supported.fireworks.synthetic.json` | supported-chat-provider-shape | Fireworks Chat Completions target resolves offline |
+| `supported.lm-studio.synthetic.json` | supported-chat-provider-shape | LM Studio Chat Completions target resolves offline |
 | `unsupported.bedrock.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
 | `unsupported.claudecode.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
-| `unsupported.fireworks.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
 | `unsupported.gemini.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
 | `unsupported.google.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
-| `unsupported.lm-studio.synthetic.json` | unsupported-provider-shape | exact provider-resolution rejection |
 | `zai.anthropic.synthetic.json` | anthropic-messages-shape | Anthropic Messages target resolves offline |

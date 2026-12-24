@@ -181,12 +181,12 @@ fn sigterm_during_provider_request_keeps_existing_signal_exit_semantics() {
     let output = finish(child);
     assert_eq!(output.status.code(), Some(128 + libc::SIGTERM));
     // Signal cancellation exits immediately, unlike a budget failure; it does not
-    // manufacture a completed/failed transcript. The session lease is reclaimed later.
+    // manufacture a completed/failed transcript. The unmatched send is interrupted.
     let store =
         SessionStore::load_at(&SessionId::parse("deadline").unwrap(), f.root.path()).unwrap();
     assert_eq!(
         store.snapshot().unwrap().branches[0].lifecycle,
-        Lifecycle::Pending
+        Lifecycle::Interrupted
     );
 }
 

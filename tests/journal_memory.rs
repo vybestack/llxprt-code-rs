@@ -31,7 +31,7 @@ fn profile_counts_real_allocations_at_each_boundary() {
 
 #[test]
 fn two_post_oracle_reopens_the_same_selected_lineage() {
-    fixed_pairs("wire", &[1], 1, |_, pairs| assert_eq!(pairs.len(), 1));
+    fixed_pairs("wire", &[1, 8], 1, check_fixed);
 }
 
 #[test]
@@ -45,19 +45,22 @@ fn reduced_retained_control() {
 #[ignore = "release matrix: real CLI processes and native stores"]
 fn inactive_siblings_keep_heap_and_io_flat() {
     require_release();
-    fixed_pairs("fixed", &[40, 80, 161, 640], 5, check_fixed);
+    fixed_pairs("fixed", DEPTHS, 5, check_fixed);
 }
 
 #[test]
 #[ignore = "release matrix: tune selected input with host telemetry"]
 fn active_input_scaling() {
     require_release();
-    for provider in ["openai", "openai-responses", "anthropic"] {
-        active_pairs(provider, &[32768, 131072, 245760], 5);
+    // Anthropic joins once its OAuth route is ported (#439).
+    for provider in ["openai", "openai-responses"] {
+        // The largest input stays under the default compression threshold of the window.
+        active_pairs(provider, &[32768, 131072, 212992], 5);
     }
 }
 
 const KIB: u64 = 1024;
+const SLACK: u64 = 8192;
 const LIVE: &str = "heap_live_bytes";
 const PEAK: &str = "heap_interval_peak_live_bytes";
 
@@ -159,7 +162,9 @@ fn active_pairs(provider: &'static str, targets: &[u64], repeats: usize) {
     for &target in targets {
         // Tune with host counts on native history, not bytes on the wire or
         // simulated provider usage. Leave space for the encoded record envelope.
-        while tokens + 1024 < target {
+        // Each padding turn also adds a tool exchange of about 4K tokens, so
+        // stop at the last turn that stays under the target.
+        'tune: while tokens + SLACK < target {
             turn += 1;
             let mut padding = 7168;
             loop {
@@ -185,7 +190,9 @@ fn active_pairs(provider: &'static str, targets: &[u64], repeats: usize) {
                     next
                 };
                 if achieved > target {
-                    assert!(padding > 1, "cannot tune {target} with these record sizes");
+                    if padding == 1 {
+                        break 'tune;
+                    }
                     padding = padding
                         .saturating_sub(((achieved - target) * 3) as usize)
                         .max(1);
@@ -214,14 +221,14 @@ fn active_pairs(provider: &'static str, targets: &[u64], repeats: usize) {
             for round in sample.telemetry["rounds"].as_array().unwrap() {
                 let estimated = round["request_token_estimate"].as_u64().unwrap();
                 assert!(
-                    target.abs_diff(estimated) <= 1024,
+                    estimated <= target && target - estimated <= SLACK,
                     "target {target} actual {estimated}"
                 );
                 assert!(estimated + 4096 <= 262144);
             }
             let body = std::str::from_utf8(&sample.posts[0]).unwrap();
             assert!(body.contains("report pad-1."));
-            assert!(!body.contains("Context checkpoint:"));
+            assert!(sample.summaries.is_empty());
             samples.push(sample);
         }
         if i % 2 != 0 {
@@ -235,7 +242,7 @@ fn active_pairs(provider: &'static str, targets: &[u64], repeats: usize) {
             &pairs,
             "active pre-POST",
             |s| s.phase("model_call_before")[i][LIVE].as_u64().unwrap(),
-            512 * KIB,
+            96 * KIB,
             &mut failures,
         );
         growth(
@@ -259,7 +266,7 @@ fn reduced_active_control() {
 }
 
 #[test]
-#[ignore = "cold CLI pressure sequence: requires promotion instrumentation for acceptance"]
+#[ignore = "release matrix: five sequences of 100 cold CLI compressions"]
 fn compression_does_not_ratchet_live_heap() {
     require_release();
     for sequence in 0..5 {
@@ -268,10 +275,8 @@ fn compression_does_not_ratchet_live_heap() {
 }
 
 #[test]
-#[ignore = "reduced pressure fixture control, not promotion acceptance"]
 fn reduced_pressure_control() {
-    require_release();
-    pressure_sequence(0, 2);
+    pressure_sequence(0, 4);
 }
 
 fn pressure_sequence(sequence: usize, cycles: usize) {
@@ -279,60 +284,54 @@ fn pressure_sequence(sequence: usize, cycles: usize) {
     let seed = f.seed(262144);
     let mut cuts = Vec::new();
     for i in 0..cycles {
-        // Add pressure at a fitting window, then force a preflight cut on
-        // the same store. Only count a newly removed narration or complete execution.
+        let prior_groups = cuts.last().map_or(0, |s: &Sample| tool_groups(&s.posts[1]));
         f.window(seed.path(), 262144);
-        let mut before = 0;
-        let mut narration = 0;
-        for j in 0..if i == 0 { 4 } else { 2 } {
-            let added = f.run(seed.path(), None, &format!("add-{i:04}-{j}"), "done", None);
-            before = tool_groups(&added.posts[1]);
-            narration = std::str::from_utf8(&added.posts[1])
-                .unwrap()
-                .matches(&"n".repeat(12288))
-                .count();
+        let additions = if i == 0 { 4 } else { 2 };
+        for j in 0..additions {
+            let id = format!("add-{i:04}-{j}");
+            let added = f.run(seed.path(), None, &id, "done", None);
+            assert_eq!(check_files(seed.path()), i as u64 + 1);
+            let body = std::str::from_utf8(&added.posts[1]).unwrap();
+            // The two turns the last cut kept still carry their narration.
+            let kept = if i == 0 { 0 } else { 2 };
+            assert_eq!(body.matches(&"n".repeat(12288)).count(), kept + j + 1);
+            assert_eq!(tool_groups(&added.posts[1]), prior_groups + j + 1);
         }
-        f.window(seed.path(), 16384);
-        let s = f.run(
-            seed.path(),
-            None,
-            &format!("cycle-{i:04}"),
-            "done",
-            Some(&format!("turn-{i}")),
+        // Room for the two kept turns, but not for the four since the last cut.
+        f.window(seed.path(), 24576);
+        let id = format!("cycle-{i:04}");
+        let s = f.run(seed.path(), None, &id, "done", Some(&format!("turn-{i}")));
+        let generation = check_files(seed.path());
+        assert_eq!(generation, i as u64 + 2);
+        assert_eq!(
+            counter(&s.events.last().unwrap()["journal_io"], "rotations"),
+            1
         );
-        let after = tool_groups(&s.posts[0]);
-        let remaining = std::str::from_utf8(&s.posts[0])
-            .unwrap()
-            .matches(&"n".repeat(12288))
-            .count();
-        assert!(
-            after < before || remaining < narration,
-            "no new cut at {i}: {before} -> {after}"
+        println!(
+            "cycle={i} first POST bytes={} groups={}",
+            s.posts[0].len(),
+            tool_groups(&s.posts[0])
         );
-        assert_eq!(tool_groups(&s.posts[1]), after + 1);
+        let before = s.phase("model_call_before");
+        let after = s.phase("model_call_after");
+        println!("sequence={sequence} generation={generation} exit={} before={},{} call_peak={},{} compression_peak={} run_peak={}",
+            s.phase("pre_exit")[0][LIVE], before[0][LIVE], before[1][LIVE], after[0][PEAK], after[1][PEAK],
+            s.phase("requests_materialized")[0]["heap_phase_peak_live_bytes"], s.events.last().unwrap()["heap_peak_live_bytes"]);
         cuts.push(s);
     }
-    assert_eq!(cuts.len(), cycles);
+    for (i, cut) in cuts.iter().enumerate() {
+        check_pressure_posts(cut, i);
+    }
     if cycles == 100 {
-        // A same-journal checkpoint on the control is not a promotion. The
-        // activation owner supplies these phase boundaries on the candidate.
-        for cut in &cuts {
-            for phase in [
-                "seed_build_before",
-                "seed_build_after",
-                "publish_before",
-                "publish_after",
-                "old_handle_dropped",
-            ] {
-                assert_eq!(cut.phase(phase).len(), 1, "missing or duplicate {phase}");
-            }
-        }
+        // Format 14 publishes the seed inside preflight, between session_read
+        // and requests_materialized. Charge the whole phase to compression.
         for (phase, field, count, budget) in [
             ("pre_exit", LIVE, 1, 256 * KIB),
+            ("profile_complete", "heap_peak_live_bytes", 1, 512 * KIB),
             ("model_call_before", LIVE, 2, 256 * KIB),
             ("model_call_after", PEAK, 2, 512 * KIB),
             (
-                "seed_build_after",
+                "requests_materialized",
                 "heap_phase_peak_live_bytes",
                 1,
                 1024 * KIB,
@@ -357,6 +356,55 @@ fn pressure_sequence(sequence: usize, cycles: usize) {
                 );
             }
         }
+    }
+}
+
+fn check_pressure_posts(s: &Sample, i: usize) {
+    let id = format!("cycle-{i:04}");
+    let j = if i == 0 { 2 } else { 0 };
+    let prompts = [
+        "Read fixture.txt and report add-0000-0.".to_string(),
+        format!("Read fixture.txt and report add-{i:04}-{j}."),
+        format!("Read fixture.txt and report add-{i:04}-{}.", j + 1),
+        format!("Read fixture.txt and report {id}."),
+    ];
+    let [first, second] =
+        [0, 1].map(|i| serde_json::from_slice::<serde_json::Value>(&s.posts[i]).unwrap());
+    let messages = first["messages"].as_array().unwrap();
+    let next = second["messages"].as_array().unwrap();
+    assert_eq!(next.len(), messages.len() + 2);
+    assert_eq!(&next[..messages.len()], messages);
+    assert_eq!(next[messages.len()]["tool_calls"][0]["id"], id);
+    assert_eq!(next[messages.len()]["content"], "Reading.");
+    assert_eq!(messages[2]["role"], "system");
+    assert!(messages[2]["content"]
+        .as_str()
+        .unwrap()
+        .ends_with(wire::SUMMARY));
+    let users: Vec<_> = messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(users, prompts);
+    assert!(messages
+        .iter()
+        .filter(|m| m["tool_calls"].is_array())
+        .all(|m| m["content"] == "n".repeat(12288)));
+    assert_eq!(tool_groups(&s.posts[0]), 2);
+    assert_eq!(tool_groups(&s.posts[1]), 3);
+    // Each summary is written from the last one and the turns that left the context since.
+    assert!(!s.summaries.is_empty());
+    let read: String = s
+        .summaries
+        .iter()
+        .map(|body| std::str::from_utf8(body).unwrap())
+        .collect();
+    if i > 0 {
+        assert!(read.contains(&format!("cycle-{:04}", i - 1)));
+        assert!(read.contains("report each id."));
+    } else {
+        assert!(read.contains("add-0000-1"));
     }
 }
 

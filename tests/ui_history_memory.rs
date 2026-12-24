@@ -1,10 +1,12 @@
 //! #451 memory: the worker serving one `history.page` slice must not grow with the
 //! rounds it does not serve. Measured on the compiled binary by its peak resident size.
 #![cfg(unix)]
+pub mod log_fixture;
 #[path = "../src/test_loopback.rs"]
 mod loopback;
 
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, ToolCallRecord};
+use log_fixture::Fixture as _;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -43,7 +45,7 @@ fn build(root: &Path, id: &str, rounds: usize) -> String {
         })
         .collect();
     let summary = records[rounds - 1].assistant.clone();
-    store.finalize(&reserved, &summary, &records).unwrap();
+    store.finish(&reserved, &summary, &records).unwrap();
     reserved.branch_id
 }
 

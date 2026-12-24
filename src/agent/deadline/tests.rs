@@ -140,7 +140,21 @@ impl Fixture {
                     },
                 ]
             };
-            store.finalize(&previous, summary, &rounds).unwrap();
+            use crate::log_fixture::Fixture;
+            // A zero-call reply ends its send. A second request needs the
+            // host instruction that solicits the final summary.
+            if rounds.len() == 2 && rounds[0].calls.is_empty() {
+                store.publish(&previous, &rounds[..1]).unwrap();
+                store
+                    .follow_up(
+                        &previous,
+                        &crate::adapter::user_request("Summarize the prior task"),
+                    )
+                    .unwrap();
+                store.finish(&previous, summary, &rounds[1..]).unwrap();
+            } else {
+                store.finish(&previous, summary, &rounds).unwrap();
+            }
         }
         let reserved = store.start_request(None, None, "P", root.path()).unwrap();
         Self {

@@ -142,6 +142,7 @@ fn turn_args(
         allow_insecure_http: false,
         localoauth,
         oauth_login: false,
+        oauth_bucket: "default".into(),
         allow_shell: turn.tools == ToolsPolicy::Yolo,
         max_tool_calls: None,
         turn_time: None,

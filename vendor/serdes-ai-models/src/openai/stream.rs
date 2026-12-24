@@ -2,7 +2,7 @@
 //!
 //! This module provides streaming support for OpenAI chat completions.
 
-use super::types::{ChatCompletionChunk, ChunkToolCall, Usage};
+use super::types::{reasoning_text, ChatCompletionChunk, ChunkToolCall, Usage};
 use crate::error::ModelError;
 use bytes::Bytes;
 use futures::Stream;
@@ -147,7 +147,7 @@ impl Assembly {
             if let Some(refusal) = delta.refusal.filter(|r| !r.is_empty()) {
                 return Err(ModelError::ContentFiltered(refusal));
             }
-            if let Some(reasoning) = delta.reasoning_content.filter(|r| !r.is_empty()) {
+            if let Some(reasoning) = reasoning_text(delta.reasoning_content, delta.reasoning) {
                 self.thinking(reasoning);
             }
             if let Some(content) = delta.content.filter(|c| !c.is_empty()) {
@@ -570,6 +570,37 @@ mod tests {
         let mut parser = OpenAIStreamParser::new(stream::iter(bytes));
         let err = parser.next().await.unwrap().unwrap_err();
         assert!(matches!(err, ModelError::ContentFiltered(_)), "{err:?}");
+    }
+    #[tokio::test]
+    async fn test_parse_reasoning_field_names() {
+        let deltas = [
+            r#"{"reasoning":"one"}"#,
+            r#"{"reasoning_content":"","reasoning":" two"}"#,
+            r#"{"reasoning_content":" three","reasoning":" three"}"#,
+            r#"{"reasoning":{"opaque":true}}"#,
+            r#"{"reasoning":null}"#,
+        ];
+        let bytes = deltas.map(|delta| {
+            Ok::<_, ModelError>(make_chunk_bytes(&format!(
+                r#"{{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{{"index":0,"delta":{delta}}}]}}"#
+            )))
+        });
+        let mut parser = OpenAIStreamParser::new(stream::iter(bytes));
+        let mut text = String::new();
+        while let Some(event) = parser.next().await {
+            match event.unwrap() {
+                ModelResponseStreamEvent::PartStart(start) => match start.part {
+                    ModelResponsePart::Thinking(part) => text.push_str(&part.content),
+                    other => panic!("expected thinking, got {other:?}"),
+                },
+                ModelResponseStreamEvent::PartDelta(delta) => match delta.delta {
+                    ModelResponsePartDelta::Thinking(part) => text.push_str(&part.content_delta),
+                    other => panic!("expected thinking, got {other:?}"),
+                },
+                _ => {}
+            }
+        }
+        assert_eq!(text, "one two three");
     }
 
     #[tokio::test]

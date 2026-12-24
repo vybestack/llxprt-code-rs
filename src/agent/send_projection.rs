@@ -137,48 +137,54 @@ pub(super) fn request_for_sizing(request: &ModelRequest) -> Cow<'_, ModelRequest
     Cow::Owned(projected)
 }
 
-use crate::request_source::{BatchKey, Projection, ReplayTarget, RequestSource};
+use crate::request_source::{BatchKey, Projection, ReplayTarget};
 use crate::session::StoreError;
 use serdes_ai::core::{ModelResponse, ModelResponsePart};
 use std::sync::Arc;
 
 const CONTRACT: &str = "host_render_contract";
 
-/// The final public answer is reconstructed from the parent round on resume.
-/// It can delimit continuity but cannot itself authorize private replay.
-pub(super) fn tag_parent(
-    tail: &mut [ModelRequest],
-    reserved: &crate::session::ReservedRequest,
-    last_call: impl FnOnce(
-        &str,
-    )
-        -> Result<Option<crate::session::provider_turn::AdmittedCall>, StoreError>,
-) -> Result<(), StoreError> {
-    let Some(parent) = reserved.history.last() else {
-        return Ok(());
-    };
-    let Some(ModelRequestPart::ModelResponse(response)) =
-        tail.first_mut().and_then(|r| r.parts.first_mut())
-    else {
-        return Ok(());
+/// The final answer can delimit continuity but cannot authorize private replay.
+/// Record its contract when the answer is admitted, before the next turn pins it.
+pub(super) fn tag_parent(request: &mut ModelRequest, contract: &str) {
+    let Some(ModelRequestPart::ModelResponse(response)) = request.parts.first_mut() else {
+        return;
     };
     if response.vendor_details.is_none()
         && response
             .parts
             .iter()
-            .all(|part| matches!(part, ModelResponsePart::Text(_)))
+            .all(|p| matches!(p, ModelResponsePart::Text(_)))
     {
-        if let Some(call) = last_call(&parent.branch_id)? {
-            response.vendor_details = Some(serde_json::json!({(CONTRACT):call.contract_hash}));
-        }
+        response.vendor_details = Some(serde_json::json!({(CONTRACT):contract}));
     }
-    Ok(())
 }
 
 const BINDING: &str = "host_reasoning_binding";
 
 fn bound(response: &ModelResponse) -> Option<&str> {
     response.vendor_details.as_ref()?.get(BINDING)?.as_str()
+}
+
+/// The host tags of one recorded reply that decide whether its private parts may replay.
+#[derive(Clone)]
+pub(super) struct ReplyTag {
+    binding: Option<String>,
+    contract: Option<String>,
+}
+
+impl ReplyTag {
+    pub(super) fn of(response: &ModelResponse) -> Self {
+        let contract = response
+            .vendor_details
+            .as_ref()
+            .and_then(|details| details.get(CONTRACT))
+            .and_then(Value::as_str);
+        Self {
+            binding: bound(response).map(str::to_owned),
+            contract: contract.map(str::to_owned),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -280,35 +286,25 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn scan(
-        source: &mut dyn RequestSource<Error = StoreError>,
+    pub(super) fn new<'a>(
+        replies: impl Iterator<Item = &'a ReplyTag>,
         target: ReplayTarget,
         journal: &str,
         contract: &str,
-    ) -> Result<Arc<Self>, StoreError> {
+    ) -> Arc<Self> {
         let mut first = 0;
-        let mut batch = 0;
-        while let Some(request) = source.next_request()? {
-            for part in &request.parts {
-                if let ModelRequestPart::ModelResponse(response) = part {
-                    batch += 1;
-                    let plain_contract = response
-                        .vendor_details
-                        .as_ref()
-                        .and_then(|d| d.get(CONTRACT))
-                        .and_then(Value::as_str);
-                    if bound(response) != Some(target.binding()) && plain_contract != Some(contract)
-                    {
-                        first = batch;
-                    }
-                }
+        for (index, tag) in replies.enumerate() {
+            if tag.binding.as_deref() != Some(target.binding())
+                && tag.contract.as_deref() != Some(contract)
+            {
+                first = index as u64 + 1;
             }
         }
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             target,
             journal: journal.to_owned(),
             first,
-        }))
+        })
     }
 
     pub(super) fn pass(self: &Arc<Self>) -> Pass {
@@ -395,7 +391,7 @@ pub(super) fn public_only(response: &mut ModelResponse) -> Result<(), StoreError
             _ => {
                 return Err(StoreError::Corrupt(
                     "unsupported portable assistant part".into(),
-                ))
+                ));
             }
         }
     }

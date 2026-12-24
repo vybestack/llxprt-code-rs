@@ -1,4 +1,7 @@
+pub mod log_fixture;
+use llxprt_code_rs::session::log_file::RecordKind;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, StoreError, STORE_VERSION};
+use log_fixture::Fixture;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -12,28 +15,71 @@ fn finish(store: &SessionStore, root: &Path, prompt: &str) -> String {
         calls: vec![],
     };
     store
-        .finalize(&r, &round.assistant, std::slice::from_ref(&round))
+        .finish(&r, &round.assistant, std::slice::from_ref(&round))
         .unwrap();
     r.branch_id
 }
 
-fn damage_only_round(store: &SessionStore) {
-    let paths: Vec<_> = fs::read_dir(store.session_dir())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            p.file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("round-data-")
-        })
-        .collect();
-    assert_eq!(paths.len(), 1);
-    let mut bytes = fs::read(&paths[0]).unwrap();
-    let mid = bytes.len() / 2;
-    bytes[mid] ^= 1;
-    fs::write(&paths[0], bytes).unwrap();
+fn damage_first(store: &SessionStore, kind: RecordKind) {
+    use llxprt_code_rs::session::log_file::format::*;
+    let path = store.session_dir().with_extension("0001.log");
+    let mut bytes = fs::read(&path).unwrap();
+    let mut at = FILE_HEADER_SIZE;
+    loop {
+        let h =
+            RecordHeader::decode(bytes[at..at + RECORD_HEADER_SIZE].try_into().unwrap()).unwrap();
+        if h.kind == kind {
+            bytes[at + RECORD_HEADER_SIZE] ^= 1;
+            break;
+        }
+        at += h.frame_len();
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn prior_text_reads_authenticate_only_the_requested_record() {
+    for damaged in [RecordKind::TurnStart, RecordKind::TurnEnd] {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::load_at(&SessionId::fresh(), root.path()).unwrap();
+        let prompt = "日";
+        finish(&store, root.path(), prompt);
+        let next = store
+            .start_request(None, None, "next", root.path())
+            .unwrap();
+        let turn = &next.history[0];
+        assert_eq!(turn.prompt_len, prompt.len());
+        assert_eq!(turn.summary_len, prompt.len() * 2048);
+        damage_first(&store, damaged);
+        if damaged == RecordKind::TurnStart {
+            assert!(matches!(
+                turn.read_prompt(&store),
+                Err(StoreError::Corrupt(_))
+            ));
+            assert_eq!(turn.read_summary(&store).unwrap(), prompt.repeat(2048));
+        } else {
+            assert_eq!(turn.read_prompt(&store).unwrap(), prompt);
+            assert!(matches!(
+                turn.read_summary(&store),
+                Err(StoreError::Corrupt(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn prior_offsets_are_bound_to_their_log() {
+    let root = tempfile::tempdir().unwrap();
+    let first = SessionStore::load_at(&SessionId::fresh(), root.path()).unwrap();
+    let other = SessionStore::load_at(&SessionId::fresh(), root.path()).unwrap();
+    finish(&first, root.path(), "one");
+    finish(&other, root.path(), "two");
+    let next = first
+        .start_request(None, None, "next", root.path())
+        .unwrap();
+    let turn = &next.history[0];
+    assert!(matches!(turn.read_prompt(&other), Err(StoreError::Stale)));
+    assert!(matches!(turn.read_summary(&other), Err(StoreError::Stale)));
 }
 
 #[test]
@@ -42,7 +88,7 @@ fn normal_resume_never_reads_inactive_payloads() {
     let id = SessionId::fresh();
     let store = SessionStore::load_at(&id, root.path()).unwrap();
     let old = finish(&store, root.path(), "old");
-    damage_only_round(&store);
+    damage_first(&store, RecordKind::Reply);
     let selected = finish(&store, root.path(), "new");
     drop(store);
     let reopened = SessionStore::load_at(&id, root.path()).unwrap();
@@ -50,39 +96,20 @@ fn normal_resume_never_reads_inactive_payloads() {
         .start_request(None, Some(&selected), "next", root.path())
         .unwrap();
     assert_eq!(next.history.len(), 1);
-    assert_eq!(next.history[0].summary, "new".repeat(2048));
-    reopened.renew_lease(&next).unwrap();
+    assert_eq!(
+        next.history[0].read_summary(&reopened).unwrap(),
+        "new".repeat(2048)
+    );
+
     assert!(matches!(
         reopened.read_archived_round(&old, 0),
         Err(StoreError::Corrupt(_))
     ));
+    drop(reopened);
     assert!(matches!(
         SessionStore::read_transcript_at(&id, root.path()),
         Err(StoreError::Corrupt(_))
     ));
-}
-
-#[test]
-fn rotation_replays_only_bounded_tail() {
-    let root = tempfile::tempdir().unwrap();
-    let id = SessionId::fresh();
-    let store = SessionStore::load_at(&id, root.path()).unwrap();
-    let r = store
-        .start_request(None, None, "turn", root.path())
-        .unwrap();
-    for _ in 0..130 {
-        store.renew_lease(&r).unwrap();
-    }
-    let manifest: serde_json::Value = serde_json::from_slice(
-        &fs::read(store.session_dir().join("session.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    assert!(manifest["current"]["base_seq"].as_u64().unwrap() >= 128);
-    drop(store);
-    SessionStore::load_at(&id, root.path())
-        .unwrap()
-        .renew_lease(&r)
-        .unwrap();
 }
 
 #[test]
@@ -91,7 +118,8 @@ fn selected_corruption_fails_before_send() {
     let id = SessionId::fresh();
     let store = SessionStore::load_at(&id, root.path()).unwrap();
     let selected = finish(&store, root.path(), "selected");
-    damage_only_round(&store);
+    damage_first(&store, RecordKind::Reply);
+    drop(store);
     let fresh = SessionStore::load_at(&id, root.path()).unwrap();
     assert!(matches!(
         fresh.start_request(None, Some(&selected), "next", root.path()),
@@ -117,61 +145,44 @@ fn inventory(dir: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
     rows
 }
 
-/// Only the version probes may be needed to reject a foreign session.
-fn foreign_session(
-    root: &std::path::Path,
-    id: &SessionId,
-    version: u32,
-    padding: usize,
-) -> std::path::PathBuf {
+/// A format-12 session laid out as format 12 wrote it. `padding` grows the snapshot, which
+/// format 12 allowed up to about 36 MiB.
+fn format_12_session(root: &std::path::Path, id: &SessionId, padding: usize) -> std::path::PathBuf {
     let dir = root.join("code-rs-sessions").join(&id.id);
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
     fs::write(
         dir.join("session.manifest.json"),
-        serde_json::json!({"format_version":version,"current":{"snapshot":"snapshot-old.json"}})
+        serde_json::json!({"format_version":12,"current":{"snapshot":"snapshot-old.json"}})
             .to_string(),
     )
     .unwrap();
     fs::write(
         dir.join("snapshot-old.json"),
-        serde_json::json!({"state":{"version":version,"padding":"p".repeat(padding)}}).to_string(),
+        serde_json::json!({"state":{"version":12,"padding":"p".repeat(padding)}}).to_string(),
     )
     .unwrap();
     dir
 }
 
-fn assert_refused_unchanged(
-    root: &std::path::Path,
-    id: &SessionId,
-    dir: &std::path::Path,
-    version: u32,
-) {
+fn assert_refused_unchanged(root: &std::path::Path, id: &SessionId, dir: &std::path::Path) {
     let before = inventory(dir);
     assert!(
-        matches!(SessionStore::load_at(id, root), Err(StoreError::UnsupportedFormat{found}) if found == version)
+        matches!(SessionStore::load_at(id, root), Err(StoreError::UnsupportedFormat{found}) if found == 12)
     );
     assert!(
-        matches!(SessionStore::read_transcript_at(id, root), Err(StoreError::UnsupportedFormat{found}) if found == version)
+        matches!(SessionStore::read_transcript_at(id, root), Err(StoreError::UnsupportedFormat{found}) if found == 12)
     );
     assert_eq!(before, inventory(dir));
 }
 
 #[test]
-fn format_13_refusal_leaves_tree_unchanged() {
-    let root = tempfile::tempdir().unwrap();
-    let id = SessionId::fresh();
-    let dir = foreign_session(root.path(), &id, 13, 0);
-    assert_refused_unchanged(root.path(), &id, &dir, 13);
-    assert_eq!(STORE_VERSION, 14);
-}
-
-#[test]
 fn format_12_refusal_leaves_tree_unchanged() {
+    assert_eq!(STORE_VERSION, 17);
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::fresh();
-    let dir = foreign_session(root.path(), &id, 12, 0);
-    assert_refused_unchanged(root.path(), &id, &dir, 12);
+    let dir = format_12_session(root.path(), &id, 0);
+    assert_refused_unchanged(root.path(), &id, &dir);
 }
 
 /// Format 12 snapshots could exceed format 13's own 256 KiB snapshot limit. Such a
@@ -180,6 +191,58 @@ fn format_12_refusal_leaves_tree_unchanged() {
 fn large_format_12_snapshot_is_refused_not_reported_corrupt() {
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::fresh();
-    let dir = foreign_session(root.path(), &id, 12, 4 * 1024 * 1024);
-    assert_refused_unchanged(root.path(), &id, &dir, 12);
+    let dir = format_12_session(root.path(), &id, 4 * 1024 * 1024);
+    assert_refused_unchanged(root.path(), &id, &dir);
+}
+
+#[test]
+fn format_13_directory_is_refused_before_key_or_log_creation() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SessionId::fresh();
+    let sessions = root.path().join("code-rs-sessions");
+    let dir = sessions.join(&id.id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(
+        dir.join("session.manifest.json"),
+        br#"{"format_version":13}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("journal-locator"), b"retained").unwrap();
+    let before = inventory(&dir);
+    assert!(matches!(
+        SessionStore::load_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 13 })
+    ));
+    assert!(matches!(
+        SessionStore::read_transcript_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 13 })
+    ));
+    assert_eq!(before, inventory(&dir));
+    assert_eq!(fs::read_dir(sessions).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn format_14_log_is_refused_without_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SessionId::fresh();
+    let store = SessionStore::load_at(&id, root.path()).unwrap();
+    let path = store.session_dir().with_extension("0001.log");
+    finish(&store, root.path(), "old");
+    drop(store);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[8..10].copy_from_slice(&14u16.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+    let sessions = path.parent().unwrap();
+    let before = inventory(sessions);
+    assert!(matches!(
+        SessionStore::load_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 14 })
+    ));
+    assert!(matches!(
+        SessionStore::read_transcript_at(&id, root.path()),
+        Err(StoreError::UnsupportedFormat { found: 14 })
+    ));
+    assert_eq!(before, inventory(sessions));
 }

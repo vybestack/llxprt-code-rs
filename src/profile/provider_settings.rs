@@ -148,7 +148,12 @@ fn is_responses_selection(selection: &super::selection::ProfileSelection) -> boo
     match selection.provider {
         ProviderId::OpenAiResponses | ProviderId::Codex => true,
         ProviderId::OpenAi => selection.api == Some(ApiSelector::Responses),
-        ProviderId::OpenAiVercel | ProviderId::OpenAiCompatible | ProviderId::Anthropic => false,
+        ProviderId::OpenAiVercel
+        | ProviderId::OpenAiCompatible
+        | ProviderId::OpenRouter
+        | ProviderId::LmStudio
+        | ProviderId::Fireworks
+        | ProviderId::Anthropic => false,
     }
 }
 

@@ -28,6 +28,23 @@ pub(super) fn command(prompt: &str) -> Result<Option<&str>, &'static str> {
     Ok(Some(command))
 }
 
+pub(super) fn validate_mission_reply(command: &str, reply: &LlmResult) -> Result<(), String> {
+    let calls = validate_calls(&mut std::collections::HashSet::new(), reply)?;
+    if calls.len() != 1 || calls[0].name != "run_shell_command" {
+        return Err(
+            "one-command mission refused: expected only the named shell command; no tools ran"
+                .into(),
+        );
+    }
+    let args = parse_object_args(&calls[0])?;
+    if args.get("command").and_then(JsonValue::as_str) != Some(command) {
+        return Err(
+            "one-command mission refused: command did not match exactly; no tools ran".into(),
+        );
+    }
+    Ok(())
+}
+
 impl Turn<'_> {
     pub(super) fn mission_command<'a>(
         &self,
@@ -57,28 +74,8 @@ impl Turn<'_> {
         mut attempt: AttemptState,
     ) -> Result<CompletedRun, AgentError> {
         let reply = attempt.current.as_ref().expect("first completion");
-        let calls = validate_calls(&mut std::collections::HashSet::new(), reply)
+        validate_mission_reply(command, reply)
             .map_err(|message| self.mission_error(store, reserved, REFUSED, &message, &[]))?;
-        if calls.len() != 1 || calls[0].name != "run_shell_command" {
-            return Err(self.mission_error(
-                store,
-                reserved,
-                REFUSED,
-                "one-command mission refused: expected only the named shell command; no tools ran",
-                &[],
-            ));
-        }
-        let args = parse_object_args(&calls[0])
-            .map_err(|message| self.mission_error(store, reserved, REFUSED, &message, &[]))?;
-        if args.get("command").and_then(JsonValue::as_str) != Some(command) {
-            return Err(self.mission_error(
-                store,
-                reserved,
-                REFUSED,
-                "one-command mission refused: command did not match exactly; no tools ran",
-                &[],
-            ));
-        }
         // Validate the entire batch before the ordinary executor splits budgets
         // or dispatches any side effect. A mixed batch never runs even its prefix.
         self.execute_tool_round(store, reserved, config, &mut attempt)?;
@@ -102,6 +99,9 @@ impl Turn<'_> {
         // The tool result is the summary of record; no model follow-up can ask
         // to inspect an ignored script, repeat the command, or replace its output.
         self.check_round_limit(store, reserved, &attempt.rounds)?;
+        store
+            .record_command_answer(reserved, &summary)
+            .map_err(AgentError::from_store)?;
         self.complete_attempt(store, reserved, summary, attempt)
     }
 

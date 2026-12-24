@@ -2,7 +2,9 @@
 //! tool calls keep their identity and outcome, and rounds that fit a page stay whole.
 //! Sessions are real temporary stores; pages come from the compiled binary.
 
+pub mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, ToolCallRecord};
+use log_fixture::Fixture as _;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -40,7 +42,7 @@ fn build(root: &Path, id: &str, prompt: &str, rounds: &[RoundRecord]) -> String 
     std::fs::create_dir_all(&cwd).unwrap();
     let reserved = store.start_request(None, None, prompt, &cwd).unwrap();
     let summary = rounds.last().unwrap().assistant.clone();
-    store.finalize(&reserved, &summary, rounds).unwrap();
+    store.finish(&reserved, &summary, rounds).unwrap();
     reserved.branch_id
 }
 

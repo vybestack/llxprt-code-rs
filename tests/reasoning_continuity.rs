@@ -27,8 +27,13 @@ fn reply(provider: &str, index: usize) -> Value {
             ]})
         }
         _ => {
+            let field = if provider == "OpenRouter" {
+                "reasoning"
+            } else {
+                "reasoning_content"
+            };
             json!({"id":"response","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,"finish_reason":if tool {"tool_calls"} else {"stop"},"message":{
-                "role":"assistant","content":if tool {""} else {"done"},"reasoning_content":format!("readable-{index}"),
+                "role":"assistant","content":if tool {""} else {"done"},(field):format!("readable-{index}"),
                 "tool_calls":if tool {json!([{"id":id,"type":"function","function":{"name":"read_file","arguments":"{\"path\":\"input.txt\"}"}}])} else {json!(null)}
             }}]})
         }
@@ -89,7 +94,7 @@ fn files(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, u32, std::time::Syste
 
 #[test]
 fn provider_state_survives_forced_summary_restart_multiple_rounds_and_retained_history() {
-    for provider in ["openai-responses", "anthropic", "openai"] {
+    for provider in ["openai-responses", "anthropic", "openai", "OpenRouter"] {
         run(provider);
     }
 }
@@ -235,7 +240,8 @@ fn assert_prior(provider: &str, request: &Value, prior: usize) {
 }
 
 fn assert_lookback(root: &Path, turn: usize) {
-    let dir = root.join("code-rs-sessions/reasoning");
+    let dir = root.join("code-rs-sessions");
+    assert!(dir.join("reasoning.0001.log").is_file());
     let before = files(&dir);
     for json in [true, false] {
         let mut cmd = cli(root);
@@ -275,18 +281,15 @@ fn assert_lookback(root: &Path, turn: usize) {
 fn retain(root: &Path) {
     let id = llxprt_code_rs::session::SessionId::parse("reasoning").unwrap();
     let store = llxprt_code_rs::session::SessionStore::load_at(&id, root).unwrap();
-    store.replace_snapshot(&store.snapshot().unwrap()).unwrap();
-    let manifest: Value = serde_json::from_slice(
-        &std::fs::read(store.session_dir().join("session.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        store
-            .session_dir()
-            .join(manifest["current"]["snapshot"].as_str().unwrap()),
-        "corrupt active snapshot",
-    )
-    .unwrap();
+    let path = store.session_dir().with_extension("0001.log");
+    drop(store);
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(&[64, 0, 0])
+        .unwrap();
     assert_lookback(root, 0);
 }
 

@@ -106,7 +106,11 @@ fn resolve_target(profile: &Profile) -> Result<ModelTarget, String> {
             ));
         }
         (
-            ProviderId::OpenAiVercel | ProviderId::OpenAiCompatible,
+            ProviderId::OpenAiVercel
+            | ProviderId::OpenAiCompatible
+            | ProviderId::OpenRouter
+            | ProviderId::LmStudio
+            | ProviderId::Fireworks,
             Some(crate::target::ApiSelector::Responses),
         ) => {
             return Err(unsupported_target(
@@ -116,7 +120,11 @@ fn resolve_target(profile: &Profile) -> Result<ModelTarget, String> {
             ));
         }
         (
-            ProviderId::OpenAiVercel | ProviderId::OpenAiCompatible,
+            ProviderId::OpenAiVercel
+            | ProviderId::OpenAiCompatible
+            | ProviderId::OpenRouter
+            | ProviderId::LmStudio
+            | ProviderId::Fireworks,
             Some(crate::target::ApiSelector::Chat) | None,
         ) => ModelApi::ChatCompletions,
         (ProviderId::Codex, Some(crate::target::ApiSelector::Chat)) => {
@@ -191,9 +199,13 @@ fn openai_responses_draft(
 /// this crate's two tables agreeing -- not a profile error.
 fn map_effort(value: &str) -> Result<serdes_ai::models::openai::ReasoningEffort, String> {
     match value {
+        "none" => Ok(serdes_ai::models::openai::ReasoningEffort::None),
+        "minimal" => Ok(serdes_ai::models::openai::ReasoningEffort::Minimal),
         "low" => Ok(serdes_ai::models::openai::ReasoningEffort::Low),
         "medium" => Ok(serdes_ai::models::openai::ReasoningEffort::Medium),
         "high" => Ok(serdes_ai::models::openai::ReasoningEffort::High),
+        "xhigh" => Ok(serdes_ai::models::openai::ReasoningEffort::XHigh),
+        "max" => Ok(serdes_ai::models::openai::ReasoningEffort::Max),
         other => Err(format!(
             "unmapped OpenAI Responses reasoning effort: {other}"
         )),

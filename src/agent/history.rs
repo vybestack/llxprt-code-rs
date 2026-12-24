@@ -7,9 +7,12 @@
 //! since. Everything else that needs the requests as a vector (compaction, routes that
 //! still serialize from memory) collects them under the bounded adapter limit first.
 use super::*;
+use crate::context_gateway::{CallLedger, GatewayError, RequestHash};
+use crate::context_kernel::security::{legal_quotes_in, SecurityError};
 use crate::request_source::ReplayTarget;
-use crate::request_source::{RequestSource, SliceSource};
-use crate::session::prefix::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
+use crate::request_source::RequestSource;
+use crate::session::log_file::AdmittedCall;
+use crate::session::messages::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
 use crate::session::StoreError;
 use serdes_ai::core::ModelRequestPart;
 use serdes_ai::models::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
@@ -18,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 /// What the budget and admission checks need to know about each request, kept so they do
 /// not read the saved prefix again.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Entry {
     /// Estimated bytes of the request's quoted send projection.
     quoted: usize,
@@ -27,6 +30,8 @@ struct Entry {
     /// The request carries a model reply.
     reply: bool,
     tool_return: bool,
+    /// The host tags of each reply in the request.
+    replies: Vec<send_projection::ReplyTag>,
 }
 
 #[derive(Clone, Default)]
@@ -64,6 +69,16 @@ impl Shape {
             raw: request_budget::estimate_one_request(request),
             reply: has(|part| matches!(part, ModelRequestPart::ModelResponse(_))),
             tool_return: has(|part| matches!(part, ModelRequestPart::ToolReturn(_))),
+            replies: request
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    ModelRequestPart::ModelResponse(response) => {
+                        Some(send_projection::ReplyTag::of(response))
+                    }
+                    _ => None,
+                })
+                .collect(),
         });
     }
 
@@ -134,8 +149,6 @@ pub(super) fn through_history<T>(
 
 pub(super) struct History {
     target: Arc<OnceLock<send_projection::Origin>>,
-    /// The newest pin, which appends continue from.
-    base: Option<PinnedPrefix>,
     /// The prefix the attempt started from. A send reads it from disk and verifies it.
     origin: Option<PinnedPrefix>,
     /// Requests sealed since `origin`, kept as built. A saved record cannot say whether a
@@ -150,7 +163,6 @@ impl History {
     pub(super) fn resident(requests: Vec<ModelRequest>) -> Self {
         let shape = Shape::of(&requests);
         Self {
-            base: None,
             origin: None,
             target: Arc::default(),
             kept: Arc::default(),
@@ -171,8 +183,7 @@ impl History {
             shape.push(request);
         }
         Ok(Self {
-            origin: Some(base.clone()),
-            base: Some(base),
+            origin: Some(base),
             target: Arc::default(),
             kept: Arc::default(),
             pending: tail,
@@ -186,11 +197,13 @@ impl History {
         &mut self,
         system: &config::AgentPrompt,
     ) -> Result<bool, StoreError> {
-        if let Some(base) = &self.base {
-            let mut cursor = base.records();
+        let unchanged =
+            |head: &str| !head.starts_with(config::AGENT_INTRO) || system.same_policy(head);
+        if let Some(origin) = &self.origin {
+            let mut cursor = origin.records();
             if cursor.advance()?
                 && matches!(cursor.current().parts.as_slice(),
-                [ModelRequestPart::SystemPrompt(p)] if system.same_policy(&p.content))
+                [ModelRequestPart::SystemPrompt(p)] if p.dynamic_ref.is_some() || unchanged(&p.content))
             {
                 return Ok(false);
             }
@@ -200,9 +213,11 @@ impl History {
             .first_mut()
             .and_then(|request| request.parts.first_mut())
         else {
-            return Err(StoreError::Corrupt("missing agent system prompt".into()));
+            // Direct library callers can commit turns without an agent. There is
+            // no inherited permission note to replace in those histories.
+            return Ok(false);
         };
-        if system.same_policy(&head.content) {
+        if head.dynamic_ref.is_some() || unchanged(&head.content) {
             return Ok(false);
         }
         head.content.clone_from(&system.text);
@@ -254,7 +269,7 @@ impl History {
     /// All requests as one vector, collected under the bounded adapter limit. The saved
     /// prefix is released: the history is resident from here on.
     pub(super) fn requests(&mut self) -> Result<&mut Vec<ModelRequest>, StoreError> {
-        if self.base.take().is_some() {
+        if self.origin.is_some() || !self.kept.is_empty() {
             let mut all = match self.origin.take() {
                 Some(origin) => collect_bounded(&origin, COLLECT_BUDGET)?,
                 None => Vec::new(),
@@ -268,38 +283,19 @@ impl History {
 
     /// Recomputes the sizes after the vector from [`Self::requests`] was edited.
     pub(super) fn reindex(&mut self) {
-        debug_assert!(self.base.is_none(), "only a resident history is edited");
+        debug_assert!(self.origin.is_none(), "only a resident history is edited");
         self.shape = Shape::of(&self.pending);
     }
 
-    /// Saves everything the attempt holds as the branch's prefix and keeps only a pin on it.
-    ///
-    /// A checkpoint, or a history that is resident because it was collected, proves its
-    /// bytes against the saved prefix and seals from the first change. Otherwise only the
-    /// requests added since the pin are sealed.
+    /// Reply and result boundaries have already recorded every message. Keep the
+    /// live suffix for raw argument variants; retries borrow this same feed.
     pub(super) fn seal(
         &mut self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        trigger: Option<crate::context_policy::cache::CutTrigger>,
     ) -> Result<u64, StoreError> {
-        let epoch = if trigger.is_some() || self.base.is_none() {
-            let epoch = store.record_request_prefix(reserved, &self.pending, trigger)?;
-            self.base = Some(
-                store
-                    .pin_current_prefix(&reserved.branch_id)?
-                    .expect("a saved prefix has a head"),
-            );
-            self.origin = None;
-            self.kept = Arc::new(std::mem::take(&mut self.pending));
-            epoch
-        } else {
-            let (epoch, pinned) =
-                store.append_request_prefix(reserved, self.base.as_ref(), &self.pending)?;
-            self.base = Some(pinned);
-            Arc::make_mut(&mut self.kept).append(&mut self.pending);
-            epoch
-        };
+        let epoch = store.seal_messages(reserved, self.shape.len())?;
+        Arc::make_mut(&mut self.kept).append(&mut self.pending);
         Ok(epoch)
     }
 
@@ -308,7 +304,7 @@ impl History {
         Arc::new(SavedFeed {
             target: Arc::default(),
             plan: None,
-            origin: self.base.clone(),
+            origin: self.origin.clone(),
             live: Arc::new(self.pending.clone()),
             shape: self.shape.clone(),
         })
@@ -316,10 +312,6 @@ impl History {
 
     /// The saved prefix as a feed of quoted requests, for routes that stream their body.
     pub(super) fn feed(&self) -> Arc<SavedFeed> {
-        assert!(
-            self.base.is_some(),
-            "the history was sealed before it was sent"
-        );
         debug_assert!(self.pending.is_empty());
         Arc::new(SavedFeed {
             target: Arc::clone(&self.target),
@@ -449,27 +441,48 @@ impl SavedFeed {
         target: ReplayTarget,
         context: (&SessionStore, &ReservedRequest),
         contract: &str,
+        audit: &mut Audit,
     ) -> Result<Arc<Self>, StoreError> {
         let (store, reserved) = context;
         let origin = send_projection::Origin::new(target.clone(), reserved);
         if self.target.get_or_init(|| origin.clone()) != &origin {
             return Err(StoreError::Stale);
         }
-        self.projected(
+        let plan = send_projection::Plan::new(
+            self.shape.entries.iter().flat_map(|entry| &entry.replies),
             target,
             &format!("{}:{}", store.session_id, store.journal_id()),
             contract,
-        )
+        );
+        let mut feed = Self {
+            target: Arc::clone(&self.target),
+            plan: Some(plan),
+            origin: self.origin.clone(),
+            live: Arc::clone(&self.live),
+            shape: Shape::default(),
+        };
+        let mut source = feed.source();
+        while let Some(request) = source.next_request()? {
+            feed.shape
+                .push_sized(request, request_budget::estimate_one_request(request));
+            audit.push(request);
+        }
+        Ok(Arc::new(feed))
     }
 
-    /// The feed as `target` would read it; `scope` names the session journal.
+    /// Projects a feed for callers that already own its journal scope.
     pub(super) fn projected(
         &self,
         target: ReplayTarget,
         scope: &str,
         contract: &str,
     ) -> Result<Arc<Self>, StoreError> {
-        let plan = send_projection::Plan::scan(&mut self.source(), target, scope, contract)?;
+        let plan = send_projection::Plan::new(
+            self.shape.entries.iter().flat_map(|entry| &entry.replies),
+            target,
+            scope,
+            contract,
+        );
         let mut feed = Self {
             target: Arc::clone(&self.target),
             plan: Some(plan),
@@ -485,11 +498,11 @@ impl SavedFeed {
         Ok(Arc::new(feed))
     }
 
-    /// WebSocket sends one frame; reject an oversized resident projection before collection.
+    /// Only backends that explicitly request a resident projection pay for collection.
     pub(super) fn frame(&self) -> Result<SharedHistory, StoreError> {
         if self.shape.quoted_estimate() > COLLECT_BUDGET {
             return Err(StoreError::Invalid(
-                "WebSocket history exceeds collection bound".into(),
+                "Resident history exceeds collection bound".into(),
             ));
         }
         let mut records = Vec::with_capacity(self.shape.len());
@@ -507,32 +520,80 @@ impl RecordFeed for SavedFeed {
     }
 }
 
-/// The first `count` requests of a source.
-pub(super) struct Take<S> {
-    inner: S,
-    left: usize,
+/// The checks and hashes a send needs over its quoted requests, gathered in one pass so a
+/// saved prefix is read once for all of them.
+pub(super) struct Audit {
+    quotes: Result<(), SecurityError>,
+    calls: Result<CallLedger, GatewayError>,
+    hash: Result<RequestHash, GatewayError>,
+    len: usize,
+    epoch: u64,
+    /// The resumed branch's last reply and how many requests were sent for it.
+    resumed: Option<(usize, AdmittedCall)>,
+    /// The hash of those requests and the request that follows them.
+    replayed: Option<(String, ModelRequest)>,
 }
 
-impl<S: RequestSource> Take<S> {
-    pub(super) fn new(inner: S, count: usize) -> Self {
-        Self { inner, left: count }
-    }
-}
-
-impl<S: RequestSource> RequestSource for Take<S> {
-    type Error = S::Error;
-
-    fn advance(&mut self) -> Result<bool, Self::Error> {
-        if self.left == 0 {
-            return Ok(false);
+impl Audit {
+    pub(super) fn new(
+        contract_hash: &str,
+        epoch: u64,
+        resumed: Option<(usize, AdmittedCall)>,
+    ) -> Self {
+        Self {
+            quotes: Ok(()),
+            calls: Ok(CallLedger::default()),
+            hash: RequestHash::new(contract_hash, epoch),
+            len: 0,
+            epoch,
+            resumed,
+            replayed: None,
         }
-        let advanced = self.inner.advance()?;
-        self.left -= 1;
-        Ok(advanced)
     }
 
-    fn current(&self) -> &ModelRequest {
-        self.inner.current()
+    pub(super) fn push(&mut self, request: &ModelRequest) {
+        if let (Some((sent, _)), Ok(hash)) = (&self.resumed, &self.hash) {
+            if *sent == self.len {
+                self.replayed = Some((hash.digest(), request.clone()));
+            }
+        }
+        self.len += 1;
+        if self.quotes.is_ok() {
+            self.quotes = legal_quotes_in(request);
+        }
+        if let Err(error) = self.calls.as_mut().map_or(Ok(()), |c| c.push(request)) {
+            self.calls = Err(error);
+        }
+        if let Err(error) = self.hash.as_mut().map_or(Ok(()), |h| h.push(request)) {
+            self.hash = Err(error);
+        }
+    }
+
+    pub(super) fn quotes(&self) -> Result<(), SecurityError> {
+        self.quotes.clone()
+    }
+
+    pub(super) fn calls(&self) -> Result<(), GatewayError> {
+        self.calls.as_ref().map_err(Clone::clone)?.finish()
+    }
+
+    pub(super) fn request_hash(&self) -> Result<String, GatewayError> {
+        self.hash
+            .as_ref()
+            .map(RequestHash::digest)
+            .map_err(Clone::clone)
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The resumed call's index and record, with the reply this history replays for it,
+    /// when the requests before that reply are the ones the call was sent.
+    pub(super) fn resumed(&self) -> Option<(usize, &AdmittedCall, &ModelRequest)> {
+        let (sent, call) = self.resumed.as_ref()?;
+        let (hash, reply) = self.replayed.as_ref()?;
+        (*hash == call.request_hash).then_some((*sent, call, reply))
     }
 }
 
@@ -557,24 +618,19 @@ impl SendView<'_> {
         }
     }
 
-    /// A fresh pass over the quoted requests. A saved prefix is read and authenticated as
+    /// Runs `audit` over the quoted requests. A saved prefix is read and authenticated as
     /// the pass advances.
-    pub(super) fn source(&self) -> Box<dyn RequestSource<Error = StoreError> + '_> {
+    pub(super) fn audit(&self, audit: &mut Audit) -> Result<(), StoreError> {
         match self {
-            Self::Resident(history) => Box::new(SliceSource::with_error(history)),
-            Self::Saved(feed) => Box::new(feed.source()),
-        }
-    }
-
-    /// The quoted request at `index`.
-    pub(super) fn request_at(&self, index: usize) -> Result<ModelRequest, StoreError> {
-        let mut source = self.source();
-        for _ in 0..=index {
-            if !source.advance()? {
-                return Err(StoreError::Corrupt("request history ended early".into()));
+            Self::Resident(history) => history.iter().for_each(|request| audit.push(request)),
+            Self::Saved(feed) => {
+                let mut source = feed.source();
+                while let Some(request) = source.next_request()? {
+                    audit.push(request);
+                }
             }
         }
-        Ok(source.current().clone())
+        Ok(())
     }
 }
 
@@ -601,17 +657,29 @@ mod tests {
     #[test]
     fn a_feed_regenerates_the_same_requests_and_stops_at_a_damaged_record() {
         let (_cwd, store, reserved) = crate::agent::over_limit_tests::recovery_store("feed-damage");
-        let saved = prompts(4);
+        use crate::log_fixture::Fixture;
         store
-            .record_request_prefix(&reserved, &saved, None)
-            .unwrap();
-        let base = store
-            .pin_current_prefix(&reserved.branch_id)
+            .log()
             .unwrap()
+            .bind_root_system(&reserved.request, || {
+                crate::adapter::system_request("instructions")
+            })
             .unwrap();
-        let tail = vec![crate::adapter::user_request("unsaved tail")];
-        let mut history = History::saved(base, tail).unwrap();
-        history.seal(&store, &reserved, None).unwrap();
+        // The third message alone exceeds the 256 KiB cache, so each pass reads it from disk.
+        let mut round = super::super::over_limit_tests::compactable_round();
+        round.assistant = "x".repeat(256 * 1024 + 1);
+        store.publish(&reserved, &[round]).unwrap();
+        let base = store.pin_messages(&reserved).unwrap();
+        let offsets = store
+            .log()
+            .unwrap()
+            .history(&reserved.request)
+            .unwrap()
+            .offsets()
+            .to_vec();
+        assert_eq!(offsets.len(), 3);
+        let mut history = History::saved(base, prompts(2)).unwrap();
+        Arc::make_mut(&mut history.kept).append(&mut history.pending);
         let feed = history.feed();
 
         let first = texts(feed.open().unwrap().as_mut()).unwrap();
@@ -619,20 +687,30 @@ mod tests {
         assert_eq!(first.len(), 5);
         assert_eq!(first, again, "a reissue reads the same pinned view");
 
-        // Damage the third record after the view was pinned and preflight read it.
-        let pack = store
-            .session_dir
-            .join("context/committed/prefix-data-0.bin");
-        let mut bytes = std::fs::read(&pack).unwrap();
-        let each = bytes.len() / 4;
-        bytes[each * 2 + 75] ^= 0x40;
-        std::fs::write(&pack, bytes).unwrap();
-        // Failure on the last requested record must not turn into a verified end.
-        let mut limited = Take::new(feed.source(), 3);
-        assert!(limited.advance().unwrap());
-        assert!(limited.advance().unwrap());
+        let pack = store.session_dir.with_extension("0001.log");
+        let original = std::fs::read(&pack).unwrap();
+        let damage = |index: usize| {
+            let mut bytes = original.clone();
+            bytes[offsets[index].get() as usize + 28] ^= 0x40;
+            std::fs::write(&pack, bytes).unwrap();
+        };
+        damage(0);
+        let replay = texts(feed.open().unwrap().as_mut()).unwrap();
+        assert_eq!(
+            first, replay,
+            "the pinned message keeps its authenticated bytes"
+        );
+
+        damage(2);
+        // A failed record must not turn into a verified end when the pass is retried.
+        let mut limited = feed.source();
+        assert!(RequestSource::advance(&mut limited).unwrap());
+        assert!(RequestSource::advance(&mut limited).unwrap());
         for _ in 0..2 {
-            assert!(matches!(limited.advance(), Err(StoreError::Corrupt(_))));
+            assert!(matches!(
+                RequestSource::advance(&mut limited),
+                Err(StoreError::Corrupt(_))
+            ));
         }
 
         let mut source = feed.open().unwrap();

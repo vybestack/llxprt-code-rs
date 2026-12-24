@@ -232,19 +232,20 @@ pub(crate) async fn transport_detail(response: reqwest::Response) -> ModelResult
         Err(error @ ModelError::ResponseTooLarge { .. }) => return Err(error),
         Err(_) => return Ok(TransportDetail::from_status(status, None, 0, retry_after)),
     };
-    let body_bytes = bytes.len();
-    let text = String::from_utf8_lossy(&bytes);
-    let prefix = if text.is_empty() {
-        None
-    } else {
-        Some(bounded_body_prefix(&text))
-    };
-    Ok(TransportDetail::from_status(
-        status,
-        prefix,
-        body_bytes,
-        retry_after,
-    ))
+    Ok(refusal_detail(status, retry_after, &bytes, bytes.len()))
+}
+
+/// The facts of a refusal whose body has already been read.
+#[cfg(any(feature = "openai", feature = "anthropic"))]
+pub(crate) fn refusal_detail(
+    status: u16,
+    retry_after: Option<Duration>,
+    body: &[u8],
+    body_bytes: usize,
+) -> TransportDetail {
+    let text = String::from_utf8_lossy(body);
+    let prefix = (!text.is_empty()).then(|| bounded_body_prefix(&text));
+    TransportDetail::from_status(status, prefix, body_bytes, retry_after)
 }
 
 /// Bound a decoded body to a fixed prefix. The total byte length is kept separately so a

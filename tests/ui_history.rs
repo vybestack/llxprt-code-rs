@@ -188,8 +188,9 @@ fn sessions_list_and_get_reopen_after_turns() {
     assert!(!v.to_string().contains("first prompt"));
 
     // Missing session is a distinct typed error; list must not create it.
+    let missing = format!("missing-{}", uniq());
     let req = serde_json::json!({
-        "v": 1, "id": "g2", "op": "sessions.get", "session": format!("missing-{}", uniq()), "scope": "local"
+        "v": 1, "id": "g2", "op": "sessions.get", "session": missing, "scope": "local"
     })
     .to_string();
     let out = ui_at(dir.path(), &req);
@@ -198,7 +199,7 @@ fn sessions_list_and_get_reopen_after_turns() {
     assert!(!dir
         .path()
         .join("code-rs-sessions")
-        .join(format!("missing-{}", uniq()))
+        .join(format!("{missing}.0001.log"))
         .exists());
 }
 

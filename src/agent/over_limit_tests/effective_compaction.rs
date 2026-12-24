@@ -33,7 +33,8 @@ fn current_tool_history_compacts_at_the_owning_request_source() {
     ]));
     let agent =
         CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().to_path_buf(), false)
-            .with_context_limit(Some(16_000));
+            .with_context_limit(Some(20_000));
+    let original_id = store.journal_id();
     let run = agent
         .run(&store, &reserved)
         .expect("old results have admitted digests");
@@ -45,16 +46,17 @@ fn current_tool_history_compacts_at_the_owning_request_source() {
         assert!(
             crate::agent::estimate_request_bytes(requests)
                 .saturating_add(crate::adapter::estimate_tool_schema_bytes(&tools))
-                <= 48_000
+                <= 60_000
         );
         crate::context_kernel::security::legal_quotes(requests).unwrap();
     }
     let last = serde_json::to_string(captured.last().unwrap()).unwrap();
-    assert!(last.contains("CTXDIGEST v1"));
+    assert!(last.contains("scripted summary"));
     assert!(last.contains("current prompt verbatim"));
     assert!(last.contains("evidence line"));
+    drop(store);
     let active = SessionStore::load(&SessionId::parse("effective-current").unwrap()).unwrap();
-    assert_ne!(active.journal_id(), store.journal_id());
+    assert_ne!(active.journal_id(), original_id);
     assert_eq!(active.generation(), 1);
     let store = active;
     let state = store.snapshot().unwrap();

@@ -34,17 +34,16 @@ impl PreviewState {
 pub(super) struct Turn<'a> {
     agent: &'a CodingAgent,
     /// The child journal and reservation after a pressure rollover in this turn.
-    pub(super) promoted: std::cell::RefCell<Option<std::rc::Rc<(SessionStore, ReservedRequest)>>>,
+    pub(super) promoted: std::cell::RefCell<Option<ReservedRequest>>,
     pub(super) checkpoint_pending:
         std::cell::Cell<Option<crate::context_policy::cache::CutTrigger>>,
-    /// A committed compaction in this turn already cleared eligible narration,
-    /// so later compactions do not count narration as a change.
-    pub(super) narration_cleared: std::cell::Cell<bool>,
     pub(super) calibration: std::cell::RefCell<Vec<request_budget::calibration::Observation>>,
     /// The last accepted reply later requests extend, if one is provably matched.
     pub(super) baseline: std::cell::RefCell<Option<request_budget::baseline::Baseline>>,
     /// The resumed branch's reply has been looked up once for this turn.
     pub(super) baseline_restored: std::cell::Cell<bool>,
+    // Rebuilding a message changes its timestamp and invalidates the stored request hash.
+    pub(super) admitted_message: std::cell::RefCell<Option<ModelRequest>>,
     pub(super) latest_usage: std::cell::Cell<request_budget::baseline::ReportedUsage>,
     pub(super) observations: std::cell::RefCell<crate::telemetry::Telemetry>,
     pub(super) telemetry_round: std::cell::Cell<usize>,
@@ -102,7 +101,7 @@ impl<'a> Turn<'a> {
                             "--turn-time ({}s) is too large to represent as a turn deadline",
                             budget.as_secs()
                         ),
-                    ))
+                    ));
                 }
             },
             None => None,
@@ -111,10 +110,10 @@ impl<'a> Turn<'a> {
             agent,
             promoted: Default::default(),
             checkpoint_pending: Default::default(),
-            narration_cleared: Default::default(),
             calibration: Default::default(),
             baseline: Default::default(),
             baseline_restored: Default::default(),
+            admitted_message: Default::default(),
             latest_usage: Default::default(),
             observations: Default::default(),
             telemetry_round: std::cell::Cell::new(1),
@@ -182,12 +181,18 @@ impl<'a> Turn<'a> {
 
     pub(super) fn round_once(
         &self,
+        store: &SessionStore,
         requests: &SendView<'_>,
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         basis: &request_budget::baseline::SendBasis,
     ) -> Result<LlmResult, RoundFailure> {
-        self.observed_round(requests, tools, reattempt, basis)
+        let before = self.profiler.as_ref().map(|_| store.io());
+        let result = self.observed_round(requests, tools, reattempt, basis);
+        if let (Some(profile), Some(before)) = (&self.profiler, before) {
+            profile.provider_wait(before, store.io());
+        }
+        result
     }
 
     /// Install a preview sink only for incremental routes. Each releasable fragment
@@ -242,6 +247,18 @@ impl<'a> Turn<'a> {
         reattempt: bool,
         collector: &serdes_ai::models::telemetry::Collector,
     ) -> Result<LlmResult, RoundFailure> {
+        self.send_on(&*self.backend, requests, tools, reattempt, collector)
+    }
+
+    /// Send on `backend` under the turn's clock: its own model, or the summary model.
+    pub(super) fn send_on(
+        &self,
+        backend: &dyn ChatBackend,
+        requests: &SendView<'_>,
+        tools: &[crate::tools::ToolSpec],
+        reattempt: bool,
+        collector: &serdes_ai::models::telemetry::Collector,
+    ) -> Result<LlmResult, RoundFailure> {
         let result = self
             .runtime
             .as_ref()
@@ -258,13 +275,11 @@ impl<'a> Turn<'a> {
                 }
                 let request = collector.scope(async {
                     match requests {
-                        SendView::Resident(history) => {
-                            self.backend.request_shared(history, tools).await
-                        }
+                        SendView::Resident(history) => backend.request_shared(history, tools).await,
                         SendView::Saved(feed) => {
                             let feed: std::sync::Arc<dyn serdes_ai::models::history::RecordFeed> =
                                 (*feed).clone();
-                            self.backend.request_records(feed, tools).await
+                            backend.request_records(feed, tools).await
                         }
                     }
                 });
@@ -276,9 +291,7 @@ impl<'a> Turn<'a> {
                 }
             })?
             .map_err(|error| {
-                if let Some(events) = self.backend.stream_interruption() {
-                    // An interrupted stream is a retryable transport
-                    // failure, never a partial result.
+                if let Some(events) = backend.stream_interruption() {
                     return RoundFailure::StreamInterrupted(events);
                 }
                 match error {

@@ -623,8 +623,8 @@ export function buildClassificationTable() {
   add('reasoning.maxTokens', rej, common, 'rejected');
   add('reasoning.budgetTokens', rej, common, 'rejected');
   add('reasoning.adaptiveThinking', meta, codex, 'codex requires true');
-  add('reasoning.effortWireFormat', rej, common, 'chat-only: openai sends reasoning.effort as reasoning_effort; inert elsewhere');
-  add('reasoning.enabledWireFormat', rej, common, 'rejected');
+  add('reasoning.effortWireFormat', rej, common, 'chat-only: openai sends reasoning.effort as reasoning_effort; openrouter sends it in the reasoning object; inert elsewhere');
+  add('reasoning.enabledWireFormat', rej, common, 'chat-only: openrouter sends reasoning.enabled in the reasoning object; inert elsewhere');
   add('reasoning.format', rej, common, 'rejected');
   add('reasoning.fieldName', rej, common, 'rejected');
   add('reasoning.update', rej, common, 'rejected');
@@ -656,7 +656,7 @@ export function buildClassificationTable() {
   add('text.verbosity', wire, codex, 'codex requires medium; responses optional');
   add('type', rej, common, 'exact standard accepted; loadbalancer rejects');
   add('version', meta, common, 'exact integer 1; omission accepted');
-  add('provider', host, common, 'provider resolution; unsupported providers reject');
+  add('provider', host, common, 'exact provider spelling; OpenAI-compatible providers resolve to Chat Completions');
   add('name', meta, common, 'bounded inert profile metadata');
   add('_note', meta, common, 'bounded inert profile metadata');
   add('policy', rej, common, 'load-balancer container key rejects');
@@ -979,14 +979,16 @@ export function renderMarkdown(artifact) {
   push('paths are limited to an origin, `/v1`, `/responses`, or `/v1/responses`, with one optional trailing');
   push('slash.');
   push();
-  push('Responses reasoning requires `reasoning.enabled: true`, effort `low`, `medium`, or `high`, and');
-  push('summary `concise`, `detailed`, or `auto`. Optional `text.verbosity` uses the same three levels.');
+  push('Responses reasoning requires `reasoning.enabled: true`, effort `none`, `minimal`, `low`,');
+  push('`medium`, `high`, `xhigh`, or `max`, and summary `concise`, `detailed`, or `auto`. The provider');
+  push('decides which efforts a model accepts. Optional `text.verbosity` is `low`, `medium`, or `high`.');
   push('Omitted `prompt-caching`, `1h`, and `24h` send the validated session label as');
   push('`prompt_cache_key` with retention `24h`; `off` omits both fields. Session labels therefore leave');
   push('the process in cached mode and must not contain project or secret information. The literal');
-  push('`default` is used when the CLI session option is omitted. OpenAI Chat and Codex HTTP also');
+  push('`default` is used when the CLI session option is omitted. OpenAI Chat and Codex also');
   push('use the session label as a cache routing key unless caching is `off`, without using it');
-  push('for response continuation. Codex sends neither a session header nor a retention request.');
+  push('for response continuation. Codex also sends the label as the `session_id` header, and sends');
+  push('no retention request.');
   push('See [stateless prompt caching](prompt-caching.md) for prefix invariants and truthful usage');
   push('accounting. Provider/model selection and the configured context/reasoning policy are unchanged.');
   push();
@@ -1008,8 +1010,8 @@ export function renderMarkdown(artifact) {
   push();
   push("Codex `context-limit` is a positive JSON integer, preserved as the agent's configured");
   push("context budget rather than constrained to a single model window. Zero and other types");
-  push("reject. Enabled reasoning accepts `low`, `medium`, or `high` (the existing Responses");
-  push("effort levels); the configured value is projected onto the Codex HTTP request with");
+  push("reject. Enabled reasoning accepts the same effort levels as public OpenAI Responses;");
+  push("the configured value is projected onto the Codex request with");
   push("summary `auto`. Disabled reasoning still requires effort and summary to be omitted.");
   push();
   push("The current `astramedium` shape includes host image-resize settings.");
@@ -1311,6 +1313,7 @@ function generate({ siblingRoot, profilesDir }) {
   const loadBalancer = [];
   const codex = [];
   const unsupported = new Map();
+  const supportedChatProviders = new Set(['Fireworks', 'LM Studio', 'OpenRouter']);
   for (const f of profileFiles) {
     const parsed = readJson(path.join(profilesDir, f));
     const provider = typeof parsed.provider === 'string' ? parsed.provider : '';
@@ -1338,6 +1341,7 @@ function generate({ siblingRoot, profilesDir }) {
       anthropic.push({ file: f, provider, topLevel: topLevelKeysOf(parsed), structure: shapeOf(parsed) });
       continue;
     }
+    if (supportedChatProviders.has(provider)) continue;
     if (!unsupported.has(provider)) unsupported.set(provider, { provider, files: [], structures: [], reason: 'exact provider-resolution rejection' });
     unsupported.get(provider).files.push(f);
     unsupported.get(provider).structures.push(shapeOf(parsed));
@@ -1454,6 +1458,12 @@ function generate({ siblingRoot, profilesDir }) {
     };
     fs.writeFileSync(path.join(FIXTURES_ROOT, target), stableJson(anthropicProfile));
     synthetic.push({ file: target, kind: 'anthropic-messages-shape', expectedOutcome: 'Anthropic Messages target resolves offline' });
+  }
+  for (const [file, provider] of [
+    ['supported.fireworks.synthetic.json', 'Fireworks'],
+    ['supported.lm-studio.synthetic.json', 'LM Studio'],
+  ]) {
+    synthetic.push({ file, kind: 'supported-chat-provider-shape', expectedOutcome: `${provider} Chat Completions target resolves offline` });
   }
   for (const u of unsupportedProviders) {
     const f = u.files[0];

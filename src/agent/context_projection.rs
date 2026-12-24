@@ -2,7 +2,7 @@
 //! saved prefix, reasoning projection, admission estimate and compaction thresholds. No
 //! model call, credential read or store write happens here.
 
-use super::history::{History, SendView};
+use super::history::{Audit, History, SendView};
 use super::request_budget::{baseline, calibration};
 use super::*;
 use crate::context_gateway::RenderPublication;
@@ -87,35 +87,39 @@ fn admit_next(
     policy_changed: bool,
 ) -> Result<Projection, StoreError> {
     // A new system head cannot inherit the previous request's token baseline.
+    let store = view.map(ReadView::store);
     let parent = next.history.last().map(|turn| turn.branch_id.as_str());
-    let saved = match (view, parent, policy_changed) {
-        (Some(view), Some(parent), false) => view
-            .sent_prefix(parent)?
-            .0
-            .map(|prefix| (view, parent, prefix)),
+    let inherited = match (store, parent, policy_changed) {
+        (Some(store), Some(parent), false) => store
+            .log()?
+            .inherited_prefix_for(&next.request, parent)
+            .map_err(StoreError::from)?,
         _ => None,
     };
-    let epoch = saved.as_ref().map_or(0, |(_, _, prefix)| prefix.epoch());
+    let epoch = inherited.as_ref().map_or(0, |prefix| prefix.epoch);
     let basis = baseline::SendBasis {
         branch_id: &next.branch_id,
         epoch,
         contract_hash: &publication.contract_hash,
     };
-    let accepted = match &saved {
-        Some((view, parent, prefix)) => match view.admitted_call(parent)? {
-            Some(call) => {
-                baseline::restored(&call, prefix.head().records as usize, requests, &basis)
-                    .map_err(|_| {
-                        StoreError::Corrupt("the accepted reply cannot be replayed".into())
-                    })?
-            }
-            None => None,
-        },
-        None => None,
+    let resumed = match (store, parent, inherited) {
+        (Some(store), Some(parent), Some(prefix)) => store
+            .log()?
+            .last_admitted_call_for(&next.request, parent)
+            .map_err(StoreError::from)?
+            .filter(|call| call.contract_hash == publication.contract_hash)
+            .map(|call| (prefix.requests, call)),
+        _ => None,
     };
-    let observations: Vec<_> = match view {
-        Some(view) => view
-            .calibration_pairs()?
+    let mut audit = Audit::new(&publication.contract_hash, epoch, resumed);
+    requests.audit(&mut audit)?;
+    let accepted = baseline::restored_read_only(&audit, &requests.shape(), &basis)
+        .map_err(|_| StoreError::Corrupt("the accepted reply cannot be replayed".into()))?;
+    let observations: Vec<_> = match store {
+        Some(store) => store
+            .log()?
+            .calibration_pairs_for(&next.request)
+            .map_err(StoreError::from)?
             .into_iter()
             .map(|pair| calibration::Observation {
                 contract_hash: pair.contract_hash,
@@ -149,35 +153,14 @@ fn unsent_history(
     system: &str,
     draft: Option<&str>,
 ) -> Result<History, StoreError> {
-    let prompt = draft.map(user_request);
-    let (Some(view), Some(parent)) = (view, next.history.last()) else {
+    let prompt = draft
+        .map(|prompt| vec![user_request(prompt)])
+        .unwrap_or_default();
+    let (Some(view), Some(_parent)) = (view, next.history.last()) else {
         let mut requests = vec![system_request(system)];
         requests.extend(prompt);
         return Ok(History::resident(requests));
     };
-    match view.sent_prefix(&parent.branch_id)? {
-        (Some(prefix), _) => {
-            let mut tail = Vec::new();
-            if let Some(last) = parent.round_count.checked_sub(1) {
-                let round = view.round(&parent.branch_id, last, parent.round_count)?;
-                tail.extend(persisted_round_requests(&round));
-            }
-            tail.extend(prompt);
-            super::send_projection::tag_parent(&mut tail, next, |branch| {
-                view.admitted_call(branch)
-            })?;
-            History::saved(prefix, tail)
-        }
-        (None, true) => Err(StoreError::Corrupt(
-            "completed request prefix is missing".into(),
-        )),
-        (None, false) => {
-            let mut requests = history_requests(system, &next.history, |turn_index, ordinal| {
-                let turn = &next.history[turn_index];
-                view.round(&turn.branch_id, ordinal, turn.round_count)
-            })?;
-            requests.extend(prompt);
-            Ok(History::resident(requests))
-        }
-    }
+    let pin = view.store().pin_messages(next)?;
+    History::saved(pin, prompt)
 }

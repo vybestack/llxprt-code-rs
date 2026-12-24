@@ -104,21 +104,6 @@ pub enum GatewayError {
     #[error("request history exceeds a tool identity limit")]
     Limit,
 }
-/// Intentionally neither Clone nor serializable. Only the live writer receives it.
-pub struct SendPermit {
-    intent: SendIntent,
-}
-impl SendPermit {
-    pub(crate) fn new(intent: SendIntent) -> Self {
-        Self { intent }
-    }
-    pub fn intent(&self) -> &SendIntent {
-        &self.intent
-    }
-    pub fn consume(self) -> SendIntent {
-        self.intent
-    }
-}
 fn record<'a>(records: &'a mut [TurnRecord], id: &str) -> Result<&'a mut TurnRecord, GatewayError> {
     records
         .iter_mut()
@@ -232,49 +217,5 @@ fn complete(r: &mut TurnRecord, id: &str, ok: bool, result: &str) -> Result<(), 
         return Err(GatewayError::Transition);
     }
     c.completion = Some((ok, result.into()));
-    Ok(())
-}
-
-/// Snapshot validation is as strict as event replay; a forged snapshot cannot
-/// skip the pre-send bound or release a reply without its complete intent set.
-pub fn validate_records(records: &[TurnRecord]) -> Result<(), GatewayError> {
-    let mut identities = std::collections::BTreeSet::new();
-    for r in records {
-        if !identities.insert(&r.intent.identity)
-            || !hash_valid(&r.intent.request_hash)
-            || !hash_valid(&r.intent.contract_hash)
-            || r.intent.epoch == 0
-            || r.intent.allowance == 0
-            || r.intent.branch.is_empty()
-            || r.intent.owner.is_empty()
-        {
-            return Err(GatewayError::Identity);
-        }
-        match r.status {
-            Status::Intent | Status::Rejected | Status::Indeterminate if r.response.is_some() => {
-                return Err(GatewayError::Transition)
-            }
-            Status::Pending | Status::Admitted if r.response.is_none() => {
-                return Err(GatewayError::Transition)
-            }
-            _ => {}
-        }
-        if r.response
-            .as_ref()
-            .is_some_and(|b| b.len() > r.intent.allowance)
-        {
-            return Err(GatewayError::Allowance);
-        }
-        if !r.executions.is_empty() && r.status != Status::Admitted {
-            return Err(GatewayError::Transition);
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        if r.executions
-            .iter()
-            .any(|c| c.id.is_empty() || c.tool.is_empty() || !ids.insert(&c.id))
-        {
-            return Err(GatewayError::Identity);
-        }
-    }
     Ok(())
 }

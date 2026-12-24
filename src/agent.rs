@@ -15,15 +15,18 @@
 //! validated before any side effect; unknown or disabled tools return charged failures.
 //! Malformed argument JSON is a hard error, not a normalized `{}` that could execute.
 
+#[cfg(test)]
+use crate::adapter::persisted_round_requests;
 use crate::adapter::{
-    assistant_request, make_adapter, persisted_round_requests, system_request, tool_return_request,
-    user_request, ChatBackend, LlmResult, ToolCall,
+    assistant_request, make_adapter, system_request, user_request, ChatBackend, LlmResult, ToolCall,
 };
 use crate::model::ModelConfig;
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
 use serde_json::Value as JsonValue;
 use serdes_ai::core::ModelRequest;
 
+mod compression;
+pub(crate) use compression::Summarizer;
 mod deadline;
 mod gateway;
 mod provider_recovery;
@@ -46,7 +49,7 @@ pub use crate::adapter::chat_route;
 pub use crate::limits::{
     prompt_digest, validate_timeout, MAX_RESPONSE_BYTES, MAX_TOOL_CALL_ID_BYTES,
     MAX_TOOL_NAME_BYTES, MAX_TURN_ARGS_BYTES, MAX_TURN_ASSISTANT_BYTES, MAX_TURN_OUTPUT_BYTES,
-    MAX_TURN_ROUNDS, TIMEOUT_LEASE_MARGIN_SECONDS,
+    MAX_TURN_ROUNDS, REQUEST_TIMEOUT_LIMIT_SECONDS,
 };
 /// Bounded framing overhead (bytes) folded into the conservative preflight estimate for
 /// the **complete** outgoing request on top of the message parts. The value stays
@@ -151,6 +154,7 @@ pub struct CodingAgent {
     /// The profile's estimated context budget for materialized history.
     pub context_limit: Option<u64>,
     checkpoint_requested: bool,
+    compression: compression::Compression,
     pub shell_timeouts: crate::tools::ShellTimeoutPolicy,
     emitter: std::sync::Arc<std::sync::Mutex<crate::transcript::Emitter>>,
     profiler: Option<crate::memory_profile::Profiler>,
@@ -165,7 +169,10 @@ pub use error::AgentError;
 mod helpers;
 use crate::transport::TransportFailure;
 pub(crate) use helpers::budget_notice;
-use helpers::{final_summary_request, refuse_over_budget, split_over_budget, tool_call_record};
+use helpers::{
+    final_summary_request, is_runtime_prompt, refuse_over_budget, split_over_budget,
+    tool_call_record,
+};
 mod config;
 pub(crate) use config::agent_prompt;
 pub use config::{coding_system_prompt, round_limit_message};
@@ -188,46 +195,8 @@ struct AttemptState {
     budget_exhausted: bool,
 }
 
-/// The system prompt and completed prior turns, ahead of the new prompt.
-fn history_requests(
-    system: &str,
-    history: &crate::session::HistoryCursor,
-    mut read_round: impl FnMut(usize, usize) -> Result<RoundRecord, crate::session::StoreError>,
-) -> Result<Vec<ModelRequest>, crate::session::StoreError> {
-    let mut requests = vec![system_request(system)];
-    for (turn_index, turn) in history.iter().enumerate() {
-        requests.push(user_request(&turn.prompt));
-        let mut summary_in_round = false;
-        for ordinal in 0..turn.round_count {
-            let round = read_round(turn_index, ordinal)?;
-            if !round.assistant.is_empty()
-                || !round.calls.is_empty()
-                || round.continuation.is_some()
-            {
-                requests.extend(persisted_round_requests(&round));
-            }
-            summary_in_round |= !turn.summary.is_empty() && round.assistant == turn.summary;
-        }
-        if !turn.summary.is_empty() && !summary_in_round {
-            let summary = LlmResult {
-                continuation: None,
-                thinking: String::new(),
-                text: turn.summary.clone(),
-                calls: Vec::new(),
-                finish_reason: None,
-                usage: Default::default(),
-            };
-            requests.push(assistant_request(&summary));
-        }
-    }
-    Ok(requests)
-}
-
 impl CodingAgent {
-    /// Build an agent over the real SerdesAI adapter. The timeout is validated against the
-    /// session lease first: a single request must always fit inside one lease, so a value at or
-    /// above the lease minus the margin is rejected here rather than risk a stale lease
-    /// mid-request.
+    /// Validate the per-request timeout before constructing the SerdesAI adapter.
     pub fn new(
         config: &ModelConfig,
         cwd: &std::path::Path,
@@ -264,6 +233,7 @@ impl CodingAgent {
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
             context_limit: config.context_limit,
             checkpoint_requested: false,
+            compression: Default::default(),
             emitter: Default::default(),
             profiler: None,
             cache_output: None,
@@ -300,6 +270,7 @@ impl CodingAgent {
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
             context_limit: None,
             checkpoint_requested: false,
+            compression: Default::default(),
             emitter: Default::default(),
             profiler: None,
             cache_output: None,
@@ -332,6 +303,7 @@ impl CodingAgent {
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
             context_limit: None,
             checkpoint_requested: false,
+            compression: Default::default(),
             emitter: Default::default(),
             profiler: None,
             cache_output: None,
@@ -385,16 +357,43 @@ impl CodingAgent {
         )
     }
 
+    pub(crate) fn system_message(&self) -> ModelRequest {
+        system_request(&self.system_prompt().text)
+    }
+
+    #[cfg(test)]
     fn materialize_requests(
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<Vec<ModelRequest>, crate::session::StoreError> {
-        let system = self.system_prompt();
-        let mut requests =
-            history_requests(&system.text, &reserved.history, |turn_index, ordinal| {
-                reserved.history.read_round(store, turn_index, ordinal)
-            })?;
+        let mut requests = vec![self.system_message()];
+        for (turn_index, history) in reserved.history.iter().enumerate() {
+            requests.push(user_request(&history.read_prompt(store)?));
+            let summary = history.read_summary(store)?;
+            let mut summary_in_round = false;
+            for ordinal in 0..history.round_count {
+                let round = reserved.history.read_round(store, turn_index, ordinal)?;
+                if !round.assistant.is_empty()
+                    || !round.calls.is_empty()
+                    || round.continuation.is_some()
+                {
+                    requests.extend(persisted_round_requests(&round));
+                }
+                summary_in_round |= round.assistant == summary;
+            }
+            if !summary.is_empty() && !summary_in_round {
+                let summary = LlmResult {
+                    continuation: None,
+                    thinking: String::new(),
+                    text: summary,
+                    calls: Vec::new(),
+                    finish_reason: None,
+                    usage: Default::default(),
+                };
+                requests.push(assistant_request(&summary));
+            }
+        }
         requests.push(user_request(&reserved.prompt));
         Ok(requests)
     }
@@ -406,10 +405,7 @@ impl CodingAgent {
     ) -> Result<CompletedRun, AgentError> {
         let mut tool_count = 0usize;
         let mut zero_call_tail = 0u64;
-        for ordinal in 0..reserved.round_count {
-            let round = store
-                .read_archived_round(&reserved.branch_id, ordinal)
-                .map_err(AgentError::from_store)?;
+        for round in store.rounds(reserved).map_err(AgentError::from_store)? {
             tool_count += round.calls.iter().filter(|call| !call.refused).count();
             if round.calls.is_empty() {
                 zero_call_tail = zero_call_tail.saturating_add(1);
@@ -467,39 +463,63 @@ impl CodingAgent {
             run.telemetry = Some(Box::new(telemetry));
             return Ok(run);
         }
-        if self.unattended && !self.backend.provider_class().unattended() {
-            return Err(AgentError::new(
+        let turn = if self.unattended && !self.backend.provider_class().unattended() {
+            Err(AgentError::new(
                 crate::envelope::Code::Config,
                 "provider-class",
                 "provider class does not support unattended operation",
-            ));
-        }
-        match Turn::new(self) {
+            ))
+        } else {
+            Turn::new(self)
+        };
+        match turn {
             Ok(turn) => {
                 turn.observations.borrow_mut().materialized_history_bytes =
                     estimate_history_bytes(&reserved.history) as u64;
-                let mut result = turn.run_reserved(store, reserved);
-                let active = turn.active(store, reserved);
-                let (store, reserved) = active.pair();
-                let telemetry = turn.snapshot_observations(store);
-                if let Err(error) = store.record_telemetry(reserved, &telemetry) {
-                    result = Err(AgentError::from_store(error));
-                }
-                match &mut result {
-                    Ok(run) => run.telemetry = Some(Box::new(telemetry)),
-                    Err(error) => error.telemetry = Some(Box::new(telemetry)),
-                }
-                result
+                turn.run_reserved(store, reserved)
             }
             Err(error) => {
-                let mut error =
-                    self.dead_coded(store, reserved, error.code, error.key, &error.message, &[]);
                 let mut telemetry = crate::telemetry::Telemetry::default();
                 store.observe_store(&mut telemetry);
-                error.telemetry = Some(Box::new(telemetry));
-                Err(error)
+                self.close_run(store, reserved, Err(error), telemetry, None)
             }
         }
+    }
+
+    fn close_run(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        mut result: Result<CompletedRun, AgentError>,
+        telemetry: crate::telemetry::Telemetry,
+        elapsed: Option<std::time::Duration>,
+    ) -> Result<CompletedRun, AgentError> {
+        // No further append is legal on a poisoned log, even a failure close.
+        let close = match &result {
+            Ok(run) => store.finalize(reserved, &run.summary, &telemetry),
+            Err(e) if e.envelope_code == Some("session-append-durability-unknown") => Ok(()),
+            Err(e) => store.fail(
+                reserved,
+                &crate::redact::scrub_and_bound(&e.message, &self.secrets),
+                &telemetry,
+            ),
+        };
+        match close {
+            Err(e) => result = Err(AgentError::from_store(e)),
+            Ok(()) if result.is_ok() => {
+                if let Err(error) =
+                    self.profile_store(store, "session_written", telemetry.rounds.len(), elapsed)
+                {
+                    result = Err(error);
+                }
+            }
+            Ok(()) => (),
+        }
+        match &mut result {
+            Ok(run) => run.telemetry = Some(Box::new(telemetry)),
+            Err(e) => e.telemetry = Some(Box::new(telemetry)),
+        }
+        result
     }
 }
 impl Turn<'_> {
@@ -508,10 +528,19 @@ impl Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<CompletedRun, AgentError> {
-        self.run_live(store, reserved).map_err(|mut error| {
+        let result = self.run_live(store, reserved).map_err(|mut error| {
             error.retry_attempts = Some(self.retry_attempts.get());
             error
-        })
+        });
+        let active = self.active(store, reserved);
+        let (store, reserved) = active.pair();
+        self.close_run(
+            store,
+            reserved,
+            result,
+            self.snapshot_observations(store),
+            Some(self.started.elapsed()),
+        )
     }
 
     fn run_live(
@@ -567,14 +596,12 @@ impl Turn<'_> {
         mut requests: History,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
-        self.renew(store, reserved)?;
         self.check_request_budget(store, reserved, &requests, tools, &[])?;
         // A first completion cut by the output cap is re-issued once here, before any
         // round exists: the truncated bytes never join the request list or the transcript.
         let current = self.first_completion(store, reserved, &mut requests, tools)?;
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
-        self.renew(store, reserved)?;
         self.check_finish(store, reserved, &current, &[])?;
         let usage = TurnUsage {
             assistant_bytes: current.assistant_bytes(),
@@ -625,16 +652,15 @@ impl Turn<'_> {
     fn execute_one_call(
         &self,
         config: &crate::tools::ToolConfig,
-        session: (&SessionStore, &ReservedRequest),
+        store: &SessionStore,
         attempt: &mut AttemptState,
         round: &mut RoundRecord,
         call: &ToolCall,
         position: (usize, usize),
-    ) -> Result<(), ToolCallFailure> {
+    ) -> Result<Option<crate::session::log_file::records::Admission>, ToolCallFailure> {
         // `position` is `(index, total)` packed into one argument so the call site and
         // the signature stay inside clippy's argument budget now that the session store
         // handle is threaded in for pre-entry compaction.
-        let (store, reserved) = session;
         let (index, total) = position;
         let remaining_output = self
             .output_caps
@@ -661,13 +687,7 @@ impl Turn<'_> {
             remaining_output.saturating_sub(notice.len().saturating_add(2))
         };
         let tool_started = std::time::Instant::now();
-        let (ok, raw_text) = self.dispatch_recorded(
-            config,
-            (store, reserved, attempt.rounds.len() + 1),
-            call,
-            parsed,
-            body_budget,
-        )?;
+        let (ok, raw_text) = self.dispatch_recorded(config, call, parsed, body_budget);
         self.observe_tool(
             attempt.rounds.len() + 1,
             call,
@@ -683,21 +703,15 @@ impl Turn<'_> {
         // record yields two projections (#66): the live sanitized admitted content
         // the provider sees and the turn budget charges, and the compact persisted
         // representation the round and checkpoint keep.
-        let projection = store
+        let (projection, admission) = store
             .compact_tool_result(&call.name, &text)
-            .map_err(|error| ToolCallFailure::Invalid(error.to_string()))?;
+            .map_err(ToolCallFailure::Session)?;
         attempt.usage.output_bytes = attempt
             .usage
             .output_bytes
             .saturating_add(projection.live.len());
-        attempt.requests.push(tool_return_request(
-            &call.name,
-            &call.id,
-            ok,
-            &projection.live,
-        ));
         round.calls.push(tool_call_record(call, ok, projection));
-        Ok(())
+        Ok(admission)
     }
 
     fn request_next_round(
@@ -716,7 +730,6 @@ impl Turn<'_> {
         )?;
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
-        self.renew(store, reserved)?;
         let current = self.provider_round_with_recovery(
             store,
             reserved,
@@ -726,7 +739,6 @@ impl Turn<'_> {
         )?;
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
-        self.renew(store, reserved)?;
         attempt.usage.assistant_bytes = attempt
             .usage
             .assistant_bytes
@@ -760,16 +772,7 @@ impl Turn<'_> {
             assistant: summary.clone(),
             calls: Vec::new(),
         });
-        store
-            .finalize(reserved, &summary, &attempt.rounds)
-            .map_err(AgentError::from_store)?;
         self.update_profile_usage(&attempt.usage);
-        self.profile_store(
-            store,
-            "session_written",
-            attempt.rounds.len(),
-            Some(self.started.elapsed()),
-        )?;
         Ok(CompletedRun {
             telemetry: None,
             turn: reserved.turn,
@@ -790,15 +793,6 @@ impl Turn<'_> {
             replayed: false,
             retry_attempts: self.retry_attempts.get(),
         })
-    }
-
-    /// The `finished` round, e.g. the final summary request, is also a model request: renew
-    /// around it too.
-    fn renew(&self, store: &SessionStore, reserved: &ReservedRequest) -> Result<(), AgentError> {
-        store
-            .renew_lease(reserved)
-            .map_err(AgentError::from_store)?;
-        self.profile_store(store, "session_written", 0, None)
     }
 }
 
@@ -830,6 +824,7 @@ enum RoundFailure {
     InvalidToolCall(String),
     FinishReason(String),
     ModelTransport(TransportFailure),
+    Buckets(crate::adapter::buckets::SelectionError),
     TransportRetryStopped {
         failure: TransportFailure,
         retries: usize,

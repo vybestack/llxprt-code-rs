@@ -41,7 +41,7 @@ fn concurrent_fixtures_keep_fixed_sessions_independent() {
                     let store = SessionStore::load_at(&sid, &config).unwrap();
                     trace(&store, &config, &cwd);
                     run_bulk_turn(&store, &cwd, "bulk.txt", "c0");
-                    let reopened = reopen(&store);
+                    let reopened = reopen(store);
                     let wrong = cwd.join("wrong");
                     std::fs::create_dir(&wrong).unwrap();
                     let error = match reserved(&reopened, None, None, "wrong", &wrong) {
@@ -119,7 +119,8 @@ fn reused_process_root_child() {
         .run(&store, &request)
         .unwrap();
         assert_eq!(output.status, "ok");
-        assert_eq!(checkpoint_positions(&store), vec![0, 0]);
+        assert_eq!(store.snapshot().unwrap().branches.len(), 2);
+        assert_eq!(store.context_checkpoint().unwrap().applied, 0);
     }
     delegation::arm(id);
     match case.as_str() {
@@ -133,24 +134,6 @@ fn reused_process_root_child() {
     delegation::finish();
     assert_ne!(root(), stale, "a fresh run must not adopt stale sessions");
     eprintln!("completed delegated case={case}");
-}
-
-fn checkpoint_positions(store: &SessionStore) -> Vec<u64> {
-    let bytes = artifact(store, "checkpoints");
-    let positions = bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            serde_json::from_slice::<serde_json::Value>(line).unwrap()["applied"]
-                .as_u64()
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    eprintln!(
-        "checkpoint session={} positions={positions:?}",
-        store.session_id
-    );
-    positions
 }
 
 #[test]
@@ -195,18 +178,23 @@ fn delegated_reopen_preserves_authenticated_session_identity() {
     let config = root();
     let store = store("delegated-recovery");
     run_bulk_turn(&store, &cwd, "bulk.txt", "c0");
-    let initial = reopen(&store);
+    let initial = reopen(store);
     initial.set_digest_size_floor(1024).unwrap();
     let expected_spine = page_text(&initial);
     assert!(!expected_spine.is_empty());
-    let expected_key = std::fs::read(store.session_dir.join("context-vault-key")).unwrap();
-    let expected_dir = store.session_dir.clone();
+    let expected_key = std::fs::read(initial.session_dir().parent().unwrap().join(".key")).unwrap();
+    let expected_dir = initial.session_dir.clone();
+    drop(initial);
 
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 assert_ne!(root(), config, "worker owns an independent fixture root");
-                let recovered = reopen(&store);
+                let recovered = SessionStore::load_at(
+                    &SessionId::parse(expected_dir.file_name().unwrap().to_str().unwrap()).unwrap(),
+                    &config,
+                )
+                .unwrap();
                 assert_eq!(
                     recovered.session_dir, expected_dir,
                     "reopen retains its source root"
@@ -218,7 +206,7 @@ fn delegated_reopen_preserves_authenticated_session_identity() {
                     "authenticated spine survives delegation"
                 );
                 assert_eq!(
-                    std::fs::read(recovered.session_dir.join("context-vault-key")).unwrap(),
+                    std::fs::read(recovered.session_dir().parent().unwrap().join(".key")).unwrap(),
                     expected_key,
                     "delegation must not mint another vault key"
                 );
@@ -242,7 +230,11 @@ fn delegated_reopen_preserves_authenticated_session_identity() {
             .unwrap();
     });
     assert!(config.exists(), "the caller retains fixture ownership");
-    let final_store = reopen(&store);
+    let final_store = SessionStore::load_at(
+        &SessionId::parse(expected_dir.file_name().unwrap().to_str().unwrap()).unwrap(),
+        &config,
+    )
+    .unwrap();
     final_store.set_digest_size_floor(1024).unwrap();
     assert_eq!(page_text(&final_store), expected_spine);
 }

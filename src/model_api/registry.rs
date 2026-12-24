@@ -5,6 +5,7 @@ use crate::settings::DEFAULT_REQUEST_TIMEOUT;
 use serdes_ai_responses::client::OpenResponsesModel;
 
 use super::anthropic_backend::AnthropicBackend;
+use super::credentials::CredentialPool;
 use super::dependencies::{ConstructorKind, RuntimeDependencies};
 use super::model_params::apply_model_params_policy;
 use super::responses_backend::ResponsesBackend;
@@ -164,6 +165,9 @@ fn construct_chat(
             .expect("the Chat parse requires reasoning.effort for the wire format");
         forwarded.insert("reasoning_effort".to_string(), serde_json::json!(effort));
     }
+    if let Some(reasoning) = profile.ephemeral.chat_reasoning.clone() {
+        forwarded.insert("reasoning".to_string(), reasoning.into());
+    }
     if profile.ephemeral.prompt_caching
         != Some(crate::profile::provider_settings::PromptCachingSetting::Off)
     {
@@ -299,6 +303,13 @@ fn responses_transport_base(endpoint: &crate::profile::RedactedUrl) -> &str {
     endpoint.full().trim_end_matches('/')
 }
 
+/// The ChatGPT backend routes its prompt cache by the `session_id` header, as
+/// the Codex CLI sends it. With only the body `prompt_cache_key`, a resent
+/// prefix gets no cached tokens.
+pub(super) fn codex_cache_affinity(cache_key: Option<String>) -> Option<(&'static str, String)> {
+    cache_key.map(|key| ("session_id", key))
+}
+
 fn construct_anthropic(
     profile: &Profile,
     resolved: &crate::model_api::interpret::ResolvedProfile,
@@ -405,29 +416,24 @@ fn construct_codex(
         .codex
         .as_ref()
         .ok_or_else(|| "Codex Responses settings were not resolved".to_string())?;
-    let credential = dependencies
-        .credential_source()
-        .load(dependencies.clock())
+    let pool = CredentialPool::resolve(dependencies.credential_source(), profile.auth.as_ref())
         .map_err(|error| error.to_string())?;
-    let secret_values: Vec<String> = credential
-        .secret_values()
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .collect();
+    // A pool's starting name depends on the reserved branch, unavailable here.
+    let mut secret_values = Vec::new();
 
     let user_agent = format!("llxprt-code-rs/{}", env!("CARGO_PKG_VERSION"));
+    let cache_key = (profile.ephemeral.prompt_caching
+        != Some(crate::profile::provider_settings::PromptCachingSetting::Off))
+    .then(|| session_id.id.clone());
     let mut model = OpenResponsesModel::new(draft.model(), draft.endpoint().responses_url())
-        .codex_http()
-        .with_prompt_cache_key(
-            (profile.ephemeral.prompt_caching
-                != Some(crate::profile::provider_settings::PromptCachingSetting::Off))
-            .then(|| session_id.id.clone()),
-        )
-        .bearer(credential.access_token())
-        .header("chatgpt-account-id", credential.account_id())
+        .codex()
+        .with_prompt_cache_key(cache_key.clone())
         .header("OpenAI-Beta", CODEX_RESPONSES_BETA)
         .header("originator", ORIGINATOR)
         .header("User-Agent", user_agent);
+    if let Some((name, value)) = codex_cache_affinity(cache_key) {
+        model = model.header(name, value);
+    }
     if let Some(reasoning) = draft.responses_reasoning() {
         model = model.with_reasoning(reasoning);
     }
@@ -438,10 +444,21 @@ fn construct_codex(
     // them on its own.
     let model_settings = codex_model_settings(profile);
     crate::limits::validate_timeout(model_settings.timeout)?;
+    let backend = if profile.auth.is_some() {
+        ResponsesBackend::new(model, model_settings)
+            .with_buckets(dependencies.buckets(pool.into_names()))
+    } else {
+        let (_, credential) = pool
+            .first_usable(dependencies.clock())
+            .map_err(|error| error.to_string())?;
+        secret_values.extend(credential.secret_values().map(str::to_owned));
+        model = model
+            .bearer(credential.access_token())
+            .header("chatgpt-account-id", credential.account_id());
+        ResponsesBackend::new(model, model_settings).with_secrets(secret_values.clone())
+    };
     Ok(ConstructedBackend {
-        backend: Box::new(
-            ResponsesBackend::new(model, model_settings).with_secrets(secret_values.clone()),
-        ),
+        backend: Box::new(backend),
         secret_values,
         context_limit: profile.ephemeral.context_limit,
         max_rounds,

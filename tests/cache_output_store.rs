@@ -89,7 +89,7 @@ fn case(leaf: &str, alias: &str, populated: bool) {
     let root = work.path().join("real");
     std::fs::create_dir(&root).unwrap();
     let listener = endpoint(&root);
-    let store = root.join("code-rs-sessions/probe");
+    let store = root.join("code-rs-sessions");
     std::fs::create_dir_all(store.join("context")).unwrap();
     if populated {
         std::fs::write(store.join("owned-sentinel"), "untouched store bytes").unwrap();
@@ -99,12 +99,9 @@ fn case(leaf: &str, alias: &str, populated: bool) {
     let mut config = root.clone();
     let destination = match alias {
         "direct" => store.join(leaf),
-        "relative" => PathBuf::from("real/code-rs-sessions/probe").join(leaf),
+        "relative" => PathBuf::from("real/code-rs-sessions").join(leaf),
         "dotdot" => store.join("context/../").join(leaf),
-        "parent-alias" => work
-            .path()
-            .join("config-alias/code-rs-sessions/probe")
-            .join(leaf),
+        "parent-alias" => work.path().join("config-alias/code-rs-sessions").join(leaf),
         "store-alias" => work.path().join("store-alias/context/..").join(leaf),
         "config-alias" => {
             config = work.path().join("config-alias/profiles/..");
@@ -127,8 +124,8 @@ fn case(leaf: &str, alias: &str, populated: bool) {
 }
 
 #[test]
-fn reviewer_snapshot_temp_lock_inputs_and_resolved_aliases_reject_without_side_effects() {
-    for leaf in ["snapshot-0-0.json", ".session.manifest.tmp", ".lock"] {
+fn generation_key_and_resolved_aliases_reject_without_side_effects() {
+    for leaf in ["probe.0001.log", "probe.0002.log", ".key"] {
         for alias in [
             "direct",
             "relative",
@@ -256,7 +253,5 @@ fn external_aliased_output_and_absent_config_with_explicit_profile_complete_norm
     assert_eq!(events[0]["cached_input_tokens"], 60);
     assert_eq!(events[1]["usage"]["calls"], 1);
     assert_eq!(events[1]["usage"]["hit_ratio"], 0.6);
-    assert!(config
-        .join("code-rs-sessions/probe/session.manifest.json")
-        .exists());
+    assert!(config.join("code-rs-sessions/probe.0001.log").exists());
 }

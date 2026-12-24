@@ -25,30 +25,44 @@ pub fn run_profiled(
     args: Args,
     profiler: Option<crate::memory_profile::Profiler>,
 ) -> Result<RunOutcome, AppError> {
-    run_inner(args, profiler, false)
+    run_guarded(args, profiler, &mut RunGuard::default())
+}
+
+pub fn run_guarded(
+    args: Args,
+    profiler: Option<crate::memory_profile::Profiler>,
+    guard: &mut RunGuard,
+) -> Result<RunOutcome, AppError> {
+    run_inner(args, profiler, guard, false)
 }
 
 /// Discussion turn via the `ui` protocol: same path as a normal run,
 /// with the no-tools policy applied at agent construction.
 pub fn run_discussion(args: Args) -> Result<RunOutcome, AppError> {
-    run_inner(args, None, true)
+    run_inner(args, None, &mut RunGuard::default(), true)
 }
 
 fn run_inner(
     args: Args,
     profiler: Option<crate::memory_profile::Profiler>,
+    guard: &mut RunGuard,
     force_no_tools: bool,
 ) -> Result<RunOutcome, AppError> {
     let config_home = crate::config::ConfigHomeRoot::discover()
         .map_err(|error| AppError::new(Code::Config, "config-home", error))?;
+    let session_id =
+        SessionId::parse(&args.session).map_err(|m| AppError::new(Code::Usage, "session", m))?;
+    let cwd = resolve_cwd(&args)?;
+    // Lock an existing generation before stdin or provider setup. New sessions
+    // still wait for successful configuration before creating any files.
+    guard.0 = SessionStore::open_existing(&session_id, config_home.as_path(), &cwd)
+        .map_err(session_error)?;
     let cache_output = open_cache_output(&args, &config_home)?;
     let telemetry_output = open_telemetry_output(&args, &config_home)?;
     // Issue 88: install the cancellation handlers before anything else so a `kill -TERM` on this
     // worker takes the active tool's process group with it. Best-effort; a platform that rejects
     // the registration still runs the turn.
     let _ = crate::process::install_cancellation_signal_handlers();
-    let session_id =
-        SessionId::parse(&args.session).map_err(|m| AppError::new(Code::Usage, "session", m))?;
     let prompt = match args.prompt.clone() {
         Some(prompt) => prompt,
         None => read_stdin_prompt()?,
@@ -58,16 +72,8 @@ fn run_inner(
     let dependencies = RuntimeDependencies::production(config_home, args.localoauth, true);
     let profile = turn_profile(&args, &settings)?;
     profile_event(&profiler, "profile_parsed", Default::default())?;
-    let cwd = resolve_cwd(&args)?;
-    let constructed = construct_backend(
-        &profile,
-        &session_id,
-        &dependencies,
-        args.profile_load.is_some(),
-        args.allow_insecure_http,
-        settings.provider.model_params_mode.value,
-    )
-    .map_err(|error| AppError::new(Code::Config, "model-config", error))?;
+    let (constructed, summarizer) =
+        construct_backends(&args, &profile, &session_id, &dependencies, &settings)?;
     let mut agent = build_agent(
         &args,
         &profile,
@@ -76,12 +82,12 @@ fn run_inner(
         &cwd,
         profiler.clone(),
     )?
+    .with_compression(profile.ephemeral.compression.threshold, summarizer)
     .with_cache_output(cache_output);
     if force_no_tools {
         agent = agent.with_tools_disabled(true).with_max_tool_calls(Some(0));
     }
-    let store = load_session_store_in(&session_id, dependencies.config_home())
-        .map_err(|error| AppError::new(Code::Session, "session-store", error))?;
+    let store = open_session(guard, &session_id, &dependencies, &cwd, &settings, &agent)?;
     profile_event(&profiler, "session_store_opened", Default::default())?;
     // Issue 125: the resolved digest admission floor rides onto the session store so
     // the filter registry and every CTXDIGEST record agree on what a re-fetch window
@@ -89,12 +95,9 @@ fn run_inner(
     store
         .set_digest_size_floor(resolved_digest_size_floor(&settings)?)
         .map_err(digest_floor_error)?;
-    let reserved = reserve(&store, &args, &prompt, &cwd, &agent, &profiler)?;
+    let reserved = reserve(store, &args, &prompt, &cwd, &agent, &profiler)?;
     let output_caps = agent.output_caps();
-    let cancellation = crate::session::interruption::arm(&store, &reserved)
-        .map_err(|error| AppError::new(Code::Session, "cancellation-record", error.to_string()))?;
-    let result = agent.run(&store, &reserved).map_err(agent_error);
-    drop(cancellation);
+    let result = agent.run(store, &reserved).map_err(agent_error);
     let run = publish_telemetry(telemetry_output, result)?;
     Ok(RunOutcome {
         session: session_id,
@@ -152,6 +155,42 @@ pub(crate) fn turn_profile(args: &Args, settings: &Settings) -> Result<Profile, 
     Ok(profile)
 }
 
+fn session_error(e: crate::session::StoreError) -> AppError {
+    AppError::new(Code::Session, "session-store", e.to_string())
+}
+
+fn open_session<'a>(
+    guard: &'a mut RunGuard,
+    session_id: &SessionId,
+    dependencies: &RuntimeDependencies,
+    cwd: &std::path::Path,
+    settings: &Settings,
+    agent: &CodingAgent,
+) -> Result<&'a SessionStore, AppError> {
+    use sha2::{Digest, Sha256};
+    if guard.0.is_none() {
+        guard.0 = Some(
+            SessionStore::open_in(
+                session_id,
+                dependencies.config_home().as_path(),
+                Some(cwd),
+                false,
+            )
+            .map_err(session_error)?,
+        );
+    }
+    let store = guard.0.as_ref().expect("session opened");
+    let settings_bytes = serde_json::to_vec(settings)
+        .map_err(|e| AppError::new(Code::Config, "settings-json", e.to_string()))?;
+    store
+        .log()
+        .map_err(session_error)?
+        .configure(Sha256::digest(settings_bytes).into(), None)
+        .map_err(|e| session_error(e.into()))?;
+    store.log().map_err(session_error)?.system_message = Some(agent.system_message());
+    Ok(store)
+}
+
 fn open_cache_output(
     args: &Args,
     config_home: &crate::config::ConfigHomeRoot,
@@ -178,6 +217,81 @@ fn resolve_cwd(args: &Args) -> Result<PathBuf, AppError> {
         ));
     }
     Ok(cwd.canonicalize().unwrap_or(cwd))
+}
+
+/// Build the session's model and, when the profile names one, the model that writes its
+/// summaries. The summary model's credentials are scrubbed from output like the session's own.
+fn construct_backends(
+    args: &Args,
+    profile: &Profile,
+    session_id: &SessionId,
+    dependencies: &RuntimeDependencies,
+    settings: &Settings,
+) -> Result<
+    (
+        crate::model_api::registry::ConstructedBackend,
+        Option<crate::agent::Summarizer>,
+    ),
+    AppError,
+> {
+    let mut constructed = construct_backend(
+        profile,
+        session_id,
+        dependencies,
+        args.profile_load.is_some(),
+        args.allow_insecure_http,
+        settings.provider.model_params_mode.value,
+    )
+    .map_err(|error| AppError::new(Code::Config, "model-config", error))?;
+    let summary = construct_summarizer(args, profile, session_id, dependencies, settings)?;
+    let summarizer = summary.map(|summary| {
+        constructed.secret_values.extend(summary.secret_values);
+        crate::agent::Summarizer {
+            backend: summary.backend.into(),
+            context_limit: summary.context_limit,
+        }
+    });
+    Ok((constructed, summarizer))
+}
+
+/// Build the model that writes compression summaries when the profile names one. It is
+/// built before the turn is reserved, so a bad setting stops the run at startup.
+fn construct_summarizer(
+    args: &Args,
+    profile: &Profile,
+    session_id: &SessionId,
+    dependencies: &RuntimeDependencies,
+    settings: &Settings,
+) -> Result<Option<crate::model_api::registry::ConstructedBackend>, AppError> {
+    let Some(name) = profile.ephemeral.compression.profile.as_deref() else {
+        return Ok(None);
+    };
+    let failed = |error: String| {
+        AppError::new(
+            Code::Config,
+            "compression-profile",
+            format!("compression.profile {name:?}: {error}"),
+        )
+    };
+    let mut summary = match ProfileResolver.load_in(name, &settings.paths.config_root.value) {
+        Ok(ResolveOutcome::Loaded(summary)) => *summary,
+        Ok(ResolveOutcome::Missing(_)) => return Err(failed("profile not found".into())),
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    summary.ephemeral.timeout_ms = summary
+        .ephemeral
+        .timeout_ms
+        .or(profile.ephemeral.timeout_ms);
+    construct_backend(
+        &summary,
+        session_id,
+        dependencies,
+        false,
+        args.allow_insecure_http,
+        settings.provider.model_params_mode.value,
+    )
+    .map(Some)
+    .map_err(failed)
 }
 
 fn build_agent(

@@ -28,7 +28,12 @@ fn large_shell_transcripts_compact_and_final_report_survives() {
     );
     assert_eq!(terminal["tool_calls"], 3);
     assert_eq!(terminal["declared_tool_calls"], 512);
-    let requests = server.join().unwrap();
+    let served = server.join().unwrap();
+    assert_eq!(served.summaries.len(), 1);
+    let summarized = served.summaries[0].to_string();
+    assert!(summarized.contains("Run the bounded test transcripts."));
+    assert!(summarized.contains(&"x".repeat(1000)));
+    let requests = served.turns;
     assert_eq!(requests.len(), 5);
     assert!(requests[4]
         .to_string()
@@ -37,7 +42,7 @@ fn large_shell_transcripts_compact_and_final_report_survives() {
     let after = requests[3].to_string().len();
     assert!(after < before - 250_000, "wire bytes: {before} -> {after}");
     let returns = fixture::tool_returns(&requests[3]);
-    assert_eq!(returns.len(), 3);
+    assert_eq!(returns.len(), 1, "older results are in the summary");
     // The cut publishes a portable seed, so replayed calls carry IDs derived from
     // their journal coordinates rather than the provider's original wire IDs.
     let calls: Vec<&str> = requests[3]["messages"]
@@ -70,15 +75,20 @@ fn large_shell_transcripts_compact_and_final_report_survives() {
             "{id}"
         );
     }
-    for (i, result) in returns.iter().enumerate() {
-        let text = result["content"].as_str().unwrap();
-        if i < 2 {
-            assert!(text.contains("CTXDIGEST v1"));
-            assert!(!text.contains(&"x".repeat(1000)));
-        } else {
-            assert!(text.contains(&"x".repeat(280_000)), "latest evidence lost");
-        }
-    }
+    assert!(
+        returns[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&"x".repeat(280_000)),
+        "latest evidence lost"
+    );
+    assert!(requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["content"]
+            .as_str()
+            .is_some_and(|text| text.contains(fixture::SUMMARY))));
     assert!(requests[3]
         .to_string()
         .contains("Run the bounded test transcripts."));
@@ -110,7 +120,7 @@ fn unavoidable_limit_keeps_progress_work_and_same_session_usable() {
     let (status, _, events) = fixture.run("prior", "Establish the prior task.", false);
     assert_eq!(status, 0);
     assert!(events.is_empty(), "default stderr must remain silent");
-    assert_eq!(server.join().unwrap().len(), 1);
+    assert_eq!(server.join().unwrap().turns.len(), 1);
 
     let first = shell_reply("large-a", 400_000, true);
     let second = shell_reply("large-b", 400_000, false);
@@ -133,10 +143,11 @@ fn unavoidable_limit_keeps_progress_work_and_same_session_usable() {
     assert!(message.contains("reduced by 0 bytes"));
     assert!(message.contains("latest tool evidence are retained"));
     assert!(message.contains("no request sent"));
+    let served = server.join().unwrap();
     assert_eq!(
-        server.join().unwrap().len(),
-        1,
-        "no oversized request or unchanged retry"
+        (served.turns.len(), served.summaries.len()),
+        (1, 0),
+        "no oversized request, unchanged retry or unusable summary"
     );
     assert_eq!(
         std::fs::read_to_string(fixture.root.path().join("work.txt")).unwrap(),
@@ -195,8 +206,8 @@ fn unavoidable_limit_keeps_progress_work_and_same_session_usable() {
     assert_eq!(terminal["replayed"], false);
     assert_eq!(terminal["summary"], "Follow-up report retained.");
     assert!(events.is_empty());
-    let requests = server.join().unwrap();
-    let wire = requests[0].to_string();
+    let served = server.join().unwrap();
+    let wire = served.turns[0].to_string();
     assert!(wire.contains("Prior task completed."));
     assert!(wire.contains("Continue from the retained workspace."));
     assert!(!wire.contains("large-a"));

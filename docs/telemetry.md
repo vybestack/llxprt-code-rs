@@ -64,33 +64,21 @@ or cost estimates are inferred.
   compaction/redaction, and whether the existing truncation marker was present.
   Payloads, arguments, endpoint URLs, credentials, arbitrary provider errors and
   unregistered tool names are never copied into telemetry.
-* Store operations count snapshot, transaction-log segment, manifest and object
-  bytes actually consumed or successfully written at the artifact IO
-  boundaries, not previous file lengths. Object bytes are the content-addressed
-  journal objects and round archive segments.
-  Lock-only/no-IO operations report zero. IO counters do not include sidecar
-  markers, OS buffering, directory metadata or partially failed writes. The final
-  telemetry record itself is excluded to avoid recursively accounting its own
-  bytes. `repaired_tail` is OR'd from the active recovery sets; other corruption
-  still fails closed. Reservation is fresh/replay/retry/busy/stale-reclaim/failed.
+* Store operations report generation log reads and writes in `segment_read_bytes`
+  and `segment_written_bytes`. The separate recovery scan entry counts header
+  and block reads on a torn log. Those reads are excluded from the other entry.
+  The terminal payload does not count its own publication. `repaired_tail` means
+  the writer truncated an incomplete append. Reservation values are fresh,
+  replay, retry, busy and failed.
 * Arrays are independently capped at 4096 records. `dropped_records` makes detail
   loss explicit, cumulative call/tool counters continue, and usage totals become
   null. Saturating byte arithmetic and checked token arithmetic cannot wrap.
 
-Branch `telemetry` is stored through the existing framed log writer immediately
-after model attempts/retry waits, and again at terminal completion. Thus failed
-calls and retry facts survive a restart. A crash during a model call can only
-retain the last completed checkpoint, not observations still in process memory.
-Tool records are checkpointed at terminal completion (not during tool execution).
-Existing rounds remain the only materialized model transcript. A replay leaves
-stored original telemetry intact. Fresh retries/reclaims clear previous attempt
-telemetry and do not mix observations across attempt ownership.
-
-This advances the session payload to **version 4**. There is no old-shape reader,
-migration path, compatibility shim or dual-format mode. Version 3 snapshots are
-rejected by the existing version check; a current branch carries its telemetry
-slot. The envelope remains an additive version-1 envelope with separately
-versioned telemetry; its checked-in JSON schema is regenerated.
+The [session log](session-storage.md) stores terminal observations with the
+turn outcome. A stream retry schedule or rejected send uses a separate tagged
+entry. In-memory observations that have not reached a sync boundary can be lost
+on process exit. Replaying a completed turn leaves its telemetry unchanged. A
+new attempt records its own observations.
 
 ## Optional JSONL
 
@@ -109,7 +97,8 @@ Chat Completions, Responses and Anthropic, tools, truncation/refusal, 429 retry,
 timeout, missing/zero/inconsistent usage, persistence, replay, recovered tails,
 actual store reads and JSONL ownership. The Codex HTTP route is exercised through
 its production backend/assembler with a delayed SSE test in
-`src/model_api/responses_backend/telemetry_tests.rs`; no production endpoint
+`src/model_api/responses_backend/telemetry_tests.rs`, and the WebSocket route through
+the agent loop in `src/model_api/responses_backend/websocket_tests.rs`; no production endpoint
 override was added. Public services, billing accuracy and network conditions
 outside these deterministic loopback workloads are not established by those tests.
 

@@ -1,10 +1,4 @@
-//! Fail-fast primitives for bounded external configuration inputs and the
-//! crash-safe `context/` artifact publications (issue #102).
-//!
-//! Publications follow the one atomic step per file rule: payload to a private
-//! temporary file in the target directory, fsync on the payload file, a
-//! same-directory rename over the final name, then fsync on the containing
-//! directory. A crash anywhere leaves either the old or the new artifact.
+//! Fail-fast primitives for bounded external configuration inputs.
 
 use std::path::Path;
 
@@ -27,41 +21,6 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::Fil
         ));
     }
     Ok(file)
-}
-
-/// Writes `bytes` to `name` inside an already-open private directory through a
-/// temp file in the same directory, an fsync on the payload, a rename, and an
-/// fsync on the directory: the publication is all-or-nothing per file and the
-/// rename itself survives a crash. Temp files are dot-prefixed so artifact
-/// enumerations can ignore half-published state.
-pub(crate) fn publish_artifact(
-    dir: &openat::Dir,
-    name: &str,
-    bytes: &[u8],
-    open: impl Fn(&openat::Dir, &str, libc::c_int, libc::mode_t) -> std::io::Result<std::fs::File>,
-) -> Result<(), std::io::Error> {
-    use std::io::Write as _;
-
-    // The temp name is unique per publisher (process id), so two processes
-    // publishing the same artifact never clobber each other's temp file: each
-    // fsyncs and renames its own payload, and the rename itself stays the one
-    // atomic step per file (the loser's rename overwrites the winner's final
-    // name only after the loser's payload is fully written and synced).
-    let temp = format!(".{name}.{}.tmp", std::process::id());
-    // O_EXCL keeps the temp file exclusive to this publisher: a stale temp
-    // name left by an earlier crash cannot be truncated by a later publisher.
-    let mut file = open(
-        dir,
-        &temp,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        0o600,
-    )?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    dir.local_rename(&temp, name)?;
-    let handle = dir.open_file(".").map_err(std::io::Error::other)?;
-    handle.sync_all()
 }
 
 /// Why an artifact read failed, classified from the raw errno at the call site
@@ -219,6 +178,36 @@ mod tests {
         let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert!(open_regular_nofollow(&fifo).is_err());
+    }
+
+    fn publish_artifact(
+        dir: &openat::Dir,
+        name: &str,
+        bytes: &[u8],
+        open: impl Fn(&openat::Dir, &str, libc::c_int, libc::mode_t) -> std::io::Result<std::fs::File>,
+    ) -> Result<(), std::io::Error> {
+        use std::io::Write as _;
+
+        // The temp name is unique per publisher (process id), so two processes
+        // publishing the same artifact never clobber each other's temp file: each
+        // fsyncs and renames its own payload, and the rename itself stays the one
+        // atomic step per file (the loser's rename overwrites the winner's final
+        // name only after the loser's payload is fully written and synced).
+        let temp = format!(".{name}.{}.tmp", std::process::id());
+        // O_EXCL keeps the temp file exclusive to this publisher: a stale temp
+        // name left by an earlier crash cannot be truncated by a later publisher.
+        let mut file = open(
+            dir,
+            &temp,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        dir.local_rename(&temp, name)?;
+        let handle = dir.open_file(".").map_err(std::io::Error::other)?;
+        handle.sync_all()
     }
 
     #[test]

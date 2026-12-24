@@ -558,29 +558,19 @@ pub fn page_history(req: &PageRequest) -> Result<Page, PageError> {
         StoreError::Io(_) => PageError::NotFound,
         _ => PageError::Invalid(e.to_string()),
     };
-    let view = ReadView::open(&req.session, &req.config_root)
-        .map_err(invalid)?
-        .ok_or(PageError::NotFound)?;
-    let completed = match req.mode {
-        PageMode::LastPrompt => None,
-        _ => view.latest_completed(),
-    };
-    let selected = match (&req.branch, completed) {
-        (Some(want), _) => Some(want.clone()),
-        (None, Some(latest)) => Some(latest),
-        (None, None) => view.newest().map_err(invalid)?,
-    };
-    let branch = match &selected {
-        Some(selected) => Some(
-            view.branch(selected)
-                .map_err(invalid)?
-                .ok_or_else(|| PageError::Invalid(format!("unknown branch {selected}")))?,
-        ),
-        None => None,
-    };
+    let view = ReadView::open_page(
+        &req.session,
+        &req.config_root,
+        req.branch.as_deref(),
+        req.mode == PageMode::LastPrompt,
+    )
+    .map_err(invalid)?
+    .ok_or(PageError::NotFound)?;
+    let branch = view.state().branches.first().cloned();
+    let journal = view.journal_id();
     let snapshot = Snapshot {
         session: &req.session.id,
-        journal: view.journal_id(),
+        journal,
         generation: view.generation(),
         revision: branch.as_ref().map_or(0, |_| view.state().next_branch_seq),
         branch: branch.as_ref().map_or("", |branch| &branch.branch_id),

@@ -1,4 +1,4 @@
-//! Phase 2 tests: versioned session storage, branch/turn/replay/lease/concurrency
+//! Phase 2 tests: versioned session storage, branch/turn/replay/locking/concurrency
 //! semantics, full independent-process history continuation, and agent protocol
 //! validation, all driven through a mock [`ChatBackend`] — no network.
 //!
@@ -6,6 +6,7 @@
 //! daemon config dir is set **once** to a shared per-process root and every test uses a
 //! unique session id under it. No test mutates the env afterwards.
 
+pub mod log_fixture;
 use llxprt_code_rs::adapter::{ChatBackend, LlmResult, LlmUsage, ToolCall};
 use llxprt_code_rs::agent::CodingAgent;
 use llxprt_code_rs::session::{
@@ -13,6 +14,7 @@ use llxprt_code_rs::session::{
     SessionStore, StoreError, ToolCallRecord,
 };
 use llxprt_code_rs::tools::ToolSpec;
+use log_fixture::Fixture;
 use serdes_ai::core::FinishReason;
 use sha2::Digest as _;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,6 @@ use std::sync::Mutex;
 struct MockBackend {
     replies: Mutex<std::collections::VecDeque<LlmResult>>,
     calls: Mutex<usize>,
-    observer: Option<Box<dyn Fn(usize)>>,
 }
 
 /// Assert the forward wire contract before checking the exact underlying tool bytes.
@@ -53,13 +54,7 @@ impl MockBackend {
         MockBackend {
             replies: Mutex::new(replies.into()),
             calls: Mutex::new(0),
-            observer: None,
         }
-    }
-
-    fn with_observer(mut self, observer: impl Fn(usize) + 'static) -> Self {
-        self.observer = Some(Box::new(observer));
-        self
     }
 }
 
@@ -70,14 +65,7 @@ impl ChatBackend for MockBackend {
         _tools: &'a [ToolSpec],
     ) -> llxprt_code_rs::adapter::ModelFuture<'a> {
         Box::pin(async move {
-            let call_number = {
-                let mut calls = self.calls.lock().unwrap();
-                *calls += 1;
-                *calls
-            };
-            if let Some(observer) = &self.observer {
-                observer(call_number);
-            }
+            *self.calls.lock().unwrap() += 1;
             let mut q = self.replies.lock().unwrap();
             Ok(if let Some(r) = q.pop_front() {
                 r
@@ -217,11 +205,6 @@ fn digest_handle(record: &str) -> &str {
 
 /// Reads one published `context/` artifact of a session. Post-#137 every
 /// publication lands as a committed generation directory.
-fn context_artifact(st: &SessionStore, name: &str) -> Vec<u8> {
-    std::fs::read(st.session_dir.join("context/committed").join(name))
-        .unwrap_or_else(|error| panic!("read context artifact {name} failed: {error}"))
-}
-
 #[test]
 fn no_tool_turn_persists_final_response_and_turn2_includes_prior() {
     let cwd = new_cwd();
@@ -241,13 +224,12 @@ fn no_tool_turn_persists_final_response_and_turn2_includes_prior() {
     assert_eq!(turn1_round.assistant, "T1 summary");
     assert!(turn1_round.calls.is_empty());
     assert_eq!(turn1.summary, "T1 summary");
-    assert_eq!(turn1.owner, r1.owner);
 
     // Turn 2 materializes prior user prompt + final assistant response.
     let r2 = reserved(&st, None, None, "P2", &cwd).unwrap();
     assert!(!r2.replay);
     assert_eq!(r2.history.len(), 1);
-    assert_eq!(r2.history[0].prompt, "P1");
+    assert_eq!(r2.history[0].read_prompt(&st).unwrap(), "P1");
     assert_eq!(r2.history[0].round_count, 1);
     let archived = archived_round(&st, &r2.history[0], 0);
     assert_eq!(archived.assistant, "T1 summary");
@@ -301,7 +283,7 @@ fn multi_tool_turn_persists_call_ids_results_and_turn2_replays_roles() {
 
     let r2 = reserved(&st, None, None, "P2", &cwd).unwrap();
     let h = &r2.history[0];
-    assert_eq!(h.prompt, "P1");
+    assert_eq!(h.read_prompt(&st).unwrap(), "P1");
     let archived = archived_round(&st, h, 0);
     assert_eq!(archived.calls[0].id, "call-1");
     assert!(archived.calls[0].result.contains("wrote 1 bytes"));
@@ -363,7 +345,7 @@ fn changed_prompt_creates_branch_and_branch_continuation_excludes_sibling() {
     let r2 = reserved(&st, None, None, "P3", &cwd).unwrap();
     assert!(!r2.replay);
     assert_eq!(r2.history.len(), 1, "only the branch lineage, no sibling");
-    assert_eq!(r2.history[0].prompt, "P1b");
+    assert_eq!(r2.history[0].read_prompt(&st).unwrap(), "P1b");
     let backend = MockBackend::new(vec![final_round("P3 done")]);
     let a = agent(Box::new(backend), &cwd);
     let out = a.run(&st, &r2).expect("continuation");
@@ -371,33 +353,31 @@ fn changed_prompt_creates_branch_and_branch_continuation_excludes_sibling() {
 }
 
 #[test]
-fn active_pending_reservation_cannot_be_executed_and_stale_lease_reclaims() {
+fn pending_reservation_excludes_other_writers_until_drop() {
     let cwd = new_cwd();
     // Two independent stores = two processes.
     let st1 = store("s5a");
-    let st2 = store("s5a");
     let r1 = reserved(&st1, None, None, "P1", &cwd).unwrap();
     assert!(!r1.replay);
-    // Active pending with a live lease cannot be executed by another process.
-    match reserved(&st2, Some(1), None, "P1", &cwd) {
-        Err(StoreError::Busy(_)) => {}
-        other => panic!("expected Busy, got {other:?}"),
-    }
-
+    assert!(matches!(
+        SessionStore::load(&SessionId::parse("s5a").unwrap()),
+        Err(StoreError::Busy)
+    ));
     // The owner (process 1) runs its own reservation once.
     let a = agent(Box::new(MockBackend::new(vec![result("done")])), &cwd);
     a.run(&st1, &r1).expect("finish turn1");
 
-    // Process 1 open a *pending* turn 2, then its lease goes stale.
+    // Process 1 drops the store with turn 2 still pending.
     let r2 = reserved(&st1, Some(2), None, "P2", &cwd).unwrap();
     assert!(!r2.replay);
-    expire_pending(&st1);
+    drop(st1);
+    let st2 = store("s5a");
 
-    // Process 2 reclaims the stale pending turn 2: it is not a replay.
+    // Process 2 retries the interrupted turn 2: it is not a replay.
     let reclaim = reserved(&st2, Some(2), None, "P2", &cwd).unwrap();
     assert!(
         !reclaim.replay,
-        "stale pending must be resumed, not replayed"
+        "interrupted turn must be retried, not replayed"
     );
     let a = agent(Box::new(MockBackend::new(vec![result("redone")])), &cwd);
     a.run(&st2, &reclaim).expect("reclaimed turn runs again");
@@ -417,37 +397,21 @@ fn atomic_cwd_pin_conflicts() {
 
 #[test]
 fn syntactic_and_semantic_corruption_is_an_error() {
-    let cwd = new_cwd();
-    let st = store("s7");
-    let _ = reserved(&st, None, None, "P1", &cwd).unwrap();
-    // Syntactic corruption is an error, not a fallback.
-    std::fs::write(st.session_dir.join("session.manifest.json"), b"not json {").unwrap();
-    let reopened = store("s7");
-    match reopened.start_request(None, None, "P1", &cwd) {
-        Err(StoreError::Corrupt(_)) => {}
-        other => panic!("expected Corrupt for garbage, got {other:?}"),
-    }
-
-    // Semantic corruption: a mismatched digest must be rejected on load.
-    let st3 = store("s8");
-    let _ = reserved(&st3, None, None, "Q1", &cwd).unwrap();
-    let base = shared_root();
-    let dir = base.join("code-rs-sessions/s8");
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("session.manifest.json")).unwrap()).unwrap();
-    let segment = manifest["current"]["segment"].as_str().unwrap();
-    let path = dir.join(segment);
-    let mut bytes = std::fs::read(&path).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(path, bytes).unwrap();
-    let cw = cwd.clone();
-    let reopened = store("s8");
-    match reopened.start_request(None, None, "X", &cw) {
-        Err(StoreError::Corrupt(_)) => {}
-        other => panic!("expected Corrupt for bad digest, got {other:?}"),
+    for (name, offset) in [("s7", 0), ("s8", 95)] {
+        let cwd = new_cwd();
+        let st = store(name);
+        reserved(&st, None, None, "P1", &cwd).unwrap();
+        let path = st.session_dir.with_extension("0001.log");
+        drop(st);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[offset] ^= 1;
+        std::fs::write(path, bytes).unwrap();
+        assert!(matches!(
+            SessionStore::load(&SessionId::parse(name).unwrap()),
+            Err(StoreError::Corrupt(_))
+        ));
     }
 }
-
 #[test]
 fn u32_max_turn_state_cannot_panic() {
     let cwd = new_cwd();
@@ -469,8 +433,8 @@ fn u32_max_turn_state_cannot_panic() {
     let st2 = SessionStore::load(&SessionId::parse("s9max").unwrap()).unwrap();
     // The turn-max state is rejected by validation when the snapshot is installed;
     // the typed error is the guarantee under test, at whichever seam fires.
-    match st2
-        .replace_snapshot(&state)
+    match state
+        .validate()
         .and_then(|()| st2.start_request(None, None, "P2", &cwd))
     {
         Err(StoreError::Corrupt(_)) | Err(StoreError::Invalid(_)) => {}
@@ -513,8 +477,8 @@ fn child_of_failed_parent_is_corrupt() {
     };
     let store = SessionStore::load(&SessionId::parse("failedparent").unwrap()).unwrap();
     // Parentage is validated when the snapshot is installed.
-    match store
-        .replace_snapshot(&state)
+    match state
+        .validate()
         .and_then(|()| store.start_request(None, None, "X", &cwd))
     {
         Err(StoreError::Corrupt(_)) => {}
@@ -552,8 +516,8 @@ fn turn1_child_of_turn2_parent_is_corrupt() {
     };
     let store = SessionStore::load(&SessionId::parse("turn1child2").unwrap()).unwrap();
     // The dangling-parent state is rejected when the snapshot is installed.
-    match store
-        .replace_snapshot(&st)
+    match st
+        .validate()
         .and_then(|()| store.start_request(None, None, "X", &cwd))
     {
         Err(StoreError::Corrupt(_)) => {}
@@ -568,66 +532,21 @@ fn secure_modes() {
     let cwd = new_cwd();
     let st = store("s10");
     let _ = reserved(&st, None, None, "P1", &cwd).unwrap();
-    let m = std::fs::metadata(&st.session_dir)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(m, 0o700, "session dir must be 0700");
-    let m = std::fs::metadata(st.session_dir.join(".lock"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(m, 0o600, "lock file must be 0600");
-    let artifacts = std::fs::read_dir(&st.session_dir)
-        .unwrap()
-        .map(|entry| entry.expect("read session artifact"))
-        .filter(|entry| entry.file_name() != ".lock")
-        .collect::<Vec<_>>();
-    assert!(
-        artifacts
-            .iter()
-            .any(|entry| entry.file_name() == "session.manifest.json"),
-        "manifest artifact exists"
+    assert!(!st.session_dir.exists());
+    assert_eq!(
+        std::fs::metadata(st.session_dir().parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
     );
-    assert!(
-        artifacts
-            .iter()
-            .any(|entry| entry.file_name().to_string_lossy().starts_with("snapshot-")),
-        "snapshot artifact exists"
-    );
-    assert!(
-        artifacts
-            .iter()
-            .any(|entry| entry.file_name().to_string_lossy().starts_with("segment-")),
-        "segment artifact exists"
-    );
-    // Format 13 keeps encrypted ledger pages in one private subdirectory. Every other
-    // artifact is a regular file, and nothing below the session is group/world visible.
-    for artifact in artifacts {
-        let kind = artifact.file_type().unwrap();
-        let mode = artifact.metadata().unwrap().permissions().mode() & 0o777;
-        if kind.is_dir() {
-            assert_eq!(
-                artifact.file_name(),
-                "journal-pages",
-                "unexpected directory"
-            );
-            assert_eq!(mode, 0o700, "journal-pages must be 0700");
-            for page in std::fs::read_dir(artifact.path()).unwrap() {
-                let page = page.unwrap();
-                assert!(page.file_type().unwrap().is_file(), "page must be a file");
-                let mode = page.metadata().unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "journal page must be 0600");
-            }
-        } else {
-            assert!(kind.is_file(), "persisted artifact must be a file");
-            assert_eq!(mode, 0o600, "persisted artifact must be 0600");
-        }
+    for name in [".key", "s10.0001.log"] {
+        let m = std::fs::symlink_metadata(st.session_dir().parent().unwrap().join(name)).unwrap();
+        assert!(m.is_file());
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
     }
 }
-
 /// The session store caps oversized prompts instead of persisting them (the input limit).
 #[test]
 fn oversized_prompt_is_rejected() {
@@ -1062,7 +981,7 @@ fn later_round_context_overflow_stops_before_next_call() {
         "the record carries a content digest handle, not a vault slot: {handle}"
     );
     assert!(
-        context_artifact(&st, "sanitized").len() >= payload_len,
+        st.context_checkpoint().unwrap().spine_len as usize >= payload_len,
         "the sanitized spine holds the payload bytes"
     );
     let first = st
@@ -1082,49 +1001,26 @@ fn later_round_context_overflow_stops_before_next_call() {
         !raw_present,
         "raw bulk evidence never reaches the transcript"
     );
-    // Save the committed artifact through the test's context-artifact API.
-    // The fresh store below consumes and validates these exact durable bytes
-    // before the test parses their terminal field.
-    let manifest_bytes = context_artifact(&st, "manifest.json");
-
-    // A fresh store must consume that durable manifest through normal context
-    // recovery before admitting its next record.  This is deliberately a real
-    // admission rather than a helper-level parser test.
-    let sid = SessionId::parse("sctx2").unwrap();
-    let recovered = SessionStore::load(&sid).expect("authenticated session reopen");
+    drop(st);
+    let recovered = store("sctx2");
     let recovered_projection = recovered
         .compact_tool_result("read_file", &"r".repeat(1024))
-        .expect("recovery consumes and authenticates the published manifest before admission");
-    assert!(
-        recovered_projection
-            .persisted
-            .starts_with("CTXDIGEST v1 tool=read_file "),
-        "the recovered store admits and compacts the next bulk result"
-    );
-
-    // Parse the artifact that authenticated recovery just consumed. A
-    // context-limit refusal is not a context-policy terminal; quarantine
-    // remains optional and is intentionally not asserted here.
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
-        .expect("authenticated published context manifest is valid JSON");
-    let terminal_outcome = manifest
-        .get("terminal_outcome")
-        .expect("the authenticated manifest durably records terminal_outcome");
-    assert_eq!(
-        terminal_outcome,
-        &serde_json::Value::Null,
-        "a pre-send context-limit refusal has no context-policy terminal outcome: {manifest}"
-    );
-
-    let bytes = context_artifact(&st, "epochs.json");
+        .unwrap()
+        .0;
+    assert!(recovered_projection
+        .persisted
+        .starts_with("CTXDIGEST v1 tool=read_file "));
+    let checkpoint = recovered.context_checkpoint().unwrap();
+    assert!(checkpoint.terminal.is_none());
+    assert!(checkpoint.applied > 0);
+    assert!(checkpoint.logical_time > 0);
+    let bytes = serde_json::to_vec(&recovered.epoch_cache().unwrap()).unwrap();
     let epochs: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(
         !epochs["records"].as_array().unwrap().is_empty(),
         "sent epoch accounting is durable"
     );
     assert!(epochs["records"][0]["head_digest"].is_string());
-    assert!(!context_artifact(&st, "events.log").is_empty());
-    assert!(!context_artifact(&st, "checkpoints").is_empty());
 }
 
 /// Two rounds each under the per-turn assistant cap are still bounded together: the total
@@ -1345,7 +1241,7 @@ fn multiple_tool_calls_share_remaining_output_budget() {
         "the record carries a content digest handle, not a vault slot: {handle}"
     );
     assert!(
-        context_artifact(&st, "sanitized").len() >= payload_len,
+        st.context_checkpoint().unwrap().spine_len as usize >= payload_len,
         "the sanitized spine holds the payload bytes"
     );
 }
@@ -1545,7 +1441,7 @@ fn admitted_live_bytes_are_digest_only_after_authenticated_reopen() {
     // (NOT the context/ artifacts, which legitimately retain the admitted bytes) must never
     // carry the result_live key nor the raw fixture bytes.
     let mut durable = Vec::new();
-    for entry in std::fs::read_dir(&st2.session_dir).unwrap() {
+    for entry in std::fs::read_dir(st2.session_dir().parent().unwrap()).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
         if !entry.file_type().unwrap().is_file() {
@@ -1769,6 +1665,7 @@ fn output_budget_exhaustion_fails_the_next_call_before_execution() {
     let serialized = serde_json::to_string(&durable).unwrap();
     assert!(!serialized.contains("result_live"));
     assert!(!serialized.contains(&"a".repeat(payload_len)));
+    drop(st);
     let reopened = store("sagg-output-exhausted");
     let recovered = reopened.snapshot().expect("authenticated reopen");
     let recovered_branch = recovered
@@ -2014,39 +1911,11 @@ fn oversized_search_output_is_bounded_before_retention() {
         "the record carries a content digest handle, not a vault slot: {handle}"
     );
     assert!(
-        context_artifact(&st, "sanitized").len() >= MAX_TURN_OUTPUT_BYTES,
+        st.context_checkpoint().unwrap().spine_len as usize >= MAX_TURN_OUTPUT_BYTES,
         "the sanitized spine holds the payload bytes"
     );
-    let vault_manifest: llxprt_code_rs::context_store::vault::VaultManifest =
-        serde_json::from_slice(&context_artifact(&st, "vault-manifest.json")).unwrap();
-    let vault_slot = vault_manifest
-        .slots
-        .iter()
-        .find(|slot| !slot.erased)
-        .unwrap();
-    let slot_bytes = std::fs::read(st.session_dir.join("context/committed/vault").join(
-        llxprt_code_rs::context_store::vault::slot_file_name(&vault_slot.handle),
-    ))
-    .unwrap();
-    assert!(
-        slot_bytes.len() >= MAX_TURN_OUTPUT_BYTES,
-        "the vault slot file holds the full payload bytes"
-    );
+    assert!(!st.session_dir.join("context/committed/vault").exists());
 }
-
-/// A request timeout at or above the lease minus the safety margin is refused up front: a
-/// single request must always fit inside one lease.
-#[test]
-fn timeout_at_lease_boundary_is_rejected() {
-    use llxprt_code_rs::agent::{validate_timeout, TIMEOUT_LEASE_MARGIN_SECONDS};
-    use llxprt_code_rs::limits::TIMEOUT_LEASE_SECONDS as LEASE_SECONDS;
-    let boundary = LEASE_SECONDS - TIMEOUT_LEASE_MARGIN_SECONDS;
-    assert!(validate_timeout(Some(std::time::Duration::from_secs(LEASE_SECONDS))).is_err());
-    assert!(validate_timeout(Some(std::time::Duration::from_secs(boundary))).is_err());
-    assert!(validate_timeout(Some(std::time::Duration::from_secs(boundary - 1))).is_ok());
-    assert!(validate_timeout(None).is_ok());
-}
-
 /// An explicit turn may not skip forward past the selected lineage's latest turn; it may only
 /// advance by one step at a time.
 #[test]
@@ -2062,75 +1931,12 @@ fn fresh_turn_5_after_turn_1_is_rejected_as_a_gap() {
     }
 }
 
-// --- lease and overflow regressions ---
-
-/// `checkpoint` atomically extends the lease under the same lock: after a simulated
-/// elapsed interval the pending branch has its rounds AND a strictly later lease expiry.
-#[test]
-fn checkpoint_extends_lease() {
-    let cwd = new_cwd();
-    let st = store("ckpt1");
-    let r = reserved(&st, None, None, "P1", &cwd).unwrap();
-    let before = on_disk_lease(&st, &r);
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    let rounds = vec![RoundRecord {
-        thinking: String::new(),
-        continuation: None,
-        assistant: "working".into(),
-        calls: vec![ToolCallRecord {
-            id: "checkpoint-call".into(),
-            name: "read_file".into(),
-            args: r#"{"path":"checkpoint.txt"}"#.into(),
-            ok: true,
-            refused: false,
-            result: "checkpoint result".into(),
-            result_live: "checkpoint result".into(),
-        }],
-    }];
-    st.checkpoint(&r, &rounds).unwrap();
-    assert_eq!(
-        rounds[0].calls[0].result_live, "checkpoint result",
-        "checkpoint publication must not clear the agent-owned live projection"
-    );
-    // Re-submitting the agent-owned rounds (which still carry their live
-    // projection) normalizes them again and finds an empty persisted suffix.
-    // This keeps checkpoint retry/idempotency independent of live storage.
-    st.checkpoint(&r, &rounds).unwrap();
-    let after = on_disk_lease(&st, &r);
-    assert!(
-        after > before,
-        "checkpoint must extend the lease: before {before} after {after}"
-    );
-    let snap = st.snapshot().unwrap();
-    let b = snap
-        .branches
-        .iter()
-        .find(|b| b.branch_id == r.branch_id)
-        .unwrap();
-    assert_eq!(b.lifecycle, Lifecycle::Pending, "checkpoint leaves pending");
-    assert_eq!(b.round_count, 1);
-    assert!(
-        (0..b.round_count).all(|ordinal| st
-            .read_archived_round(&b.branch_id, ordinal)
-            .unwrap()
-            .calls
-            .iter()
-            .all(|call| call.result_live.is_empty())),
-        "checkpoint's resident transcript releases live payloads from every archived round"
-    );
-    assert_eq!(b.owner, r.owner);
-}
-
-/// The publication seam clones the agent-owned transcript before releasing live
-/// provider bytes.  Exercise all terminal publication paths directly: this is
-/// deliberately not a clone/helper test, because checkpoint, completion, and
-/// failure each append a real session event and publish context state.
 #[test]
 fn store_publication_releases_resident_live_bytes_without_mutating_agent_rounds() {
     let cwd = new_cwd();
     let checkpoint_store = store("live-publication-completed");
     let checkpoint_reservation = reserved(&checkpoint_store, None, None, "P1", &cwd).unwrap();
-    let rounds = vec![
+    let rounds = [
         RoundRecord {
             thinking: String::new(),
             continuation: None,
@@ -2154,14 +1960,14 @@ fn store_publication_releases_resident_live_bytes_without_mutating_agent_rounds(
     ];
 
     checkpoint_store
-        .checkpoint(&checkpoint_reservation, &rounds[..1])
+        .publish(&checkpoint_reservation, &rounds[..1])
         .expect("checkpoint publishes its resident transcript");
     assert_eq!(
         rounds[0].calls[0].result_live, "provider-only live result",
         "checkpoint must not mutate the agent-owned provider projection"
     );
     checkpoint_store
-        .finalize(&checkpoint_reservation, "done", &rounds)
+        .finish(&checkpoint_reservation, "done", &rounds[1..])
         .expect("completion publishes its resident transcript");
     assert_eq!(
         rounds[0].calls[0].result_live, "provider-only live result",
@@ -2209,7 +2015,14 @@ fn store_publication_releases_resident_live_bytes_without_mutating_agent_rounds(
         }],
     }];
     failed_store
-        .fail(&failed_reservation, "intentional failure", &failed_rounds)
+        .publish(&failed_reservation, &failed_rounds)
+        .unwrap();
+    failed_store
+        .fail(
+            &failed_reservation,
+            "intentional failure",
+            &Default::default(),
+        )
         .expect("failure publishes its resident transcript");
     assert_eq!(
         failed_rounds[0].calls[0].result_live, "provider-only failed live result",
@@ -2241,182 +2054,6 @@ fn store_publication_releases_resident_live_bytes_without_mutating_agent_rounds(
         "failed resident state releases live provider allocations from every archived round"
     );
 }
-
-#[test]
-fn empty_suffix_checkpoint_extends_persisted_lease() {
-    let cwd = new_cwd();
-    let st = store("ckpt-empty");
-    let r = reserved(&st, None, None, "P1", &cwd).unwrap();
-    let before = on_disk_lease(&st, &r);
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-
-    st.checkpoint(&r, &[]).unwrap();
-
-    let after = on_disk_lease(&st, &r);
-    assert!(
-        after > before,
-        "empty checkpoint must renew the persisted lease"
-    );
-}
-
-/// The second model call of a tool round observes a freshly renewed lease after a
-/// simulated elapsed interval: the reserved lease is recorded, a whole second passes, and
-/// the turn's second pre-request renew extends it strictly (the agent renews right
-/// before every post-tool backend call), and the completion succeeds.
-#[test]
-fn second_model_call_observes_renewed_lease_after_elapsed_interval() {
-    let cwd = new_cwd();
-    let st = store("ckpt2");
-    let r = reserved(&st, Some(1), None, "P1", &cwd).unwrap();
-    let before = on_disk_lease(&st, &r);
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    let tool = LlmResult {
-        continuation: None,
-        thinking: String::new(),
-        usage: LlmUsage::default(),
-        text: "next".to_string(),
-        calls: vec![ToolCall {
-            id: "c1".into(),
-            name: "write_file".into(),
-            args_json: r#"{"path":"lease.txt","content":"x"}"#.into(),
-        }],
-        finish_reason: Some(FinishReason::ToolCall),
-    };
-    let observed = std::sync::Arc::new(Mutex::new(None));
-    let observed_in_backend = observed.clone();
-    let session_dir = st.session_dir.clone();
-    let branch_id = r.branch_id.clone();
-    let backend = MockBackend::new(vec![tool, result("done")]).with_observer(move |call| {
-        if call == 2 {
-            let state = read_current_state(&session_dir);
-            let lease = state
-                .branches
-                .iter()
-                .find(|branch| branch.branch_id == branch_id)
-                .unwrap()
-                .lease_expiry;
-            *observed_in_backend.lock().unwrap() = Some(lease);
-        }
-    });
-    let a = agent(Box::new(backend), &cwd);
-    a.run(&st, &r).expect("turn with a second model call");
-    let after_first = observed
-        .lock()
-        .unwrap()
-        .expect("the second backend call observed the persisted lease");
-    assert!(
-        after_first > before,
-        "the post-tool pre-request renew must extend the lease: before {before} after {after_first}"
-    );
-    let snap = st.snapshot().unwrap();
-    let b = snap
-        .branches
-        .iter()
-        .find(|b| b.branch_id == r.branch_id)
-        .unwrap();
-    assert_eq!(b.lifecycle, Lifecycle::Completed);
-    assert_eq!(b.round_count, 2);
-}
-
-/// Build completed branches through committed round events so the overflow fixtures have
-/// the round-index pages required by the current session format.
-fn complete_overflow_fixture_branch(
-    store: &SessionStore,
-    cwd: &Path,
-    requested_turn: Option<u32>,
-    prompt: &str,
-) {
-    let reserved = store
-        .start_request(requested_turn, None, prompt, cwd)
-        .unwrap();
-    let rounds = [RoundRecord {
-        thinking: String::new(),
-        continuation: None,
-        assistant: "done".into(),
-        calls: Vec::new(),
-    }];
-    store.finalize(&reserved, "done", &rounds).unwrap();
-}
-
-/// Checked arithmetic: a fork that would overflow the attempt counter returns a typed
-/// input error, never a panic.
-#[test]
-fn attempt_overflow_is_a_typed_error() {
-    let cwd = new_cwd();
-    let _root = shared_root();
-    let store = SessionStore::load(&SessionId::parse("attemptmax").unwrap()).unwrap();
-    complete_overflow_fixture_branch(&store, &cwd, None, "P1");
-    complete_overflow_fixture_branch(&store, &cwd, Some(1), "P2");
-
-    let mut state = store.snapshot().unwrap();
-    let max_attempt = state
-        .branches
-        .iter_mut()
-        .find(|branch| branch.branch_id == "b2")
-        .unwrap();
-    assert_eq!(max_attempt.attempt, 2);
-    max_attempt.attempt = u32::MAX;
-    store.replace_snapshot(&state).unwrap();
-
-    let outcome = store.start_request(Some(1), None, "fork-attempt", &cwd);
-    match outcome {
-        Err(StoreError::Invalid(m)) if m.contains("attempt overflow") => {}
-        other => panic!("attempt overflow must be a typed Invalid error, got {other:?}"),
-    }
-    assert_eq!(store.snapshot().unwrap().branches.len(), 2);
-}
-
-/// Checked arithmetic: next_branch_seq at u64::MAX with a live completed branch makes a
-/// fork return a typed sequence-overflow error, never a panic.
-#[test]
-fn branch_seq_overflow_is_a_typed_error() {
-    let cwd = new_cwd();
-    let _root = shared_root();
-    let store = SessionStore::load(&SessionId::parse("seqmax").unwrap()).unwrap();
-    complete_overflow_fixture_branch(&store, &cwd, None, "P1");
-
-    let mut state = store.snapshot().unwrap();
-    state.next_branch_seq = u64::MAX;
-    store.replace_snapshot(&state).unwrap();
-
-    let outcome = store.start_request(Some(1), None, "fork-seq", &cwd);
-    match outcome {
-        Err(StoreError::Invalid(m)) if m.contains("overflow") => {}
-        other => panic!("branch sequence overflow must be typed, got {other:?}"),
-    }
-    assert_eq!(store.snapshot().unwrap().branches.len(), 1);
-}
-
-fn read_current_state(session_dir: &std::path::Path) -> SessionState {
-    let id = session_dir.file_name().unwrap().to_str().unwrap();
-    SessionStore::load_at(&SessionId::parse(id).unwrap(), &shared_root())
-        .unwrap()
-        .snapshot()
-        .unwrap()
-}
-
-fn write_current_state(session_dir: &std::path::Path, state: &SessionState) {
-    let id = session_dir.file_name().unwrap().to_str().unwrap();
-    SessionStore::load_at(&SessionId::parse(id).unwrap(), &shared_root())
-        .unwrap()
-        .replace_snapshot(state)
-        .unwrap();
-}
-
-/// The current lease a reservation holds on disk.
-fn on_disk_lease(store: &SessionStore, r: &ReservedRequest) -> u64 {
-    let id = SessionId::parse(&store.session_id).unwrap();
-    SessionStore::load_at(&id, &shared_root())
-        .unwrap()
-        .snapshot()
-        .unwrap()
-        .branches
-        .iter()
-        .find(|b| b.branch_id == r.branch_id)
-        .unwrap()
-        .lease_expiry
-}
-
 fn final_round(text: &str) -> LlmResult {
     result(text)
 }
@@ -2443,8 +2080,8 @@ fn replay_parts(store: &SessionStore, history: &HistoryTurn) -> String {
 }
 
 fn branch(turn: u32, attempt: u32, id: &str, prompt: &str, lifecycle: Lifecycle) -> BranchRecord {
-    let (rounds, summary, error, owner) = match lifecycle {
-        Lifecycle::Pending => (
+    let (rounds, summary, error, _owner) = match lifecycle {
+        Lifecycle::Pending | Lifecycle::Interrupted => (
             Vec::new(),
             String::new(),
             String::new(),
@@ -2467,11 +2104,6 @@ fn branch(turn: u32, attempt: u32, id: &str, prompt: &str, lifecycle: Lifecycle)
             "failed".to_string(),
             String::new(),
         ),
-    };
-    // A pending branch carries its lease; a terminal branch releases it.
-    let (reserved_at, lease_expiry) = match lifecycle {
-        Lifecycle::Pending => (1, 2),
-        Lifecycle::Completed | Lifecycle::Failed => (0, 0),
     };
     BranchRecord {
         telemetry: None,
@@ -2510,21 +2142,5 @@ fn branch(turn: u32, attempt: u32, id: &str, prompt: &str, lifecycle: Lifecycle)
             .unwrap_or([0; 32]),
         summary,
         error,
-        owner,
-        reserved_at,
-        lease_expiry,
     }
-}
-
-/// Directly expire every pending lease on disk (leave owner in place: a stale lease is
-/// what identifies a recoverable reservation).
-fn expire_pending(store: &SessionStore) {
-    let mut state = read_current_state(&store.session_dir);
-    for branch in &mut state.branches {
-        if branch.lifecycle == Lifecycle::Pending {
-            branch.reserved_at = 1;
-            branch.lease_expiry = 2;
-        }
-    }
-    write_current_state(&store.session_dir, &state);
 }

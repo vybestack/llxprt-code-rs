@@ -8,9 +8,9 @@
 //! made from neutral content and tool schema sizes instead.
 use super::calibration;
 use crate::adapter::{assistant_request, LlmResult};
-use crate::agent::history::{SendView, Shape, Take};
+use crate::agent::history::{Audit, Shape};
 use crate::agent::{RoundFailure, Turn};
-use crate::context_gateway as gateway;
+use crate::session::log_file::AdmittedCall;
 use crate::session::{ReservedRequest, SessionStore};
 use crate::telemetry::ModelCall;
 use serdes_ai::core::{ModelRequest, ModelRequestPart, ModelResponsePart};
@@ -135,54 +135,6 @@ fn input_estimate(
     }
 }
 
-/// The baseline a resumed branch inherits from its parent's last admitted call, only when
-/// the request it sent is still a proven prefix of `requests`.
-pub(in crate::agent) fn restored(
-    call: &crate::session::provider_turn::AdmittedCall,
-    sent: usize,
-    requests: &SendView<'_>,
-    basis: &SendBasis,
-) -> Result<Option<Baseline>, RoundFailure> {
-    let model = |error: &dyn std::fmt::Display| RoundFailure::Model(error.to_string());
-    if call.contract_hash != basis.contract_hash || !requests.shape().is_reply(sent) {
-        return Ok(None);
-    }
-    let request_hash = gateway::request_hash_from(
-        &call.contract_hash,
-        &mut Take::new(requests.source(), sent),
-        basis.epoch,
-    )
-    .map_err(|e| model(&e))?;
-    if request_hash != call.request_hash {
-        return Ok(None);
-    }
-    let reply: LlmResult = serde_json::from_slice(&call.reply).map_err(|e| model(&e))?;
-    if reply.usage.request_tokens != call.reported_input
-        || reply.usage.response_tokens != call.output_tokens
-    {
-        return Ok(None);
-    }
-    let Some(input) = call.input_tokens else {
-        return Ok(None);
-    };
-    let replayed = requests
-        .request_at(sent)
-        .map_err(RoundFailure::RetryStore)?;
-    let output = if replays(&replayed, &reply).map_err(|e| model(&e))? {
-        call.output_tokens
-    } else {
-        None
-    };
-    Ok(Some(Baseline {
-        branch_id: basis.branch_id.into(),
-        epoch: basis.epoch,
-        contract_hash: basis.contract_hash.into(),
-        sent_len: sent,
-        input,
-        output,
-    }))
-}
-
 /// The context limit when the estimate, its margin and the reserves cannot fit it.
 /// Neutral content with no learned margin is left to the host byte guard.
 pub(in crate::agent) fn refusal(
@@ -196,6 +148,40 @@ pub(in crate::agent) fn refusal(
             .bound
             .exceeds(limit, reserve?, TERMINAL_RESERVE_TOKENS))
     .then_some(limit)
+}
+
+pub(in crate::agent) fn restored_read_only(
+    audit: &Audit,
+    shape: &Shape,
+    basis: &SendBasis,
+) -> Result<Option<Baseline>, String> {
+    let Some((sent, call, replayed)) = audit.resumed().filter(|(sent, ..)| shape.is_reply(*sent))
+    else {
+        return Ok(None);
+    };
+    let reply: LlmResult =
+        serde_json::from_slice(&call.reply).map_err(|error| error.to_string())?;
+    if reply.usage.request_tokens != call.reported_input
+        || reply.usage.response_tokens != call.output_tokens
+    {
+        return Ok(None);
+    }
+    let Some(input) = call.input_tokens else {
+        return Ok(None);
+    };
+    let output = if replays(replayed, &reply).map_err(|error| error.to_string())? {
+        call.output_tokens
+    } else {
+        None
+    };
+    Ok(Some(Baseline {
+        branch_id: basis.branch_id.into(),
+        epoch: basis.epoch,
+        contract_hash: basis.contract_hash.into(),
+        sent_len: sent,
+        input,
+        output,
+    }))
 }
 
 impl Turn<'_> {
@@ -280,34 +266,70 @@ impl Turn<'_> {
         });
     }
 
-    /// On a turn's first send, adopt the resumed branch's last reply as the baseline when
-    /// the stored records prove it produced the prefix this request extends.
-    pub(in crate::agent) fn restore_baseline(
+    /// On a turn's first send, the resumed branch's last reply and the number of requests
+    /// that were sent for it, when it was made under this contract.
+    pub(in crate::agent) fn resumed_call(
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        requests: &SendView<'_>,
-        basis: &SendBasis,
-    ) -> Result<(), RoundFailure> {
+        contract_hash: &str,
+    ) -> Result<Option<(usize, AdmittedCall)>, RoundFailure> {
         if self.baseline_restored.replace(true) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(parent) = reserved.history.last() else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(inherited) = store
             .inherited_prefix(&reserved.branch_id, &parent.branch_id)
             .map_err(RoundFailure::RetryStore)?
         else {
-            return Ok(());
+            return Ok(None);
         };
-        let Some(call) = store
+        let call = store
             .last_admitted_call(&parent.branch_id)
-            .map_err(RoundFailure::RetryStore)?
+            .map_err(RoundFailure::RetryStore)?;
+        Ok(call
+            .filter(|call| call.contract_hash == contract_hash)
+            .map(|call| (inherited.requests, call)))
+    }
+
+    /// Adopt the resumed reply as the baseline when the stored records prove it produced
+    /// the prefix this request extends.
+    pub(in crate::agent) fn restore_baseline(
+        &self,
+        audit: &Audit,
+        shape: &Shape,
+        basis: &SendBasis,
+    ) -> Result<(), RoundFailure> {
+        let model = |error: &dyn std::fmt::Display| RoundFailure::Model(error.to_string());
+        let Some((sent, call, replayed)) =
+            audit.resumed().filter(|(sent, ..)| shape.is_reply(*sent))
         else {
             return Ok(());
         };
-        *self.baseline.borrow_mut() = restored(&call, inherited.requests, requests, basis)?;
+        let reply: LlmResult = serde_json::from_slice(&call.reply).map_err(|e| model(&e))?;
+        if reply.usage.request_tokens != call.reported_input
+            || reply.usage.response_tokens != call.output_tokens
+        {
+            return Ok(());
+        }
+        let Some(input) = call.input_tokens else {
+            return Ok(());
+        };
+        let output = if replays(replayed, &reply).map_err(|e| model(&e))? {
+            call.output_tokens
+        } else {
+            None
+        };
+        *self.baseline.borrow_mut() = Some(Baseline {
+            branch_id: basis.branch_id.into(),
+            epoch: basis.epoch,
+            contract_hash: basis.contract_hash.into(),
+            sent_len: sent,
+            input,
+            output,
+        });
         Ok(())
     }
 }

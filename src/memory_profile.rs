@@ -39,6 +39,7 @@ impl std::error::Error for ProfilingError {}
 /// Per-boundary delta values. Omitted values serialize as explicit JSON nulls.
 #[derive(Clone, Default)]
 pub struct EventData {
+    pub journal_io: Option<crate::telemetry::JournalIo>,
     pub round_index: Option<u64>,
     pub call_index: Option<u64>,
     pub request_estimate_bytes: Option<u64>,
@@ -55,6 +56,12 @@ pub struct EventData {
 
 #[derive(Serialize)]
 struct Event<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_io: Option<crate::telemetry::JournalIo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_wait_before: Option<crate::telemetry::JournalIo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_wait_after: Option<crate::telemetry::JournalIo>,
     schema_version: u8,
     seq: u64,
     ts_unix_ms: u64,
@@ -97,6 +104,8 @@ struct Event<'a> {
 }
 
 struct State {
+    provider_wait: Option<(crate::telemetry::JournalIo, crate::telemetry::JournalIo)>,
+    journal_io: Option<crate::telemetry::JournalIo>,
     sink: sink::Sink,
     seq: u64,
     previous_phase: &'static str,
@@ -147,6 +156,8 @@ impl Profiler {
             branch_count: None,
             round_count: None,
             finalized: false,
+            provider_wait: None,
+            journal_io: None,
         })));
         profiler.record_sample("startup_observed", EventData::default(), None, initial)?;
         Ok(profiler)
@@ -156,6 +167,18 @@ impl Profiler {
     pub fn event(&self, phase: &'static str, data: EventData) -> Result<(), ProfilingError> {
         let sample = sample::sample().map_err(|e| ProfilingError::new("sample", e))?;
         self.record_sample(phase, data, None, sample)
+    }
+
+    // Attach the two real snapshots to the next sample without introducing a
+    // new allocation/peak interval inside a model call.
+    pub(crate) fn provider_wait(
+        &self,
+        before: crate::telemetry::JournalIo,
+        after: crate::telemetry::JournalIo,
+    ) {
+        if let Ok(mut state) = self.0.lock() {
+            state.provider_wait = Some((before, after));
+        }
     }
 
     /// Update cumulative turn gauges before recording a boundary.
@@ -225,13 +248,12 @@ impl Profiler {
             .seq
             .checked_add(1)
             .ok_or_else(|| ProfilingError::new("write", "profile sequence overflow"))?;
-        if let Some(value) = data.branch_count {
-            state.branch_count = Some(value);
-        }
-        if let Some(value) = data.round_count {
-            state.round_count = Some(value);
-        }
+        state.observe_counts(&data);
+        let wait = state.provider_wait.take();
         let event = Event {
+            provider_wait_before: wait.map(|pair| pair.0),
+            provider_wait_after: wait.map(|pair| pair.1),
+            journal_io: state.journal_io,
             schema_version: 1,
             seq: state.seq,
             ts_unix_ms: now_unix_ms(),
@@ -282,6 +304,20 @@ impl Profiler {
         self.0
             .lock()
             .map_err(|_| ProfilingError::new(stage, "profile state lock poisoned"))
+    }
+}
+
+impl State {
+    fn observe_counts(&mut self, data: &EventData) {
+        if let Some(value) = data.branch_count {
+            self.branch_count = Some(value);
+        }
+        if let Some(value) = data.round_count {
+            self.round_count = Some(value);
+        }
+        if data.journal_io.is_some() {
+            self.journal_io = data.journal_io;
+        }
     }
 }
 

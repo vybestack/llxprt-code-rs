@@ -3,6 +3,11 @@
 use super::History;
 use super::{LlmResult, RoundFailure};
 
+pub(super) const CORRECTION: &str =
+    "Your previous tool-call reply was refused: a function name was invalid or exceeded \
+     the 64-byte cap. None of that reply's tools ran. Use only the exact registered \
+     tool names, or provide your final plain-text summary.";
+
 pub(super) fn validate(result: &LlmResult, secrets: &[String]) -> Result<(), RoundFailure> {
     if let Some(state) = &result.continuation {
         state
@@ -24,21 +29,7 @@ pub(super) fn validate(result: &LlmResult, secrets: &[String]) -> Result<(), Rou
             super::MAX_RESPONSE_BYTES
         )));
     }
-    // Check the complete reply before selecting any diagnostic or cutting a span.
-    if std::iter::once(&result.text)
-        .chain(std::iter::once(&result.thinking))
-        .chain(
-            result
-                .calls
-                .iter()
-                .flat_map(|call| [&call.id, &call.name, &call.args_json]),
-        )
-        .any(|value| {
-            secrets
-                .iter()
-                .any(|secret| !secret.is_empty() && value.contains(secret))
-        })
-    {
+    if result.contains_secret(secrets) {
         return Err(RoundFailure::Model(
             "model response contained a configured secret".into(),
         ));
@@ -100,17 +91,18 @@ impl super::Turn<'_> {
             Err(RoundFailure::ToolCallRefusal(message)) => message,
             other => return other,
         };
-        requests.push(crate::adapter::user_request(
-            "Your previous tool-call reply was refused: a function name was invalid or exceeded \
-             the 64-byte cap. None of that reply's tools ran. Use only the exact registered \
-             tool names, or provide your final plain-text summary.",
-        ));
+        let correction = crate::adapter::user_request(CORRECTION);
+        requests.push(correction.clone());
         if requests.over_budget(tools, self.context_limit) {
             requests.pop_pending();
             return Err(RoundFailure::ToolCallRefusal(format!(
                 "{first}; corrective reissue refused by request budget"
             )));
         }
+        context
+            .0
+            .follow_up(context.1, &correction)
+            .map_err(RoundFailure::RetryStore)?;
         match self.retry_stream(requests, tools, context) {
             Err(RoundFailure::ToolCallRefusal(second)) => Err(RoundFailure::ToolCallRefusal(
                 format!("{first}; one corrective reissue exhausted: {second}"),

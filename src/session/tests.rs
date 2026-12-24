@@ -10,58 +10,6 @@ fn fresh_session_ids_are_distinct_and_valid() {
 use super::*;
 
 #[test]
-fn duplicate_tool_id_across_checkpoints_is_refused() {
-    fn round(id: &str) -> RoundRecord {
-        RoundRecord {
-            thinking: String::new(),
-            continuation: None,
-            assistant: String::new(),
-            calls: vec![ToolCallRecord {
-                id: id.into(),
-                name: "write_file".into(),
-                args: r#"{"path":"x","content":"y"}"#.into(),
-                ok: true,
-                refused: false,
-                result: "written".into(),
-                result_live: "written".into(),
-            }],
-        }
-    }
-    fn archive_files(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        let mut contents = Vec::new();
-        for entry in std::fs::read_dir(root).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                contents.extend(archive_files(&path));
-            } else {
-                contents.push((path.clone(), std::fs::read(path).unwrap()));
-            }
-        }
-        contents.sort_by(|a, b| a.0.cmp(&b.0));
-        contents
-    }
-
-    let root = tempfile::tempdir().unwrap();
-    let session = SessionId::fresh();
-    let store = SessionStore::load_at(&session, root.path()).unwrap();
-    let reserved = store.start_request(None, None, "P", root.path()).unwrap();
-    let first = round("duplicate-id");
-    store
-        .checkpoint(&reserved, std::slice::from_ref(&first))
-        .unwrap();
-    drop(store);
-
-    let store = SessionStore::load_at(&session, root.path()).unwrap();
-    let before_archive = archive_files(&store.session_dir);
-    let supplied = [first, round("duplicate-id")];
-    assert!(matches!(
-        store.checkpoint(&reserved, &supplied),
-        Err(StoreError::Invalid(_))
-    ));
-    assert_eq!(archive_files(&store.session_dir), before_archive);
-}
-
-#[test]
 fn session_entries_reject_symlinks_and_special_files_without_blocking() {
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -76,118 +24,6 @@ fn session_entries_reject_symlinks_and_special_files_without_blocking() {
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     assert!(open_regular_at(&dir, "fifo", libc::O_RDONLY, 0).is_err());
     assert!(open_regular_at(&dir, ".", libc::O_RDONLY, 0).is_err());
-}
-
-#[test]
-fn session_lock_helper_process() {
-    let Some(lock_path) = std::env::var_os("LLXPRT_TEST_SESSION_LOCK_PATH") else {
-        return;
-    };
-    let ready_path = std::env::var_os("LLXPRT_TEST_SESSION_LOCK_READY").unwrap();
-    let release_path = std::env::var_os("LLXPRT_TEST_SESSION_LOCK_RELEASE").unwrap();
-    let holder = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .unwrap();
-    FileExt::lock_exclusive(&holder).unwrap();
-    std::fs::write(ready_path, b"ready").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !std::path::Path::new(&release_path).exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "parent did not release the session-lock helper"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    FileExt::unlock(&holder).unwrap();
-}
-
-#[test]
-fn session_lock_timeout_does_not_execute_or_mutate_and_later_recovers() {
-    let root = tempfile::tempdir().unwrap();
-    let lock_path = root.path().join(".lock");
-    let ready_path = root.path().join("lock-ready");
-    let release_path = root.path().join("lock-release");
-    let contender = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .unwrap();
-    let dir = openat::Dir::open(root.path()).unwrap();
-    let head = journal::current(&dir, "lock-test").unwrap();
-    let store = SessionStore {
-        journal: journal::Journal::new(dir, root.path().to_owned(), head),
-        session_dir: root.path().to_path_buf(),
-        session_id: "lock-test".to_string(),
-        dir: openat::Dir::open(root.path()).unwrap(),
-        file: contender,
-        lock: Mutex::default(),
-        cache: Mutex::new(None),
-        operation_metrics: Mutex::new(StoreMetrics::default()),
-        observations: Mutex::new(telemetry::Observations::default()),
-        context: Mutex::new(None),
-    };
-    let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "session::tests::session_lock_helper_process",
-            "--nocapture",
-        ])
-        .env("LLXPRT_TEST_SESSION_LOCK_PATH", &lock_path)
-        .env("LLXPRT_TEST_SESSION_LOCK_READY", &ready_path)
-        .env("LLXPRT_TEST_SESSION_LOCK_RELEASE", &release_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !ready_path.exists() {
-        if holder.try_wait().unwrap().is_some() || std::time::Instant::now() >= ready_deadline {
-            let _ = holder.kill();
-            let _ = holder.wait();
-            panic!("session-lock helper did not acquire the lock");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-
-    let executed = std::cell::Cell::new(false);
-    let started = std::time::Instant::now();
-    let result = store.locked_with_timeout(std::time::Duration::from_millis(30), || {
-        executed.set(true);
-        std::fs::write(root.path().join("mutated"), b"bad").unwrap();
-        Ok(())
-    });
-    let elapsed = started.elapsed();
-    std::fs::write(&release_path, b"release").unwrap();
-    assert!(holder.wait().unwrap().success());
-
-    assert!(matches!(result, Err(StoreError::LockTimeout)));
-    assert!(!executed.get());
-    assert!(!root.path().join("mutated").exists());
-    assert!(elapsed >= std::time::Duration::from_millis(30));
-
-    store
-        .locked_with_timeout(std::time::Duration::from_secs(1), || {
-            executed.set(true);
-            Ok(())
-        })
-        .unwrap();
-    assert!(executed.get());
-}
-
-#[test]
-fn generation_overflow_fails_before_selecting_a_slot() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = openat::Dir::open(root.path()).unwrap();
-    let state = SessionState::empty("generation-overflow");
-    snapshot::test_initial_manifest(&dir, &state).unwrap();
-    snapshot::test_max_generation(&dir).unwrap();
-    let error = snapshot::test_initial_manifest(&dir, &state).unwrap_err();
-    assert!(matches!(error, StoreError::Corrupt(_)));
-    assert!(error.to_string().contains("generation overflow"));
 }
 
 #[test]
@@ -241,47 +77,114 @@ fn tool_call_record_debug_omits_live_payload_in_embedded_round() {
     }
 }
 
-#[test]
-fn two_handles_on_one_session_seal_journal_objects_under_distinct_nonces() {
-    fn round(id: &str) -> RoundRecord {
-        RoundRecord {
-            thinking: String::new(),
-            continuation: None,
-            assistant: id.into(),
-            calls: vec![ToolCallRecord {
-                id: id.into(),
-                name: "read_file".into(),
-                args: r#"{"path":"x"}"#.into(),
-                ok: true,
-                refused: false,
-                result: "contents".into(),
-                result_live: "contents".into(),
-            }],
-        }
-    }
+mod telemetry_roundtrip;
+
+fn completed_view() -> SessionState {
+    use crate::log_fixture::Fixture;
     let root = tempfile::tempdir().unwrap();
-    let session = SessionId::fresh();
-    let a = SessionStore::load_at(&session, root.path()).unwrap();
-    let b = SessionStore::load_at(&session, root.path()).unwrap();
-    let reserved = a.start_request(None, None, "P", root.path()).unwrap();
-    let mut rounds = Vec::new();
-    // Alternate handles so each one seals objects between the other's reservations.
-    for (n, store) in [&a, &b].into_iter().cycle().take(16).enumerate() {
-        rounds.push(round(&format!("call-{n}")));
-        store.checkpoint(&reserved, &rounds).unwrap();
-    }
-    let mut nonces = std::collections::BTreeMap::new();
-    for entry in std::fs::read_dir(a.session_dir.join("journal-pages")).unwrap() {
-        let path = entry.unwrap().path();
-        let nonce = std::fs::read(&path).unwrap()[..payload_crypto::NONCE_LEN].to_vec();
-        if let Some(other) = nonces.insert(nonce, path.clone()) {
-            panic!("{} and {} share a nonce", other.display(), path.display());
-        }
-    }
-    assert!(nonces.len() > 10, "{} journal objects", nonces.len());
+    let store = SessionStore::load_at(&SessionId::fresh(), root.path()).unwrap();
+    let request = store
+        .start_request(None, None, "inspect", root.path())
+        .unwrap();
+    let answer = RoundRecord {
+        thinking: String::new(),
+        continuation: None,
+        assistant: "done".into(),
+        calls: Vec::new(),
+    };
+    store.finish(&request, "done", &[answer]).unwrap();
+    let state = store.snapshot().unwrap();
+    state.validate().unwrap();
+    state
 }
 
-mod publish_links;
-mod vault_entropy;
+#[test]
+fn maximum_depth_chain_validates_but_cycles_and_duplicate_ids_do_not() {
+    let mut state = completed_view();
+    let base = state.branches.remove(0);
+    state.next_branch_seq = MAX_BRANCHES as u64;
+    state.round_count_total = MAX_BRANCHES;
+    for index in 0..MAX_BRANCHES {
+        state.branches.push(BranchRecord {
+            branch_id: format!("b{}", index + 1),
+            turn: index as u32 + 1,
+            parent_branch: (index != 0).then(|| format!("b{index}")),
+            parent_turn: index as u32,
+            parent_attempt: u32::from(index != 0),
+            ..base.clone()
+        });
+    }
+    state.validate().unwrap();
+    state.branches[0].parent_branch = Some(format!("b{MAX_BRANCHES}"));
+    assert!(matches!(state.validate(), Err(StoreError::Corrupt(_))));
+    state.branches[0] = base.clone();
+    state.branches.push(base.clone());
+    assert!(state
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("too many branches"));
+    state.branches.remove(MAX_BRANCHES - 1);
+    assert!(state
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate"));
+}
 
-mod telemetry_roundtrip;
+#[test]
+fn inspection_rejects_inconsistent_totals_bounds_and_lifecycle_fields() {
+    let view = completed_view();
+    let reject = |change: fn(&mut BranchRecord)| {
+        let mut state = view.clone();
+        change(&mut state.branches[0]);
+        assert!(matches!(state.validate(), Err(StoreError::Corrupt(_))));
+    };
+    reject(|b| b.tool_entry_count = 1);
+    reject(|b| b.tool_entry_count = MAX_TOOL_ENTRIES + 1);
+    reject(|b| b.round_count += 1);
+    reject(|b| b.attempt = 0);
+    reject(|b| b.turn = 0);
+    reject(|b| b.prompt.push('!'));
+    reject(|b| {
+        b.prompt = "p".repeat(MAX_PROMPT_BYTES + 1);
+        b.digest = crate::limits::prompt_digest(&b.prompt);
+    });
+    reject(|b| b.argument_bytes = crate::limits::MAX_TURN_ARGS_BYTES + 1);
+    reject(|b| b.assistant_bytes = crate::limits::MAX_TURN_ASSISTANT_BYTES + 1);
+    reject(|b| b.result_bytes = crate::limits::MAX_TURN_OUTPUT_BYTES + 1);
+    reject(|b| b.final_round_has_calls = true);
+    reject(|b| b.summary.push('!'));
+    reject(|b| b.error = "failed".into());
+    reject(|b| b.lifecycle = Lifecycle::Pending);
+    reject(|b| b.lifecycle = Lifecycle::Interrupted);
+    reject(|b| b.lifecycle = Lifecycle::Failed);
+    reject(|b| {
+        b.lifecycle = Lifecycle::Failed;
+        b.summary.clear();
+        b.error = "e".repeat(crate::redact::MAX_ERROR_TEXT_BYTES + 1);
+    });
+}
+
+#[test]
+fn stream_retry_records_reject_invalid_shape_and_prior_store_version() {
+    for (round_index, retry, delay_ms) in [(0, 1, 250), (1, 0, 250), (1, 4, 2000), (1, 1, 251)] {
+        let mut state = completed_view();
+        state.branches[0].stream_retries.push(StreamRetryRecord {
+            round: round_index,
+            retry,
+            delay_ms,
+            events: 0,
+        });
+        assert!(state.validate().is_err());
+    }
+    let mut state = completed_view();
+    state.version = 2;
+    assert!(state.validate().is_err());
+    let mut serialized = serde_json::to_value(completed_view()).unwrap();
+    serialized["branches"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("stream_retries");
+    assert!(serde_json::from_value::<SessionState>(serialized).is_err());
+}

@@ -219,10 +219,8 @@ fn provider_reflected_credentials_are_scrubbed_end_to_end() {
     // Every persisted slot must be marker-free. Provider body text is discarded before
     // diagnostics are constructed, so neither the credentials nor a body-derived replacement
     // marker should be needed.
-    let session_dir = config_home
-        .path()
-        .join("code-rs-sessions")
-        .join(&session_id);
+    let session_dir = config_home.path().join("code-rs-sessions");
+    assert!(session_dir.join(format!("{session_id}.0001.log")).is_file());
     let artifacts = std::fs::read_dir(&session_dir)
         .unwrap()
         .map(|entry| entry.expect("read persisted session directory entry"))

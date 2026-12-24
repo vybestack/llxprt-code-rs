@@ -68,10 +68,16 @@ async fn read_turn(ws: &mut FakeWs) -> CreateResponseRequest {
     }
 }
 
-/// Run a minimal-but-realistic turn: item added, text delta, item done,
+async fn send_completed_turn(ws: &mut FakeWs, id: &str, request: &CreateResponseRequest) {
+    for event in &completed_turn(id, request) {
+        send_event(ws, event).await;
+    }
+}
+
+/// A minimal-but-realistic turn: item added, text delta, item done,
 /// completed. The client assembles parts from the streamed item events, so
 /// a bare `response.completed` would leave the folded response empty.
-async fn send_completed_turn(ws: &mut FakeWs, id: &str, request: &CreateResponseRequest) {
+fn completed_turn(id: &str, request: &CreateResponseRequest) -> Vec<StreamEvent> {
     let mut response = ResponseObject::in_progress(id, 0, request.model.clone(), request);
     response.status = ResponseStatus::Completed;
     response.output = vec![OutputItem::Message {
@@ -92,7 +98,7 @@ async fn send_completed_turn(ws: &mut FakeWs, id: &str, request: &CreateResponse
         total_tokens: Some(2),
     });
 
-    let events = vec![
+    vec![
         StreamEvent::OutputItemAdded {
             sequence_number: 1,
             output_index: 0,
@@ -120,10 +126,7 @@ async fn send_completed_turn(ws: &mut FakeWs, id: &str, request: &CreateResponse
             sequence_number: 4,
             response,
         },
-    ];
-    for event in &events {
-        send_event(ws, event).await;
-    }
+    ]
 }
 
 async fn send_event(ws: &mut FakeWs, event: &StreamEvent) {
@@ -542,4 +545,95 @@ async fn changed_scope_reconnects_without_previous_response() {
             .unwrap();
     }
     server.await.unwrap();
+}
+
+mod ws_records;
+
+mod ws_errors;
+
+mod ws_chain;
+
+mod ws_codex;
+
+mod ws_fallback;
+
+mod ws_resend;
+
+#[tokio::test]
+async fn records_are_one_fragmented_text_message_with_the_original_digest() {
+    use serdes_ai_models::telemetry::{Collector, RequestDigest};
+    use std::sync::{atomic::Ordering, Arc};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = OpenResponsesModel::new(
+        "fixture",
+        format!("ws://{}", listener.local_addr().unwrap()),
+    );
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        let mut bytes = Vec::new();
+        assert!(
+            ws_records::read_fragments(ws.get_mut(), |part| bytes.extend_from_slice(part)).await
+        );
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["type"], "response.create");
+        let request: CreateResponseRequest = serde_json::from_value(json).unwrap();
+        let history = vec![user_turn(&"x".repeat(8192)); 64];
+        let (_, items) = serdes_ai_responses::convert::history_to_wire(&history, 0).unwrap();
+        assert_eq!(
+            request.input,
+            serdes_ai_responses::ResponseInput::Items(items)
+        );
+        send_completed_turn(&mut ws, "resp_1", &request).await;
+        RequestDigest::of(&bytes)
+    });
+    let feed = Arc::new(ws_records::Feed {
+        records: 64,
+        fail_at_end: false,
+        opens: Default::default(),
+    });
+    let collector = Collector::default();
+    let response = collector
+        .scope(client.request_records(feed.clone(), &settings(), &params()))
+        .await
+        .unwrap();
+    assert_eq!(text_of(&response), "ok");
+    assert_eq!(feed.opens.load(Ordering::Relaxed), 1);
+    assert_eq!(collector.snapshot().request, Some(server.await.unwrap()));
+}
+
+#[tokio::test]
+async fn broken_record_abandons_partial_message_without_fin_or_retry() {
+    use serdes_ai_models::{telemetry::Collector, ModelError};
+    use std::sync::{atomic::Ordering, Arc};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = OpenResponsesModel::new(
+        "fixture",
+        format!("ws://{}", listener.local_addr().unwrap()),
+    );
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        let mut bytes = 0;
+        assert!(!ws_records::read_fragments(ws.get_mut(), |part| bytes += part.len()).await);
+        assert!(bytes > 0);
+    });
+    let feed = Arc::new(ws_records::Feed {
+        records: 64,
+        fail_at_end: true,
+        opens: Default::default(),
+    });
+    let collector = Collector::default();
+    let error = collector
+        .scope(client.request_records(feed.clone(), &settings(), &params()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ModelError::History(ref message) if message == "broken record"),
+        "{error}"
+    );
+    assert!(collector.snapshot().request.is_none());
+    assert_eq!(feed.opens.load(Ordering::Relaxed), 1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
 }

@@ -1,9 +1,5 @@
-//! A verified, read-only view of a session for consumers that need one branch at a
-//! time: history pages and next-request projections. Nothing is created or repaired, and
-//! the session is never materialized as a whole.
+//! Verified, read-only access to session metadata and one archived round at a time.
 
-use super::provider_turn::bound_calls::{self, CalibrationPair};
-use super::provider_turn::AdmittedCall;
 use super::*;
 
 impl SessionState {
@@ -16,153 +12,133 @@ impl SessionState {
 }
 
 pub(crate) struct ReadView {
-    read: snapshot::SharedRead,
-    session_id: String,
+    store: SessionStore,
+    state: SessionState,
+    journal_id: String,
+    generation: u64,
 }
 
 impl ReadView {
-    /// `None` when the session does not exist.
+    /// `None` when the session does not exist. Opening is read-only and never initializes
+    /// a missing store or repairs a log.
     pub(crate) fn open(
         session: &SessionId,
         config_root: &Path,
     ) -> Result<Option<Self>, StoreError> {
-        if !config_root
-            .join("code-rs-sessions")
-            .join(&session.id)
-            .is_dir()
+        let root = config_root.join("code-rs-sessions");
+        if !root
+            .try_exists()
+            .map_err(|e| StoreError::Io(e.to_string()))?
+            || log_file::discover(&root, &session.id)
+                .map_err(log_file::StoreError::from)?
+                .is_empty()
         {
             return Ok(None);
         }
+        let store = SessionStore::open_in(session, config_root, None, true)?;
+        let journal_id = store.journal_id();
+        let generation = store.generation();
+        let state = store.headings()?;
         Ok(Some(Self {
-            read: snapshot::open_shared(session, config_root, None)?,
-            session_id: session.id.clone(),
+            store,
+            state,
+            journal_id,
+            generation,
         }))
     }
 
+    pub(crate) fn open_page(
+        session: &SessionId,
+        config_root: &Path,
+        branch: Option<&str>,
+        latest: bool,
+    ) -> Result<Option<Self>, StoreError> {
+        let root = config_root.join("code-rs-sessions");
+        if !root
+            .try_exists()
+            .map_err(|e| StoreError::Io(e.to_string()))?
+            || log_file::discover(&root, &session.id)
+                .map_err(log_file::StoreError::from)?
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        let store = SessionStore::open_in(session, config_root, None, true)?;
+        let log = store.log()?;
+        let heading = log.page_heading(branch, latest)?;
+        let state = store.inspection(&log, heading.into_iter().collect())?;
+        let journal_id = log.journal_id().to_owned();
+        let generation = log.generation();
+        drop(log);
+        Ok(Some(Self {
+            store,
+            state,
+            journal_id,
+            generation,
+        }))
+    }
+
+    pub(crate) fn store(&self) -> &SessionStore {
+        &self.store
+    }
+
     pub(crate) fn journal_id(&self) -> &str {
-        &self.read.head.id
+        &self.journal_id
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.read.head.generation
+        self.generation
     }
 
-    /// Session-wide facts. Its branch list is not populated; use [`Self::branch`].
     pub(crate) fn state(&self) -> &SessionState {
-        &self.read.loaded.state
-    }
-
-    pub(crate) fn latest_completed(&self) -> Option<String> {
-        self.read.loaded.sidecar_frontier.root.latest.clone()
-    }
-
-    pub(crate) fn newest(&self) -> Result<Option<String>, StoreError> {
-        self.read
-            .loaded
-            .sidecar_frontier
-            .root
-            .newest(&self.read.dir)
+        &self.state
     }
 
     pub(crate) fn branch(&self, id: &str) -> Result<Option<BranchRecord>, StoreError> {
-        Ok(self
-            .read
-            .loaded
-            .sidecar_frontier
-            .root
-            .get(&self.read.dir, id)?
-            .map(|row| row.branch))
+        let Some(row) = self.state.branches.iter().find(|row| row.branch_id == id) else {
+            return Ok(None);
+        };
+        let mut branch = row.clone();
+        branch.prompt = self.store.log()?.branch_prompt(id)?;
+        branch.digest = crate::limits::prompt_digest(&branch.prompt);
+        Ok(Some(branch))
     }
 
     pub(crate) fn round(
         &self,
         branch: &str,
         ordinal: usize,
-        committed: usize,
+        _committed: usize,
     ) -> Result<RoundRecord, StoreError> {
-        SessionStore::read_archived_round_through_from_dir(
-            &self.read.dir,
-            branch,
-            ordinal,
-            committed,
-        )
+        self.store.read_archived_round(branch, ordinal)
     }
 
-    /// The reservation a new turn with `prompt` would get, without reserving it. `replay`
-    /// is set when that prompt already completed there, so nothing would be sent.
+    /// Return a draft request projection without reserving or writing anything.
     pub(crate) fn next_request(
         &self,
         branch: Option<&str>,
         prompt: &str,
     ) -> Result<ReservedRequest, StoreError> {
-        let mut state = self.read.loaded.state.clone();
-        let mut cursor = branch
-            .map(str::to_owned)
-            .or_else(|| self.latest_completed());
-        while let Some(id) = cursor {
-            let row = self
-                .branch(&id)?
-                .ok_or_else(|| StoreError::Invalid(format!("unknown branch {id}")))?;
-            if state.branches.len() >= self.read.loaded.sidecar_frontier.root.count {
-                return Err(pages::corrupt());
+        if let Some(branch) = branch {
+            if !self
+                .state
+                .branches
+                .iter()
+                .any(|row| row.branch_id == branch)
+            {
+                return Err(StoreError::Invalid(format!("unknown branch {branch}")));
             }
-            cursor = row.parent_branch.clone();
-            state.branches.push(row);
         }
-        state.branches.reverse();
-        let current = SessionStore::select_current(&state, branch)?;
-        let turn = SessionStore::request_target(&state, current, None)?;
-        let parent = current.map(|index| state.branches[index].branch_id.clone());
-        let replay = match self.read.loaded.sidecar_frontier.root.matching(
-            &self.read.dir,
-            parent.as_deref(),
-            turn,
-            prompt,
-        )? {
-            Some(id) => self
-                .branch(&id)?
-                .is_some_and(|b| b.lifecycle == Lifecycle::Completed),
-            None => false,
-        };
-        Ok(ReservedRequest {
-            branch_id: parent.unwrap_or_default(),
-            turn,
-            attempt: 1,
-            replay,
-            retry: false,
-            round_count: 0,
-            summary: String::new(),
-            prompt: prompt.to_string(),
-            history: SessionStore::prior_history(&state, current, turn)?,
-            owner: String::new(),
-        })
+        let (request, history) = self
+            .store
+            .log()?
+            .project_request(branch, prompt)
+            .map_err(StoreError::from)?;
+        Ok(ReservedRequest::new(request, history))
     }
+}
 
-    pub(crate) fn admitted_call(&self, branch: &str) -> Result<Option<AdmittedCall>, StoreError> {
-        bound_calls::admitted_call_in(
-            &self.read.dir,
-            &self.read.loaded.sidecar_frontier.root.provider,
-            branch,
-        )
-    }
-
-    pub(crate) fn calibration_pairs(&self) -> Result<Vec<CalibrationPair>, StoreError> {
-        bound_calls::calibration_pairs_in(
-            &self.read.dir,
-            &self.read.loaded.sidecar_frontier.root.provider,
-        )
-    }
-
-    /// The saved request prefix `parent` sent, and whether any request was ever saved.
-    pub(crate) fn sent_prefix(
-        &self,
-        parent: &str,
-    ) -> Result<(Option<prefix::PinnedPrefix>, bool), StoreError> {
-        let saved = context_recover::read_prefix(&self.read.dir, &self.session_id)
-            .map_err(StoreError::Invalid)?;
-        match saved {
-            Some((prefix, sent)) => Ok((prefix.pin_current(parent)?, sent)),
-            None => Ok((None, false)),
-        }
-    }
+/// Represent a first request draft without opening or writing a session store.
+pub(crate) fn first_request(prompt: &str) -> ReservedRequest {
+    ReservedRequest::new(log_file::Request::draft(prompt), Vec::new())
 }

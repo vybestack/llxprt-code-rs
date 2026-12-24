@@ -1,8 +1,10 @@
 //! A single serial peer and workspace, independent configuration roots, and one
 //! new CLI process per turn. Never reopen a fixture under a different binary.
+#[path = "../log_fixture/mod.rs"]
+mod log_fixture;
 #[path = "../../src/test_loopback.rs"]
-mod loopback;
-mod wire;
+pub(crate) mod loopback;
+pub(crate) mod wire;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -27,9 +29,11 @@ pub fn read_events(path: &Path) -> Vec<Value> {
 }
 
 pub struct Sample {
+    pub elapsed: std::time::Duration,
     pub events: Vec<Value>,
     pub telemetry: Value,
     pub posts: Vec<Vec<u8>>,
+    pub summaries: Vec<Vec<u8>>,
 }
 
 pub type Pair = (Sample, Sample);
@@ -43,7 +47,8 @@ impl Sample {
     }
 
     fn validate(&self) {
-        assert_eq!(self.telemetry["model_calls"], 2);
+        let summaries = self.summaries.len();
+        assert_eq!(self.telemetry["model_calls"], 2 + summaries);
         assert_eq!(self.telemetry["dropped_records"], 0);
         assert_eq!(self.events[0]["phase"], "startup_observed");
         assert_eq!(self.events.last().unwrap()["phase"], "profile_complete");
@@ -84,7 +89,7 @@ impl Sample {
             let calls = self.phase(name);
             assert_eq!(calls.len(), 2);
             for (i, c) in calls.iter().enumerate() {
-                assert_eq!(c["call_index"], i);
+                assert_eq!(c["call_index"], i + summaries);
             }
         }
     }
@@ -92,7 +97,7 @@ impl Sample {
 
 pub struct Fixture {
     provider: &'static str,
-    listener: TcpListener,
+    pub(crate) listener: TcpListener,
     workspace: TempDir,
     output: PathBuf,
 }
@@ -155,6 +160,19 @@ impl Fixture {
         fs::write(home.join("profiles/probe.json"), profile.to_string()).unwrap();
     }
 
+    pub fn command(&self, home: &Path, prompt: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"));
+        cmd.env_clear()
+            .env("HOME", home)
+            .env("LLXPRT_CONFIG_HOME", home)
+            .env("NO_PROXY", "127.0.0.1")
+            .args(["--profile", "probe", "--session", "journal", "--cwd"])
+            .arg(self.workspace.path())
+            .arg("-p")
+            .arg(prompt);
+        cmd
+    }
+
     pub fn run(
         &self,
         home: &Path,
@@ -165,15 +183,7 @@ impl Fixture {
     ) -> Sample {
         let dest = label.map(|name| self.output.join(name));
         let prompt = format!("Read fixture.txt and report {id}.");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"));
-        cmd.env_clear()
-            .env("HOME", home)
-            .env("LLXPRT_CONFIG_HOME", home)
-            .env("NO_PROXY", "127.0.0.1")
-            .args(["--profile", "probe", "--session", "journal", "--cwd"])
-            .arg(self.workspace.path())
-            .arg("-p")
-            .arg(&prompt);
+        let mut cmd = self.command(home, &prompt);
         if let Some(n) = turn {
             cmd.arg("--turn").arg(n.to_string());
         }
@@ -188,11 +198,13 @@ impl Fixture {
             wire::reply(self.provider, id, true, answer),
             wire::reply(self.provider, id, false, answer),
         ];
-        let (output, posts) =
+        let start = std::time::Instant::now();
+        let (output, wire::Served { posts, summaries }) =
             loopback::run_listener(self.listener.try_clone().unwrap(), &mut cmd, |peer, _| {
                 wire::serve(peer, self.provider, home, dest.as_deref(), &replies)
             })
             .unwrap();
+        let elapsed = start.elapsed();
         let mut events = Vec::new();
         if let Some(path) = &dest {
             fs::write(path.join("stdout.json"), &output.stdout).unwrap();
@@ -223,9 +235,11 @@ impl Fixture {
             "missing tool payload"
         );
         let sample = Sample {
+            elapsed,
             events,
             telemetry,
             posts,
+            summaries,
         };
         if dest.is_some() {
             sample.validate();
@@ -235,7 +249,12 @@ impl Fixture {
 
     pub fn probe(&self, home: &Path, turn: Option<usize>, label: &str) -> Sample {
         let copy = duplicate(home);
-        self.run(copy.path(), turn, "selected", "done", Some(label))
+        let sample = self.run(copy.path(), turn, "selected", "done", Some(label));
+        check_files(copy.path());
+        if turn == Some(5) {
+            check_turn_cost(home, copy.path(), &sample);
+        }
+        sample
     }
 }
 
@@ -246,6 +265,167 @@ pub fn identical(first: &Sample, second: &Sample) {
         assert_eq!(wire::digest(a), wire::digest(b));
         assert!(a == b, "dechunked POST differs");
     }
+}
+
+pub const DEPTHS: &[usize] = &[1, 40, 80, 161, 310, 640];
+
+pub fn check_files(home: &Path) -> u64 {
+    let root = home.join("code-rs-sessions");
+    assert_eq!(llxprt_code_rs::session::STORE_VERSION, 17);
+    let logs = llxprt_code_rs::session::log_file::discover(&root, "journal").unwrap();
+    assert!(!logs.is_empty());
+    assert!(root.join(".key").is_file());
+    assert_eq!(fs::read_dir(root).unwrap().count(), logs.len() + 1);
+    *logs.last().unwrap()
+}
+
+fn seed_siblings(home: &Path, cwd: &Path, range: std::ops::Range<usize>, answer: &str) {
+    use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, ToolCallRecord};
+    use log_fixture::Fixture as _;
+    let store = SessionStore::load_at(&SessionId::parse("journal").unwrap(), home).unwrap();
+    for n in range {
+        let id = format!("inactive-{n}");
+        let prompt = format!("Read fixture.txt and report {id}.");
+        let r = store.start_request(Some(5), None, &prompt, cwd).unwrap();
+        assert!(!r.replay);
+        assert_eq!(r.history.len(), 4);
+        let round = |text: &str, calls| RoundRecord {
+            assistant: text.into(),
+            thinking: String::new(),
+            continuation: None,
+            calls,
+        };
+        let call = ToolCallRecord {
+            id,
+            name: "read_file".into(),
+            args: json!({"path":"fixture.txt","max_output_bytes":16384}).to_string(),
+            ok: true,
+            refused: false,
+            result: "x".repeat(8192),
+            result_live: "x".repeat(8192),
+        };
+        store
+            .finish(
+                &r,
+                answer,
+                &[round("Reading.", vec![call]), round(answer, vec![])],
+            )
+            .unwrap();
+    }
+}
+
+pub fn counter(io: &Value, name: &str) -> u64 {
+    io[name]
+        .as_u64()
+        .unwrap_or_else(|| panic!("missing journal_io.{name}: {io}"))
+}
+
+// Reconstruct the encoded inputs from the selected links, not the size of the
+// generation. Count each Message once per send that needs it. Charge *all*
+// actual payload reads against this budget, not just selected Message reads.
+fn check_turn_cost(original: &Path, copy: &Path, sample: &Sample) {
+    use llxprt_code_rs::session::log_file::{LogFile, RecordKind};
+    let file = "code-rs-sessions/journal.0001.log";
+    let old = fs::read(original.join(file)).unwrap();
+    let bytes = fs::read(copy.join(file)).unwrap();
+    assert!(bytes.starts_with(&old));
+    let io = &sample.events.last().unwrap()["journal_io"];
+    assert_eq!(
+        counter(io, "total_written_bytes"),
+        (bytes.len() - old.len()) as u64
+    );
+    let log = LogFile::open_read_only(&copy.join("code-rs-sessions"), "journal", 1).unwrap();
+    let mut frame = log.last().unwrap().unwrap();
+    let mut selected = [0u64; 2];
+    let mut posts = 0;
+    let mut new = 0;
+    let mut appended = 0;
+    loop {
+        let fresh = frame.offset.get() >= old.len() as u64;
+        if fresh {
+            appended += 1;
+        }
+        if fresh && frame.kind == RecordKind::SendIntent {
+            posts += 1;
+        }
+        if frame.kind == RecordKind::Message {
+            let len = frame.body.len() as u64;
+            for sum in &mut selected[..posts] {
+                *sum += len;
+            }
+            if fresh {
+                new += len;
+            }
+        }
+        let Some(back) = frame.back else { break };
+        frame = log.read_at(back).unwrap();
+    }
+    assert_eq!(posts, 2);
+    assert_eq!(appended, counter(io, "records_written"));
+    let a = selected.iter().sum::<u64>();
+    let read = counter(io, "payload_read_bytes");
+    let written = counter(io, "total_written_bytes");
+    println!("encoded selected={selected:?} new={new} reads={read} writes={written}");
+    assert!(selected[0] > selected[1] && selected[1] > 0 && new > 0);
+    assert!(read <= 3 * a + 64 * 1024, "payload reads {read}, A={a}");
+    assert!(written <= 3 * new + 256 * 1024);
+}
+
+fn compare_io(a: &Sample, b: &Sample) {
+    let zero = &a.events.last().unwrap()["journal_io"];
+    let retained = &b.events.last().unwrap()["journal_io"];
+    println!(
+        "zero={zero} retained={retained} wall={:?}/{:?}",
+        a.elapsed, b.elapsed
+    );
+    for field in ["syncs", "sync_attempts"] {
+        assert_eq!(counter(zero, field), 5);
+        assert_eq!(counter(retained, field), 5);
+    }
+    let reads = counter(zero, "records_read");
+    assert!(reads > 0);
+    assert_eq!(reads, counter(retained, "records_read"));
+    for field in [
+        "metadata_read_bytes",
+        "payload_read_bytes",
+        "total_written_bytes",
+    ] {
+        assert!(
+            counter(retained, field) <= counter(zero, field) + 128 * 1024,
+            "{field}"
+        );
+    }
+}
+
+// A read of even one abandoned body would now fail authentication. Preserve
+// tags (physical links) and the final Head. Never time the damaged copy.
+fn check_inactive(f: &Fixture, zero: &Path, retained: &Path, depth: usize, control: &Sample) {
+    use llxprt_code_rs::session::log_file::{self, RecordKind};
+    let copy = duplicate(retained);
+    let file = "code-rs-sessions/journal.0001.log";
+    let mut pos = fs::metadata(zero.join(file)).unwrap().len() as usize;
+    let path = copy.path().join(file);
+    let mut bytes = fs::read(&path).unwrap();
+    let mut siblings = 0;
+    while pos < bytes.len() {
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = RecordKind::try_from(bytes[pos + 4]).unwrap();
+        siblings += usize::from(kind == RecordKind::TurnStart);
+        let end = pos + 52 + len;
+        if end == bytes.len() {
+            assert_eq!(kind, RecordKind::Head);
+        } else {
+            assert!(len > 0);
+            bytes[pos + 28] ^= 1;
+        }
+        pos = end;
+    }
+    assert_eq!(siblings, depth);
+    fs::write(path, bytes).unwrap();
+    assert!(log_file::verify(&copy.path().join("code-rs-sessions"), "journal").is_err());
+    let sample = f.probe(copy.path(), Some(5), &format!("{depth}-damaged"));
+    identical(control, &sample);
+    compare_io(control, &sample);
 }
 
 pub fn fixed_pairs(name: &str, depths: &[usize], repeats: usize, check: impl Fn(usize, &[Pair])) {
@@ -259,16 +439,8 @@ pub fn fixed_pairs(name: &str, depths: &[usize], repeats: usize, check: impl Fn(
     let mut count = 0;
     let mut matrix = Vec::new();
     for &depth in depths {
-        for n in count..depth {
-            // Unique prompts force independent turn-5 siblings, never replay.
-            f.run(
-                retained.path(),
-                Some(5),
-                &format!("inactive-{n}"),
-                &answer,
-                None,
-            );
-        }
+        seed_siblings(retained.path(), f.workspace.path(), count..depth, &answer);
+        check_files(retained.path());
         count = depth;
         let mut pairs: Vec<Pair> = Vec::new();
         for i in 0..repeats {
@@ -282,6 +454,7 @@ pub fn fixed_pairs(name: &str, depths: &[usize], repeats: usize, check: impl Fn(
             };
             identical(&pair.0, &pair.1);
             check_pin(&f, &pair.0);
+            compare_io(&pair.0, &pair.1);
             if let Some((prior, _)) = pairs.first() {
                 identical(prior, &pair.0);
             }
@@ -295,6 +468,16 @@ pub fn fixed_pairs(name: &str, depths: &[usize], repeats: usize, check: impl Fn(
             assert!(!body.contains("inactive-"));
             pairs.push(pair);
         }
+        let mut delta: Vec<_> = pairs
+            .iter()
+            .map(|(a, b)| b.elapsed.as_micros() as i128 - a.elapsed.as_micros() as i128)
+            .collect();
+        delta.sort_unstable();
+        println!(
+            "siblings={depth} paired median wall delta={} us",
+            delta[repeats / 2]
+        );
+        check_inactive(&f, zero.path(), retained.path(), depth, &pairs[0].0);
         matrix.push((depth, pairs));
     }
     for (depth, pairs) in &matrix {

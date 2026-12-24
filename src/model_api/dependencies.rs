@@ -66,6 +66,24 @@ static PRODUCTION_REGISTRATIONS: &[ModelRegistration] = &[
         ConstructorKind::OpenAiChat,
     ),
     registration(
+        ProviderId::OpenRouter,
+        ModelApi::ChatCompletions,
+        TransportKind::Http,
+        ConstructorKind::OpenAiChat,
+    ),
+    registration(
+        ProviderId::LmStudio,
+        ModelApi::ChatCompletions,
+        TransportKind::Http,
+        ConstructorKind::OpenAiChat,
+    ),
+    registration(
+        ProviderId::Fireworks,
+        ModelApi::ChatCompletions,
+        TransportKind::Http,
+        ConstructorKind::OpenAiChat,
+    ),
+    registration(
         ProviderId::Anthropic,
         ModelApi::AnthropicMessages,
         TransportKind::Http,
@@ -93,17 +111,25 @@ fn select_credential_source(
     if localoauth {
         Arc::new(super::local_oauth::LocalCredentialSource::new(root))
     } else {
-        production_credential_source(transcript)
+        production_credential_source(root, transcript)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn production_credential_source(transcript: bool) -> Arc<dyn CredentialSource> {
-    Arc::new(super::macos_keychain::MacOsCredentialSource { transcript })
+fn production_credential_source(
+    root: &ConfigHomeRoot,
+    transcript: bool,
+) -> Arc<dyn CredentialSource> {
+    Arc::new(super::macos_keychain::MacOsCredentialSource::new(
+        root, transcript,
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn production_credential_source(_transcript: bool) -> Arc<dyn CredentialSource> {
+fn production_credential_source(
+    _root: &ConfigHomeRoot,
+    _transcript: bool,
+) -> Arc<dyn CredentialSource> {
     Arc::new(super::credentials::UnsupportedCredentialSource)
 }
 
@@ -136,6 +162,9 @@ impl RuntimeDependencies {
         }
     }
 
+    pub(super) fn buckets(&self, names: Vec<String>) -> super::failover::Buckets {
+        super::failover::Buckets::new(self.credential_source.clone(), self.clock.clone(), names)
+    }
     pub(crate) fn credential_source(&self) -> &dyn CredentialSource {
         self.credential_source.as_ref()
     }

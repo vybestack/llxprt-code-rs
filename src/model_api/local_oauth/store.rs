@@ -18,29 +18,39 @@ pub(super) struct LockedStore {
     _lock: File,
 }
 
+/// Open the private OAuth directory and wait for one of its stable lock files.
+/// The lock is held until the returned file closes.
+pub(in crate::model_api) fn open_locked(
+    root: &Path,
+    lock_name: &str,
+) -> Result<(openat::Dir, File), CredentialError> {
+    let root = open_root(root)?;
+    validate_directory(&root, false)?;
+    match root.create_dir("oauth", 0o700) {
+        Ok(()) => root
+            .sub_dir("oauth")
+            .and_then(|dir| {
+                dir.open_file(".")?
+                    .set_permissions(Permissions::from_mode(0o700))
+            })
+            .map_err(|_| failure("cannot secure OAuth directory"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(failure("cannot create OAuth directory")),
+    }
+    let dir = root
+        .sub_dir("oauth")
+        .map_err(|_| failure("OAuth directory must not be a symlink"))?;
+    validate_directory(&dir, true)?;
+    let lock = open_file(&dir, lock_name, libc::O_RDWR | libc::O_CREAT, 0o600)
+        .map_err(|_| failure("cannot open OAuth lock"))?;
+    validate_file(&lock)?;
+    acquire(&lock, LOCK_WAIT)?;
+    Ok((dir, lock))
+}
+
 impl LockedStore {
     pub(super) fn open(root: &Path) -> Result<Self, CredentialError> {
-        let root = open_root(root)?;
-        validate_directory(&root, false)?;
-        match root.create_dir("oauth", 0o700) {
-            Ok(()) => root
-                .sub_dir("oauth")
-                .and_then(|dir| {
-                    dir.open_file(".")?
-                        .set_permissions(Permissions::from_mode(0o700))
-                })
-                .map_err(|_| failure("cannot secure OAuth directory"))?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(failure("cannot create OAuth directory")),
-        }
-        let dir = root
-            .sub_dir("oauth")
-            .map_err(|_| failure("OAuth directory must not be a symlink"))?;
-        validate_directory(&dir, true)?;
-        let lock = open_file(&dir, LOCK, libc::O_RDWR | libc::O_CREAT, 0o600)
-            .map_err(|_| failure("cannot open OAuth lock"))?;
-        validate_file(&lock)?;
-        acquire(&lock, LOCK_WAIT)?;
+        let (dir, lock) = open_locked(root, LOCK)?;
         Ok(Self { dir, _lock: lock })
     }
 
@@ -258,7 +268,7 @@ fn acquire(file: &File, timeout: Duration) -> Result<(), CredentialError> {
 }
 
 fn failure(message: &str) -> CredentialError {
-    CredentialError::local(message)
+    CredentialError::oauth(message)
 }
 
 #[cfg(test)]

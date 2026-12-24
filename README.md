@@ -38,14 +38,14 @@ src/
   adapter.rs     SerdesAI wiring: OpenAI chat-completions request shape, tool schemas
   model.rs       ModelConfig resolution: profile key -> adapter settings (memory only)
   profile.rs     profile parsing + standard config-dir discovery
-  session.rs     disk-backed session/turn store (flock + two-slot recovery, cwd pinning)
+  session.rs     generation log, exclusive locking, recovery and cwd pinning
   tools.rs       tool specs and execution (file ops confined to --cwd), bounded shell
   harness.rs     black-box subprocess scaffolding shared by the parity binary
   grade.rs       structural / protocol / tool-use / build-test scoring
   bin/llxprt-parity.rs  the parity runner binary
 tests/
   cli_contract.rs  offline black-box tests of the exactly-one-JSON contract
-  phase2.rs        storage/branch/replay/lease/protocol tests via a mock backend
+  phase2.rs        storage/branch/replay/locking/protocol tests via a mock backend
   process.rs       bounded-subprocess runner tests
 ```
 
@@ -74,10 +74,9 @@ tests/
 Design constraints kept on purpose, and why:
 
 - **One process, one turn.** Durable session state lives under
-  `<config>/code-rs-sessions/<id>`. The session log and snapshots track branch metadata;
-  rounds, provider transitions, and context artifacts have separate indexed or append-only
-  storage. Context publications stage a generation before swapping it into `committed`, with
-  `.prev` retained during the swap. See [session storage](docs/session-storage.md).
+  `<config>/code-rs-sessions/`. Each generation has one encrypted log for
+  messages, provider transitions, tool outcomes and context state. See
+  [session storage](docs/session-storage.md).
 - **Exactly one JSON object on stdout.** Scripts and the parity harness parse it directly
   with no line sniffing. All human-facing logs go to stderr.
 - **Fail fast.** A missing keyfile, empty base-url, bad profile, or unsupported
@@ -114,8 +113,8 @@ Key precedence (matches llxprt-code):
 
 1. `ephemeralSettings.auth-key` (inline),
 2. `ephemeralSettings.auth-keyfile` (`~` is expanded),
-3. `settings.json` → `providerKeyfiles[provider]` (OpenAI and Anthropic; `openaivercel`
-   also falls back to `openai`).
+3. `settings.json` → `providerKeyfiles[provider]` (OpenAI, Anthropic, OpenRouter,
+   LM Studio, and Fireworks; `openaivercel` also falls back to `openai`).
 
 `settings.json` is a **shared, multi-tool file**: the TypeScript llxprt-code app writes its
 own top-level keys into it (`ui`, `oauthEnabledProviders`, `providerKeyfiles`, ...), so the
@@ -132,8 +131,9 @@ account `<name>`; the native keychain on macOS). A name neither layer holds fail
 fixed value-free refusal: the name is never treated as a path and no filesystem access is
 attempted for it. Anthropic profiles use the Messages API, append `/v1/messages` to their configured base URL,
 and authenticate with `x-api-key` plus `anthropic-version: 2023-06-01` (not bearer auth).
-Codex is separate. On macOS it loads the native Codex OAuth credential from Keychain and does
-not use API-key profile fields.
+Codex is separate and does not use API-key profile fields. Sign in with `--oauth-login`; on macOS
+the credential is stored in this CLI's own Keychain items, and `--localoauth` selects a token file
+instead. Credentials saved by llxprt-code are not read. See [Codex OAuth storage](docs/local-oauth.md).
 
 A profile with a **loopback** base URL and no `auth-key`/`auth-keyfile` is credential-less:
 local OpenAI-compatible servers (LM Studio, ollama, llama.cpp server) take any or no key,
@@ -195,7 +195,7 @@ Example success object:
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[14]}
+# {"session_state_versions":[18]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading
@@ -205,43 +205,42 @@ migration. It is independent of the executable version and stdout schema version
 
 Every successful turn (including a persisted replay) reports the integer
 `session_state_version` at the top level of its terminal envelope. Errors report
-it too when an existing current-format snapshot can be identified, including
+it too when the persisted format can be identified, including
 setup/usage/profiling failures and corrupt-log or busy-session errors. This is a
 bounded, no-follow, read-only metadata inspection; it never repairs the store or
-waits for its lock. Fresh setup failures and unidentifiable/corrupt snapshots omit
+waits for its lock. Fresh setup failures and unidentifiable sessions omit
 the field rather than inventing a persisted format. Non-turn outputs such as
 `--print-config`, transcript rendering and the capability probe are not terminal
 turn envelopes.
 
-`session::STORE_VERSION` is the single persisted-format authority. Any
-incompatible layout change must bump it. `tests/session_format_guard.rs` pins the
-complete storage source trees (records, framed log/snapshot codecs, context
-artifacts, vault, reasoning and telemetry), not just an empty sample record.
-The guard is deliberately conservative: covered source edits require a version
-bump and a new versioned fingerprint even if their layout impact is compatible.
-This build writes and reads session format **14**. The session directory contains the framed session log and snapshots, indexed round-archive files, the provider-turn ledger, and a `context/` directory with committed context generations. Each generation contains a spine, vault manifest and encrypted vault slots, policy/checkpoint data, and request-prefix metadata. Rounds and provider transitions are read from disk on demand. There is no reader or migration for format 13 or older; a v13 session is refused, so start a new session.
+Keep `session::STORE_VERSION` and the file header version in sync. Bump both
+for incompatible layout changes. `tests/session_format_guard.rs` pins the
+storage sources including the framed log codecs, context, reasoning and
+telemetry. The guard deliberately detects even compatible source changes.
+This build reads and writes **format 18**. Use a matching build to open an
+older session or start a new one. There is no migration on open.
 
 ## `--session` and `--turn` semantics (documented current behavior)
 
-- `--session ID` is a directory name under `<config>/code-rs-sessions/`. Turn numbers
-  restart per session and are 1-based. OpenAI Chat, public OpenAI Responses, and Codex HTTP
+- `--session ID` names a series of generation logs under `<config>/code-rs-sessions/`. Turn numbers
+  restart per session and are 1-based. OpenAI Chat, public OpenAI Responses, and Codex
   use this validated label as `prompt_cache_key` unless prompt caching is `off`; it is
   independent of response-continuation state. See [prompt caching](docs/prompt-caching.md).
-  Omitting `--session` uses the literal label `default`. Do not use a sensitive value as a
-  session ID.
+  Omitting `--session` generates a fresh label. Pass `--session default` explicitly
+  to reuse that name. Do not use a sensitive value as a session ID.
 - No `--turn` runs the **next** turn: the first invocation of a session runs turn 1,
-  the second runs turn 2. Earlier rounds and provider transitions remain in disk-backed
-  archives and are read as needed; the selected branch continues in the same workspace.
+  the second runs turn 2. Earlier rounds and provider transitions are read from
+  the selected generation as needed. The workspace stays pinned.
 - `--turn N` where `N == latest+1` runs that next turn. `N <= latest` **replays** that
-  turn: a completed branch with the same prompt at that turn is served entirely from the
+  turn: a matching completed attempt on the selected lineage is served entirely from the
   persisted session with no model request. If you pass a **different** prompt for an
   earlier turn, that becomes a new branch with explicit parent lineage and a fresh `branch_id`
   and does not corrupt the other turns' transcripts. Turn 0 is a usage error; a gap above
   `latest+1` is rejected.
-- The session log stores branch metadata and references to archived rounds. Round payloads
-  live in indexed `round-data-*` files; provider transitions live in
-  `provider-turn-ledger.log` with a separate manifest. Context state is published in
-  `context/committed` generations. Replays use persisted records and do not rewrite history.
+- Use `--branch` to select another lineage. `transcript --session ID --previous`
+  reads the immediate predecessor. `transcript --session ID --journal ID` finds
+  a journal in any older generation. `verify --session ID` checks every
+  generation without changing them. The envelope's `session_dir` is a logical path.
 - `--cwd` is pinned to the session on its first turn; subsequent turns on the same session
   with a different cwd are rejected. `-p`/`--prompt` sets the prompt; when it is
   omitted the entire stdin is the prompt.
@@ -362,14 +361,22 @@ distributions is recorded in `THIRD_PARTY_LICENSES/SERDES-AI-MIT.txt`.
 
 Reasoning behavior depends on the selected API. Public OpenAI Responses and Codex Responses
 forward their validated reasoning effort and summary settings (default summary `auto`),
-request encrypted reasoning, and replay returned private continuation state. Readable
+request encrypted reasoning, and replay returned private continuation state. Both accept
+every documented OpenAI effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)
+and send it unchanged; which values a model supports is decided by the provider. Readable
 thinking is emitted and persisted by default, separate from that private state. Anthropic
 signed/redacted blocks and compatible Chat `reasoning_content` are retained for tool
 continuation; no opaque fields enter transcript display. Public Responses also supports
 validated text verbosity. OpenAI Chat sends non-streaming Chat Completions. With
 `reasoning.effortWireFormat: "openai"` it sends `reasoning.effort` (one of `none`, `minimal`,
-`low`, `medium`, `high`, `xhigh`, `max`) as the top-level `reasoning_effort` field; otherwise it
-sets no reasoning field and the effort is a local prompt note. `socket-timeout` (milliseconds)
+`low`, `medium`, `high`, `xhigh`, `max`) as the top-level `reasoning_effort` field. With
+`reasoning.effortWireFormat: "openrouter"` it sends the same values as `reasoning: {"effort": ...}`,
+unless `reasoning.enabled` is false. With `reasoning.enabledWireFormat: "openrouter"` it sends
+`reasoning.enabled` as `reasoning: {"enabled": ...}`, leaving out `true` when an effort is sent.
+A profile that needs this object and also sets `modelParams.reasoning` is refused. Otherwise it
+sets no reasoning field and the effort is a local prompt note. Thinking is read from
+`reasoning_content`, or from a string `reasoning` field when `reasoning_content` has no text, and
+is sent back as `reasoning_content`. `socket-timeout` (milliseconds)
 sets the provider request timeout and must agree with `stream-first-response-timeout-ms` when
 both are present.
 Request-side keys the Chat path cannot apply are rejected unless existing `dsflash` compatibility
@@ -378,7 +385,8 @@ requires retaining them as local flags. Those compatibility-only fields are not 
 `reasoning.maxTokens`, `reasoning.budgetTokens`, `autokimi-style`, `sandbox-base-url`,
 `default-tools`, `tool-format`, `reasoning.enabled`, `reasoning.includeInResponse`,
 `reasoning.includeInContext`, `reasoning.stripFromContext`, `reasoning.effortWireFormat`
-(other than `"openai"`), `reasoning.enabledWireFormat`, `reasoning.enabledMap`, `reasoning.effortMap`,
+(other than `"openai"` or `"openrouter"`), `reasoning.enabledWireFormat` (other than
+`"openrouter"`), `reasoning.enabledMap`, `reasoning.effortMap`,
 `reasoning.format`, `reasoning.fieldName`, `reasoning.update`, and `reasoning.display`.
 An `ephemeralSettings` key the port does not recognize never refuses the profile on any
 provider: it loads as inert metadata and one value-free stderr warning per profile load
@@ -583,8 +591,8 @@ all pass.
 - **Interactive mode**, emoji filters, hooks/permissions system, `--param`, and the full
   llxprt-code tool catalog are not ported.
 - **User-facing streaming, telemetry, and token-usage logging** are absent. OpenAI Chat and
-  public Responses use non-streaming HTTP requests. Codex consumes provider WebSocket stream
-  events internally and returns one completed model response to the tool loop.
+  public Responses use non-streaming HTTP requests. Codex consumes provider WebSocket or SSE
+  stream events internally and returns one completed model response to the tool loop.
 - The `context-limit` preflight uses a 3-bytes-per-token request-size heuristic. It is not the
   provider's tokenizer and cannot guarantee acceptance at the model's exact token boundary. The
   separate hard byte caps still bound request construction and transport.
@@ -592,17 +600,16 @@ all pass.
   truncation flag from the bounded runner; a captured stream larger than the cap is
   truncated, never spliced.
 - OpenAI Chat does not forward Responses reasoning; it forwards `reasoning_effort` only with
-  `reasoning.effortWireFormat: "openai"`. Responses targets forward only
+  `reasoning.effortWireFormat: "openai"`, and a `reasoning` object only with the `"openrouter"`
+  wire formats. Responses targets forward only
   their validated reasoning fields. Chat-compatible `dsflash` flags remain prompt notes or
   documented local compatibility fields.
 
 ## Sessions
 
-- **Lifecycle and leases.** A reserved branch is `pending` under a unique owner token with a
-  1-hour lease, renewed around every model request and checkpoint. A `pending` branch whose
-  lease has expired can be reclaimed by another process; a live pending reservation by another
-  owner is `busy`. Renewal, checkpoint, finalize, and fail all re-verify the owner token,
-  prompt digest, and turn, so a stale owner can never mutate a reclaimed branch.
+- **Exclusive access.** A worker holds the generation lock through terminal output.
+  Concurrent readers and writers receive `session busy`. After an interruption,
+  inspect the transcript before starting a new attempt.
 - **Grader semantics.** Protocol, tool-use, build/test, structural, and hidden-grader scores
   are independent behavioral graders: each is computed from its own re-run (or no-follow file
   probe), a scenario only passes when all pass, and a good score in one category cannot cover
@@ -680,14 +687,26 @@ retains the accumulated progress count without claiming a partial completion.
 The exact prefix, identifier and envelope rules are documented in
 [PATCHES.md](PATCHES.md#issue-404-responses-sse-protocol-evolution).
 
-### Preterminal Responses SSE transport loss
+### Codex transport
 
-A folded Codex HTTP request whose body transfer fails (or cleanly ends) before a
+Codex requests use one WebSocket for the whole process. After a completed reply, the
+next round sends only the new input and names the previous response, provided that reply
+is in the history being sent. Otherwise the round sends the full history. A new process,
+a new socket or a change of credential also starts with the full history.
+
+If the WebSocket handshake fails, the call goes to the Codex HTTP endpoint, which replays
+the full history every round. A refused connection, a connect timeout or an unexpected
+status keeps the process on HTTP. Status 429 moves only that call. Statuses 401, 402 and
+403 are reported as credential or billing failures and do not fall back.
+
+### Preterminal Responses stream loss
+
+A Codex request whose WebSocket or SSE stream fails (or cleanly ends) before a
 terminal event is reissued at most **three times**, with **250ms, 500ms and 1000ms**
 backoff. Each reissue uses the same history, tool schemas, backend and existing
 request-identity policy. No partial reply, argument bytes or tool calls enter model
 history or execution. The original turn deadline also bounds the backoff.
-Malformed SSE frames, protocol/lifecycle contradictions, provider error events
+Malformed frames, protocol/lifecycle contradictions, provider error events
 (including quota/auth refusals), and failures after a terminal event still fail fast.
 Typed HTTP/connectivity failures use the bounded policy above, sharing the same
 per-request cap with stream-loss retries.
@@ -699,19 +718,14 @@ also emits a value-free `model_retry` event. Exhaustion remains a typed model
 failure, never partial success. Retry evidence survives a failed turn or process
 exit; a fresh process does not resume an interrupted model request.
 
-This adds required retry metadata to the **session store version 4** format.
-Earlier store versions are refused; start a fresh session. No old-format reader
-or migration path is provided. Invocation retry counts are separately carried in
-the stdout envelope; they do not change the session store format.
-
+The log records the retry schedule with the next send. Retry counts in the
+stdout envelope are separate from the session format version.
 
 ### Interrupted worker evidence
 
-A worker interrupted during a tool call retains bounded, redacted arguments,
-round and start time in `tool-in-flight.json`. `transcript --session TASK_ID --json`
-reports SIGINT/SIGTERM as a typed cancellation with the in-flight tool, without
-inventing a completed round. See [operator recovery details](docs/interrupted-workers.md)
-for locations, limits, signal semantics and preserving evidence before retry.
+`transcript --session TASK_ID --json` reports unmatched tool starts with
+bounded, redacted arguments. The log alone cannot tell which commands ran or
+which signal interrupted the worker. See [operator recovery details](docs/interrupted-workers.md).
 
 ### Turn telemetry
 

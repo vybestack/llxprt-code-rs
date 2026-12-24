@@ -6,14 +6,14 @@ fn production_endpoint_identity_is_exact() {
         CodexResponsesSettingsDraft::new("gpt-5.6-sol".to_string(), Some("high".to_owned()));
     assert_eq!(
         draft.endpoint().responses_url(),
-        "https://chatgpt.com/backend-api/codex/responses"
+        "wss://chatgpt.com/backend-api/codex/responses"
     );
     assert_eq!(draft.model(), "gpt-5.6-sol");
 }
 
 #[test]
 fn enabled_reasoning_maps_to_tested_responses_shape() {
-    for effort in ["low", "medium", "high"] {
+    for effort in crate::profile::OPENAI_REASONING_EFFORTS {
         let draft =
             CodexResponsesSettingsDraft::new("gpt-5.6-sol".to_string(), Some(effort.to_owned()));
         let reasoning = draft.responses_reasoning().unwrap();
@@ -66,7 +66,7 @@ fn codex_profile_effort_reaches_serialized_reasoning() {
         "../../../tests/fixtures/task-profile/astra-headless.json"
     ))
     .unwrap();
-    for effort in ["low", "medium", "high"] {
+    for effort in crate::profile::OPENAI_REASONING_EFFORTS {
         let mut value = base.clone();
         value["ephemeralSettings"]["reasoning.effort"] = serde_json::json!(effort);
         let profile = crate::profile::parse_profile_value(&value, "astra").unwrap();
@@ -81,6 +81,7 @@ fn codex_profile_effort_reaches_serialized_reasoning() {
     }
     for effort in [
         serde_json::json!("invalid"),
+        serde_json::json!("ultra"),
         serde_json::json!(42),
         serde_json::json!(null),
     ] {
@@ -104,4 +105,30 @@ fn codex_profile_effort_reaches_serialized_reasoning() {
             .summary,
         Some(serde_json::json!("auto"))
     );
+}
+
+#[test]
+fn openai_responses_profile_effort_reaches_serialized_reasoning() {
+    let session = crate::session::SessionId::parse("session_123").unwrap();
+    for effort in crate::profile::OPENAI_REASONING_EFFORTS {
+        let value = serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-5.6",
+            "ephemeralSettings": {
+                "apiMode": "responses",
+                "base-url": "http://127.0.0.1:8080/v1/responses",
+                "reasoning.enabled": true,
+                "reasoning.effort": effort,
+                "reasoning.summary": "auto"
+            },
+            "modelParams": {"apiKey": "test-key"}
+        });
+        let profile = crate::profile::parse_profile_value(&value, "responses").unwrap();
+        let resolved = crate::model_api::interpret::ResolvedProfile::interpret(&profile).unwrap();
+        let settings = resolved.openai_responses.unwrap().finalize(&session);
+        assert_eq!(
+            serde_json::to_value(settings.reasoning_effort.unwrap()).unwrap(),
+            serde_json::json!(effort)
+        );
+    }
 }

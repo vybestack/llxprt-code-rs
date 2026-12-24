@@ -6,7 +6,7 @@ impl Turn<'_> {
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        mut requests: History,
+        requests: History,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<AttemptState, AgentError> {
         let mut recovered = match store.recover_provider_turns(reserved) {
@@ -30,16 +30,19 @@ impl Turn<'_> {
         let final_reply = restore_responses(&mut recovered)?;
         let mut rounds = archived_rounds(store, reserved, carried)?;
         rounds.extend(recovered.rounds);
-        for round in &rounds[carried..] {
-            for request in persisted_round_requests(round) {
-                requests.push(request);
-            }
-        }
         let ids = rounds
             .iter()
             .flat_map(|r| r.calls.iter().map(|c| c.id.clone()))
             .collect();
-        let usage = recovered_usage(&rounds);
+        let mut usage = recovered_usage(&rounds);
+        if let Some(reply) = &final_reply {
+            self.check_finish(store, reserved, reply, &rounds)?;
+            usage.assistant_bytes = usage
+                .assistant_bytes
+                .saturating_add(reply.assistant_bytes());
+            self.enforce_usage(store, reserved, &rounds, &usage)?;
+            self.emit_response(store, reserved, &rounds, reply)?;
+        }
         let mut attempt = AttemptState {
             requests,
             rounds,
@@ -60,14 +63,14 @@ fn archived_rounds(
     reserved: &ReservedRequest,
     count: usize,
 ) -> Result<Vec<RoundRecord>, AgentError> {
-    let mut rounds = Vec::with_capacity(count);
-    for ordinal in 0..count {
-        rounds.push(
-            store
-                .read_archived_round(&reserved.branch_id, ordinal)
-                .map_err(AgentError::from_store)?,
-        );
+    if count == 0 {
+        return Ok(Vec::new());
     }
+    let mut rounds = store.rounds(reserved).map_err(AgentError::from_store)?;
+    if rounds.len() < count {
+        return Err(AgentError::from_store(crate::session::StoreError::Stale));
+    }
+    rounds.truncate(count);
     Ok(rounds)
 }
 
@@ -92,7 +95,7 @@ fn recovered_usage(rounds: &[RoundRecord]) -> TurnUsage {
 }
 
 fn restore_responses(
-    recovered: &mut crate::session::provider_turn::Recovery,
+    recovered: &mut crate::session::log_file::Recovery,
 ) -> Result<Option<LlmResult>, AgentError> {
     let mut final_reply = None;
     for bytes in &recovered.replies {
@@ -124,7 +127,7 @@ fn restore_responses(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context_gateway::{self as gateway, ProviderClass, SendIntent, TurnKind};
+
     #[test]
     fn fresh_agent_finishes_admitted_reply_without_another_provider_request() {
         let root = tempfile::tempdir().unwrap();
@@ -132,36 +135,10 @@ mod tests {
             SessionStore::load_at(&crate::session::SessionId::fresh(), root.path()).unwrap();
         let reserved = store.start_request(None, None, "P", root.path()).unwrap();
         let reply = super::super::naming_recovery_tests::reply(vec![]);
-        let permit = store
-            .provider_intent(
-                &reserved,
-                SendIntent {
-                    identity: String::new(),
-                    branch: reserved.branch_id.clone(),
-                    owner: reserved.owner.clone(),
-                    epoch: 1,
-                    context_version: 1,
-                    request_hash: gateway::digest(b"request"),
-                    contract_hash: gateway::digest(b"contract"),
-                    class: ProviderClass::AtMostOneAttempt,
-                    kind: TurnKind::Conversation,
-                    allowance: 4096,
-                },
-            )
-            .unwrap();
-        let identity = store.admit_send(&reserved, permit).unwrap().identity;
-        store
-            .admit_provider_response(
-                &reserved,
-                &identity,
-                serde_json::to_vec(&reply).unwrap(),
-                vec![],
-            )
-            .unwrap();
-        let mut state = store.snapshot().unwrap();
-        state.branches[0].reserved_at = 1;
-        state.branches[0].lease_expiry = 2;
-        store.replace_snapshot(&state).unwrap();
+        use crate::log_fixture::Fixture;
+        store.admit(&reserved, &reply).unwrap();
+        let state = store.snapshot().unwrap();
+        drop(store);
         let fresh = SessionStore::load_at(
             &crate::session::SessionId::parse(&state.session_id).unwrap(),
             root.path(),
@@ -197,6 +174,6 @@ mod tests {
             "provider-class"
         );
         assert_eq!(agent.model_calls(), 0);
-        assert!(store.committed_provider_turns().unwrap().is_empty());
+        assert!(store.log().unwrap().inspect().unwrap().is_empty());
     }
 }

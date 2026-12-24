@@ -216,6 +216,7 @@ fn run_case(off: bool, cached_overflow: bool) {
         })
         .collect::<Vec<_>>();
     std::fs::remove_file(work.path().join("cache.jsonl")).unwrap();
+    drop(store);
     let replay = invoke();
     assert!(
         replay.status.success(),
@@ -229,6 +230,7 @@ fn run_case(off: bool, cached_overflow: bool) {
     assert!(!String::from_utf8(replay.stderr)
         .unwrap()
         .contains("prompt_cache_"));
+    let store = SessionStore::load_at(&SessionId::parse("overflow").unwrap(), work.path()).unwrap();
     assert_eq!(
         serde_json::to_vec(&store.snapshot().unwrap()).unwrap(),
         persisted

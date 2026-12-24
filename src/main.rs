@@ -61,7 +61,17 @@ fn main() {
         return;
     }
     if args.oauth_login {
-        oauth_login(&args.session, &session_hint);
+        match cli::oauth_login(args.localoauth, &args.oauth_bucket) {
+            Ok(storage) => println!(
+                "{}",
+                serde_json::json!({"session_id": args.session, "status": "ok", "oauth_storage": storage})
+            ),
+            Err(error) => {
+                let outcome = Err(error);
+                println!("{}", cli::json(&outcome, &session_hint));
+                std::process::exit(cli::exit_code(&outcome));
+            }
+        }
         return;
     }
     if args.print_config {
@@ -75,29 +85,25 @@ fn main() {
         },
         None => None,
     };
-    let outcome = cli::run_profiled(args, profiler.clone());
-    let outcome = match profiler {
-        Some(profiler) => finalize_profile(&profiler, outcome),
-        None => outcome,
-    };
-    let value = cli::json(&outcome, &session_hint);
+    let mut guard = cli::RunGuard::default();
+    let mut outcome = cli::run_guarded(args, profiler.clone(), &mut guard);
+    if let Some(profiler) = profiler {
+        if outcome
+            .as_ref()
+            .err()
+            .is_none_or(|error| error.code != cli::Code::Profiling)
+        {
+            let pre_exit = profiler.event("pre_exit", guard.profile_sample());
+            if let Err(error) = pre_exit.and_then(|()| profiler.finalize(outcome_class(&outcome))) {
+                let status = session_status(&outcome);
+                outcome = Err(profile_error(error, status, &outcome));
+            }
+        }
+    }
+    let value = guard.json(&outcome, &session_hint);
     let code = cli::exit_code(&outcome);
     println!("{value}");
     std::process::exit(code);
-}
-
-fn oauth_login(session: &str, session_hint: &str) {
-    match cli::local_oauth_login() {
-        Ok(()) => println!(
-            "{}",
-            serde_json::json!({"session_id": session, "status": "ok", "oauth_storage": "local"})
-        ),
-        Err(error) => {
-            let outcome = Err(error);
-            println!("{}", cli::json(&outcome, session_hint));
-            std::process::exit(cli::exit_code(&outcome));
-        }
-    }
 }
 
 fn print_config(args: &cli::Args, session_hint: &str) {
@@ -110,37 +116,14 @@ fn print_config(args: &cli::Args, session_hint: &str) {
     }
 }
 
-/// Default thinking reserves stderr for transcript JSONL, so profiling stays in
-/// its file and only a profiling failure changes the outcome.
-fn finalize_profile(
-    profiler: &Profiler,
-    outcome: Result<cli::RunOutcome, cli::AppError>,
-) -> Result<cli::RunOutcome, cli::AppError> {
-    if outcome
-        .as_ref()
-        .err()
-        .is_some_and(|error| error.code == cli::Code::Profiling)
-    {
-        return outcome;
-    }
-    let pre_exit = profiler.event("pre_exit", Default::default());
-    match pre_exit.and_then(|()| profiler.finalize(outcome_class(&outcome))) {
-        Ok(_) => outcome,
-        Err(error) => {
-            let status = session_status(&outcome);
-            Err(profile_error(error, status, &outcome))
-        }
-    }
-}
-
 fn render_transcript(args: &cli::Args) -> bool {
-    if let Some(llxprt_code_rs::transcript::Command::Transcript(options)) = &args.command {
+    if let Some(options) = &args.command {
         match options.render() {
             Ok(output) => print!("{output}"),
             Err(error) => {
                 let code = error.code as i32;
                 let error = cli::AppError::new(error.code, error.key, error.message);
-                println!("{}", cli::json(&Err(error), &options.session));
+                println!("{}", cli::json(&Err(error), options.session()));
                 std::process::exit(code);
             }
         }

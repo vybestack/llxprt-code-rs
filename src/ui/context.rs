@@ -4,7 +4,7 @@ use super::{config_root, err, ok, Request, UiReply};
 use crate::agent::context_projection::{self, Projection, Route, TERMINAL_RESERVE_TOKENS};
 use crate::cli::{self, AppError};
 use crate::profile::Profile;
-use crate::session::read_view::ReadView;
+use crate::session::read_view::{first_request, ReadView};
 use crate::session::{ReservedRequest, SessionId, StoreError};
 use std::path::{Path, PathBuf};
 
@@ -275,21 +275,6 @@ fn project(req: &Request, root: &Path) -> Result<serde_json::Value, Failure> {
             "model": profile.model,
         },
     }))
-}
-
-fn first_request(prompt: &str) -> ReservedRequest {
-    ReservedRequest {
-        branch_id: String::new(),
-        turn: 1,
-        attempt: 1,
-        replay: false,
-        retry: false,
-        round_count: 0,
-        summary: String::new(),
-        prompt: prompt.to_string(),
-        history: Default::default(),
-        owner: String::new(),
-    }
 }
 
 /// The settings inputs of the matching `turn.run`.

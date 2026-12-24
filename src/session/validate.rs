@@ -1,6 +1,3 @@
-#[cfg(test)]
-mod tests;
-
 use super::*;
 use sha2::{Digest as _, Sha256};
 
@@ -28,37 +25,8 @@ fn render_field(s: &str) -> String {
 }
 
 impl SessionState {
-    // The immutable parent was checked at publication. Verify the new edge
-    // against its authenticated row without expanding the other lineages.
-    pub(super) fn validate_change(
-        &self,
-        dir: &openat::Dir,
-        root: &directory::Root<impl pages::Lookup>,
-        b: &BranchRecord,
-    ) -> Result<(), StoreError> {
-        self.validate_header()?;
-        self.validate_cwd()?;
-        let mut index = self.branch_index()?;
-        if let Some(parent) = b.parent_branch.as_deref() {
-            let row = root.get(dir, parent)?.ok_or_else(pages::corrupt)?;
-            if row.branch.turn != b.parent_turn
-                || row.branch.attempt != b.parent_attempt
-                || b.parent_turn.checked_add(1) != Some(b.turn)
-                || row.branch.lifecycle != Lifecycle::Completed
-            {
-                return Err(pages::corrupt());
-            }
-            index.insert(parent, 0);
-        }
-        self.validate_branch_shape(b, &index)?;
-        self.validate_branch_lifecycle(b)?;
-        self.validate_branch_sequence(b)?;
-        self.validate_branch_totals(b)
-    }
-
-    /// Validate every semantic invariant of a persisted state. Physical
-    /// (unreadable/wrong-version) problems are caught before this is called.
-    pub(super) fn validate(&self) -> Result<(), StoreError> {
+    /// Validate a materialized inspection view without modifying the log.
+    pub fn validate(&self) -> Result<(), StoreError> {
         self.validate_header()?;
         let index = self.branch_index()?;
         for branch in &self.branches {
@@ -234,16 +202,9 @@ impl SessionState {
         if branch.prompt.len() > MAX_PROMPT_BYTES {
             return Err(branch_corrupt(branch, "prompt exceeds its byte cap"));
         }
-        if branch.owner.len() > MAX_RENDERED_FIELD_BYTES {
-            return Err(branch_corrupt(branch, "owner token exceeds its byte cap"));
-        }
         match branch.lifecycle {
-            Lifecycle::Pending => {
-                if branch.reserved_at == 0 || branch.lease_expiry <= branch.reserved_at {
-                    return Err(branch_corrupt(branch, "invalid reservation lease fields"));
-                }
-                if branch.owner.is_empty() || !branch.summary.is_empty() || !branch.error.is_empty()
-                {
+            Lifecycle::Pending | Lifecycle::Interrupted => {
+                if !branch.summary.is_empty() || !branch.error.is_empty() {
                     return Err(branch_corrupt(
                         branch,
                         "pending lifecycle fields are inconsistent",
@@ -251,12 +212,6 @@ impl SessionState {
                 }
             }
             Lifecycle::Completed => {
-                if branch.reserved_at != 0 || branch.lease_expiry != 0 {
-                    return Err(branch_corrupt(
-                        branch,
-                        "terminal branch retains reservation lease fields",
-                    ));
-                }
                 if !branch.error.is_empty() {
                     return Err(branch_corrupt(
                         branch,
@@ -280,12 +235,6 @@ impl SessionState {
                 }
             }
             Lifecycle::Failed => {
-                if branch.reserved_at != 0 || branch.lease_expiry != 0 {
-                    return Err(branch_corrupt(
-                        branch,
-                        "terminal branch retains reservation lease fields",
-                    ));
-                }
                 if branch.error.is_empty() || !branch.summary.is_empty() {
                     return Err(branch_corrupt(
                         branch,

@@ -32,7 +32,7 @@ pub(super) fn parse_chat(
     // `ephemeralSettings` spelling must agree, and either one alone applies.
     fold_model_output(&mut ephemeral, &mut model_params, name)?;
 
-    take_chat_effort_wire(obj, &mut ephemeral, discriminator, name)?;
+    take_chat_reasoning_wire(obj, &mut ephemeral, &model_params, discriminator, name)?;
 
     if discriminator {
         // Dsflash variant: the ephemeral effort must be one of the six wire values
@@ -46,37 +46,86 @@ pub(super) fn parse_chat(
     Ok((ephemeral, model_params, chat_missing_discriminator))
 }
 
-/// `reasoning.effortWireFormat` is a Chat-only setting, so the shared ephemeral
-/// parser leaves it unsupported (Responses and Anthropic keep refusing it) and
-/// the Standard Chat parse claims it here. `"openai"` moves `reasoning.effort`
-/// from the prompt note onto the request as `reasoning_effort`.
-fn take_chat_effort_wire(
+/// `reasoning.effortWireFormat` and `reasoning.enabledWireFormat` are Chat-only
+/// settings, so the shared ephemeral parser leaves them unsupported and the
+/// Standard Chat parse claims the values it knows. `"openai"` sends
+/// `reasoning.effort` as `reasoning_effort`; `"openrouter"` sends the effort or
+/// the enabled flag in one `reasoning` object. An effort already implies enabled,
+/// and `reasoning.enabled: false` suppresses the OpenRouter effort.
+fn take_chat_reasoning_wire(
     obj: &serde_json::Map<String, serde_json::Value>,
     ephemeral: &mut EphemeralSettings,
+    model_params: &ModelParams,
     discriminator: bool,
     name: &str,
 ) -> Result<(), String> {
-    const KEY: &str = "reasoning.effortWireFormat";
-    let Some(value) = obj
-        .get("ephemeralSettings")
-        .and_then(|settings| settings.get(KEY))
-    else {
-        return Ok(());
+    const EFFORT: &str = "reasoning.effortWireFormat";
+    const ENABLED: &str = "reasoning.enabledWireFormat";
+    let format = |key: &str| {
+        obj.get("ephemeralSettings")
+            .and_then(|settings| settings.get(key))
+            .and_then(serde_json::Value::as_str)
     };
-    // Any other value stays unsupported, so target settings refuse it.
-    if value.as_str() != Some("openai") {
-        return Ok(());
+    let effort_format = format(EFFORT).filter(|value| matches!(*value, "openai" | "openrouter"));
+    let enabled_format = format(ENABLED).filter(|value| *value == "openrouter");
+    for key in [
+        effort_format.and(Some(EFFORT)),
+        enabled_format.and(Some(ENABLED)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if discriminator {
+            return Err(format!(
+                "profile {name:?}: '{key}' cannot be combined with 'chat_template_kwargs'"
+            ));
+        }
+        ephemeral
+            .unsupported
+            .retain(|unsupported| unsupported != key);
     }
-    if discriminator {
-        return Err(format!(
-            "profile {name:?}: '{KEY}' cannot be combined with 'chat_template_kwargs'"
-        ));
-    }
+
     let effort = ephemeral
         .reasoning_effort
-        .as_deref()
-        .filter(|effort| !effort.is_empty())
-        .ok_or_else(|| format!("profile {name:?}: '{KEY}' requires 'reasoning.effort'"))?;
+        .clone()
+        .filter(|effort| !effort.is_empty());
+    let wire_effort =
+        match effort_format {
+            Some("openai") => Some(effort.ok_or_else(|| {
+                format!("profile {name:?}: '{EFFORT}' requires 'reasoning.effort'")
+            })?),
+            Some(_) if ephemeral.reasoning_enabled != Some(false) => effort,
+            _ => None,
+        };
+    if let Some(effort) = wire_effort.as_deref() {
+        validate_wire_effort(effort, name)?;
+        ephemeral.prompt_notes.remove("reasoning:reasoning.effort");
+    }
+
+    let mut reasoning = serde_json::Map::new();
+    if let (Some(_), Some(enabled)) = (enabled_format, ephemeral.reasoning_enabled) {
+        if !enabled || wire_effort.is_none() {
+            reasoning.insert("enabled".to_string(), enabled.into());
+        }
+    }
+    if effort_format == Some("openai") {
+        ephemeral.chat_reasoning_effort_on_wire = true;
+    } else if let Some(effort) = wire_effort {
+        reasoning.insert("effort".to_string(), effort.into());
+    }
+    if reasoning.is_empty() {
+        return Ok(());
+    }
+    if model_params.forwarded.contains_key("reasoning") {
+        return Err(format!(
+            "profile {name:?}: 'modelParams.reasoning' cannot be combined with the 'openrouter' reasoning wire formats"
+        ));
+    }
+    ephemeral.chat_reasoning = Some(reasoning);
+    Ok(())
+}
+
+fn validate_wire_effort(effort: &str, name: &str) -> Result<(), String> {
     if !matches!(
         effort,
         "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
@@ -85,9 +134,6 @@ fn take_chat_effort_wire(
             "profile {name:?}: 'reasoning.effort' must be one of none, minimal, low, medium, high, xhigh, max to go on the wire"
         ));
     }
-    ephemeral.unsupported.retain(|key| key != KEY);
-    ephemeral.prompt_notes.remove("reasoning:reasoning.effort");
-    ephemeral.chat_reasoning_effort_on_wire = true;
     Ok(())
 }
 
@@ -198,6 +244,7 @@ pub(super) fn parse_ephemeral(
             unsupported.push(key.clone());
         }
     }
+    super::host::resolve_timeout(&mut settings, &map, name)?;
     super::host::validate(&settings, name)?;
     settings.unsupported = unsupported;
     Ok(settings)

@@ -9,8 +9,8 @@ use llxprt_code_rs::session::STORE_VERSION;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const PINNED_VERSION: u32 = 14;
-const PINNED_SHA256: &str = "c22ac2a8e9aac2d425ae9891248cb4d1d560e42a941165ac123170de1a53d1ba";
+const PINNED_VERSION: u32 = 18;
+const PINNED_SHA256: &str = "d5a20f39f9a3fa0f1efa9ae5dd13debcc2afe9ddd5c87f61440ac8f17ed76ac1";
 
 fn storage_sources(path: &Path, files: &mut Vec<PathBuf>) {
     if path.is_dir() {
@@ -18,6 +18,7 @@ fn storage_sources(path: &Path, files: &mut Vec<PathBuf>) {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_str().unwrap();
             if name != "tests"
+                && name != "store_tests"
                 && !name.starts_with("tests_")
                 && !name.ends_with("_tests.rs")
                 && name != "tests.rs"
@@ -82,8 +83,11 @@ fn persisted_layout_changes_require_a_store_version_bump() {
         STORE_VERSION, PINNED_VERSION,
         "pin the new version's storage sources"
     );
-    assert_eq!(fingerprint(&files), PINNED_SHA256,
-        "persisted layout/codecs changed: bump STORE_VERSION and replace the versioned pin; do not add a legacy reader");
+    assert_eq!(
+        fingerprint(&files),
+        PINNED_SHA256,
+        "persisted layout/codecs changed: bump STORE_VERSION and replace the versioned pin; do not add a legacy reader"
+    );
 }
 
 #[test]

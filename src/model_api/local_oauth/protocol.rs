@@ -9,13 +9,13 @@ const ISSUER: &str = "https://auth.openai.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(900);
 
-pub(super) struct Protocol {
+pub(crate) struct Protocol {
     client: reqwest::Client,
     issuer: String,
 }
 
 impl Protocol {
-    pub(super) fn production() -> Result<Self, CredentialError> {
+    pub(crate) fn production() -> Result<Self, CredentialError> {
         Self::new(ISSUER)
     }
 
@@ -31,7 +31,7 @@ impl Protocol {
         })
     }
 
-    pub(super) async fn login(&self, clock: &dyn Clock) -> Result<Vec<u8>, CredentialError> {
+    pub(crate) async fn login(&self, clock: &dyn Clock) -> Result<Vec<u8>, CredentialError> {
         let response = self
             .client
             .post(format!("{}/api/accounts/deviceauth/usercode", self.issuer))
@@ -84,7 +84,7 @@ impl Protocol {
         }
     }
 
-    pub(super) async fn refresh(
+    pub(crate) async fn refresh(
         &self,
         previous: &Value,
         clock: &dyn Clock,
@@ -140,7 +140,7 @@ fn require_success(status: u16, stage: &'static str) -> Result<(), CredentialErr
     if (200..300).contains(&status) {
         Ok(())
     } else {
-        Err(CredentialError::local(&format!(
+        Err(CredentialError::oauth(&format!(
             "{stage} returned HTTP {status}"
         )))
     }
@@ -252,7 +252,7 @@ fn account_id(token: &str) -> Result<String, CredentialError> {
 }
 
 fn failure(message: &str) -> CredentialError {
-    CredentialError::local(message)
+    CredentialError::oauth(message)
 }
 
 #[cfg(test)]

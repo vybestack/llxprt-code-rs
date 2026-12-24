@@ -17,7 +17,8 @@ use serdes_ai::core::FinishReason;
 
 /// Terse reminder appended for the single re-issue: the discarded reply was cut by the
 /// output cap, so the replacement must stay short and act.
-const NUDGE: &str = "Your previous reply hit the maxOutputTokens cap and was discarded. \
+pub(super) const NUDGE: &str =
+    "Your previous reply hit the maxOutputTokens cap and was discarded. \
                      Reply again, much shorter: no preamble and no restating of the plan; \
                      call a tool, or give the final summary.";
 
@@ -94,9 +95,12 @@ impl super::Turn<'_> {
         if !retryable(&[], &first) {
             return Ok(first);
         }
-        requests.push(nudge_request());
+        let nudge = nudge_request();
+        requests.push(nudge.clone());
         self.check_request_budget(store, reserved, requests, tools, &[])?;
-        self.renew(store, reserved)?;
+        store
+            .follow_up(reserved, &nudge)
+            .map_err(AgentError::from_store)?;
         let second = self
             .opening_round(requests, tools, &usage, (store, reserved, 1))
             .map_err(|failure| self.round_failure(store, reserved, failure, &[]))?;

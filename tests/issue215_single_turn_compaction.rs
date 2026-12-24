@@ -12,7 +12,18 @@ use std::process::Command;
 const TOKENS: usize = 393_216;
 const GUARD: usize = TOKENS * 3;
 
-fn serve_read(listener: &loopback::Listener, index: usize, latest_over: bool) -> Value {
+/// What the scripted model answers when it is asked to summarize the session.
+const SUMMARY: &str = "## Working on\nInspect evidence.txt.";
+
+/// Requests in arrival order. Summary requests are kept apart from the turn's own.
+#[derive(Default)]
+struct Served {
+    turns: Vec<Value>,
+    summaries: Vec<Value>,
+}
+
+/// Answer one request. `index` counts the turn's own requests from 1.
+fn serve_read(listener: &loopback::Listener, index: usize, latest_over: bool, served: &mut Served) {
     let mut socket = listener.accept().unwrap().0;
 
     let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
@@ -33,7 +44,15 @@ fn serve_read(listener: &loopback::Listener, index: usize, latest_over: bool) ->
     assert!(length <= GUARD, "over-guard request sent: {length}");
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    let message = if index <= 3 {
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let summary = body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("You are summarizing a coding session");
+    let calls_tool = !summary && index <= 3;
+    let message = if summary {
+        json!({"role":"assistant","content":SUMMARY})
+    } else if calls_tool {
         let call = |id: String| {
             json!({"id":id,"type":"function",
             "function":{"name":"read_file","arguments":json!({
@@ -51,16 +70,20 @@ fn serve_read(listener: &loopback::Listener, index: usize, latest_over: bool) ->
     } else {
         json!({"role":"assistant","content":"Evidence inspected; task complete."})
     };
-    let finish = if index <= 3 { "tool_calls" } else { "stop" };
+    let finish = if calls_tool { "tool_calls" } else { "stop" };
     let response = json!({"id":format!("reply-{index}"),"object":"chat.completion",
         "created":1,"model":"fixture","choices":[{"index":0,"message":message,
             "finish_reason":finish}]})
     .to_string();
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
-    serde_json::from_slice(&body).unwrap()
+    if summary {
+        served.summaries.push(body);
+    } else {
+        served.turns.push(body);
+    }
 }
 
-fn run(evidence_bytes: usize, replies: usize) -> (Value, Vec<Value>, tempfile::TempDir) {
+fn run(evidence_bytes: usize, replies: usize) -> (Value, Served, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("evidence.txt"), "x".repeat(evidence_bytes)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -75,11 +98,13 @@ fn run(evidence_bytes: usize, replies: usize) -> (Value, Vec<Value>, tempfile::T
     )
     .unwrap();
     let server = loopback::spawn(listener, move |listener| {
-        let requests: Vec<_> = (1..=replies)
-            .map(|i| serve_read(&listener, i, replies == 1))
-            .collect();
+        let mut served = Served::default();
+        while served.turns.len() < replies {
+            let index = served.turns.len() + 1;
+            serve_read(&listener, index, replies == 1, &mut served);
+        }
         listener.expect_no_more_requests();
-        requests
+        served
     });
     let output = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"))
         .env("LLXPRT_CONFIG_HOME", root.path())
@@ -105,15 +130,19 @@ fn run(evidence_bytes: usize, replies: usize) -> (Value, Vec<Value>, tempfile::T
         "{output:?}"
     );
     let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let requests = server.join().unwrap();
-    (terminal, requests, root)
+    let served = server.join().unwrap();
+    (terminal, served, root)
 }
 
 #[test]
 fn issue215_single_turn_observed_results_shrink_at_original_guard() {
-    // Each result fits; three live results do not. Earlier results have already
-    // been observed, so the owning compactor may project them to admitted digests.
-    let (terminal, requests, root) = run(400_000, 4);
+    // Each result fits; three live results do not. The earlier rounds go into the summary.
+    let (terminal, served, root) = run(400_000, 4);
+    assert_eq!(served.summaries.len(), 1);
+    assert!(served.summaries[0]
+        .to_string()
+        .contains("preserve these current instructions verbatim"));
+    let requests = served.turns;
     assert_eq!(GUARD, 1_179_648);
     assert_eq!(terminal["status"], "ok");
     assert_eq!(terminal["tool_calls"], 3);
@@ -130,7 +159,7 @@ fn issue215_single_turn_observed_results_shrink_at_original_guard() {
         .iter()
         .filter(|m| m["role"] == "tool")
         .collect();
-    assert_eq!(returns.len(), 3);
+    assert_eq!(returns.len(), 1, "older reads are in the summary");
     // The cut publishes a portable seed, so replayed calls carry IDs derived from
     // their journal coordinates rather than the provider's original wire IDs.
     let calls: Vec<&str> = requests[3]["messages"]
@@ -163,18 +192,20 @@ fn issue215_single_turn_observed_results_shrink_at_original_guard() {
             "{id}"
         );
     }
-    for (index, result) in returns.iter().enumerate() {
-        let text = result["content"].as_str().unwrap();
-        if index < 2 {
-            assert!(text.contains("CTXDIGEST v1"));
-            assert!(!text.contains(&"x".repeat(1000)));
-        } else {
-            assert!(
-                text.contains(&"x".repeat(400_000)),
-                "latest live evidence was lost"
-            );
-        }
-    }
+    assert!(
+        returns[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&"x".repeat(400_000)),
+        "latest live evidence was lost"
+    );
+    assert!(requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["content"]
+            .as_str()
+            .is_some_and(|text| text.contains(SUMMARY))));
     assert!(requests[3]
         .to_string()
         .contains("preserve these current instructions verbatim"));
@@ -207,10 +238,10 @@ fn issue215_single_turn_latest_result_cannot_fit_reports_identical_measured_size
     // No prior turn and no earlier observed round exists. The newest round
     // has two reads (each below the 1 MiB read cap). Its combined evidence
     // must not be silently dropped, retried unchanged, or described as recovery.
-    let (terminal, requests, root) = run(GUARD / 2 + 1000, 1);
+    let (terminal, served, root) = run(GUARD / 2 + 1000, 1);
     assert_eq!(terminal["status"], "error");
     assert_eq!(terminal["error"]["code"], "context-limit");
-    assert_eq!(requests.len(), 1);
+    assert_eq!((served.turns.len(), served.summaries.len()), (1, 0));
     let message = terminal["error"]["message"].as_str().unwrap();
     let total: usize = message
         .strip_prefix("estimated request would be ")
@@ -231,7 +262,7 @@ fn issue215_single_turn_latest_result_cannot_fit_reports_identical_measured_size
     )));
     assert!(message.contains("reduced by 0 bytes"));
     assert!(message.contains("compaction did not shrink the request"));
-    assert!(message.contains("no eligible history or observed tool results could be removed"));
+    assert!(message.contains("the messages that must be kept do not fit"));
     assert!(message.contains("latest tool evidence are retained"));
     assert!(message.contains("no request sent"));
     assert!(
