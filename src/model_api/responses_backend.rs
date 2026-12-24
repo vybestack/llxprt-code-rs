@@ -134,6 +134,14 @@ impl ChatBackend for ResponsesBackend {
             self.request_async(Input::Feed(feed), tools).await
         })
     }
+    fn streaming_capability(&self) -> crate::preview::Capability {
+        // Responses and Codex complete whole rounds in this delivery:
+        // the Codex HTTP fold is internal and not a preview source.
+        crate::preview::Capability::RoundOnly {
+            reason: "responses route is round-only".to_string(),
+        }
+    }
+
     fn streams_response(&self) -> bool {
         matches!(self.model, ResponsesModel::Codex(_))
     }

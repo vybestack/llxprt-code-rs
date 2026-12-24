@@ -195,7 +195,7 @@ Example success object:
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[10]}
+# {"session_state_versions":[14]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading
@@ -219,7 +219,7 @@ complete storage source trees (records, framed log/snapshot codecs, context
 artifacts, vault, reasoning and telemetry), not just an empty sample record.
 The guard is deliberately conservative: covered source edits require a version
 bump and a new versioned fingerprint even if their layout impact is compatible.
-This build writes and reads session format **10**. The session directory contains the framed session log and snapshots, indexed round-archive files, the provider-turn ledger, and a `context/` directory with committed context generations. Each generation contains a spine, vault manifest and encrypted vault slots, policy/checkpoint data, and request-prefix metadata. Rounds and provider transitions are read from disk on demand. There is no reader or migration for format 9 or older; a v9 session is refused, so start a new session.
+This build writes and reads session format **14**. The session directory contains the framed session log and snapshots, indexed round-archive files, the provider-turn ledger, and a `context/` directory with committed context generations. Each generation contains a spine, vault manifest and encrypted vault slots, policy/checkpoint data, and request-prefix metadata. Rounds and provider transitions are read from disk on demand. There is no reader or migration for format 13 or older; a v13 session is refused, so start a new session.
 
 ## `--session` and `--turn` semantics (documented current behavior)
 

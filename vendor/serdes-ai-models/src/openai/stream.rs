@@ -2,17 +2,19 @@
 //!
 //! This module provides streaming support for OpenAI chat completions.
 
-use super::types::ChatCompletionChunk;
+use super::types::{ChatCompletionChunk, ChunkToolCall, Usage};
 use crate::error::ModelError;
 use bytes::Bytes;
 use futures::Stream;
 use pin_project_lite::pin_project;
 use serdes_ai_core::messages::{
-    ModelResponseStreamEvent, PartDeltaEvent, PartEndEvent, PartStartEvent, TextPart, ThinkingPart,
-    ThinkingPartDelta, ToolCallArgs, ToolCallPart,
+    ModelResponseStreamEvent, PartDeltaEvent, PartEndEvent, PartStartEvent, StreamCompleteEvent,
+    TextPart, ThinkingPart, ThinkingPartDelta, ToolCallArgs, ToolCallPart,
 };
+use serdes_ai_core::FinishReason;
 use serdes_ai_core::ModelResponsePart;
-use std::collections::HashMap;
+use serdes_ai_core::ModelResponsePartDelta;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -23,22 +25,7 @@ pin_project! {
         inner: S,
         buffer: String,
         decoder: crate::response::Utf8StreamDecoder,
-        // Track tool calls in progress (index -> accumulated data)
-        tool_calls: HashMap<u32, ToolCallState>,
-        // Track text part state
-        text_started: bool,
-        // Track if we've emitted a part start for text
-        current_text_index: Option<usize>,
-        // Track thinking/reasoning part state
-        thinking_started: bool,
-        // Track if we've emitted a part start for thinking
-        current_thinking_index: Option<usize>,
-        // Next part index to use
-        next_part_index: usize,
-        // Finished
-        done: bool,
-        // Pending PartEnd events to emit (queued when multiple parts close at once)
-        pending_part_ends: Vec<usize>,
+        assembly: Assembly,
     }
 }
 
@@ -47,9 +34,23 @@ pin_project! {
 struct ToolCallState {
     id: String,
     name: String,
-    arguments: String,
     part_index: usize,
     started: bool,
+}
+
+/// Parts assembled across chunks and the events still owed to the consumer. One chunk
+/// can carry several deltas, so parsing queues all of them.
+#[derive(Default)]
+struct Assembly {
+    tool_calls: BTreeMap<u32, ToolCallState>,
+    text_index: Option<usize>,
+    thinking_index: Option<usize>,
+    next_part_index: usize,
+    // Held until the stream ends: the usage chunk follows the finish chunk.
+    finish_reason: Option<FinishReason>,
+    usage: Option<Usage>,
+    events: VecDeque<Result<ModelResponseStreamEvent, ModelError>>,
+    done: bool,
 }
 
 impl<S, E> OpenAIStreamParser<S>
@@ -63,14 +64,7 @@ where
             inner,
             buffer: String::new(),
             decoder: crate::response::Utf8StreamDecoder::default(),
-            tool_calls: HashMap::new(),
-            text_started: false,
-            current_text_index: None,
-            thinking_started: false,
-            current_thinking_index: None,
-            next_part_index: 0,
-            done: false,
-            pending_part_ends: Vec::new(),
+            assembly: Assembly::default(),
         }
     }
 }
@@ -84,259 +78,252 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
-
-        if *this.done {
-            return Poll::Ready(None);
-        }
-
-        // First, emit any pending PartEnd events
-        if let Some(idx) = this.pending_part_ends.pop() {
-            return Poll::Ready(Some(Ok(ModelResponseStreamEvent::PartEnd(PartEndEvent {
-                index: idx,
-            }))));
-        }
-
         loop {
-            // Check if we have complete lines in the buffer
-            while let Some(newline_pos) = this.buffer.find('\n') {
-                let line = this.buffer.drain(..=newline_pos).collect::<String>();
-                if let Some(event) = parse_sse_line(
-                    &line,
-                    this.tool_calls,
-                    this.text_started,
-                    this.current_text_index,
-                    this.thinking_started,
-                    this.current_thinking_index,
-                    this.next_part_index,
-                    this.done,
-                    this.pending_part_ends,
-                ) {
-                    return Poll::Ready(Some(event));
-                }
+            if let Some(event) = this.assembly.events.pop_front() {
+                return Poll::Ready(Some(event));
             }
-
+            if this.assembly.done {
+                return Poll::Ready(None);
+            }
+            if let Some(newline_pos) = this.buffer.find('\n') {
+                let line = this.buffer.drain(..=newline_pos).collect::<String>();
+                this.assembly.line(&line);
+                continue;
+            }
             // Need more data
-            match this.inner.as_mut().poll_next(cx) {
-                Poll::Ready(Some(Ok(bytes))) => {
-                    if let Err(error) = this.decoder.push(&bytes, this.buffer) {
-                        *this.done = true;
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(e.into())));
-                }
-                Poll::Ready(None) => {
-                    if let Err(error) = this.decoder.finish() {
-                        *this.done = true;
-                        return Poll::Ready(Some(Err(error)));
-                    }
+            let decoded = match this.inner.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(bytes))) => this.decoder.push(&bytes, this.buffer),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
+                Poll::Ready(None) => this.decoder.finish().map(|()| {
                     // Stream ended, process any remaining buffer
-                    if !this.buffer.is_empty() {
-                        let remaining = std::mem::take(this.buffer);
-                        for line in remaining.lines() {
-                            if let Some(event) = parse_sse_line(
-                                line,
-                                this.tool_calls,
-                                this.text_started,
-                                this.current_text_index,
-                                this.thinking_started,
-                                this.current_thinking_index,
-                                this.next_part_index,
-                                this.done,
-                                this.pending_part_ends,
-                            ) {
-                                return Poll::Ready(Some(event));
-                            }
-                        }
+                    for line in std::mem::take(this.buffer).lines() {
+                        this.assembly.line(line);
                     }
-                    return Poll::Ready(None);
-                }
+                    this.assembly.finish();
+                }),
                 Poll::Pending => return Poll::Pending,
+            };
+            if let Err(error) = decoded {
+                this.assembly.done = true;
+                return Poll::Ready(Some(Err(error)));
             }
         }
     }
 }
 
-/// Parse a single SSE line into an event.
-#[allow(clippy::too_many_arguments)]
-fn parse_sse_line(
-    line: &str,
-    tool_calls: &mut HashMap<u32, ToolCallState>,
-    text_started: &mut bool,
-    current_text_index: &mut Option<usize>,
-    thinking_started: &mut bool,
-    current_thinking_index: &mut Option<usize>,
-    next_part_index: &mut usize,
-    done: &mut bool,
-    pending_part_ends: &mut Vec<usize>,
-) -> Option<Result<ModelResponseStreamEvent, ModelError>> {
-    let line = line.trim();
-
-    // Skip empty lines and comments
-    if line.is_empty() || line.starts_with(':') {
-        return None;
-    }
-
-    // Handle data lines
-    if let Some(data) = line.strip_prefix("data: ") {
-        // Check for stream end
+impl Assembly {
+    /// Parse a single SSE line into queued events.
+    fn line(&mut self, line: &str) {
+        if self.done {
+            return;
+        }
+        // Blank lines, comments and other SSE fields carry nothing.
+        let Some(data) = line.strip_prefix("data:") else {
+            return;
+        };
+        let data = data.trim();
         if data == "[DONE]" {
-            *done = true;
-            return None;
+            self.finish();
+            return;
         }
-
-        // Parse the JSON chunk
-        match serde_json::from_str::<ChatCompletionChunk>(data) {
-            Ok(chunk) => {
-                // Process each choice
-                for choice in chunk.choices {
-                    let delta = choice.delta;
-
-                    // Handle text content
-                    if let Some(content) = delta.content {
-                        if !content.is_empty() {
-                            // Start text part if not started
-                            if !*text_started {
-                                *text_started = true;
-                                *current_text_index = Some(*next_part_index);
-                                *next_part_index += 1;
-
-                                // Include the first content in the PartStart
-                                let start = PartStartEvent::new(
-                                    current_text_index.unwrap(),
-                                    ModelResponsePart::Text(TextPart::new(&content)),
-                                );
-                                return Some(Ok(ModelResponseStreamEvent::PartStart(start)));
-                            }
-
-                            // Emit text delta for subsequent content
-                            let delta = PartDeltaEvent::text(current_text_index.unwrap(), content);
-                            return Some(Ok(ModelResponseStreamEvent::PartDelta(delta)));
-                        }
-                    }
-
-                    // Handle reasoning/thinking content (for models like GLM-4)
-                    if let Some(reasoning) = delta.reasoning_content {
-                        if !reasoning.is_empty() {
-                            // Start thinking part if not started
-                            if !*thinking_started {
-                                *thinking_started = true;
-                                *current_thinking_index = Some(*next_part_index);
-                                *next_part_index += 1;
-
-                                // Include the first content in the PartStart
-                                let start = PartStartEvent::new(
-                                    current_thinking_index.unwrap(),
-                                    ModelResponsePart::Thinking(ThinkingPart::new(&reasoning)),
-                                );
-                                return Some(Ok(ModelResponseStreamEvent::PartStart(start)));
-                            }
-
-                            // Emit thinking delta for subsequent content
-                            let delta_event = PartDeltaEvent {
-                                index: current_thinking_index.unwrap(),
-                                delta: serdes_ai_core::messages::ModelResponsePartDelta::Thinking(
-                                    ThinkingPartDelta::new(reasoning),
-                                ),
-                            };
-                            return Some(Ok(ModelResponseStreamEvent::PartDelta(delta_event)));
-                        }
-                    }
-
-                    // Handle tool calls
-                    if let Some(tcs) = delta.tool_calls {
-                        for tc in tcs {
-                            let state = tool_calls.entry(tc.index).or_insert_with(|| {
-                                let part_index = *next_part_index;
-                                *next_part_index += 1;
-                                ToolCallState {
-                                    part_index,
-                                    ..Default::default()
-                                }
-                            });
-
-                            // Update state
-                            if let Some(id) = tc.id {
-                                state.id = id;
-                            }
-                            if let Some(func) = tc.function {
-                                if let Some(name) = func.name {
-                                    state.name = name;
-                                }
-                                if let Some(args) = func.arguments {
-                                    state.arguments.push_str(&args);
-
-                                    // Start part if not started
-                                    if !state.started {
-                                        state.started = true;
-                                        // Include the accumulated args in PartStart (some providers
-                                        // like Cerebras send all tool call data in one chunk)
-                                        let tool_part = ToolCallPart::new(
-                                            &state.name,
-                                            ToolCallArgs::String(state.arguments.clone()),
-                                        )
-                                        .with_tool_call_id(&state.id);
-
-                                        let start = PartStartEvent::new(
-                                            state.part_index,
-                                            ModelResponsePart::ToolCall(tool_part),
-                                        );
-                                        return Some(Ok(ModelResponseStreamEvent::PartStart(
-                                            start,
-                                        )));
-                                    }
-
-                                    // Emit args delta
-                                    let delta =
-                                        PartDeltaEvent::tool_call_args(state.part_index, args);
-                                    return Some(Ok(ModelResponseStreamEvent::PartDelta(delta)));
-                                }
-                            }
-                        }
-                    }
-
-                    // Handle finish reason - emit part end events
-                    if choice.finish_reason.is_some() {
-                        // Collect all part indices that need to be closed
-                        let mut parts_to_close = Vec::new();
-
-                        // End text part if open
-                        if let Some(idx) = current_text_index.take() {
-                            parts_to_close.push(idx);
-                        }
-
-                        // End tool call parts
-                        for (_, state) in tool_calls.drain() {
-                            if state.started {
-                                parts_to_close.push(state.part_index);
-                            }
-                        }
-
-                        // If we have parts to close, return the first one and queue the rest
-                        if !parts_to_close.is_empty() {
-                            // Queue all but the first for later emission
-                            if parts_to_close.len() > 1 {
-                                pending_part_ends.extend(parts_to_close.iter().skip(1).copied());
-                            }
-                            // Return the first one now
-                            let first_idx = parts_to_close[0];
-                            return Some(Ok(ModelResponseStreamEvent::PartEnd(PartEndEvent {
-                                index: first_idx,
-                            })));
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                return Some(Err(ModelError::invalid_response(
-                    "provider stream contained malformed JSON",
-                )));
-            }
+        let result = serde_json::from_str::<ChatCompletionChunk>(data)
+            .map_err(|_| ModelError::invalid_response("provider stream contained malformed JSON"))
+            .and_then(|chunk| self.chunk(chunk));
+        if let Err(error) = result {
+            self.done = true;
+            self.events.push_back(Err(error));
         }
     }
 
-    None
+    fn chunk(&mut self, chunk: ChatCompletionChunk) -> Result<(), ModelError> {
+        if chunk.usage.is_some() {
+            self.usage = chunk.usage;
+        }
+        for choice in chunk.choices {
+            if self.finish_reason.is_some() || choice.index != 0 {
+                return Err(ModelError::invalid_response("unexpected streaming choice"));
+            }
+            let delta = choice.delta;
+            if let Some(refusal) = delta.refusal.filter(|r| !r.is_empty()) {
+                return Err(ModelError::ContentFiltered(refusal));
+            }
+            if let Some(reasoning) = delta.reasoning_content.filter(|r| !r.is_empty()) {
+                self.thinking(reasoning);
+            }
+            if let Some(content) = delta.content.filter(|c| !c.is_empty()) {
+                self.text(content);
+            }
+            for call in delta.tool_calls.into_iter().flatten() {
+                self.tool_call(call)?;
+            }
+            if let Some(reason) = choice.finish_reason {
+                self.finish_reason = Some(match reason.as_str() {
+                    "stop" => FinishReason::Stop,
+                    "length" => FinishReason::Length,
+                    "content_filter" => FinishReason::ContentFilter,
+                    "tool_calls" | "function_call" => FinishReason::ToolCall,
+                    other => FinishReason::Other(other.to_string()),
+                });
+                self.close_parts();
+            }
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, content: String) {
+        if let Some(index) = self.text_index {
+            self.delta(PartDeltaEvent::text(index, content));
+            return;
+        }
+        let index = self.allocate_part();
+        self.text_index = Some(index);
+        self.start(index, ModelResponsePart::Text(TextPart::new(content)));
+    }
+
+    fn thinking(&mut self, reasoning: String) {
+        if let Some(index) = self.thinking_index {
+            self.delta(PartDeltaEvent {
+                index,
+                delta: ModelResponsePartDelta::Thinking(ThinkingPartDelta::new(reasoning)),
+            });
+            return;
+        }
+        let index = self.allocate_part();
+        self.thinking_index = Some(index);
+        self.start(
+            index,
+            ModelResponsePart::Thinking(ThinkingPart::new(reasoning)),
+        );
+    }
+
+    fn tool_call(&mut self, call: ChunkToolCall) -> Result<(), ModelError> {
+        if call
+            .tool_type
+            .as_deref()
+            .is_some_and(|kind| kind != "function")
+        {
+            return Err(ModelError::invalid_response(
+                "unexpected streamed tool type",
+            ));
+        }
+        let next = &mut self.next_part_index;
+        let state = self.tool_calls.entry(call.index).or_insert_with(|| {
+            let part_index = *next;
+            *next += 1;
+            ToolCallState {
+                part_index,
+                ..Default::default()
+            }
+        });
+        if let Some(id) = call.id {
+            if id.is_empty() || (!state.id.is_empty() && id != state.id) {
+                return Err(ModelError::invalid_response("conflicting streamed tool ID"));
+            }
+            state.id = id;
+        }
+        let Some(function) = call.function else {
+            return Ok(());
+        };
+        if let Some(name) = function.name {
+            if name.is_empty() || (!state.name.is_empty() && name != state.name) {
+                return Err(ModelError::invalid_response(
+                    "conflicting streamed tool name",
+                ));
+            }
+            state.name = name;
+        }
+        let Some(arguments) = function.arguments else {
+            return Ok(());
+        };
+        let index = state.part_index;
+        if state.started {
+            self.delta(PartDeltaEvent::tool_call_args(index, arguments));
+        } else {
+            if state.id.is_empty() || state.name.is_empty() {
+                return Err(ModelError::invalid_response(
+                    "missing streamed tool identity",
+                ));
+            }
+            state.started = true;
+            // The fold owns argument bytes once emitted, including the first fragment.
+            let part = tool_part(state, arguments);
+            self.start(index, part);
+        }
+        Ok(())
+    }
+
+    fn allocate_part(&mut self) -> usize {
+        let index = self.next_part_index;
+        self.next_part_index += 1;
+        index
+    }
+
+    fn start(&mut self, index: usize, part: ModelResponsePart) {
+        self.events
+            .push_back(Ok(ModelResponseStreamEvent::PartStart(
+                PartStartEvent::new(index, part),
+            )));
+    }
+
+    fn delta(&mut self, delta: PartDeltaEvent) {
+        self.events
+            .push_back(Ok(ModelResponseStreamEvent::PartDelta(delta)));
+    }
+
+    fn end(&mut self, index: usize) {
+        self.events
+            .push_back(Ok(ModelResponseStreamEvent::PartEnd(PartEndEvent {
+                index,
+            })));
+    }
+
+    fn close_parts(&mut self) {
+        let open = [self.text_index.take(), self.thinking_index.take()];
+        for index in open.into_iter().flatten() {
+            self.end(index);
+        }
+        for state in std::mem::take(&mut self.tool_calls).into_values() {
+            // A call that never sent arguments is still a call.
+            if !state.started {
+                self.start(state.part_index, tool_part(&state, String::new()));
+            }
+            self.end(state.part_index);
+        }
+    }
+
+    /// End of the provider's stream: terminal metadata follows every closed part.
+    /// Without a finish reason nothing is emitted, so no fold accepts the response.
+    fn finish(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let Some(reason) = self.finish_reason.take() else {
+            return;
+        };
+        let mut complete = StreamCompleteEvent::new(reason);
+        if let Some(usage) = self.usage.take() {
+            complete.input_tokens = Some(usage.prompt_tokens);
+            complete.output_tokens = Some(usage.completion_tokens);
+            complete.cache_read_tokens = usage.prompt_tokens_details.and_then(|d| d.cached_tokens);
+            // The stream's terminal event has no room for these two counts.
+            crate::telemetry::completed_usage(
+                Some(usage.total_tokens),
+                usage
+                    .completion_tokens_details
+                    .and_then(|d| d.reasoning_tokens),
+            );
+        }
+        self.events
+            .push_back(Ok(ModelResponseStreamEvent::StreamComplete(complete)));
+    }
+}
+
+fn tool_part(state: &ToolCallState, arguments: String) -> ModelResponsePart {
+    ModelResponsePart::ToolCall(
+        ToolCallPart::new(&state.name, ToolCallArgs::String(arguments))
+            .with_tool_call_id(&state.id),
+    )
 }
 
 #[cfg(test)]
@@ -405,6 +392,187 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_reason_with_usage_and_thinking_emits_stream_complete() {
+        let bytes = vec![
+            Ok::<_, ModelError>(make_chunk_bytes(
+                r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"reasoning_content":"think"}}]}"#,
+            )),
+            Ok::<_, ModelError>(make_chunk_bytes(
+                r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":1}}}"#,
+            )),
+            Ok::<_, ModelError>(make_chunk_bytes(
+                r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":1}}}"#,
+            )),
+            Ok::<_, ModelError>(Bytes::from(
+                "data: [DONE]
+
+",
+            )),
+        ];
+        let mut parser = OpenAIStreamParser::new(stream::iter(bytes));
+        let mut events = Vec::new();
+        while let Some(result) = parser.next().await {
+            events.push(result.unwrap());
+        }
+        let complete = events
+            .iter()
+            .find_map(|e| match e {
+                ModelResponseStreamEvent::StreamComplete(c) => Some(c),
+                _ => None,
+            })
+            .expect("StreamComplete emitted");
+        assert!(matches!(complete.finish_reason, FinishReason::Stop));
+        assert_eq!(complete.input_tokens, Some(3));
+        assert_eq!(complete.output_tokens, Some(2));
+        assert_eq!(complete.cache_read_tokens, Some(1));
+        let ends: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, ModelResponseStreamEvent::PartEnd(_)))
+            .collect();
+        assert_eq!(ends.len(), 2, "text and thinking both closed");
+    }
+
+    async fn events_of(chunks: &[&str]) -> Vec<ModelResponseStreamEvent> {
+        let bytes: Vec<_> = chunks
+            .iter()
+            .map(|chunk| Ok::<_, ModelError>(make_chunk_bytes(chunk)))
+            .collect();
+        OpenAIStreamParser::new(stream::iter(bytes))
+            .map(Result::unwrap)
+            .collect()
+            .await
+    }
+
+    /// Fold the tool parts the way a consumer does: id, name and raw arguments.
+    fn calls_of(events: &[ModelResponseStreamEvent]) -> Vec<(String, String, String)> {
+        let mut parts = std::collections::BTreeMap::new();
+        for event in events {
+            match event {
+                ModelResponseStreamEvent::PartStart(start) => {
+                    parts.insert(start.index, start.part.clone());
+                }
+                ModelResponseStreamEvent::PartDelta(delta) => {
+                    assert!(delta.delta.apply(parts.get_mut(&delta.index).unwrap()));
+                }
+                _ => {}
+            }
+        }
+        parts
+            .into_values()
+            .filter_map(|part| match part {
+                ModelResponsePart::ToolCall(call) => Some((
+                    call.tool_call_id.unwrap(),
+                    call.tool_name,
+                    match call.args {
+                        ToolCallArgs::String(raw) => raw,
+                        ToolCallArgs::Json(value) => value.to_string(),
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn parallel_call_fragments_sharing_a_chunk_are_all_kept() {
+        let events = events_of(&[
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"one","arguments":"{\"x\":"}},{"index":1,"id":"b","type":"function","function":{"name":"two","arguments":"{\"y\":"}}]}}]}"#,
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}},{"index":1,"function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ])
+        .await;
+        assert_eq!(
+            calls_of(&events),
+            [
+                ("a".into(), "one".into(), r#"{"x":1}"#.into()),
+                ("b".into(), "two".into(), r#"{"y":2}"#.into()),
+            ]
+        );
+        assert!(matches!(
+            events.last(),
+            Some(ModelResponseStreamEvent::StreamComplete(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn conflicting_parallel_call_never_completes() {
+        let start = make_chunk_bytes(
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"one","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"two","arguments":"{"}}]}}]}"#,
+        );
+        let conflict = make_chunk_bytes(
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c","function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        );
+        let bytes = [start, conflict, make_chunk_bytes("[DONE]")];
+        let mut parser =
+            OpenAIStreamParser::new(stream::iter(bytes.into_iter().map(Ok::<_, ModelError>)));
+        for _ in 0..2 {
+            assert!(matches!(
+                parser.next().await,
+                Some(Ok(ModelResponseStreamEvent::PartStart(_)))
+            ));
+        }
+        assert!(matches!(
+            parser.next().await,
+            Some(Err(ModelError::InvalidResponse(_)))
+        ));
+        assert!(parser.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn call_without_arguments_is_not_dropped() {
+        let events = events_of(&[
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"one"}}]},"finish_reason":"tool_calls"}]}"#,
+        ])
+        .await;
+        assert_eq!(
+            calls_of(&events),
+            [("a".into(), "one".into(), String::new())]
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_and_content_sharing_a_chunk_are_both_kept() {
+        let events = events_of(&[
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"reasoning_content":"why","content":"what"}}]}"#,
+        ])
+        .await;
+        let parts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ModelResponseStreamEvent::PartStart(start) => Some(&start.part),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(parts[0], ModelResponsePart::Thinking(t) if t.content == "why"));
+        assert!(matches!(parts[1], ModelResponsePart::Text(t) if t.content == "what"));
+    }
+
+    #[tokio::test]
+    async fn usage_after_the_finish_chunk_reaches_the_terminal_event() {
+        let events = events_of(&[
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hi"}}]}"#,
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
+            "[DONE]",
+        ])
+        .await;
+        assert!(matches!(
+            events.last(),
+            Some(ModelResponseStreamEvent::StreamComplete(c))
+                if c.input_tokens == Some(3) && c.output_tokens == Some(2)
+        ));
+    }
+
+    #[tokio::test]
+    async fn refusal_delta_is_typed_error_not_text() {
+        let bytes = vec![Ok::<_, ModelError>(make_chunk_bytes(
+            r#"{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"refusal":"blocked"}}]}"#,
+        ))];
+        let mut parser = OpenAIStreamParser::new(stream::iter(bytes));
+        let err = parser.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, ModelError::ContentFiltered(_)), "{err:?}");
+    }
+
+    #[tokio::test]
     async fn test_parse_done() {
         let bytes = vec![Ok::<_, ModelError>(Bytes::from("data: [DONE]\n\n"))];
         let stream = stream::iter(bytes);
@@ -422,9 +590,10 @@ mod tests {
         let stream = stream::iter(bytes);
         let mut parser = OpenAIStreamParser::new(stream);
 
-        // Should return None since no parts are open
-        let event = parser.next().await;
-        assert!(event.is_none());
+        // No parts are open, so only the terminal event remains.
+        let event = parser.next().await.unwrap().unwrap();
+        assert!(matches!(event, ModelResponseStreamEvent::StreamComplete(_)));
+        assert!(parser.next().await.is_none());
     }
 
     #[tokio::test]

@@ -131,7 +131,6 @@ impl SessionStore {
     /// Resolve completed prior-turn history for a new branch at `target`: the collapsed
     /// lineage of `current`, restricted to turns strictly below `target`.
     pub(super) fn prior_history(
-        &self,
         state: &SessionState,
         current: Option<usize>,
         target: u32,
@@ -230,7 +229,7 @@ impl SessionStore {
             .map_err(|_| StoreError::Corrupt("archived round payload is invalid".into()))
     }
 
-    fn read_archived_round_through_from_dir(
+    pub(super) fn read_archived_round_through_from_dir(
         dir: &openat::Dir,
         branch_id: &str,
         ordinal: usize,

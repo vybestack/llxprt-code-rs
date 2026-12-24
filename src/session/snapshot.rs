@@ -8,6 +8,7 @@ use log::{ReplayCursor, ReplayError, ReplayScan};
 use provider_turn::ledger;
 pub(crate) use read_only::persisted_version;
 pub(super) use read_only::read_transcript as selected_transcript;
+pub(super) use read_only::{open_shared, SharedRead};
 #[cfg(test)]
 fn read_transcript(session: &SessionId, root: &Path) -> Result<SessionState, StoreError> {
     selected_transcript(session, root, None).map(|read| read.state)

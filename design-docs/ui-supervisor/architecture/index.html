@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>How standalone chat fits together | LLxprt UI architecture</title>
+<style>
+:root{color-scheme:dark;--ink:#e8f1ee;--muted:#a9bfc2;--green:#57d3b2;--rust:#ff9a6b;--line:#4d6a70;--paper:#0f171b;--surface:#18262c;--surface2:#1c2e35;--mint:#123a36;--sand:#402a1a;--sky:#16324a;--head:#1f343d;--row:#152329;--code:#8fe6c9;--mono:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace}
+*{box-sizing:border-box}html{scroll-padding-top:1.2rem}body{margin:0;border-top:6px solid var(--green);background:var(--paper);color:var(--ink);font:17px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;overflow-wrap:anywhere}
+a{color:var(--green);text-decoration-thickness:1px;text-underline-offset:.19em}a:hover{text-decoration-thickness:2px}a:focus-visible,[tabindex]:focus-visible{outline:3px solid #ffcf9e;outline-offset:4px}.skip{position:absolute;left:1rem;top:-10rem;padding:.5rem;background:var(--surface);color:var(--ink)}.skip:focus{top:1rem}
+.shell{max-width:1280px;margin:auto;padding:0 clamp(18px,4vw,60px);display:grid;grid-template-columns:192px minmax(0,900px);gap:clamp(28px,5vw,72px)}nav{align-self:start;position:sticky;top:1rem;max-height:calc(100vh - 2rem);overflow:auto;padding:1.65rem 4px;font-size:.9rem}nav strong,.eyebrow,.num,figcaption b,caption,.cap{font:700 .76rem/1.45 var(--mono);letter-spacing:.09em;text-transform:uppercase;color:var(--green)}nav strong{display:block;margin-bottom:1.3rem}nav a{display:block;border-top:1px solid var(--line);padding:.48rem 0;text-decoration:none;color:var(--ink)}nav a:hover{color:var(--green);text-decoration:underline}nav a span{font:12px var(--mono);color:var(--green);margin-right:.55rem}nav small{display:block;margin-top:1.25rem;color:var(--muted);font:12px/1.6 var(--mono)}main{min-width:0;padding-bottom:4rem}header{padding-top:2.6rem}h1,h2{font-family:Charter,'Iowan Old Style',Georgia,serif;letter-spacing:-.035em;line-height:1.07;margin:.55rem 0 1rem}h1{font-size:clamp(2.4rem,4.5vw,4.05rem);font-weight:600}h2{font-size:clamp(2rem,3.6vw,3rem);font-weight:500}h3{font-size:1.32rem;letter-spacing:-.02em;line-height:1.26;margin:1.7rem 0 .65rem}h4{margin:.4rem 0;font-size:1.05rem}p,li{max-width:75ch}p{margin:.5em 0 1em}.lede{font-size:1.19rem;line-height:1.5;max-width:69ch}.eyebrow{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap}.eyebrow span{color:var(--muted)}section{border-top:1px solid var(--line);margin-top:3.2rem;padding-top:2.1rem}section:target .num{color:var(--rust)}.num{display:block;margin-bottom:.5rem}.tag{font:650 .74rem/1.55 var(--mono);display:inline-block;border-radius:.3rem;padding:.11rem .45rem;vertical-align:.1em;background:var(--mint);color:var(--green)}.now{background:var(--sky);color:#9ec9ff}.mock{background:#33244d;color:#d3b8ff}.open{background:var(--sand);color:#ffab7d}.legend{display:flex;flex-wrap:wrap;gap:.4rem 1rem;font-size:.9rem;color:var(--muted)}.legend span{white-space:nowrap}
+figure{margin:1.4rem 0}figcaption,.src,footer{font-size:.9rem;line-height:1.52;color:var(--muted)}figcaption{margin-top:.7rem}figcaption b{margin-right:.55rem}.map{background:#142f38;border-radius:15px;padding:1.1rem}.map svg{display:block;width:100%;height:auto}.map text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:16px;fill:#f8faf7}.map .sm{font:700 13px var(--mono);letter-spacing:1px;fill:#99efd0}.map .title{font-size:19px;font-weight:bold}.map .signal{font:600 14px var(--mono);fill:#ffd59d}.map .node{fill:#1c4048;stroke:#5e8588;stroke-width:1.4}.map .engine{fill:#223f5b;stroke:#8eb3dc}.map .line{fill:none;stroke:#97e8cc;stroke-width:2;marker-end:url(#arrow)}.map .wire{stroke:#ffd59d;marker-end:url(#reply)}.compact{display:none}.src{border-left:2px solid var(--line);padding-left:.8rem;margin-top:1rem}code,pre,kbd{font-family:var(--mono);font-size:.88em}code{color:var(--code)}kbd{border:1px solid var(--line);box-shadow:0 1px var(--line);padding:.07em .32em;border-radius:.28rem;background:var(--surface2);color:var(--ink);white-space:nowrap}pre{padding:1rem 1.15rem;border-radius:9px;margin:.7rem 0 1.15rem;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;background:#18343d;color:#f6fbf6;tab-size:2}pre code{color:inherit;font-size:inherit}pre i{font-style:normal;color:#a9e9d1}pre b{color:#ffdbac;font-weight:500}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;margin:1.25rem 0}.box,aside{padding:1rem 1.2rem;border:1px solid var(--line);background:var(--surface);border-radius:10px}.box p,aside p{font-size:.97rem}.box>:first-child,aside>:first-child{margin-top:0}.box>:last-child,aside>:last-child{margin-bottom:0}aside{background:var(--mint);border:none;border-left:4px solid var(--green);margin:1rem 0}.question{background:var(--sand);border-color:var(--rust)}ul,ol{padding-left:1.4rem}li{padding-left:.2rem;margin:.6em 0}li::marker{font-weight:bold;color:var(--green)}
+table{border-collapse:collapse;font-size:.95rem;line-height:1.49;width:100%;margin:1rem 0 1.45rem;table-layout:fixed}caption{text-align:left;padding:.7rem 0}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:.75rem .72rem}th{font-weight:650}thead th{background:var(--head)}tbody tr:nth-child(even){background:var(--row)}tbody th{color:var(--ink)}td p{margin:0}th:first-child{width:23%}.facts th:first-child{width:17%}.facts th:nth-child(2){width:44%}.facts code{font-size:.92em}
+.dep,.seq{border:1px solid var(--line);border-radius:12px;background:var(--surface);padding:1rem}.dep{text-align:center}.dep strong,.dep span{display:block}.dep strong{color:var(--green);font-family:var(--mono);font-size:.95rem}.dep .root,.dep .base,.dep .parts>div{padding:.7rem .35rem;border-radius:6px;background:var(--mint);font-size:.9rem}.dep .root{background:var(--sky)}.parts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.6rem}.dep .parts>div{background:var(--surface2);border:1px solid var(--line)}.down{font:600 .82rem/1.5 var(--mono);color:var(--rust);padding:.4rem}.seq{counter-reset:step;padding:.3rem 1rem}.step{display:grid;grid-template-columns:2rem 1fr minmax(0,1.3fr);align-items:center;gap:.65rem;font-size:.94rem;line-height:1.4;padding:.85rem 0}.step+.step{border-top:1px solid var(--line)}.step:before{counter-increment:step;content:counter(step);display:grid;place-items:center;background:var(--mint);color:var(--green);font:700 .9rem var(--mono);width:1.75rem;height:1.75rem;border-radius:50%}.route{display:flex;align-items:center;gap:.5em;font-weight:650}.route span{flex:1;min-width:1.5rem;border-top:2px solid var(--green);position:relative}.route span:after{content:'';position:absolute;right:0;top:-5px;border-left:7px solid var(--green);border-top:4px solid transparent;border-bottom:4px solid transparent}.return .route span{transform:rotate(180deg);border-color:var(--rust)}.return .route span:after{border-left-color:var(--rust)}.flow{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;font:600 .87rem var(--mono);color:var(--green)}.flow b{background:var(--mint);border-radius:5px;padding:.56rem .65rem}.index dt{font-weight:650;color:var(--green);margin:1.1rem 0 .25rem}.index dd{margin:0;padding-bottom:.85rem;border-bottom:1px solid var(--line);font-size:.95rem}footer{margin-top:2rem}
+@media(max-width:1030px){.shell{display:block;max-width:934px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:.15rem 1rem;border-bottom:1px solid var(--line);padding:1rem 0;overflow:visible}nav a{border:0;padding:.18rem 0}nav strong,nav small{display:none}header{padding-top:1.65rem}}
+@media(max-width:710px){.map svg{display:none}.map .compact{display:block;color:white;font-size:.95rem}.compact strong{color:#9aefce}.compact p{margin:.5rem 0}.compact .down{color:#ffdaab;padding:0}.pair,.parts{grid-template-columns:1fr}.step{grid-template-columns:1.9rem 1fr}.step>:last-child{grid-column:2}.route{font-size:.9rem}table,tbody,tr,th,td,caption{display:block}thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}table tr{padding:.55rem .8rem;border:1px solid var(--line);border-radius:6px;margin-bottom:.65rem}th,td{border:0;padding:.25rem 0}table th:first-child,.facts th:first-child{width:auto}tbody th{font-size:1.02rem}td+td{border-top:1px dotted var(--line);color:var(--muted);margin-top:.3rem;padding-top:.5rem}pre{font-size:.82rem;padding:.85rem}.eyebrow{gap:.4rem}.shell{padding:0 18px}section{margin-top:2.1rem;padding-top:1.5rem}}
+@page{margin:15mm}
+@media print{:root{color-scheme:light;--ink:#172e39;--muted:#49606b;--green:#00665b;--rust:#9c401d;--line:#c9d7d5;--paper:#fcfbf7;--surface:white;--surface2:#f4f5f1;--mint:#e4f3ed;--sand:#faebdc;--sky:#e5eff9;--head:#e5eceb;--row:#f3f6f3;--code:#214d54}body{background:white;border:0;font-size:10.4pt;color:#142937;line-height:1.4}.shell{display:block;padding:0;max-width:none}nav,.skip,footer a{display:none}main,header{padding:0}h1{font-size:29pt}h2{font-size:23pt}h3{font-size:15pt}h1,h2,h3,h4,caption,.num,.cap,dt{break-after:avoid}section{margin-top:1.3rem;padding-top:.8rem}pre,figure,aside,.box,tr,.index dd{break-inside:avoid}p{orphans:3;widows:3}.map,pre,.tag,.dep,.step:before,thead th{-webkit-print-color-adjust:exact;print-color-adjust:exact}.map svg{display:block}.map .compact{display:none}.now{background:var(--sky);color:#234f80}.mock{background:#eee7f5;color:#654383}.open{background:var(--sand);color:var(--rust)}kbd{border-color:#afc1c1;box-shadow:0 1px #afc1c1;background:white}pre{color:#122f36;background:#f2f4f3;border:1px solid #adbdc1;font-size:9pt}pre i,pre b{color:#175d54}table,.src,.index dd,figcaption,.box p,aside p,.step,.dep .parts>div{font-size:9.5pt}table{display:table}thead{display:table-header-group;position:static;clip-path:none;width:auto;height:auto}tbody{display:table-row-group}table tr{display:table-row}caption{display:table-caption}th,td{display:table-cell;padding:.42rem;border-bottom:1px solid #bcc}table th:first-child{width:23%}.facts th:first-child{width:17%}tbody th{font-size:9.5pt;color:#214953}.pair{grid-template-columns:1fr 1fr}.parts{grid-template-columns:repeat(3,1fr)}.step{grid-template-columns:2rem 1fr 1.3fr}.step>:last-child{grid-column:auto}.route{font-size:9pt}a{text-decoration:none;color:var(--green)}}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media screen and (max-width:710px){thead th,thead th:first-child,.facts thead th:first-child,.facts thead th:nth-child(2){width:auto;padding:0}thead{width:100%;height:1px;left:0}thead tr{padding:0;margin:0;border:0}}
+@media print{footer{display:none}.map{background:white;border:1px solid #8a9b9f}.map .node,.map .engine{fill:#f0f5f5;stroke:#465e68}.map text,.map .sm,.map .signal{fill:#172e39!important}.map .line{stroke:#00665b}.map .wire{stroke:#9c401d}#arrow path{fill:#00665b}#reply path{fill:#9c401d}}
+</style>
+</head>
+<body id="top">
+<a class="skip" href="#main">Skip to architecture</a>
+<div class="shell">
+<nav aria-label="Contents">
+<strong>LLxprt / UI design</strong>
+<a href="#top"><span>00</span>System map</a>
+<a href="#build"><span>01</span>Crates &amp; plugins</a>
+<a href="#dialogs"><span>02</span>Shared dialogs</a>
+<a href="#identity"><span>03</span>Sessions &amp; storage</a>
+<a href="#turn"><span>04</span>One turn</a>
+<a href="#status"><span>05</span>Status fields</a>
+<a href="#models"><span>06</span>Models &amp; sign-in</a>
+<a href="#protocol"><span>07</span>CLI proposals</a>
+<a href="#reader"><span>08</span>History &amp; layout</a>
+<a href="#decisions"><span>09</span>Limits &amp; tests</a>
+<a href="#sources"><span>10</span>Source index</a>
+<small>Design review<br>22 December 2026<br>Rust · b2dbfd744b5e</small>
+</nav>
+<main id="main">
+<header>
+<div class="eyebrow">Standalone chat <span>Architecture proposal / 22 Dec 2026</span></div>
+<h1>How the chat UI fits together</h1>
+<p class="lede">Build <code>llxprt-chat</code> around a shared set of controls. Sessions and Models can use the same picker because the only differences are where the rows come from, how to display one and what selecting it does. Keep the interaction in the picker and the agent in its own process.</p>
+<div class="legend"><span><b class="tag now">Current</b> Rust source</span><span><b class="tag mock">Mock</b> browser fixtures</span><span><b class="tag">Proposed</b> design only</span><span><b class="tag open">Open</b> undecided</span></div>
+<figure>
+<div class="map">
+<svg viewBox="0 0 840 480" role="img" aria-labelledby="m-title m-desc">
+<title id="m-title">Standalone chat and the agent process</title>
+<desc id="m-desc">The terminal sends input to the host and receives cells. Chat plugins use shared controls and a reducer. Effects go to local data sources or the CLI adapter. Only that adapter spawns the agent, which owns the session store and provider access.</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path fill="#97e8cc" d="M0 0L8 4L0 8Z"/></marker>
+<marker id="reply" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path fill="#ffd59d" d="M0 0L8 4L0 8Z"/></marker>
+</defs>
+<text class="sm" x="13" y="22">PROPOSED  /  LLXPRT-CHAT</text>
+<rect class="node" x="12" y="43" width="181" height="93" rx="10"/><text class="title" x="28" y="72">Terminal</text><text x="28" y="98">Input adapter</text><text x="28" y="119">Cell renderer</text>
+<path class="line" d="M193 78H270"/><path class="line" d="M270 110H193"/><text x="210" y="68">keys</text><text x="211" y="131">cells</text>
+<rect class="node" x="272" y="43" width="215" height="93" rx="10"/><text class="title" x="289" y="72">UI host</text><text x="289" y="98">Registry, event loop</text><text x="289" y="119">Focus and layout</text>
+<path class="line" d="M487 78H568"/><path class="line" d="M568 110H487"/><text x="505" y="68">input</text><text x="506" y="131">view</text>
+<rect class="node" x="570" y="43" width="258" height="93" rx="10"/><text class="title" x="587" y="72">Chat plugins</text><text x="587" y="98">Reader, composer, status</text><text x="587" y="119">Dialogs use shared controls</text>
+<path class="line" d="M723 136V195"/><path class="line" d="M613 195V136"/><text x="626" y="170">state</text><text x="737" y="170">actions</text>
+<rect class="node" x="570" y="197" width="258" height="87" rx="10"/><text class="title" x="587" y="226">Chat reducer</text><text x="587" y="251">Draft and queue per chat</text><text x="587" y="272">Typed effects by request</text>
+<path class="line" d="M570 227H487"/><path class="line" d="M487 257H570"/><text x="505" y="217">run</text><text x="503" y="279">event</text>
+<rect class="node" x="272" y="197" width="215" height="87" rx="10"/><text class="title" x="289" y="226">Effect handlers</text><text x="289" y="251">CLI adapter</text><text x="289" y="272">Local data adapters</text>
+<path class="line" d="M272 227H193"/><path class="line" d="M193 257H272"/><text x="210" y="217">read</text><text x="210" y="279">facts</text>
+<rect class="node" x="12" y="197" width="181" height="87" rx="10"/><text class="title" x="28" y="226">Local sources</text><text x="28" y="251">OS, Git</text><text x="28" y="272">UI preferences</text>
+<path stroke="#819fa4" stroke-dasharray="5 6" d="M12 333H828"/><path class="line wire" d="M365 284V378"/><path class="line wire" d="M399 378V284"/>
+<text class="signal" x="142" y="318">spawn · argv + stdin</text><text class="signal" x="417" y="318">stderr events · stdout JSON · exit</text>
+<text class="sm" x="13" y="360" style="fill:#bddcff">CURRENT  /  CHILD PROCESS</text>
+<rect class="node engine" x="12" y="380" width="475" height="88" rx="10"/><text class="title" x="29" y="409">llxprt-code-rs</text><text x="29" y="434">Settings, credentials, model transport and tools</text><text x="29" y="455">One invocation per turn or separate history read</text>
+<path class="line" marker-start="url(#arrow)" d="M487 427H568"/><text x="514" y="416">I/O</text>
+<rect class="node engine" x="570" y="380" width="258" height="88" rx="10"/><text class="title" x="587" y="409">Agent resources</text><text x="587" y="434">Session journals, workspace</text><text x="587" y="455">Provider and profile stores</text>
+</svg>
+<div class="compact"><strong>Proposed · llxprt-chat</strong><p>Terminal ⇄ host<br>Keys in, cells out.</p><p>Host ⇄ chat plugins<br>Focus and input in, views out.</p><p>Plugins ⇄ reducer<br>Actions in, chat state out.</p><p>Reducer ⇄ effect handlers<br>Local adapters read OS, Git and UI preferences.</p><div class="down">↓ CLI adapter spawns with argv + stdin<br>↑ stderr events, stdout JSON, exit</div><p><strong>Current · llxprt-code-rs</strong><br>Agent ⇄ journals, workspace, profile stores and provider.</p></div>
+</div>
+<figcaption><b>01 / Runtime</b> The terminal stays open across turns. A separate child handles each agent request. Only the bottom band exists in Rust today. <a href="#e-build">Build evidence</a></figcaption>
+</figure>
+</header>
+<p>Three details change the design. An explicit <a href="#identity">session ID</a> can already be a name. A <a href="#status">context meter</a> needs information the agent doesn't currently publish. A <a href="#models">model picker</a> needs a provider operation, even when the provider runs on the same machine.</p>
+<p class="src"><span class="tag mock">Mock</span> Green Screen simulates these interactions in memory. This page describes a proposed Rust client, separate from that simulation. Implementation and prototypes remain on hold. <a href="#e-design">Design record</a></p>
+<section id="build">
+<span class="num">01 / Composition</span>
+<h2>What has to know about chat?</h2>
+<p><span class="tag now">Current</span> The root <code>Cargo.toml</code> defines one Rust 1.88 package with the <code>llxprt_code_rs</code> library and three binaries: <code>llxprt-code-rs</code>, <code>llxprt-parity</code> and <code>llxprt-context-eval</code>. The agent uses Unix process and filesystem operations. There is no root workspace or terminal UI. <a href="#e-build">Manifests</a></p>
+<p><span class="tag">Proposed</span> Give <code>llxprt-chat/</code> its own manifest and lockfile, following <code>xtask/</code>. Start with a binary and a library target in that package. Use modules for the pieces below. A workbench binary could reuse the library without starting standalone chat. Extract path crates only where a second consumer or an unwanted platform dependency justifies it.</p>
+<figure>
+<div class="dep">
+<div class="root"><strong>llxprt-chat · main.rs</strong>Chooses implementations and validates all bindings</div>
+<div class="down">↓ imports and wires ↓</div>
+<div class="parts">
+<div><strong>host + terminal</strong>Event loop and layout<br>Terminal input and paint</div>
+<div><strong>plugins + controls</strong>Chat views, dialogs, fields<br>Shared interaction rules</div>
+<div><strong>adapters</strong>CLI process, OS, Git<br>UI preference store</div>
+</div>
+<div class="down">↓ each imports the contracts it needs ↓</div>
+<div class="base"><strong>llxprt_chat · ui + chat</strong>Portable types: slots, input, spans, actions, reducer, service traits</div>
+</div>
+<figcaption><b>02 / Rust dependencies</b> Arrows point toward imported code. Left to right groups share types, without importing each other's implementations. The agent sits outside this graph. <a href="#turn">Process traffic</a> goes through the CLI adapter.</figcaption>
+</figure>
+<p>The binary supplies a terminal implementation to <code>host::run</code>. The host validates the registry, routes normalized events to the focused component, schedules effects and lays out the returned views. The terminal adapter enters raw mode after validation and restores the terminal on normal exit, errors and unwinding. The host needs no profile names, colors, Git rules or list of dialogs.</p>
+<p>Put chat-specific state and transitions in <code>chat::reduce</code>. It takes an action and returns the next state plus effects. The host runs registered handlers and feeds typed results back as actions. <code>ui</code> defines geometry and focus tokens without importing <code>chat</code>. Keep signals and child lifetime in <code>adapters::cli</code>. A fake runner and a memory cell grid can exercise the portable code on Windows. Running the actual agent there needs another execution arrangement, such as a future adapter on a supported host.</p>
+<p>Calling the CLI adds process startup and decoding costs. It also preserves the same settings resolution and session rules as an ordinary shell invocation. Linking <code>llxprt_code_rs</code> into the portable UI would pull in Unix dependencies and give the UI another path to private store details. Keep the CLI adapter as the only agent client.</p>
+<h3>Where plugins stop</h3>
+<p>Compile trusted plugins into the binary and register them explicitly in <code>main</code>. This costs a rebuild to swap one. It avoids a dynamic library ABI and lets the compiler check the data a slot accepts. Keep focus order, Unicode measurement and transition rules shared. Giving each plugin its own versions would recreate the differences between dialogs.</p>
+<pre aria-label="Proposed typed registry"><code><i>// Proposed Rust contracts, abbreviated</i>
+trait View&lt;T&gt; {
+    fn render(&amp;self, data: &amp;T, area: Rect) -&gt; Node;
+}
+fn bind&lt;T&gt;(slot: Slot&lt;T&gt;, view: impl View&lt;T&gt;) -&gt; Result&lt;(), BindError&gt;;
+
+<b>bind(BODY, Reader)?;</b>           <i>// View&lt;VisibleHistory&gt;</i>
+bind(BODY_INLINE, ToolGroup)?; <i>// View&lt;ToolRows&gt;</i>
+bind(QUEUE, Drawer)?;          <i>// View&lt;QueuedTurns&gt;</i>
+bind(INPUT, Composer)?;        <i>// View&lt;Draft&gt;</i>
+bind(STATUS, FieldBar)?;       <i>// View&lt;FieldSamples&gt;</i>
+bind(PANEL, DialogStack)?;     <i>// View&lt;PanelFrames&gt;</i></code></pre>
+<p>The chat layout places the queue above the input, the bar below it and the reader in the remaining space. A wide panel floats over the reader. A narrow panel takes the body. The reader measures the registered inline view's rows, so replacing <code>ToolGroup</code> with a compact view changes both drawing and scrolling in one place. Either sends <code>ToggleDetails(CallId)</code>.</p>
+<p>Views, controls, themes, commands, bindings, panel factories, data sources and field formatters all use registries. Register <code>greenscreen</code> as the selected theme in the composition. A later issue plugin could supply GitHub or Hubnot actions without a host branch for either. Each plugin declares its IDs, required ports and actions. The composition supplies defaults through the same registration path as replacements.</p>
+<aside><strong>Fail before taking the terminal.</strong> Check for duplicate IDs or chords in the same scope, missing required slots or theme roles, dangling actions, cycles and mismatched source types. Report both plugin names and the slot. For example, <code>body.inline: compact and detailed both bind ToolRows</code>. Abort startup. A correctly bound source can still report an unavailable capability at runtime.</aside>
+<p class="src"><span class="tag open">Open</span> Plugin loading and terminal libraries are proposals. Ratatui and Crossterm are candidates behind the terminal interface. Neither is in this checkout's vendored registry. Check compiler compatibility, offline builds and terminal restoration before choosing. <a href="#e-build">Cargo configuration</a></p>
+</section>
+<section id="dialogs">
+<span class="num">02 / Component construction</span>
+<h2>One picker, three conversations with it</h2>
+<p><span class="tag now">Reference</span> Classic shares <code>RadioButtonSelect</code> in Theme, yet Provider and Model each handle search keys and filtering themselves. Jefe separates list geometry from rendering and gives controls both <code>project</code> and <code>intent</code>. I'd keep that pairing. The component that measures the rows should also know how far Page Down moves. <a href="#e-reference">Checked examples</a></p>
+<p><span class="tag">Proposed</span> A dialog frame supplies the title, body, error region, footer and focus boundary. The body can hold a picker, form or confirmation. A picker owns query editing, filtering, selected row ID and viewport. It gets a typed row source and returns a selection. No per-dialog keyboard loop is necessary.</p>
+<pre aria-label="Proposed dialog composition"><code><i>// Each descriptor binds a source, row projection and typed outcome.</i>
+dialog("Sessions", picker(sessions, session_row, OpenSession));
+dialog("Switch profile", picker(profiles, profile_row, SelectProfile));
+dialog("List models by provider",
+    picker(targets, target_row, |target| OpenModels(target)));
+
+<i>// OpenModels installs another instance of the same component.</i>
+dialog("Models", picker(models_for(target), model_row, EditModel));
+dialog("Configure model", form(model_schema, draft, ValidateSettings));
+dialog("Save as profile", form(name_schema, name, CheckName));
+dialog("Replace profile?", confirm(Cancel, SaveIfRevisionMatches));</code></pre>
+<p>For Models, the row ID includes the resolved target and model ID. The row shows origin and capabilities. For Sessions, the row ID includes the store and session ID. The text can change while the row stays selected. The picker keeps the ID across refresh, clamps to the nearest selectable row when it disappears and disables Enter on empty, loading or failed data.</p>
+<figure>
+<div class="flow"><b>Input</b> → <b>Control intent</b> → <b>Reducer</b> → <b>Effect handler</b> → <b>Result action</b> → <b>Reducer</b> → <b>View</b></div>
+<figcaption><b>03 / Interaction</b> Selection movement ends at the first reducer call. Fetching rows takes the longer path. A view reads state without starting a fetch.</figcaption>
+</figure>
+<p>For example, the shared picker can issue a request and accept its result without knowing which provider the user chose. A ticket identifies a single request. The dialog factory supplies the query and converts a chosen row to a domain action.</p>
+<pre><code><i>// Proposed reducer excerpt. Only the handler performs I/O.</i>
+fn update&lt;R&gt;(p: &amp;mut Picker&lt;R&gt;, action: PickerAction&lt;R&gt;) -&gt; Effect {
+    match action {
+        Refresh =&gt; { let id = p.begin_read(); Fetch(id, p.query()) }
+        Loaded(id, rows) if p.pending() == Some(id) =&gt; {
+            p.finish_read(rows);  <i>// Result: rows or an inline error</i>
+            Redraw
+        }
+        Loaded(..) =&gt; NoEffect,  <i>// superseded request</i>
+        Close =&gt; PopAndCancel(p.take_pending()),
+    }
+}</code></pre>
+<h3>What happens after Ctrl+K?</h3>
+<ol>
+<li><strong>Enter a scope.</strong> The action plugin pushes the command picker, saving the caller's focus token. Typing filters commands only. Up and Down move selection. Page keys use the measured viewport. Tab and Shift+Tab stay inside the top frame. The binding registry generates footer hints and maps mouse hits to the same intents.</li>
+<li><strong>Select a provider.</strong> Enter dispatches <code>OpenModels(target)</code>. The reducer pushes a loading picker and returns <code>FetchModels(chat, frame, revision, target)</code>. The CLI adapter handles that effect through the <a href="#protocol">proposed catalog query</a>. Local filtering can continue without more requests.</li>
+<li><strong>Handle the response.</strong> <code>ModelsReady(ticket, Result&lt;Page&lt;Model&gt;, QueryError&gt;)</code> belongs only to the matching chat, frame, target and revision. On error keep the query and show a reason and Retry where appropriate. If the provider lacks discovery, offer configured IDs with their source. Escape pops the frame, cancels outstanding reads and restores focus. A late result cannot repopulate a reopened picker.</li>
+<li><strong>Edit a copy.</strong> Enter opens the model form. Shared fields parse numbers and present allowed choices. Invalid input stays in the draft with a message at the first failing field. Ctrl+Enter requests validation for later turns in this chat. Ctrl+S adds a profile name and requests a conflict check. Expose both actions as buttons when a terminal can't distinguish a chord.</li>
+<li><strong>Commit deliberately.</strong> On a name collision the confirmation shows target and changed settings with Cancel focused. Enter on Replace sends one conditional write. Disable repeated submissions. If a revision changed, preserve the draft and request a fresh comparison. Once dispatched, a write needs a result or a read-back even if the panel closes. Only success applies the new profile.</li>
+</ol>
+<p>Escape from an inner frame returns to the prior field and scroll position. Ask before discarding a dirty form. Closing the outer stack restores the composer caret and reader anchor. Cancelling a dialog query never sends a signal to the running agent.</p>
+</section>
+<section id="identity">
+<span class="num">03 / Identity and persistence</span>
+<h2>Can a session have a name?</h2>
+<p><span class="tag now">Current</span> Yes. <code>--session design</code> selects the literal ID <code>design</code>. It can create a store or resume one. An ID is one ASCII component matching <code>^[A-Za-z0-9_-]{1,64}$</code>. Spaces, dots, slashes, empty strings and longer IDs fail validation. Reusing <code>default</code> explicitly also works. <a href="#e-id">Parser and compiled tests</a></p>
+<p>There's a trap in reading <code>Args</code> alone. Clap declares <code>default</code>, but <code>main</code> asks <code>session_hint_from</code> for an ID first. When absent, <code>parse_args_fallback</code> inserts <code>--session</code> before Clap parses. <code>SessionId::fresh</code> prefixes <code>session-</code> to 24 lowercase hex digits from OS randomness. The digits are independent of the prompt and workspace. An error can have a safe generated hint without any saved session.</p>
+<h3>Where the agent saves it</h3>
+<p>The first configured root wins: <code>LLXPRT_CONFIG_HOME</code>, then <code>LLXPRT_CONFIG_DIR</code>. Overrides must be nonempty absolute paths. On macOS the default is <code>~/Library/Preferences/llxprt-code</code>. Linux uses <code>$XDG_CONFIG_HOME/llxprt-code</code> or <code>~/.config/llxprt-code</code>. <a href="#e-store">Path and store code</a></p>
+<pre aria-label="Illustrative layout of a current format session"><code>&lt;resolved config root&gt;/
+  profiles/&lt;name&gt;.json
+  code-rs-sessions/design/          <i>session_dir in a successful envelope</i>
+    .lock                         <i>shared across journals</i>
+    journal-locator               <i>selects the active journal</i>
+    session.manifest.json         <i>initial journal lives here</i>
+    ... snapshot and log segment selected by the manifest
+    round-index-*.json            <i>round archive index</i>
+    round-data-*.dat              <i>archived round frames</i>
+    context/                      <i>context artifacts when published</i>
+    j&lt;random hex&gt;/                <i>later journal after rollover</i>
+      journal-parent
+      session.manifest.json
+      ...</code></pre>
+<p>Store format <strong>13</strong> uses the manifest's current and optional previous recovery sets. <code>SessionStore::session_root()</code> stays fixed while <code>session_dir()</code> on a handle refers to its journal. Journal <code>initial</code> has generation zero. Rollover can carry completed rounds into another journal. The store owns locking, leases and publication. Chat reads through the CLI and never tails files, reconstructs storage or repairs it.</p>
+<p>The first reservation pins the working path and filesystem device and inode. Replacing the directory at the same path can invalidate the next request. A Git branch name and the agent's <code>branch_id</code> have independent meanings. <a href="#e-reserve">Reservation checks</a></p>
+<h3>Give the user a title without renaming the store</h3>
+<p><span class="tag">Proposed</span> A new tab starts with a temporary <code>ChatId</code>. Bind it to a <code>SessionRef</code> once the CLI confirms a store. Use the execution host, resolved config root identity and exact <code>session_id</code>. Keep a local display label such as “Queue and pastes” separate. Show the ID alongside duplicate labels. A rename edits only the label.</p>
+<pre aria-label="Proposed UI metadata example"><code>{"version":1,"revision":8,"labels":[
+  {"host":"local","root":"root-2","session_id":"queue-pastes",
+   "label":"Queue and pastes"}
+],"status":["dir","branch","disk","queue"]}</code></pre>
+<p><code>root-2</code> stands for a verified root reference in the UI's host registry. Resolve aliases before binding, especially on case-insensitive filesystems. When identity is ambiguous, require a fresh session lookup. If a directory disappears and an ID is reused, a path alone cannot prove continuity. A CLI-issued store instance ID would let the UI detect that case. Until then, leave uncertain labels detached.</p>
+<div class="pair">
+<div class="box"><h4>UI preferences</h4><p>Use an app-private file outside the workspace and agent store, for example <code>~/Library/Application Support/llxprt-chat/ui-v1.json</code> on Mac. Store labels, field order and theme. Keep drafts, queued prompts, paste bodies and history pages in memory. Warn on exit with unsent work.</p></div>
+<div class="box"><h4>Safe publication</h4><p>Use an owner-only directory and a regular file. On Unix use modes 0700 and 0600. Reject symlinks. Lock, compare revision, validate size and schema, write an exclusive sibling temp file, sync, rename and sync the directory. On conflict reload for review. Report uncertain writes and preserve unreadable data.</p></div>
+</div>
+<p><strong>Later workbench.</strong> Give a project its own stable <code>ProjectId</code>. Link it to repositories, worktrees, session references, issue sources, machines and resource pools by typed IDs. A project can span repositories and a repository can serve two projects. Attach disk samples to host and volume, usage records to worktree and session, and objectives to project. Removing an association should leave those resources intact. Standalone chat needs no project database.</p>
+</section>
+<section id="turn">
+<span class="num">04 / Process protocol</span>
+<h2>From Enter to the next prompt</h2>
+<p><span class="tag now">Current</span> These are existing command forms, illustrated with a profile name and workspace. The second assumes the first returned <code>b1</code>. The first two each read one UTF-8 prompt from stdin through EOF. The third reads saved history. <a href="#e-run">CLI entry points</a></p>
+<pre><code>llxprt-code-rs --profile demo --cwd /work/api --session design --emit all
+llxprt-code-rs --profile demo --cwd /work/api --session design --branch b1 --emit all
+llxprt-code-rs transcript --session design --turn 2 --json</code></pre>
+<p><span class="tag">Proposed</span> Freeze the expanded prompt, workspace, selected profile, model, settings and auth mode on submission. Queue it against the session, even when another tab shows the same session. Permit one running turn per session. A queued continuation follows the preceding successful branch. If the reader switches lineage, ask before redirecting queued work. Run separate sessions independently under a concurrency cap.</p>
+<figure>
+<div class="seq">
+<div class="step"><div class="route">Composer<span></span><i class="visually-hidden"> to </i>Reducer</div><div>Submit a draft. If idle, dispatch the head. Otherwise show the queue.</div></div>
+<div class="step"><div class="route">Reducer<span></span><i class="visually-hidden"> to </i>Adapter</div><div>RunTurn with a request ID. Recheck captured settings and permission to send history.</div></div>
+<div class="step"><div class="route">Adapter<span></span><i class="visually-hidden"> to </i>CLI</div><div>Spawn the chosen binary directly. Write stdin once and close. Drain both pipes concurrently.</div></div>
+<div class="step"><div class="route">CLI<span></span><i class="visually-hidden"> to </i>Agent</div><div>Resolve settings, build backend, open store, reserve turn, arm interruption handling, run or replay.</div></div>
+<div class="step return"><div class="route">Adapter<span></span><i class="visually-hidden"> receives from </i>CLI</div><div>stderr: round events and diagnostics. Forward previews tagged with the originating request.</div></div>
+<div class="step return"><div class="route">Adapter<span></span><i class="visually-hidden"> receives from </i>CLI</div><div>stdout: one turn envelope. Drain through EOF, reap child and compare exit status.</div></div>
+<div class="step"><div class="route">Adapter<span></span><i class="visually-hidden"> to </i>CLI</div><div>Read the selected transcript in a separate invocation when safe. Replace provisional rows.</div></div>
+<div class="step return"><div class="route">Reducer<span></span><i class="visually-hidden"> receives from </i>Adapter</div><div>Commit identity and outcome to the originating chat. Advance the queue or pause for review.</div></div>
+</div>
+<figcaption><b>04 / Sequence</b> Read down. Arrows indicate the sender. Agent steps describe today's CLI. Queue and reconciliation steps describe the proposed client. The two output pipes have no shared ordering guarantee.</figcaption>
+</figure>
+<h3>Which output should the reader believe?</h3>
+<table><caption>Three views of a single invocation</caption><thead><tr><th scope="col">Channel</th><th scope="col">Current content</th><th scope="col">Client rule</th></tr></thead><tbody>
+<tr><th scope="row">Live stderr<br><a href="#e-live">Emitter</a></th><td>Readable <code>thinking</code> by default when returned. <code>--emit all</code> adds <code>assistant_text</code>, <code>tool_call</code>, <code>tool_result</code> and <code>model_retry</code>. Profile warnings can share the pipe.</td><td>Parse complete JSONL frames by type. Isolate bounded diagnostics. Join calls and results by request, turn, round and call ID. These are round events. Silence says nothing about token progress.</td></tr>
+<tr><th scope="row">Turn stdout<br><a href="#e-run">Envelope</a></th><td><code>status: ok</code> includes session, directory, format, turn, attempt, branch ID, replay flag, summary and budgets. <code>error</code> carries a code and message. Telemetry can be absent.</td><td>Require matching identity and exit. Inspect <code>terminal_outcome</code> and budget flags before advancing. Display the summary as metadata. Missing, extra or malformed output leaves the outcome uncertain.</td></tr>
+<tr><th scope="row">Transcript stdout<br><a href="#e-history">Read-only</a></th><td><code>session_id</code>, <code>journal_id</code>, <code>generation</code> and <code>turns[]</code> with parent, attempt, lifecycle, prompt, retries, cancellation and rounds. Each round has text, thinking and calls.</td><td>Use the selected saved branch for history. Replace the live preview rather than appending a second answer. A saved tool result may be a digest even when the live result showed the full admitted text.</td></tr>
+</tbody></table>
+<pre><code><i>Illustrative current stderr lines from one round</i>
+{"type":"tool_call","turn":2,"round":1,"id":"c1","name":"read_file","args":"{}","index":0,"of":1}
+{"type":"tool_result","turn":2,"round":1,"id":"c1","ok":false,"refused":true,"result":"..."}</code></pre>
+<p>The live text and thinking share a 1 MiB budget. Arguments get another 1 MiB. They can truncate. Live results use the configured turn output cap and emission can fail. Cap raw frames before allocation, keep draining on overflow and mark a gap. A malformed event never becomes an instruction. Turn exit codes distinguish usage (2), configuration (3), session (4), model (5), turn (6) and profiling (7). Other modes, including config inspection and login, need their own decoders.</p>
+<h3>Continuations, forks and interruptions</h3>
+<p><span class="tag now">Current</span> Omit <code>--turn</code> to advance after the latest completed selection, or start at the journal's first turn when none exists. <code>--branch</code> selects an existing completed branch. Explicit turn numbers start at one and cannot predate the active journal. With a current selection, the maximum is its latest turn plus one. <a href="#e-reserve">Selection and reservation</a></p>
+<p>Suppose <code>b1</code> completed turn 1 and <code>b2</code> answered “Check the diff” at turn 2. Selecting <code>b1</code> with the same prompt for turn 2 can replay <code>b2</code> even after a profile switch. The match depends on lineage, turn and prompt. A changed prompt can fork from the predecessor. A matching failed child retries as a new branch. A live pending lease returns busy and a stale one can be reclaimed in place. The CLI assigns IDs such as <code>b2</code> and attempts. Never calculate either in chat.</p>
+<p><span class="tag">Proposed</span> Mark replay explicitly and read saved rounds even when no live events arrive. On confirmed completion use the returned <code>branch_id</code> for the next submission. Bound the queue by count and bytes. Keep an over-limit draft editable. Pause, reorder or drop queued items independently of the active child. Switching chats restores that chat's draft, folds, settings and scroll anchor. Late events follow the request ID.</p>
+<aside class="question"><strong>Cancel requires a check.</strong> Pause dispatch, signal the owned child, drain and wait for exit. SIGINT or SIGTERM can leave a cancellation record with an in-flight tool. SIGKILL may leave a pending turn and tool evidence without a signal record. Read back what persisted and surface possible side effects. On failure, busy, uncertain identity or a missing first envelope, keep the prompt for review. Never resend automatically. <a href="#e-stop">Interruption tests</a></aside>
+</section>
+<section id="status">
+<span class="num">05 / Status bar</span>
+<h2>Where each field gets its value</h2>
+<p><span class="tag mock">Mock</span> The browser uses fixture worktrees, memory and disk constants, and a per-chat token simulation. Its <code>statusFieldValue</code> switch describes the display. <a href="#e-design">Field inventory</a></p>
+<p><span class="tag">Proposed</span> Register one typed source per measurement and one formatter per field. The bar and the Configure preview subscribe to the same cached samples. Subscribe only while visible. Share reads by source and scope, cancel obsolete reads, and drop replies from older scope revisions. A repaint never runs Git or probes a provider.</p>
+<pre><code><i>// Proposed contracts</i>
+Sample&lt;T&gt; = Fresh(T, observed_at) | Stale(T, observed_at, reason)
+          | Unknown(reason) | Denied | Failed(code)
+Field&lt;T&gt;  = { id, label, source: SourceId&lt;T&gt;, format: Sample&lt;T&gt; → Spans }
+Source&lt;T&gt; = { scope, permissions, refresh, read: Scope → Result&lt;T, Fault&gt; }</code></pre>
+<p>Mark old samples with age. On denial discard the old value. Render <code>?</code> for unknown, <code>denied</code> for missing permission and a short error with details on demand for a failed probe. Never carry samples between hosts, volumes, sessions or model revisions. Use the execution host for resource metrics.</p>
+<table class="facts"><caption>All mock fields mapped to proposed production sources</caption><thead><tr><th scope="col">Field</th><th scope="col">Source and meaning</th><th scope="col">Cost, permission and refresh</th></tr></thead><tbody>
+<tr><th scope="row">Directory<br><code>dir</code></th><td>Chat workspace passed to <code>--cwd</code>. Show a shortened path with full path in details. A resumed session needs its verified workspace.</td><td>Memory after local path resolution on open or switch. If unavailable, show unverified and block dispatch.</td></tr>
+<tr><th scope="row">Git branch<br><code>branch</code></th><td>Git adapter at that directory. Read symbolic HEAD, or show detached commit, unborn branch or outside repository.</td><td>Local repository access. Bounded Git child on open, HEAD change, focus or turn end. Debounce. Timeout leaves stale data.</td></tr>
+<tr><th scope="row">Disk free<br><code>disk</code></th><td>OS adapter on the volume containing the actual working directory. Unix <code>statvfs(cwd)</code>: checked <code>f_bavail × f_frsize</code> gives bytes available to this user. Format in GiB.</td><td>Filesystem permission. Sample off the UI thread at mount, workspace change and periodically while visible. Share per volume. Missing mount or blocked network volume gives unknown.</td></tr>
+<tr><th scope="row">Memory<br><code>memory</code></th><td>Host RAM. Linux: <code>MemTotal − MemAvailable</code> from <code>/proc/meminfo</code>. Mac: use <code>hw.memsize</code> and Mach VM statistics. Label active, wired and compressed pages times page size as approximate usage. CLI <code>--mem-profile</code> measures process RSS.</td><td>Read counters periodically, once per host. Show used / total with the accounting method in details. If counters are denied or inconsistent, show total only. Keep container limits separate.</td></tr>
+<tr><th scope="row">Context<br><code>context</code></th><td>CLI estimate for the next request and configured token limit for that target. Until available, label last input separately. <a href="#capacity">Accounting below</a>.</td><td>Read envelope in memory. Proposed local query after turn or model change, coalesced on draft change if supported. No provider polling. Missing terms stay unknown.</td></tr>
+<tr><th scope="row">Worktrees<br><code>worktrees</code></th><td>Count entries in <code>git worktree list --porcelain -z</code> for the selected repository, including main. Details require separate checks.</td><td>Local Git read on repo change, explicit refresh or invalidation. Cost grows with entries. Reject partial output. No repo means unavailable.</td></tr>
+<tr><th scope="row">Session<br><code>session</code></th><td>Label lookup by <a href="#identity">SessionRef</a>, otherwise show ID or new chat.</td><td>In memory after private preferences load. React to binding, switch and rename. Missing label leaves ID visible.</td></tr>
+<tr><th scope="row">Model<br><code>model</code></th><td>Next prompt's resolved <code>provider.model.value</code> from <code>--print-config</code>. Distinguish a running prompt's captured model.</td><td>CLI config read on selection or revision change. Discard other fields. Resolution failure leaves the profile unverified.</td></tr>
+<tr><th scope="row">Mode<br><code>mode</code></th><td>Runner and queue state. Show idle, running, paused or checking. Keep permission policy separate.</td><td>In-memory transitions. Never infer read-only from idle or shell disabled.</td></tr>
+<tr><th scope="row">Turn<br><code>turn</code></th><td>Selected saved turn and attempt or confirmed envelope. Mark a live turn provisional.</td><td>Event or history update. Unknown before confirmation. Never increment locally on replay.</td></tr>
+<tr><th scope="row">Follow<br><code>follow</code></th><td>Reader anchor at tail or reading earlier text.</td><td>Memory on scroll or End. Show new output while detached.</td></tr>
+<tr><th scope="row">Queue<br><code>queue</code></th><td>Waiting items for this session, excluding the active turn.</td><td>Memory on queue mutation. Show pause reason separately.</td></tr>
+<tr><th scope="row">Shortcut<br><code>hint</code></th><td>Active binding for the command picker, normally Ctrl+K.</td><td>Memory on focus or keymap change. Hide if unbound.</td></tr>
+</tbody></table>
+<h3 id="capacity">Why the bar can't show a context percentage yet</h3>
+<p><span class="tag now">Current</span> In the <a href="#e-usage">telemetry integration test</a>, two calls each report 100 input tokens and the turn reports 200. Counting repeated input twice is useful for usage accounting. It tells us neither how much history survived compaction nor what the next prompt will cost.</p>
+<p><code>telemetry.rounds[]</code> can include <code>reported_input_tokens</code>, normalized <code>input_tokens</code> and a pre-send <code>request_token_estimate</code>. They describe individual calls. <code>RequestBound</code> has an optional <code>context_limit</code>, but estimator version 2 leaves the request bound absent. The profile passes its limit to the agent. The resolved settings printed by <code>--print-config</code> omit that limit. Codex requires a positive value. Chat profiles may omit it.</p>
+<p><span class="tag">Proposed</span> Until a scoped projection exists, display <code>last input 100 · limit ?</code> for that fixture when the final successful call is known. Otherwise show <code>ctx ?</code>. On replay, missing counters, dropped records or a route change, don't imply a new measurement. The <a href="#protocol">context query</a> should label its basis and reserves. Never substitute output limits, transcript bytes or the model catalog's advertised maximum for the configured budget.</p>
+<h3>Add “Workspace volume” without a switch</h3>
+<p>Suppose the user wants to know which disk the free space applies to. Extend the OS adapter's volume sample to include a mount label where the OS provides one. The new field can reuse the same refresh, permission and error handling as Disk free.</p>
+<pre><code><i>// Proposed plugin registration. VOLUME is a SourceId&lt;VolumeSample&gt;.</i>
+registry.source(VOLUME, WorkspaceVolume::new(os))?;  <i>// once</i>
+registry.field(Field::new("disk", "Disk free", VOLUME, free_gib))?;
+<b>registry.field(Field::new("volume", "Workspace volume", VOLUME,
+    |sample| sample.map_display(|v| path_span(&amp;v.mount))))?;</b></code></pre>
+<p>Bind each generic source and formatter together before erasing the type behind a renderable field. Configure enumerates those bindings by stable ID. Space toggles a field, move actions reorder it, and preview measures the same spans as the bar. Enter saves the ordered IDs across chats. Escape drops the draft. A removed field appears as unavailable in settings. No registry switch, menu edit or new polling loop is required.</p>
+<p>Test this by registering a fake volume, enabling both fields and asserting one sample request. Switch directories while it runs. Neither field may display the old volume. A denied result should change both, and a narrow layout should wrap between fields in saved order.</p>
+</section>
+<section id="models">
+<span class="num">06 / Provider boundary</span>
+<h2>How do I get the models on this provider?</h2>
+<p><span class="tag now">Current</span> The Rust CLI can tell you which model a known profile selects. It can't enumerate the account's available models. <code>--profile NAME</code> and <code>--profile-load PATH</code> are alternatives. Without either the resolver selects <code>dsflash-mi300x</code>. There is no direct <code>--model</code>, catalog, profile list or profile save command. <a href="#e-model">Settings and model code</a></p>
+<p><code>--print-config</code> resolves layered settings before constructing a backend. The profile supplies the model ahead of user settings. <code>LLXPRT_BASE_URL</code> can change the destination. Read only required fields from the reply and discard the rest, including URLs and paths. A successful parse establishes no account access.</p>
+<p>The Rust registry constructs OpenAI Chat, OpenAI Responses, Anthropic Messages or Codex Responses backends after interpreting the profile. <code>model_registry.rs</code> describes accepted parameter names for <code>--model-params-mode known-model</code>. It cannot answer which models this server hosts. Classic gives the provider a <code>getModels()</code> operation. <a href="#e-reference">Its OpenAI implementation</a> illustrates where to put API-specific behavior.</p>
+<h3>Resolve the target before fetching rows</h3>
+<p><span class="tag">Proposed</span> Add an optional catalog operation to a target's registration inside <code>model_api</code>. Group named profiles by resolved provider and destination. Let the user choose the connection when two profiles reach different servers. The UI passes a profile reference and expected revision. The CLI resolves credentials and destination under the same policy as a turn.</p>
+<div class="pair">
+<div class="box"><h4>Local compatible server</h4><p>For a target explicitly supporting OpenAI model listing, a configured API root ending in <code>/v1</code> could use <code>GET /v1/models</code> and project <code>data[].id</code>. Honor the configured prefix. A loopback chat profile can be credential-free. Never scan ports, invent a host or open a tunnel.</p></div>
+<div class="box"><h4>Other targets</h4><p>Use the provider's documented list operation, auth scope and pagination only if implemented. Don't derive a route from a completion URL or assume a Codex login grants catalog access. Otherwise report unsupported and offer configured model IDs labeled “from profiles”.</p></div>
+</div>
+<p>Fetch on explicit selection or Refresh, subject to network permission. Bound bytes, pages and duration. Return IDs, display names, source and known capabilities only. Keep unknown limits null. Cache briefly in memory by opaque target and auth revision. Invalidate on sign-out or settings change. A timeout can leave a dated list visible. A denied request must clear account-specific rows.</p>
+<h3>Authentication belongs to the CLI</h3>
+<p><span class="tag now">Current</span> Codex uses the macOS Keychain source by default, unavailable on other platforms. Explicit <code>--localoauth --oauth-login</code> runs device login using local storage. The CLI prints a device URL and code to stderr. Check stdout for success. Pass <code>--localoauth</code> again on turns using that store. The CLI handles refresh. There is no general provider login, status or logout command. <a href="#e-auth">Auth selection and tests</a></p>
+<p><span class="tag">Proposed</span> Show device instructions only in a temporary login panel. Keep them out of history, logs and preferences. For API credentials let the CLI use its configured sources. A saved profile reference never gives the picker a secret. Ask before sharing existing history with a different or unverified destination. Offer a fresh session and warn that the new context limit may change what fits.</p>
+</section>
+<section id="protocol">
+<span class="num">07 / Proposed CLI contracts</span>
+<h2>Small queries with explicit versions</h2>
+<p><span class="tag open">Unimplemented</span> The <code>ui</code> mode and JSON below are design examples. Keep existing turn behavior intact. Add <code>llxprt-code-rs ui --api-version 1</code> for a bounded JSON request on stdin and a single reply on stdout. Dispatch it before prompt handling. Query failures return a typed error and nonzero exit. The existing standalone <code>--session-state-versions</code> probe reports readable store formats only. <a href="#e-store">Version tests</a></p>
+<pre><code><i>Example request</i>
+{"v":1,"id":"r7","op":"models.list","profile":"lab","revision":"p4","limit":40}
+<i>Example success</i>
+{"v":1,"id":"r7","ok":true,"data":{"target":"t2","origin":"endpoint",
+ "items":[{"id":"lab-chat","context_limit":null}],"next":null}}
+<i>Alternative failure</i>
+{"v":1,"id":"r7","ok":false,"error":{"code":"auth_required","retryable":false}}</code></pre>
+<p>Start with <code>capabilities</code>, returning supported operations, schema versions and maximum page sizes. Unsupported binary or version means known names only. Disable dependent actions with a reason. Require request ID agreement, bound strings and reject incompatible shapes. No raw provider body, credential or endpoint query string belongs in a reply.</p>
+<table><caption>Candidate operations inside the v1 envelope</caption><thead><tr><th scope="col">Operation</th><th scope="col">Request → response data</th><th scope="col">Ownership and failure</th></tr></thead><tbody>
+<tr><th scope="row">sessions.list<br>sessions.get</th><td>Cursor or ID → <code>{root, session_id, instance, cwd, journal_id, generation, heads, revision}</code> per session. Bound head counts too.</td><td>Store reads metadata without creating or repairing. Report busy, incompatible, missing or unreadable entries. No prompt text. UI joins local labels.</td></tr>
+<tr><th scope="row">profiles.list<br>profiles.get</th><td>Cursor or name → <code>{name, target, provider, model, revision, editable_fields}</code>. Include safe validation constraints.</td><td>CLI projects an allowlist. Skip credential resolution. Report invalid profiles individually. Never expose arbitrary forwarded parameters.</td></tr>
+<tr><th scope="row">models.list<br>auth.status</th><td>Profile and revision → model page above or <code>{method, state, actions}</code>. Separate “configured” from “verified”.</td><td>Target owns discovery. Distinguish unsupported, forbidden, offline, malformed response and rate limit from an empty success. No silent login.</td></tr>
+<tr><th scope="row">context.get</th><td>Session, branch, profile revision and optional draft → <code>{basis, estimated_input, configured_limit, output_reserve, as_of}</code>.</td><td>Use the agent's local request projection. No model call or store change. Mark draft inclusion, units and unavailable terms. Reject stale lineage.</td></tr>
+<tr><th scope="row">history.page</th><td>Session, branch, tail or cursor, direction and byte limit → slices plus <code>before</code> and <code>after</code>. Allow last-prompt selection for recall.</td><td>Store follows journal ancestry. Return stale cursor, unreadable range or unavailable body explicitly. <a href="#reader">Paging rules</a>.</td></tr>
+</tbody></table>
+<p>Separate writes from reads. A later <code>profiles.validate</code> would check a typed patch against the resolved target. <code>profiles.save</code> would require create-only or an expected revision after explicit confirmation. Have the CLI preserve unedited settings and credential references, validate again under a lock and publish atomically. Refuse ambiguous or lossy edits. Provider-specific sign-in and sign-out need separate user actions, supported methods and completion states.</p>
+<pre><code><i>Later, unimplemented turn input for “Use in this chat”</i>
+{"v":1,"id":"r8","op":"turn.run","session_id":"design","branch":"b1",
+ "profile":"lab","revision":"p4","overrides":{"model":"lab-chat"},
+ "prompt":"Check the diff"}</code></pre>
+<p>A versioned turn could carry non-secret overrides and the prompt together, with live frames on stderr and one compact final reply. Recheck the revision inside that invocation before sending. The current CLI reopens a named profile each time. Prechecking its model alone cannot freeze a queued request against a concurrent edit. Pause if the requested settings can't be guaranteed.</p>
+</section>
+<section id="reader">
+<span class="num">08 / Reader and formatting</span>
+<h2>Scroll through a reply that won't fit in memory</h2>
+<p><span class="tag now">Current</span> <code>transcript --session design --turn 2 --json</code> selects every attempt at turn 2. Without <code>--turn</code> it selects the journal's turns. A known <code>--journal initial</code> can reach older history. The shared-lock read selects journal state before filtering. The internal <code>HistoryCursor</code> reads rounds, but <code>render_json</code> constructs one output string. <code>--max-bytes</code> clips thinking and results only in human output. There's no external byte cursor. <a href="#e-history">Lookback implementation</a></p>
+<p>A cap on what the UI accepts cannot bound the CLI's allocation. Use the current command for known small histories. When the size is unknown, show a gap and offer a bounded read only when the CLI supports it. Never download an entire journal to find its last row.</p>
+<h3>Page inside a field</h3>
+<pre><code><i>Proposed history.page data, unimplemented</i>
+{"session_id":"design","journal_id":"initial","generation":0,
+ "before":"p3","after":"p5","slices":[
+  {"source":"s4","branch_id":"b2","turn":2,"attempt":1,"round":1,
+   "call":"c1","field":"result","start_byte":16,"end_byte":21,
+   "text":"hello","kind":"slice"}]}</code></pre>
+<p><span class="tag">Proposed</span> A tail request returns an opaque cursor at either edge, null at a known end. Fetch before or after an edge within a negotiated byte budget including JSON escaping. Bind cursors to the session instance, journal, lineage and read revision. A journal generation alone doesn't identify a snapshot. Keep a stable logical source ID across copied rounds so a rollover cannot duplicate them. A stale cursor preserves the visible page and offers reload at the anchor.</p>
+<p>The agent needs a seekable field index or separately readable chunks with integrity checks. Index logical UTF-8 offsets at publication. Validate and decode bounded chunks, including in one long line, argument, prompt or tool result. The existing round index alone can't provide that guarantee. Return explicit digest, truncated, missing or unsupported ranges when bytes aren't available. Whether older stores can supply bounded slices without migration remains open.</p>
+<p>Use matching coordinates for proposed bounded live frames. Identify previews by request until the CLI supplies the branch and attempt. On commit, replace the affected preview range with saved data even when the body changes to a digest. Bound pending events by bytes and count. Under pressure coalesce dirty ranges for a reread, reserving room for exit and failure events. Current live records lack these offsets.</p>
+<figure>
+<div class="dep">
+<div class="parts"><div><strong>Older page</strong>Page Up prefetch<br>Evict on advance</div><div><strong>Visible rows</strong>Pin source ID and byte<br>Keep screen row</div><div><strong>Newer page</strong>Page Down prefetch<br>End jumps to tail</div></div>
+<div class="down">← before cursor · bounded text and layout cache · after cursor →</div>
+<div class="base"><strong>Resize or append</strong>Reflow around the anchor. Follow live output only at the tail.</div>
+</div>
+<figcaption><b>05 / Reader window</b> Charge decoded text, span metadata and wrapped rows against the cache budget. Evict the far edge as the reader moves. Off-screen chats retain anchors rather than whole pages.</figcaption>
+</figure>
+<h3>From untrusted bytes to terminal cells</h3>
+<p>The renderer can show the same tool result in a folded row or in a detail panel. Both views must agree on column widths and on what counts as terminal control input. Use one formatting path for the reader, dialogs and bar.</p>
+<ol>
+<li><strong>Decode and isolate.</strong> Bound the frame, parse the protocol, then sanitize display strings. Replace invalid sequences visibly. Neutralize escape sequences, OSC clipboard and link controls, carriage returns and misleading directional controls. Keep source offset mappings. Preserve original draft bytes separately for submission.</li>
+<li><strong>Choose a template.</strong> The message plugin supplies a role gutter, body and optional disclosure. A template like <code>{role} {body}</code> accepts typed spans. Interpolate values once as data. Parse assistant Markdown into bounded paragraphs, lists, emphasis, links and fenced code. Treat raw HTML, arguments and tool output as inert text. Never fetch embedded resources.</li>
+<li><strong>Limit parser state.</strong> Carry line and fence state between adjacent slices. When opening mid-block without a trusted checkpoint, show plain text until a known boundary. Cap nesting and unfinished tokens. Preserve code indentation, expand tabs at defined stops and offer soft wrap or horizontal scroll for code.</li>
+<li><strong>Measure cells.</strong> Segment grapheme clusters before fitting terminal columns. Keep combining marks and joined emoji together. Apply one width policy to wide characters, ambiguous widths, the cursor and hit tests. Wrap prose at word boundaries, breaking long runs at graphemes. A pathological cluster beyond the buffer gets a marked replacement. Never split a wide cell at the edge.</li>
+<li><strong>Style and paint.</strong> Map roles such as <code>tool.refused</code> through the selected theme. Pair color with words or markers. Only the adapter emits terminal sequences. Diff the visible cell grid. On resize recompute panel, status and composer heights, invalidate width-sensitive rows and restore the first visible source position. Show “New output” while the reader is away from the tail.</li>
+</ol>
+<p>Fold adjacent calls into a summary with failure and refusal counts. Expand the group, then one call for available arguments and result slices. Ctrl+T changes the display of returned thinking independently of model reasoning settings. Keep a hidden row's anchor at its containing header so reopening it restores the reader's place.</p>
+<h3>Paste is an edit</h3>
+<p>Handle bracketed paste as one edit at the caret or selection. Never interpret pasted newlines as Enter. Following the <a href="#e-design">chat brief</a>, collapse a paste of at least four lines or 1,000 characters into an inline block such as <code>[4 lines pasted #1]</code>. Keep a typed block ID so pasted marker text stays literal. Ctrl+P inspects or edits the block. Removing the marker discards its body.</p>
+<p>Expand blocks in place before queuing. Check the expanded UTF-8 length against the CLI's <a href="#e-run">512 KiB prompt limit</a>. Leave an oversized draft available to edit. Up in an empty composer recalls the last submitted prompt for this chat. Reopened history needs a last-prompt read on the selected branch. A digest cannot stand in for missing text.</p>
+</section>
+<section id="decisions">
+<span class="num">09 / Trust and acceptance</span>
+<h2>What the UI can promise</h2>
+<p><span class="tag now">Current</span> Omitting <code>--allow-shell</code> does not disable <code>write_file</code> or <code>replace</code>. A separate process and a working directory do not provide a production sandbox. <a href="#e-run">Tool registration</a></p>
+<p><span class="tag open">Open</span> Decide whether discussion permits reads or no tools. Require a CLI policy that enforces the choice at registration and execution before advertising read-only operation. Compiled plugins are trusted code. Typed ports organize permissions but cannot confine malicious code in the process. Avoid logging prompts, raw output, credentials or profile contents. Reopening history cannot reattach a worker across disconnection.</p>
+<h3>How far Git evidence goes</h3>
+<p><span class="tag mock">Mock</span> Worktree removal changes sample rows in the browser. <span class="tag">Proposed</span> Start with inspection. Run fixed Git arguments only in authorized repositories, with prompts, optional writes and external helpers disabled. Refresh identity, HEAD, local status and target ancestry on inspection. Dirty, untracked and ignored-file checks can be expensive. Keep them off the status refresh path.</p>
+<p>Local upstream refs may be stale. Label their observation time. Report “merged into” only for verified ancestry against a named target revision. A push alone proves no merge. Derive creation and last write only from recorded events with known coverage. Last use means observed session activity and may include reads. Missing history, external ownership or uncertain coverage stays unknown.</p>
+<p>Any later removal requires a separate permission and confirmation with Cancel focused. Recheck the preview against repository, path, branch, HEAD and target immediately before acting. Block on changes, uncertainty, current or main worktree, locks, active or queued use, unmerged work or local files at risk, including ignored files. Avoid force and branch deletion. Until concurrent changes can be handled safely, leave removal disabled.</p>
+<h3>Tests to write before implementation</h3>
+<p>Start with the portable behavior and fixtures. Introduce each adapter only after its contract has a failing test.</p>
+<ol>
+<li><strong>Registry and reducer.</strong> Reject duplicate slots before terminal setup. Swap an inline view and add a status field without changing the host. Feed identical keystrokes to Sessions and Models. Assert focus restoration, errors and rejection of stale replies.</li>
+<li><strong>Process contract.</strong> Feed recorded mixed stderr, interrupted tools, replay and invalid exit combinations to a fake runner. Queue a paste, change profiles, switch chats and verify exact stdin bytes, one child per session and no automatic retry.</li>
+<li><strong>Storage and provider contracts.</strong> Exercise duplicate labels across roots, stale write revisions, keyless local discovery, unsupported targets, denied auth and unknown counters with fixtures. Verify that no secrets reach UI state or logs.</li>
+<li><strong>Reader properties.</strong> Page both ways through one result larger than the buffer. Split emoji and escape sequences at frame boundaries. Resize during rollover and replay. Assert stable anchors, no duplicate rounds and bounded peak memory in both processes. Verify terminal restoration on failure.</li>
+</ol>
+</section>
+<section id="sources">
+<span class="num">10 / Source index</span>
+<h2>Where to check the contracts</h2>
+<p>Source review on 22 December 2026. Paths below are local text so this page works away from the checkout. Test names point to assertions read in source. No agent runs, provider calls or credential checks were made.</p>
+<pre><code><i>Rust checkout</i>
+llxprt-code-rs
+b2dbfd744b5e354c832f27934cf95be91dd3f40c</code></pre>
+<dl class="index">
+<dt id="e-design">Design inputs and fixture behavior</dt>
+<dd>Working files under <code>design-docs/ui-supervisor/</code>, separate from the Rust revision: <code>README.md</code>, <code>workbench.md</code> (Standalone chat), <code>standalone-chat.md</code>, <code>architecture.md</code>, historical <code>plugin-only.md</code>. In <code>mockup/app.js</code> see <code>STATUS_FIELDS</code>, <code>statusFieldValue</code>, <code>contextUsedFor</code> and <code>openConfigureStatus</code>.</dd>
+<dt id="e-build">Package and platform</dt>
+<dd><code>Cargo.toml</code> package, lib, bin and target sections. <code>xtask/Cargo.toml</code> explains its separate build. <code>.cargo/config.toml</code> points at <code>registry-vendor/</code>.</dd>
+<dt id="e-id">Generated and explicit IDs</dt>
+<dd><code>src/main.rs</code> → <code>src/cli.rs</code> (<code>session_hint_from</code>, <code>has_session_argument</code>, <code>parse_args_fallback</code>) → <code>src/session.rs</code> (<code>SessionId::fresh</code>, <code>parse</code>, <code>path</code>) and <code>src/session/paths.rs</code> (<code>random_token_hex</code>, <code>is_safe_component</code>). See <code>tests/compiled_loopback.rs</code>: <code>omitted_session_is_fresh_and_matches_its_directory</code> and <code>explicit_default_session_resumes</code>.</dd>
+<dt id="e-store">Format and lookup</dt>
+<dd><code>src/config.rs</code> (<code>std_profile_dir</code>), <code>src/session.rs</code> (<code>STORE_VERSION</code>, <code>session_root</code>), <code>src/session/journal.rs</code> (<code>Head::path</code>, <code>select</code>, <code>promote</code>), <code>src/session/snapshot.rs</code> (<code>Manifest</code>, <code>RecoverySet</code>) and <code>src/session/log/round_archive.rs</code> (<code>ArchiveArtifact</code>). See <code>tests/session_state_versions.rs</code>: <code>probe_schema_and_closed_stdin_without_config_or_profile</code> and <code>fresh_setup_error_does_not_claim_persisted_state_or_create_it</code>.</dd>
+<dt id="e-reserve">Lineage and workspace</dt>
+<dd><code>src/session/reserve.rs</code> (<code>prepare_request_state</code>, <code>request_target</code>, <code>reserve_existing</code>, <code>push_new_branch</code>) and <code>src/session/history.rs</code> (<code>select_current</code>, <code>find_existing</code>). See <code>tests/session_reservation.rs</code>: <code>second_store_replays_completed_child_with_no_model_calls</code>, <code>second_store_changed_prompt_forks_a_new_child_branch</code>, <code>second_store_reclaims_stale_pending_child_on_the_same_branch</code> and <code>replacement_between_turns_is_rejected_by_workspace_identity</code>.</dd>
+<dt id="e-run">Process entry and result</dt>
+<dd><code>src/main.rs</code> dispatch, <code>src/cli.rs</code> (<code>Args</code>, <code>read_stdin_prompt</code>, <code>envelope</code>), <code>src/cli/run.rs</code> (<code>run_profiled</code>), <code>src/session.rs</code> (<code>MAX_PROMPT_BYTES</code>), <code>src/envelope.rs</code> (<code>Code</code>, <code>OkEnvelope</code>, <code>ErrorEnvelope</code>) and <code>src/tools.rs</code> (<code>allow_shell</code>, <code>write_file</code>, <code>replace</code>).</dd>
+<dt id="e-live">Live versus saved</dt>
+<dd><code>src/transcript.rs</code> (<code>Emitter::response</code>, <code>result_event</code>, <code>stream_retry_event</code>), <code>src/agent/emission.rs</code>, <code>src/limits.rs</code>, <code>src/session/records.rs</code> (<code>ToolCallRecord</code>) and <code>src/cli.rs</code> (<code>warn_ignored_ephemeral_keys</code>). See <code>tests/transcript_cli.rs</code>: <code>bulk_live_result_is_exact_quoted_payload_while_lookback_is_durable</code>.</dd>
+<dt id="e-history">History selection and rollover</dt>
+<dd><code>src/transcript/lookback.rs</code> (<code>Options::render_at</code>, <code>render_json</code>), <code>src/session/snapshot/read_only.rs</code> (<code>read_transcript</code>), <code>src/session.rs</code> (<code>HistoryCursor::read_round_at</code>). See <code>tests/transcript_retained.rs</code>: <code>retained_set_is_selected_without_manifest_repair</code> and <code>tests/journal_rollover.rs</code>: <code>older_transcripts_require_journal_id</code>.</dd>
+<dt id="e-stop">Interrupted tools</dt>
+<dd><code>src/session/interruption.rs</code> (<code>arm</code>, <code>read</code>) and <code>tests/tool_interruption.rs</code>: <code>sigint_retains_shell_evidence</code>, <code>sigterm_retains_shell_evidence</code> and <code>sigkill_leaves_pre_dispatch_tool_evidence_without_inventing_signal_marker</code>.</dd>
+<dt id="e-usage">Usage, estimation and capacity</dt>
+<dd><code>src/telemetry.rs</code> (<code>ModelCall</code>), <code>src/telemetry/bounds.rs</code> (<code>MARGIN_VERSION</code>), <code>src/agent/telemetry.rs</code>, <code>src/agent/request_budget/baseline.rs</code> (<code>admission</code>), <code>src/profile/chat.rs</code>, <code>src/profile/codex.rs</code> and <code>src/memory_profile.rs</code>. See <code>tests/telemetry.rs</code>: <code>compiled_provider_calls_tools_persist_and_replay_without_fabricated_generation</code>, <code>missing_and_inconsistent_provider_counters_remain_unknown_and_finite</code> and <code>tests/request_calibration.rs</code>: <code>usage_baselines_survive_restart_and_reset_on_provider_switch</code>.</dd>
+<dt id="e-model">Profile and provider selection</dt>
+<dd><code>src/cli.rs</code> (<code>resolve_profile</code>, <code>print_config</code>), <code>src/settings/mod.rs</code> (<code>ResolvedProvider</code>, <code>environment_layer</code>), <code>src/settings/resolve.rs</code>, <code>src/model_api/interpret.rs</code> (<code>resolve_target</code>), <code>src/model_api/registry.rs</code> (<code>construct_backend</code>) and <code>src/model_api/model_registry.rs</code> (<code>PROVIDER_OVERRIDES</code>). See <code>tests/cli_contract.rs</code>: <code>loopback_profile_without_credentials_passes_the_config_gate</code>.</dd>
+<dt id="e-auth">Credential selection and device login</dt>
+<dd><code>src/model.rs</code> (<code>check_http_policy</code>, <code>resolve_api_key_opt</code>), <code>src/model_api/dependencies.rs</code> (<code>select_credential_source</code>), <code>src/model_api/local_oauth.rs</code> and <code>src/model_api/local_oauth/protocol.rs</code> (<code>login</code>, <code>refresh</code>). See <code>tests/local_oauth_cli.rs</code>: <code>missing_local_token_is_scrubbed_single_envelope_without_keychain_or_fallback</code>.</dd>
+<dt id="e-reference">Jefe and classic LLxprt Code</dt>
+<dd><p><code>vybestack/llxprt-jefe</code><br><code>95b7aef31f04492469bb67c963934ac8f7f01a63</code><br><code>src/list_viewport.rs</code> (<code>PageItemCount</code>), <code>src/host_controls.rs</code> (<code>HostControlFactory</code>), <code>src/overlay_controls.rs</code> (<code>project_confirmation</code>, <code>project_form</code>) and <code>src/overlay_controls_generated_form.rs</code>.</p>
+<p><code>vybestack/llxprt-code</code><br><code>2eeb4e3c7e0470f36d576810bb57302062f0f675</code><br>Under <code>packages/cli/src/ui/components/</code>: <code>ThemeDialog.tsx</code> (<code>RadioButtonSelect</code>), <code>ProviderDialog.tsx</code> (<code>createProviderDialogKeypressHandler</code>), <code>ModelDialog.tsx</code> (<code>useFilteredModels</code>, <code>handleSearchModeKeys</code>) and <code>DialogManagerRenderers.tsx</code>. See <code>packages/providers/src/IProvider.ts</code> and <code>packages/providers/src/openai/OpenAIProvider.ts</code> (<code>getModels</code>).</p></dd>
+</dl>
+</section>
+<footer>LLxprt UI architecture · Source review and design proposal · <a href="#top">Back to system map ↑</a></footer>
+</main>
+</div>
+</body>
+</html>

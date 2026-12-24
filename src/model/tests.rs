@@ -67,6 +67,7 @@ fn public_validate_base_url_full_url_routes_and_value_free_errors() {
             timeout: None,
             model_params: None,
             context_limit: None,
+            streaming_enabled: false,
         };
         assert!(
             validate_base_url(url.full()).is_ok(),
@@ -93,6 +94,7 @@ fn public_validate_base_url_full_url_routes_and_value_free_errors() {
             timeout: None,
             model_params: None,
             context_limit: None,
+            streaming_enabled: false,
         };
         let err = validate_base_url(url.full()).expect_err(
             "a repeated-suffix/dot-segment/userinfo/query/fragment URL must be rejected",
@@ -735,6 +737,7 @@ fn debug_never_reveals_api_key() {
         timeout: Some(std::time::Duration::from_millis(900000)),
         model_params: None,
         context_limit: None,
+        streaming_enabled: false,
     };
     let redacted = format!("{cfg:?}");
     assert!(

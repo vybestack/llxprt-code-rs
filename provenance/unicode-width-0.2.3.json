@@ -1,0 +1,13 @@
+{
+  "crate": "unicode-width",
+  "version": "0.2.3",
+  "source": "https://crates.io/api/v1/crates/unicode-width/0.2.3/download",
+  "repository": "https://github.com/unicode-rs/unicode-width",
+  "source_commit": "f8c8b20d0ef0102dc4c136bcd5a1b39d2aef8a69",
+  "archive_sha256": "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "registry-vendor/unicode-width-0.2.3/LICENSE-MIT",
+    "registry-vendor/unicode-width-0.2.3/LICENSE-APACHE"
+  ]
+}

@@ -19,6 +19,32 @@ llxprt-code-rs --localoauth --profile-load /absolute/path/gpt-sol-high-rs.json \
 
 The token lives at `<configuration root>/oauth/codex.json`. Configuration-root resolution is shared with profiles, including `LLXPRT_CONFIG_HOME`. The `oauth` directory is owned by the current user with mode `0700`; token and lock files are single-link regular files owned by that user with mode `0600`. Symlinks in the configuration path or store, FIFOs, directories used as files, hard-linked files and unsafe permissions are rejected. Use a real absolute configuration path, not a symlink. Existing unsafe files are never chmod-repaired or overwritten automatically. Token reads and OAuth response bodies are bounded to 65,536 bytes.
 
+## Authentication from a chat client
+
+The worker accepts `auth.status`, `auth.login` and `auth.logout` through
+`ui --api-version 1`. Send the saved connection's `id` and `revision` in
+`data`. If the revision has changed, reload the connection before proceeding.
+
+For a `local-oauth` connection, `auth.status` checks file presence without
+creating a token store. `present: true` does not establish that the token is
+valid or that the account can use a particular model. `auth.login` returns
+`auth_login_required` with the device-login command above. It does not start
+a browser or issue a device code.
+
+When `llxprt-chat` starts with `--localoauth`, **Ctrl+K → Authentication**
+also offers **Sign in to Codex**. Only **Continue** starts the worker CLI
+device flow. The worker handles authorization and stores the credential.
+The chat displays the verification URL and code temporarily, outside the
+conversation. Esc stops the waiting worker. It does not undo a completed
+login. The chat requires a matching local login result and a successful
+worker exit before reporting success. It never submits a prompt on login.
+
+All local Codex connections in one configuration root share a token file.
+Explain that scope before asking for confirmation. With `confirm: true`,
+`auth.logout` takes the store lock and removes the local file if present.
+It reports `local_state_removed` and `external_revoked: false`. It does not
+revoke access remotely, remove a Keychain entry or stop an active request.
+
 ## Concurrent instances
 
 All cooperating processes use the stable `oauth/codex.lock` file. The lock is independent of the token inode, so atomic replacement does not split synchronization. Lock acquisition has a 120-second bound and the OS releases it when the descriptor closes or the process exits. Do not remove or replace the lock file while workers are running.

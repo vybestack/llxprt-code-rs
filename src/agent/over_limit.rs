@@ -181,8 +181,12 @@ impl super::Turn<'_> {
                         .history
                         .last()
                         .expect("a resumed prefix has a parent");
-                    History::saved(base, tail(parent).map_err(AgentError::from_store)?)
-                        .map_err(AgentError::from_store)?
+                    let mut tail = tail(parent).map_err(AgentError::from_store)?;
+                    super::send_projection::tag_parent(&mut tail, reserved, |parent| {
+                        store.last_admitted_call(parent)
+                    })
+                    .map_err(AgentError::from_store)?;
+                    History::saved(base, tail).map_err(AgentError::from_store)?
                 }
                 None => History::resident(
                     self.materialize_requests(store, reserved)
@@ -200,10 +204,14 @@ impl super::Turn<'_> {
                     .map_err(AgentError::from_store)?,
             )
         };
+        let policy_changed = !reserved.history.is_empty()
+            && history
+                .refresh_system(&self.system_prompt())
+                .map_err(AgentError::from_store)?;
         let tools = crate::tools::tool_specs(self.allow_shell);
-        if self.checkpoint_requested
-            && self.compact_history(store, reserved, &mut history, &[], false)?
-        {
+        let compacted = self.checkpoint_requested
+            && self.compact_history(store, reserved, &mut history, &[], false)?;
+        if policy_changed || compacted {
             self.checkpoint_pending.set(Some(
                 crate::context_policy::cache::CutTrigger::ExplicitRequest,
             ));

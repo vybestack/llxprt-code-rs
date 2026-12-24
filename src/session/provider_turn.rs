@@ -289,6 +289,7 @@ fn recovered_calls(old: Vec<gateway::TurnRecord>) -> Result<Recovery, StoreError
 }
 
 pub(super) mod bound_calls;
+pub(crate) use bound_calls::AdmittedCall;
 pub(super) mod ledger;
 
 #[cfg(test)]

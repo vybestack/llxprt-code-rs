@@ -89,6 +89,115 @@ fn replays(request: &ModelRequest, reply: &LlmResult) -> Result<bool, serde_json
     }
 }
 
+/// The size of one send and the bound on it, from the accepted reply it extends (if any)
+/// and the calibration observations.
+pub(in crate::agent) fn admit(
+    shape: &Shape,
+    tools: &[crate::tools::ToolSpec],
+    basis: &SendBasis,
+    baseline: Option<&Baseline>,
+    observations: &[calibration::Observation],
+) -> Admission {
+    let neutral_bytes = shape
+        .quoted_estimate()
+        .saturating_add(crate::adapter::estimate_tool_schema_bytes(tools));
+    let estimate = input_estimate(baseline, shape, neutral_bytes, basis);
+    let margin = calibration::margin(basis.contract_hash, observations);
+    Admission {
+        neutral_bytes,
+        bound: calibration::Bound::new(estimate.tokens, margin),
+        estimate,
+    }
+}
+
+fn input_estimate(
+    baseline: Option<&Baseline>,
+    shape: &Shape,
+    neutral_bytes: usize,
+    basis: &SendBasis,
+) -> InputEstimate {
+    let Some(baseline) = baseline.filter(|b| b.applies(shape, basis)) else {
+        return InputEstimate {
+            tokens: tokens(neutral_bytes),
+            anchored: false,
+        };
+    };
+    let output = baseline
+        .output
+        .unwrap_or_else(|| tokens(shape.quoted_at(baseline.sent_len)));
+    let added = shape.bytes_after(baseline.sent_len);
+    InputEstimate {
+        tokens: baseline
+            .input
+            .saturating_add(output)
+            .saturating_add(tokens(added)),
+        anchored: true,
+    }
+}
+
+/// The baseline a resumed branch inherits from its parent's last admitted call, only when
+/// the request it sent is still a proven prefix of `requests`.
+pub(in crate::agent) fn restored(
+    call: &crate::session::provider_turn::AdmittedCall,
+    sent: usize,
+    requests: &SendView<'_>,
+    basis: &SendBasis,
+) -> Result<Option<Baseline>, RoundFailure> {
+    let model = |error: &dyn std::fmt::Display| RoundFailure::Model(error.to_string());
+    if call.contract_hash != basis.contract_hash || !requests.shape().is_reply(sent) {
+        return Ok(None);
+    }
+    let request_hash = gateway::request_hash_from(
+        &call.contract_hash,
+        &mut Take::new(requests.source(), sent),
+        basis.epoch,
+    )
+    .map_err(|e| model(&e))?;
+    if request_hash != call.request_hash {
+        return Ok(None);
+    }
+    let reply: LlmResult = serde_json::from_slice(&call.reply).map_err(|e| model(&e))?;
+    if reply.usage.request_tokens != call.reported_input
+        || reply.usage.response_tokens != call.output_tokens
+    {
+        return Ok(None);
+    }
+    let Some(input) = call.input_tokens else {
+        return Ok(None);
+    };
+    let replayed = requests
+        .request_at(sent)
+        .map_err(RoundFailure::RetryStore)?;
+    let output = if replays(&replayed, &reply).map_err(|e| model(&e))? {
+        call.output_tokens
+    } else {
+        None
+    };
+    Ok(Some(Baseline {
+        branch_id: basis.branch_id.into(),
+        epoch: basis.epoch,
+        contract_hash: basis.contract_hash.into(),
+        sent_len: sent,
+        input,
+        output,
+    }))
+}
+
+/// The context limit when the estimate, its margin and the reserves cannot fit it.
+/// Neutral content with no learned margin is left to the host byte guard.
+pub(in crate::agent) fn refusal(
+    admission: &Admission,
+    context_limit: Option<u64>,
+    reserve: Option<u64>,
+) -> Option<u64> {
+    let limit = context_limit?;
+    ((admission.estimate.anchored || admission.bound.margin.is_some())
+        && admission
+            .bound
+            .exceeds(limit, reserve?, TERMINAL_RESERVE_TOKENS))
+    .then_some(limit)
+}
+
 impl Turn<'_> {
     pub(in crate::agent) fn restore_calibration(
         &self,
@@ -113,59 +222,23 @@ impl Turn<'_> {
         tools: &[crate::tools::ToolSpec],
         basis: &SendBasis,
     ) -> Admission {
-        let neutral_bytes = shape
-            .quoted_estimate()
-            .saturating_add(crate::adapter::estimate_tool_schema_bytes(tools));
-        let estimate = self.input_estimate(shape, neutral_bytes, basis);
-        let margin = calibration::margin(basis.contract_hash, &self.calibration.borrow());
-        Admission {
-            neutral_bytes,
-            bound: calibration::Bound::new(estimate.tokens, margin),
-            estimate,
-        }
+        admit(
+            shape,
+            tools,
+            basis,
+            self.baseline.borrow().as_ref(),
+            &self.calibration.borrow(),
+        )
     }
 
-    fn input_estimate(
-        &self,
-        shape: &Shape,
-        neutral_bytes: usize,
-        basis: &SendBasis,
-    ) -> InputEstimate {
-        let baseline = self.baseline.borrow();
-        let Some(baseline) = baseline.as_ref().filter(|b| b.applies(shape, basis)) else {
-            return InputEstimate {
-                tokens: tokens(neutral_bytes),
-                anchored: false,
-            };
-        };
-        let output = baseline
-            .output
-            .unwrap_or_else(|| tokens(shape.quoted_at(baseline.sent_len)));
-        let added = shape.bytes_after(baseline.sent_len);
-        InputEstimate {
-            tokens: baseline
-                .input
-                .saturating_add(output)
-                .saturating_add(tokens(added)),
-            anchored: true,
-        }
-    }
-
-    /// The context limit when the estimate, its margin and the reserves cannot fit it.
-    /// Neutral content with no learned margin is left to the host byte guard.
     pub(in crate::agent) fn admission_refusal(&self, admission: &Admission) -> Option<u64> {
-        let limit = self.context_limit?;
-        let reserve = self.backend.max_output_tokens()?;
-        ((admission.estimate.anchored || admission.bound.margin.is_some())
-            && admission
-                .bound
-                .exceeds(limit, reserve, TERMINAL_RESERVE_TOKENS))
-        .then_some(limit)
+        refusal(
+            admission,
+            self.context_limit,
+            self.backend.max_output_tokens(),
+        )
     }
 
-    /// Record what the provider reported for the call. A completed reply over its bound
-    /// stays successful: the miss is reported on the call, and the pair of estimate and
-    /// observation widens the margin for later estimates under this contract.
     pub(in crate::agent) fn settle_estimate(
         &self,
         basis: &SendBasis,
@@ -234,46 +307,7 @@ impl Turn<'_> {
         else {
             return Ok(());
         };
-        let sent = inherited.requests;
-        let model = |error: &dyn std::fmt::Display| RoundFailure::Model(error.to_string());
-        if call.contract_hash != basis.contract_hash || !requests.shape().is_reply(sent) {
-            return Ok(());
-        }
-        let request_hash = gateway::request_hash_from(
-            &call.contract_hash,
-            &mut Take::new(requests.source(), sent),
-            basis.epoch,
-        )
-        .map_err(|e| model(&e))?;
-        if request_hash != call.request_hash {
-            return Ok(());
-        }
-        let reply: LlmResult = serde_json::from_slice(&call.reply).map_err(|e| model(&e))?;
-        // The ledger's reply and the telemetry call must describe the same exchange.
-        if reply.usage.request_tokens != call.reported_input
-            || reply.usage.response_tokens != call.output_tokens
-        {
-            return Ok(());
-        }
-        let Some(input) = call.input_tokens else {
-            return Ok(());
-        };
-        let replayed = requests
-            .request_at(sent)
-            .map_err(RoundFailure::RetryStore)?;
-        let output = if replays(&replayed, &reply).map_err(|e| model(&e))? {
-            call.output_tokens
-        } else {
-            None
-        };
-        *self.baseline.borrow_mut() = Some(Baseline {
-            branch_id: basis.branch_id.into(),
-            epoch: basis.epoch,
-            contract_hash: basis.contract_hash.into(),
-            sent_len: sent,
-            input,
-            output,
-        });
+        *self.baseline.borrow_mut() = restored(&call, inherited.requests, requests, basis)?;
         Ok(())
     }
 }

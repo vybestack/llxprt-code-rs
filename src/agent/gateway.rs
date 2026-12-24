@@ -189,25 +189,39 @@ impl Turn<'_> {
         &self,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<RenderPublication, RoundFailure> {
-        let contract = self.backend.request_contract();
-        let capability = Capability {
-            version: contract.as_ref().map_or(1, |c| c.render_version),
-            serializer_version: contract.as_ref().map_or(1, |c| c.serializer_version),
-            margin_version: contract.as_ref().map_or(1, |c| c.margin_version),
-            tokenizer_version: contract.as_ref().and_then(|c| c.tokenizer_version.clone()),
-            placeholders: self.backend.supports_context_handles(),
-            provider_instructions_hash: contract
-                .as_ref()
-                .map_or_else(|| gateway::digest(b"unspecified"), |c| c.identity.clone()),
-            profile_hash: gateway::digest(
-                &serde_json::to_vec(&(contract, self.context_limit))
-                    .map_err(|e| RoundFailure::Model(e.to_string()))?,
-            ),
-            max_output_tokens: self.backend.max_output_tokens(),
-        };
-        let declarations: Vec<_> = tools.iter().map(crate::adapter::schema_for).collect();
-        let bytes =
-            serde_json::to_vec(&declarations).map_err(|e| RoundFailure::Model(e.to_string()))?;
-        RenderPublication::new(capability, &bytes).map_err(|e| RoundFailure::Model(e.to_string()))
+        publication(
+            self.backend.request_contract(),
+            self.context_limit,
+            self.backend.max_output_tokens(),
+            self.backend.supports_context_handles(),
+            tools,
+        )
+        .map_err(RoundFailure::Model)
     }
+}
+
+pub(super) fn publication(
+    contract: Option<crate::telemetry::bounds::RequestContract>,
+    context_limit: Option<u64>,
+    max_output_tokens: Option<u64>,
+    placeholders: bool,
+    tools: &[crate::tools::ToolSpec],
+) -> Result<RenderPublication, String> {
+    let capability = Capability {
+        version: contract.as_ref().map_or(1, |c| c.render_version),
+        serializer_version: contract.as_ref().map_or(1, |c| c.serializer_version),
+        margin_version: contract.as_ref().map_or(1, |c| c.margin_version),
+        tokenizer_version: contract.as_ref().and_then(|c| c.tokenizer_version.clone()),
+        placeholders,
+        provider_instructions_hash: contract
+            .as_ref()
+            .map_or_else(|| gateway::digest(b"unspecified"), |c| c.identity.clone()),
+        profile_hash: gateway::digest(
+            &serde_json::to_vec(&(contract, context_limit)).map_err(|e| e.to_string())?,
+        ),
+        max_output_tokens,
+    };
+    let declarations: Vec<_> = tools.iter().map(crate::adapter::schema_for).collect();
+    let bytes = serde_json::to_vec(&declarations).map_err(|e| e.to_string())?;
+    RenderPublication::new(capability, &bytes).map_err(|e| e.to_string())
 }

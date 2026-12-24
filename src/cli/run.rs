@@ -1,5 +1,6 @@
 mod telemetry_output;
 use super::*;
+use crate::session::{ReservedRequest, SessionStore};
 
 /// Maps a digest-size-floor failure to its CLI boundary error (issue 125): a tightening
 /// refusal is a digest-size-floor configuration error carrying the actionable message;
@@ -24,6 +25,20 @@ pub fn run_profiled(
     args: Args,
     profiler: Option<crate::memory_profile::Profiler>,
 ) -> Result<RunOutcome, AppError> {
+    run_inner(args, profiler, false)
+}
+
+/// Discussion turn via the `ui` protocol: same path as a normal run,
+/// with the no-tools policy applied at agent construction.
+pub fn run_discussion(args: Args) -> Result<RunOutcome, AppError> {
+    run_inner(args, None, true)
+}
+
+fn run_inner(
+    args: Args,
+    profiler: Option<crate::memory_profile::Profiler>,
+    force_no_tools: bool,
+) -> Result<RunOutcome, AppError> {
     let config_home = crate::config::ConfigHomeRoot::discover()
         .map_err(|error| AppError::new(Code::Config, "config-home", error))?;
     let cache_output = open_cache_output(&args, &config_home)?;
@@ -41,8 +56,7 @@ pub fn run_profiled(
     // Resolve every settings layer before production dependencies can read credentials.
     let settings = resolve_settings_in(&args, config_home.as_path())?;
     let dependencies = RuntimeDependencies::production(config_home, args.localoauth, true);
-    let mut profile = resolve_run_profile(&args, settings.paths.config_root.value.as_path())?;
-    apply_runtime_settings(&mut profile, &settings)?;
+    let profile = turn_profile(&args, &settings)?;
     profile_event(&profiler, "profile_parsed", Default::default())?;
     let cwd = resolve_cwd(&args)?;
     let constructed = construct_backend(
@@ -54,7 +68,7 @@ pub fn run_profiled(
         settings.provider.model_params_mode.value,
     )
     .map_err(|error| AppError::new(Code::Config, "model-config", error))?;
-    let agent = build_agent(
+    let mut agent = build_agent(
         &args,
         &profile,
         &settings,
@@ -63,6 +77,9 @@ pub fn run_profiled(
         profiler.clone(),
     )?
     .with_cache_output(cache_output);
+    if force_no_tools {
+        agent = agent.with_tools_disabled(true).with_max_tool_calls(Some(0));
+    }
     let store = load_session_store_in(&session_id, dependencies.config_home())
         .map_err(|error| AppError::new(Code::Session, "session-store", error))?;
     profile_event(&profiler, "session_store_opened", Default::default())?;
@@ -72,28 +89,7 @@ pub fn run_profiled(
     store
         .set_digest_size_floor(resolved_digest_size_floor(&settings)?)
         .map_err(digest_floor_error)?;
-    let _ = store.take_profile_metrics();
-    let reserved = store
-        .start_request_with_workspace(
-            args.turn,
-            args.branch.as_deref(),
-            &prompt,
-            &cwd,
-            agent.workspace_cap(),
-        )
-        .map_err(|error| reservation_error(&store, error))?;
-    let metrics = store.take_profile_metrics();
-    profile_event(
-        &profiler,
-        "reservation_complete",
-        crate::memory_profile::EventData {
-            branch_count: store.profile_branch_count(),
-            round_count: Some(0),
-            session_slot_input_bytes: Some(metrics.input_bytes),
-            session_slot_output_bytes: Some(metrics.output_bytes),
-            ..Default::default()
-        },
-    )?;
+    let reserved = reserve(&store, &args, &prompt, &cwd, &agent, &profiler)?;
     let output_caps = agent.output_caps();
     let cancellation = crate::session::interruption::arm(&store, &reserved)
         .map_err(|error| AppError::new(Code::Session, "cancellation-record", error.to_string()))?;
@@ -106,6 +102,54 @@ pub fn run_profiled(
         run,
         output_caps,
     })
+}
+
+fn reserve(
+    store: &SessionStore,
+    args: &Args,
+    prompt: &str,
+    cwd: &std::path::Path,
+    agent: &CodingAgent,
+    profiler: &Option<crate::memory_profile::Profiler>,
+) -> Result<ReservedRequest, AppError> {
+    let _ = store.take_profile_metrics();
+    let reserved = store
+        .start_request_with_workspace(
+            args.turn,
+            args.branch.as_deref(),
+            prompt,
+            cwd,
+            agent.workspace_cap(),
+        )
+        .map_err(|error| reservation_error(store, error))?;
+    let metrics = store.take_profile_metrics();
+    profile_event(
+        profiler,
+        "reservation_complete",
+        crate::memory_profile::EventData {
+            branch_count: store.profile_branch_count(),
+            round_count: Some(0),
+            session_slot_input_bytes: Some(metrics.input_bytes),
+            session_slot_output_bytes: Some(metrics.output_bytes),
+            ..Default::default()
+        },
+    )?;
+    Ok(reserved)
+}
+
+/// The profile a turn runs under, after every settings layer.
+pub(crate) fn turn_profile(args: &Args, settings: &Settings) -> Result<Profile, AppError> {
+    let mut profile = resolve_run_profile(args, settings.paths.config_root.value.as_path())?;
+    apply_runtime_settings(&mut profile, settings)?;
+    // A UI turn carries a resolved snapshot: apply it after the
+    // runtime-settings pass so env/user-file layers cannot redirect
+    // it, preserving only the resolved request timeout.
+    if let Some(pinned) = &args.ui_pinned_profile {
+        let timeout = profile.ephemeral.timeout_ms;
+        profile = pinned.clone();
+        profile.ephemeral.timeout_ms = timeout;
+    }
+    Ok(profile)
 }
 
 fn open_cache_output(

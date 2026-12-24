@@ -67,6 +67,12 @@ pub(crate) fn budget_notice(budget: Option<usize>, used: usize) -> String {
 
 /// Split off the tool calls that no longer fit the budget. Returns the
 /// refused tail; `fit` keeps only the executable prefix.
+/// Refusal text for a discussion-policy call. The model learns the policy
+/// from the result, not from a silent drop.
+pub(super) fn tools_disabled_refusal() -> &'static str {
+    "tool call refused: tools are disabled for this discussion"
+}
+
 pub(super) fn split_over_budget(
     budget: Option<usize>,
     usage: &super::TurnUsage,

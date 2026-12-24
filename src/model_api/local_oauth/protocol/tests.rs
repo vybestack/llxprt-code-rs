@@ -9,7 +9,10 @@ fn scripted_login(responses: Vec<(u16, Value)>) -> (Protocol, loopback::Server<V
 }
 
 fn http_response(status: u16, body: &str) -> String {
-    format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    format!(
+        "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 fn scripted_http(responses: Vec<String>) -> (Protocol, loopback::Server<Vec<String>>) {

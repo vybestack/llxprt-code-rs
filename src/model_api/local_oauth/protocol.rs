@@ -44,7 +44,9 @@ impl Protocol {
             return Err(failure("invalid device user code"));
         }
         let interval = polling_interval(&value)?;
-        eprintln!("Open https://auth.openai.com/codex/device and enter code {code}. Authorization can wait up to 15 minutes.");
+        eprintln!(
+            "Open https://auth.openai.com/codex/device and enter code {code}. Authorization can wait up to 15 minutes."
+        );
         let deadline = Instant::now() + LOGIN_TIMEOUT;
         loop {
             if Instant::now() >= deadline {

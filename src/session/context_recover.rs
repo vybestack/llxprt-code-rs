@@ -26,7 +26,7 @@ use crate::session::{open_regular_at, SessionStore};
 /// surfaced to the caller instead of a degraded restart (issue #102).
 pub(crate) fn recover_context_state(store: &SessionStore) -> Result<ContextState, String> {
     let mut state = existing_context_state(store).map_err(|error| error.to_string())?;
-    let Some((dir, manifest)) = open_committed_generation(store)? else {
+    let Some((dir, manifest)) = open_committed_generation(&store.dir)? else {
         return recover_quiesce_marker(store, state);
     };
     recover_spine(&store.dir, &dir, &manifest, &mut state)?;
@@ -106,10 +106,10 @@ fn recover_spine(
 // Only an absent committed name can select .prev. A present generation with
 // missing or unauthenticated evidence is corruption, not a rollback signal.
 fn open_committed_generation(
-    store: &SessionStore,
+    session: &openat::Dir,
 ) -> Result<Option<(openat::Dir, PersistedManifest)>, String> {
     use std::io::ErrorKind::NotFound;
-    let context = match store.dir.sub_dir("context") {
+    let context = match session.sub_dir("context") {
         Ok(context) => context,
         Err(error) if error.kind() == NotFound => return Ok(None),
         Err(error) => return Err(format!("open context directory failed: {error}")),
@@ -128,6 +128,36 @@ fn open_committed_generation(
     let manifest = serde_json::from_slice(&bytes)
         .map_err(|error| format!("context manifest corrupt: {error}"))?;
     Ok(Some((dir, manifest)))
+}
+
+/// The saved request prefixes of a journal and whether any provider request was ever
+/// recorded, read without opening a writable store. `None` when nothing was committed.
+pub(super) fn read_prefix(
+    session: &openat::Dir,
+    session_id: &str,
+) -> Result<Option<(super::prefix::PrefixStore, bool)>, String> {
+    let Some((dir, manifest)) = open_committed_generation(session)? else {
+        return Ok(None);
+    };
+    let bytes = crate::safe_file::read_artifact(&dir, "epochs.json", EPOCH_RELOAD_MAX)
+        .map_err(|error| format!("context epochs unreadable: {error}"))?;
+    let epochs: crate::context_policy::cache::EpochCache = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("context epochs corrupt: {error}"))?;
+    let proof = manifest
+        .prefix
+        .ok_or("context request prefix proof is missing")?;
+    let root = super::nonce_reservation::existing_root(session).map_err(|e| e.to_string())?;
+    let known = |epoch: u64| epochs.records().iter().any(|record| record.epoch == epoch);
+    let prefix = super::prefix::PrefixStore::recover(
+        session_id,
+        &root,
+        &dir,
+        manifest.generation,
+        &proof,
+        &known,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(Some((prefix, !epochs.records().is_empty())))
 }
 
 /// Recovers the durable quiesce marker written beside the session when the

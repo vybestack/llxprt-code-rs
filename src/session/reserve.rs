@@ -170,7 +170,7 @@ impl SessionStore {
         Ok((state, root))
     }
 
-    fn request_target(
+    pub(super) fn request_target(
         state: &SessionState,
         current: Option<usize>,
         requested: Option<u32>,
@@ -262,7 +262,7 @@ impl SessionStore {
         prompt: &str,
         lease: &RequestLease,
     ) -> Result<ReservedRequest, StoreError> {
-        let prior = self.prior_history(state, current, target)?;
+        let prior = Self::prior_history(state, current, target)?;
         let lineage = Self::lineage(state, existing);
         let (parent_branch, parent_turn, parent_attempt) =
             Self::predecessor_parent(&state.branches, &lineage, target);
@@ -312,7 +312,7 @@ impl SessionStore {
         let turn = record.turn;
         let attempt = record.attempt;
         let round_count = self.archived_round_count(&branch_id)?;
-        let prior = self.prior_history(state, current, turn)?;
+        let prior = Self::prior_history(state, current, turn)?;
         self.append_event(log::Event::BranchReclaimed {
             branch_id: branch_id.clone(),
             prompt: prompt.to_string(),
@@ -343,7 +343,7 @@ impl SessionStore {
         prompt: &str,
         lease: &RequestLease,
     ) -> Result<ReservedRequest, StoreError> {
-        let prior = self.prior_history(state, current, target)?;
+        let prior = Self::prior_history(state, current, target)?;
         let (parent_branch, parent_turn, parent_attempt) =
             Self::fresh_parent(state, current, requested, target);
         let branch_id = self.push_new_branch(

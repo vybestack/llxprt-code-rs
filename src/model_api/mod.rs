@@ -20,3 +20,6 @@ pub(crate) type PlatformCredentialSource = macos_keychain::MacOsCredentialSource
 mod tests;
 
 mod reasoning;
+
+pub(crate) use dependencies::RuntimeDependencies;
+pub(crate) use registry::describe_route;

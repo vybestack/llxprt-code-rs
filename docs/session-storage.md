@@ -1,17 +1,20 @@
-# Session storage format 13
+# Session storage format 14
 
-Format 13 keeps historical rounds, branch records, provider transitions and replies,
+The shared journal reader changes sources covered by the session format guard.
+That requires a new version even though the record layout has not changed.
+
+Format 14 keeps historical rounds, branch records, provider transitions and replies,
 sanitized spine payloads, policy events and the sent request prefix on disk rather than
 retaining them in each turn process. Branch records and provider-turn facts are rows of
 encrypted, content-addressed journal objects reached from one authenticated root, and a
 session can roll over into a new journal when a request reaches the context limit. There is
-no reader or migration for format 12 or older. The CLI refuses those sessions without
+no reader or migration for format 13 or older. The CLI refuses those sessions without
 changing their stored bytes, with this message and a nonzero exit:
-`Session uses storage format 12, but this build supports only format 13. Start a new
-session or use a format-12 build to open this session. No files were changed.` A format
+`Session uses storage format 13, but this build supports only format 14. Start a new
+session or use a format-13 build to open this session. No files were changed.` A format
 mismatch is reported apart from corruption, and no replacement session is created at that
 ID. Before repinning workers for this release, run `llxprt-code-rs --session-state-versions`
-and require exactly `{"session_state_versions":[13]}`.
+and require exactly `{"session_state_versions":[14]}`.
 
 ## Files in a session directory
 
@@ -39,7 +42,7 @@ Per journal (the session directory itself for `initial`, `j<hex>/` for a child):
 | `journal-pages/` | Immutable sealed journal objects: radix index pages, row values too large to inline, the sealed session header and staged provider replies. Each file is named by the SHA-256 of its stored bytes. | Each new object is written to `.page.tmp`, synced, renamed and the directory synced. Objects are never rewritten. | 16 KiB of plaintext per index page, 128 KiB per session header, 32 MiB per separate value or reply. |
 | `journal-round-stage.json` | Names, under an HMAC tag, the branch whose round frames the latest round-appending transaction staged. | Replaced before that transaction writes round frames. | 1 KiB. |
 | `round-data-*-s*.dat`, `round-index-*-head.json`, `round-index-*-p*.json` | Round payload frames and branch/ordinal index pages. | Append immutable round chunks; publish copy-on-write index pages of up to 40 rounds and a head. | Bounded frames/chunks and index pages; readers fetch selected rounds by index. |
-| `provider-turn-ledger.log`, `provider-turn-ledger.manifest` | Provider send intent, stage, admission, rejection, completion and recovery transitions. A stage transition records the reply identity; the reply bytes are a separate journal object. | Append framed transitions, then publish the ledger manifest. Format 13 does not rotate the ledger; a journal keeps one ledger. | Bounded ledger frames and manifest; provider facts name the frames they need. |
+| `provider-turn-ledger.log`, `provider-turn-ledger.manifest` | Provider send intent, stage, admission, rejection, completion and recovery transitions. A stage transition records the reply identity; the reply bytes are a separate journal object. | Append framed transitions, then publish the ledger manifest. Format 14 does not rotate the ledger; a journal keeps one ledger. | Bounded ledger frames and manifest; provider facts name the frames they need. |
 | `context/committed/` | Active context generation: `manifest.json`, `sanitized` spine, policy/checkpoint data, `vault-manifest.json`, vault slot files, `request-prefixes.json`, `request-prefix-index.bin` and immutable `prefix-data-<n>.bin` packs. | Write a complete `.stage` generation, then rename it into `committed`; unchanged spine, policy log and vault files can be hard-linked from the prior generation. | Read limits include a 32 MiB spine, 32 MiB per vault slot, 100,000 vault slots, 8 MiB vault manifest, 1 MiB request-prefix metadata, 7 MiB request-prefix index (65,536 rows of 112 bytes), 64 packs and 2 GiB of pack data, 8 MiB policy events and checkpoints, and a 1 MiB context manifest. |
 | `context/.prev/`, `context/.stage/` | Previous generation retained during publication, and unpublished work in progress. | `.prev` is moved aside as `.stage` is published; `.stage` is discarded on failed publication. | Recovery considers `committed` and `.prev`; it does not load `.stage`. |
 | `context-vault-key` | Private per-journal root secret for deriving purpose-specific subkeys. | Created before the journal's first manifest. | 32 bytes. |
@@ -300,7 +303,7 @@ locator, parent record, stage marker, nonce mark and round index files are not c
 
 ## Known limits and follow-ups
 
-- Format 13 writes immutable copy-on-write journal objects and nothing reclaims unreachable
+- Format 14 writes immutable copy-on-write journal objects and nothing reclaims unreachable
   objects yet. On the disk probe fixture (64 B, release builds) the session directory at
   exit was 271,521 B vs 55,263 B for format 12 with one prior turn and 577,060 B vs
   104,590 B with four prior turns.

@@ -64,6 +64,16 @@ pub(crate) fn login() -> Result<(), String> {
     login_in(&root, &SystemClock).map_err(|error| error.to_string())
 }
 
+pub(crate) fn local_presence(root: &std::path::Path) -> Result<bool, String> {
+    store::presence(root).map_err(|error| error.to_string())
+}
+
+pub(crate) fn logout(root: &std::path::Path) -> Result<bool, String> {
+    store::LockedStore::open(root)
+        .and_then(|store| store.remove())
+        .map_err(|error| error.to_string())
+}
+
 fn login_in(root: &ConfigHomeRoot, clock: &dyn Clock) -> Result<(), CredentialError> {
     let before = store::LockedStore::open(root.as_path())?.read()?;
     let protocol = protocol::Protocol::production()?;

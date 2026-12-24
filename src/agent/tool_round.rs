@@ -24,6 +24,13 @@ impl super::Turn<'_> {
             )
         })?;
         attempt.requests.push(assistant_request(&current));
+        // Discussion policy is enforced here, at execution, before any dispatch:
+        // every call is refused with a persisted record. A zero budget does the
+        // same through the budget path below.
+        if self.tools_disabled {
+            self.refuse_disabled_round(store, reserved, attempt, current, &calls)?;
+            return Ok(false);
+        }
         // Enforce the tool-call budget by executing only what fits: the model
         // gets explicit refusals for the rest, and the turn resolves through a
         // forced summary instead of dying mid-work.
@@ -56,9 +63,60 @@ impl super::Turn<'_> {
                 });
         }
         refuse_over_budget(self.max_tool_calls, attempt, &mut round, &skipped);
-        let emitted_prefix = calls.len();
+        self.seal_round(store, reserved, attempt, round, calls.len())?;
+        Ok(truncated)
+    }
+
+    /// Records a round in which no call ran because tools are disabled.
+    fn refuse_disabled_round(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        attempt: &mut AttemptState,
+        current: crate::adapter::LlmResult,
+        calls: &[ToolCall],
+    ) -> Result<(), AgentError> {
+        let mut round = RoundRecord {
+            thinking: current.thinking,
+            continuation: current.continuation,
+            assistant: current.text,
+            calls: Vec::new(),
+        };
+        for call in calls {
+            self.observations
+                .borrow_mut()
+                .push_tool(crate::telemetry::ToolExecution {
+                    round: attempt.rounds.len() as u64 + 1,
+                    name: call.name.clone(),
+                    exit_class: "tools-disabled".into(),
+                    wall_ms: 0,
+                    output_bytes: 0,
+                    truncated: false,
+                });
+            let text = super::helpers::tools_disabled_refusal().to_string();
+            attempt.requests.push(super::tool_return_request(
+                &call.name, &call.id, false, &text,
+            ));
+            round
+                .calls
+                .push(super::helpers::refused_call_record(call, text));
+        }
+        self.seal_round(store, reserved, attempt, round, 0)?;
+        attempt.budget_exhausted = true;
+        Ok(())
+    }
+
+    /// Publishes the results not yet emitted and checkpoints the round.
+    fn seal_round(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        attempt: &mut AttemptState,
+        round: RoundRecord,
+        emitted: usize,
+    ) -> Result<(), AgentError> {
         attempt.rounds.push(round);
-        for call in &attempt.rounds.last().expect("recorded round").calls[emitted_prefix..] {
+        for call in &attempt.rounds.last().expect("recorded round").calls[emitted..] {
             store
                 .complete_provider_tool(reserved, call)
                 .map_err(AgentError::from_store)?;
@@ -72,8 +130,7 @@ impl super::Turn<'_> {
             .checkpoint(reserved, &attempt.rounds)
             .map_err(AgentError::from_store)?;
         self.update_profile_usage(&attempt.usage);
-        self.profile_store(store, "session_written", attempt.rounds.len(), None)?;
-        Ok(truncated)
+        self.profile_store(store, "session_written", attempt.rounds.len(), None)
     }
     fn execute_calls(
         &self,

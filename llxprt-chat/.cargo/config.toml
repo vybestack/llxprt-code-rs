@@ -1,0 +1,1 @@
+# Standalone package: use the global registry cache, not the worker vendor tree.

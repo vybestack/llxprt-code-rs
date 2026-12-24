@@ -15,9 +15,9 @@ use fs2::FileExt;
 use std::io::{ErrorKind, Read as _};
 
 /// The one supported on-disk session format (including context artifacts).
-/// Bump on any incompatible persisted-layout change; update the versioned pin in
+/// Bump on any covered storage source change; update the versioned pin in
 /// `tests/session_format_guard.rs`. No legacy readers or migrations are implied.
-pub const STORE_VERSION: u32 = 13;
+pub const STORE_VERSION: u32 = 14;
 /// Upper bound on one prompt (bytes). A prompt over this is rejected up front so the
 /// persisted transcript and the model request stay bounded.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -43,12 +43,15 @@ pub(crate) mod context_publish;
 pub(crate) mod context_recover;
 mod directory;
 mod history;
+pub(crate) mod history_page;
 mod journal;
 mod lifecycle;
 mod management_gateway;
 mod pages;
 mod provider_context;
 pub(crate) mod provider_turn;
+pub(crate) mod read_view;
+pub(crate) mod sessions_list;
 pub use management_gateway::SessionManagementGateway;
 pub(crate) mod records;
 mod stream_retry;
@@ -296,7 +299,7 @@ impl From<crate::request_source::InvalidPortableHistory> for StoreError {
     }
 }
 
-mod paths;
+pub(crate) mod paths;
 pub use paths::is_safe_component;
 
 /// The on-disk session store. All state reads and writes happen under one exclusive lock

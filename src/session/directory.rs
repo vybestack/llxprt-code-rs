@@ -177,6 +177,13 @@ impl<I: Lookup> Root<I> {
     pub fn attempt(&self, dir: &openat::Dir, turn: u32) -> Result<u32, StoreError> {
         Ok(self.branches.get(dir, ("attempt", turn))?.unwrap_or(0))
     }
+    /// The most recently reserved branch.
+    pub fn newest(&self, dir: &openat::Dir) -> Result<Option<String>, StoreError> {
+        match self.count.checked_sub(1) {
+            Some(last) => self.branches.get(dir, ("ordinal", last)),
+            None => Ok(None),
+        }
+    }
     pub fn matching(
         &self,
         dir: &openat::Dir,

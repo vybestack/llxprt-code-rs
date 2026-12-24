@@ -14,13 +14,13 @@ fn git(root: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn shell(root: &std::path::Path, command: &str) -> (bool, String) {
+fn shell(root: &std::path::Path, command: &str, timeout_seconds: u64) -> (bool, String) {
     let mut config = cfg(root);
     config.shell.allow_shell = true;
     execute_tool(
         root,
         "run_shell_command",
-        json!({"command": command, "timeout_seconds": 1}),
+        json!({"command": command, "timeout_seconds": timeout_seconds}),
         &config,
     )
 }
@@ -42,7 +42,11 @@ fn timed_out_creation_preserves_dirty_root_and_verified_retry_targets_worktree()
 
     // Deterministic interrupted-creation surrogate, not a claim that Git itself is faulty.
     // The directory exists, but creation has not reached terminal success or created .git.
-    let (ok, failure) = shell(root, "mkdir incomplete; printf creation-started; sleep 3");
+    let (ok, failure) = shell(
+        root,
+        "mkdir incomplete; printf creation-started; sleep 3",
+        1,
+    );
     assert!(!ok, "{failure}");
     assert!(failure.contains("creation-started"), "{failure}");
     assert!(failure.contains("partial filesystem effects"), "{failure}");
@@ -61,7 +65,7 @@ fn timed_out_creation_preserves_dirty_root_and_verified_retry_targets_worktree()
     let guard = "test -e incomplete/.git && \
         test \"$(git -C incomplete rev-parse --show-toplevel)\" = \"$(cd incomplete && pwd -P)\" && \
         git -C incomplete reset --hard HEAD";
-    let (ok, refusal) = shell(root, guard);
+    let (ok, refusal) = shell(root, guard, 60);
     assert!(!ok, "verification must refuse: {refusal}");
     std::fs::write(root.join("negative-attempt.txt"), &failure).unwrap();
     std::fs::write(root.join("verification-refusal.txt"), &refusal).unwrap();
@@ -87,6 +91,9 @@ fn timed_out_creation_preserves_dirty_root_and_verified_retry_targets_worktree()
         test \"$(git -C verified branch --show-current)\" = verified && \
         test \"$(git -C verified rev-parse HEAD)\" = \"$(git rev-parse HEAD)\" && \
         git -C verified reset --hard HEAD",
+        // Only the interrupted attempt is meant to time out; this chain must finish
+        // even on a loaded machine.
+        60,
     );
     assert!(ok, "{identity}");
     assert!(root.join("verified/tracked").exists());

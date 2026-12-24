@@ -1,0 +1,442 @@
+//! The top panel of the stack, floating over the body.
+
+use crate::chat::reducer::palette_actions;
+use crate::chat::state::{AppState, PanelKind};
+use crate::host::registry::Registry;
+use crate::reader::links::Link;
+use crate::ui::grid::{Flow, Grid, Rect};
+use crate::ui::text::terminal_rows;
+
+pub(super) fn paint(grid: &mut Grid, state: &AppState, registry: &Registry) {
+    let Some(kind) = state.chat.panel_stack.last().map(|p| &p.kind) else {
+        return;
+    };
+    let theme = &state.theme;
+    let area = area(grid, kind);
+    // Clear first so nothing bleeds through.
+    grid.fill(area, theme.background());
+    match kind {
+        PanelKind::Palette => palette(grid, area, state, registry),
+        PanelKind::Picker(title) => picker(grid, area, state, title),
+        PanelKind::Confirmation(message) => confirmation(grid, area, state, message),
+        PanelKind::Form(title) => form(grid, area, state, title),
+        PanelKind::Pastes => pastes(grid, area, state),
+        PanelKind::Recall => recall(grid, area, state),
+        PanelKind::StatusEditor => super::status::editor(grid, area, state),
+        PanelKind::Worktrees => super::worktrees::list(grid, area, state),
+        PanelKind::RemovalDryRun => super::worktrees::dry_run(grid, area, state),
+        PanelKind::OpenLink { link, open_focused } => {
+            open_link(grid, area, state, link, *open_focused)
+        }
+        PanelKind::SelectView { text, note, offset } => {
+            select_view(grid, state, text, note, *offset)
+        }
+    }
+}
+
+fn palette(grid: &mut Grid, area: Rect, state: &AppState, registry: &Registry) {
+    let theme = &state.theme;
+    grid.draw_text(area.x, area.y, "Find an action", theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y + 1,
+        format!("> {}", state.chat.palette_query),
+        theme.text(),
+        area.width,
+    );
+    let actions = palette_actions(registry, &state.chat.palette_query);
+    for (i, a) in actions.iter().enumerate() {
+        let y = area.y + 2 + i as u16;
+        if y >= area.bottom() {
+            break;
+        }
+        let style = if i == state.chat.palette_selected {
+            theme.selection_text()
+        } else {
+            theme.text()
+        };
+        let suffix = if a.available {
+            state.bindings.keys(&a.id).unwrap_or_else(|| a.hint.clone())
+        } else {
+            a.unavailable_reason.clone().unwrap_or_default()
+        };
+        grid.draw_text(
+            area.x,
+            y,
+            format!("{} {}", a.label, suffix),
+            style,
+            area.width,
+        );
+    }
+    if actions.is_empty() {
+        grid.draw_text(area.x, area.y + 2, "(no matches)", theme.dim(), area.width);
+    }
+    grid.cursor = (
+        area.x + 2 + state.chat.palette_query.len() as u16,
+        area.y + 1,
+    );
+    grid.cursor_visible = true;
+}
+
+fn wrap_picker_row(text: &str, width: u16) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut groups = Vec::new();
+    let mut index = 0;
+    while index < words.len() {
+        let start = index;
+        index += 1;
+        if words[start].starts_with("--") {
+            while index < words.len() && words[index].starts_with("--") {
+                index += 1;
+            }
+        }
+        groups.push(words[start..index].join(" "));
+    }
+
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0u16;
+    for group in groups {
+        let group_width = crate::ui::grid::text_width(&group);
+        let separator = u16::from(!line.is_empty());
+        if used.saturating_add(separator).saturating_add(group_width) > width && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+            used = used.saturating_add(1);
+        }
+        line.push_str(&group);
+        used = used.saturating_add(group_width);
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn picker_header(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
+    let theme = &state.theme;
+    let picker = &state.chat.picker;
+    let (heading, prompt) = if title == "Tools" {
+        ("Tools · ↑/↓ choose · Enter apply", "Filter: ")
+    } else {
+        (title, "> ")
+    };
+    grid.draw_text(area.x, area.y, heading, theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y + 1,
+        format!("{prompt}{}", picker.query),
+        theme.text(),
+        area.width,
+    );
+    grid.cursor = (
+        area.x + (prompt.len() + picker.query.len()) as u16,
+        area.y + 1,
+    );
+    grid.cursor_visible = true;
+}
+
+fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
+    picker_header(grid, area, state, title);
+    let theme = &state.theme;
+    let picker = &state.chat.picker;
+    let body_y = area.y.saturating_add(2);
+    let body_height = area.bottom().saturating_sub(body_y);
+    let visible = picker.filtered();
+    let wrapped: Vec<Vec<String>> = visible
+        .iter()
+        .map(|row| match &state.chat.device {
+            crate::chat::device::Phase::Waiting(Some(code)) => [
+                "https://auth.openai.com/codex/device",
+                &format!("enter code {}", code.0),
+                "Esc cancels. Limit: 15 minutes.",
+            ]
+            .iter()
+            .flat_map(|line| wrap_picker_row(line, area.width))
+            .collect(),
+            _ if title == "Tools" && picker.selected_id.as_ref() == Some(&row.id) => {
+                wrap_picker_row(&format!("> {} {}", row.label, row.hint), area.width)
+            }
+            _ => wrap_picker_row(&format!("{} {}", row.label, row.hint), area.width),
+        })
+        .collect();
+    let selected_index = picker.selected_index().unwrap_or(0);
+    let mut start = selected_index;
+    let mut preceding_height = 0u16;
+    while start > 0 {
+        let height = wrapped[start - 1].len().min(u16::MAX as usize) as u16;
+        if preceding_height.saturating_add(height) >= body_height {
+            break;
+        }
+        preceding_height = preceding_height.saturating_add(height);
+        start -= 1;
+    }
+    let mut row_offset = 0u16;
+    for (index, lines) in wrapped.iter().enumerate().skip(start) {
+        let row = visible[index];
+        let selected = picker.selected_id.as_deref() == Some(row.id.as_str());
+        let style = if selected {
+            theme.selection_text()
+        } else if row.enabled {
+            theme.text()
+        } else {
+            theme.dim()
+        };
+        for line in lines {
+            let y = body_y.saturating_add(row_offset);
+            if y >= area.bottom() {
+                break;
+            }
+            grid.draw_text(area.x, y, line, style, area.width);
+            row_offset = row_offset.saturating_add(1);
+        }
+        if body_y.saturating_add(row_offset) >= area.bottom() {
+            break;
+        }
+    }
+    if visible.is_empty() && !picker.query.is_empty() {
+        grid.draw_text(area.x, body_y, "(no matches)", theme.dim(), area.width);
+    }
+    if let Some(err) = &picker.error {
+        grid.draw_text(
+            area.x,
+            area.bottom() - 1,
+            format!("Error: {err}"),
+            theme.error(),
+            area.width,
+        );
+    }
+    if picker.load == crate::chat::controls::LoadState::Loading {
+        grid.draw_text(
+            area.x,
+            area.bottom() - 1,
+            "Loading...",
+            theme.dim(),
+            area.width,
+        );
+    }
+}
+
+fn confirmation(grid: &mut Grid, area: Rect, state: &AppState, message: &str) {
+    let theme = &state.theme;
+    grid.draw_text(area.x, area.y, message, theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y + 1,
+        "Enter: confirm   Esc: cancel",
+        theme.dim(),
+        area.width,
+    );
+    grid.cursor = (area.x, area.y + 1);
+    grid.cursor_visible = true;
+}
+
+fn form(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
+    let theme = &state.theme;
+    grid.draw_text(area.x, area.y, title, theme.accent(), area.width);
+    if let Some(form) = &state.chat.form {
+        for (i, f) in form.fields.iter().enumerate() {
+            let y = area.y + 1 + i as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            grid.draw_text(
+                area.x,
+                y,
+                format!("{}: {}", f.label, f.value),
+                theme.text(),
+                area.width,
+            );
+        }
+    }
+    let hint_y = area.bottom().saturating_sub(1);
+    grid.draw_text(
+        area.x,
+        hint_y,
+        "Enter save  Ctrl+T use locally  Esc close",
+        theme.dim(),
+        area.width,
+    );
+}
+
+/// The text as the terminal will show it when written unwrapped, with
+/// one hint row below.
+fn select_view(grid: &mut Grid, state: &AppState, text: &str, note: &str, offset: usize) {
+    let theme = &state.theme;
+    let rows = terminal_rows(text, grid.width);
+    let body = usize::from(grid.height.saturating_sub(1));
+    let first = offset.min(rows.len().saturating_sub(1));
+    let shown = &rows[first..rows.len().min(first + body)];
+    for (y, row) in shown.iter().enumerate() {
+        grid.draw_text(0, y as u16, &text[row.clone()], theme.text(), grid.width);
+    }
+    let mut hint = "Esc closes \u{b7} Up/Down scroll".to_string();
+    if !note.is_empty() {
+        hint = format!("{note} \u{b7} {hint}");
+    }
+    grid.draw_text(0, grid.height - 1, hint, theme.dim(), grid.width);
+    grid.flow = shown.first().zip(shown.last()).map(|(start, end)| Flow {
+        text: text[start.start..end.end].to_string(),
+    });
+    grid.cursor_visible = false;
+}
+
+fn pastes(grid: &mut Grid, area: Rect, state: &AppState) {
+    let theme = &state.theme;
+    grid.draw_text(area.x, area.y, "Pastes", theme.accent(), area.width);
+    for (i, block) in state.chat.editor.paste_blocks.iter().enumerate() {
+        let y = area.y + 1 + i as u16;
+        if y >= area.bottom() {
+            break;
+        }
+        grid.draw_text(
+            area.x,
+            y,
+            format!(
+                "#{} {} ({} chars, {} lines)  d: remove  e: expand",
+                block.id,
+                block.marker(),
+                block.body.chars().count(),
+                block.body.split('\n').count()
+            ),
+            theme.text(),
+            area.width,
+        );
+    }
+    if state.chat.editor.paste_blocks.is_empty() {
+        grid.draw_text(
+            area.x,
+            area.y + 1,
+            "(no pasted blocks)",
+            theme.dim(),
+            area.width,
+        );
+    }
+}
+
+fn recall(grid: &mut Grid, area: Rect, state: &AppState) {
+    let theme = &state.theme;
+    grid.draw_text(area.x, area.y, "Last prompt", theme.accent(), area.width);
+    match &state.chat.last_prompt {
+        Some(prompt) => {
+            grid.draw_text(
+                area.x,
+                area.y + 1,
+                prompt.lines().next().unwrap_or(prompt),
+                theme.text(),
+                area.width,
+            );
+            grid.draw_text(
+                area.x,
+                area.y + 2,
+                "Enter: insert at caret   Esc: close",
+                theme.dim(),
+                area.width,
+            );
+        }
+        None => {
+            grid.draw_text(
+                area.x,
+                area.y + 1,
+                "(no prompt yet)",
+                theme.dim(),
+                area.width,
+            );
+        }
+    }
+}
+
+fn open_link(grid: &mut Grid, area: Rect, state: &AppState, link: &Link, open_focused: bool) {
+    let theme = &state.theme;
+    grid.draw_text(area.x, area.y, "Open link?", theme.accent(), area.width);
+    let url = link.as_str();
+    let columns = usize::from(area.width.max(1));
+    let mut y = area.y + 1;
+    for start in (0..url.len()).step_by(columns) {
+        // Links are ASCII, so every offset is a boundary.
+        let part = &url[start..url.len().min(start + columns)];
+        grid.draw_text(area.x, y, part, theme.text(), area.width);
+        y += 1;
+    }
+    let mut x = area.x;
+    for (label, focused) in [("Cancel", !open_focused), ("Open", open_focused)] {
+        let (label, style) = if focused {
+            (format!("[{label}]"), theme.selection_text())
+        } else {
+            (format!(" {label} "), theme.text())
+        };
+        x = grid.draw_text(x, y + 1, label, style, area.width) + 2;
+    }
+    let hint = "Tab: choose  Enter: confirm  c: copy  Esc: cancel";
+    grid.draw_text(area.x, y + 2, hint, theme.dim(), area.width);
+    grid.cursor_visible = false;
+}
+
+fn area(grid: &Grid, kind: &PanelKind) -> Rect {
+    if matches!(kind, PanelKind::SelectView { .. }) {
+        return Rect::full(grid.width, grid.height);
+    }
+    // These carry paths and their own bar preview, so they replace
+    // everything below the title.
+    if matches!(
+        kind,
+        PanelKind::Worktrees | PanelKind::RemovalDryRun | PanelKind::StatusEditor
+    ) {
+        return Rect::new(0, 1, grid.width, grid.height.saturating_sub(1));
+    }
+    let rows = grid.height.saturating_sub(2);
+    if grid.width < 60 {
+        return Rect::new(0, 1, grid.width, rows);
+    }
+    // A destination is shown whole whenever the screen allows.
+    let cap = match kind {
+        PanelKind::OpenLink { .. } => grid.width,
+        _ => 60,
+    };
+    Rect::new(2, 1, (grid.width - 4).min(cap), rows.min(18))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::controls::Row;
+
+    #[test]
+    fn picker_wraps_long_rows_and_keeps_the_enabled_selection_visible() {
+        let theme = crate::ui::theme::greenscreen();
+        let mut state = AppState::new(vec![theme.clone()], "test");
+        state.chat.picker.refresh(vec![
+            Row {
+                id: "enabled".into(),
+                label: "Connection".into(),
+                hint: "ready".into(),
+                enabled: true,
+            },
+            Row {
+                id: "information".into(),
+                label: "Sign-in instructions".into(),
+                hint:
+                    "Run llxprt-code-rs --localoauth --oauth-login to continue with this connection"
+                        .into(),
+                enabled: false,
+            },
+        ]);
+        let mut grid = Grid::new(40, 12, 0);
+
+        picker(&mut grid, Rect::new(0, 1, 40, 10), &state, "Authentication");
+
+        let text = grid.text();
+        assert!(text.contains("Connection ready"), "{text}");
+        assert!(text.contains("--localoauth --oauth-login"), "{text}");
+        assert!(text
+            .lines()
+            .all(|line| crate::ui::grid::text_width(line) <= 40));
+        assert_eq!(
+            grid.cells[3 * grid.width as usize].style,
+            theme.selection_text()
+        );
+    }
+}

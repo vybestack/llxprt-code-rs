@@ -180,6 +180,36 @@ impl History {
         })
     }
 
+    /// A changed policy needs a checkpoint. Keep the saved conversation, including
+    /// any compaction, and collect it only when the agent head must change.
+    pub(super) fn refresh_system(
+        &mut self,
+        system: &config::AgentPrompt,
+    ) -> Result<bool, StoreError> {
+        if let Some(base) = &self.base {
+            let mut cursor = base.records();
+            if cursor.advance()?
+                && matches!(cursor.current().parts.as_slice(),
+                [ModelRequestPart::SystemPrompt(p)] if system.same_policy(&p.content))
+            {
+                return Ok(false);
+            }
+        }
+        let Some(ModelRequestPart::SystemPrompt(head)) = self
+            .requests()?
+            .first_mut()
+            .and_then(|request| request.parts.first_mut())
+        else {
+            return Err(StoreError::Corrupt("missing agent system prompt".into()));
+        };
+        if system.same_policy(&head.content) {
+            return Ok(false);
+        }
+        head.content.clone_from(&system.text);
+        self.reindex();
+        Ok(true)
+    }
+
     pub(super) fn push(&mut self, mut request: ModelRequest) {
         if let Some(target) = self.target.get() {
             target.tag_batch(&mut request, self.shape.len());
@@ -253,9 +283,6 @@ impl History {
         reserved: &ReservedRequest,
         trigger: Option<crate::context_policy::cache::CutTrigger>,
     ) -> Result<u64, StoreError> {
-        if self.origin.is_some() && self.kept.is_empty() {
-            send_projection::tag_parent(&mut self.pending, store, reserved)?;
-        }
         let epoch = if trigger.is_some() || self.base.is_none() {
             let epoch = store.record_request_prefix(reserved, &self.pending, trigger)?;
             self.base = Some(
@@ -274,6 +301,17 @@ impl History {
             epoch
         };
         Ok(epoch)
+    }
+
+    /// The requests a seal would make the send read, without saving anything.
+    pub(super) fn unsealed_feed(&self) -> Arc<SavedFeed> {
+        Arc::new(SavedFeed {
+            target: Arc::default(),
+            plan: None,
+            origin: self.base.clone(),
+            live: Arc::new(self.pending.clone()),
+            shape: self.shape.clone(),
+        })
     }
 
     /// The saved prefix as a feed of quoted requests, for routes that stream their body.
@@ -417,12 +455,21 @@ impl SavedFeed {
         if self.target.get_or_init(|| origin.clone()) != &origin {
             return Err(StoreError::Stale);
         }
-        let plan = send_projection::Plan::scan(
-            &mut self.source(),
+        self.projected(
             target,
             &format!("{}:{}", store.session_id, store.journal_id()),
             contract,
-        )?;
+        )
+    }
+
+    /// The feed as `target` would read it; `scope` names the session journal.
+    pub(super) fn projected(
+        &self,
+        target: ReplayTarget,
+        scope: &str,
+        contract: &str,
+    ) -> Result<Arc<Self>, StoreError> {
+        let plan = send_projection::Plan::scan(&mut self.source(), target, scope, contract)?;
         let mut feed = Self {
             target: Arc::clone(&self.target),
             plan: Some(plan),

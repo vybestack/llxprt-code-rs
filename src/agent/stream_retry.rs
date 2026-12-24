@@ -9,6 +9,7 @@ impl Turn<'_> {
         context: (&SessionStore, &ReservedRequest, usize),
     ) -> Result<LlmResult, RoundFailure> {
         let (store, reserved, round) = context;
+        self.install_preview_sink(reserved.turn, round);
         if self.telemetry_round.replace(round) != round {
             self.telemetry_attempt.set(0);
         }
@@ -57,6 +58,13 @@ impl Turn<'_> {
                 self.observe_retry_epoch(store, epoch, trigger)?;
             }
             self.persist_observations(store, reserved)?;
+            // A failed try retracts its provisional previews before any
+            // reissue; a successful round commits exactly once.
+            if result.is_err() {
+                self.reset_preview_sink(reserved.turn, round);
+            } else {
+                self.commit_preview_sink(reserved.turn, round);
+            }
             if retried_unsent {
                 return result;
             }

@@ -182,6 +182,8 @@ pub struct ModelConfig {
     pub timeout: Option<std::time::Duration>,
     pub model_params: Option<ModelParams>,
     pub context_limit: Option<u64>,
+    /// Chat Completions SSE is opt-in via `ephemeralSettings.streaming: enabled`.
+    pub streaming_enabled: bool,
 }
 
 impl ModelConfig {
@@ -537,6 +539,7 @@ impl ModelConfig {
             max_output_tokens: profile.ephemeral.max_output_tokens,
             context_limit: profile.ephemeral.context_limit,
             model_params: Some(profile.model_params.clone()),
+            streaming_enabled: profile.ephemeral.streaming.as_deref() == Some("enabled"),
         })
     }
 }

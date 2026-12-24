@@ -18,6 +18,13 @@ pub(super) enum InputAccounting {
 }
 
 impl InputAccounting {
+    pub(super) fn contract_name(self) -> &'static str {
+        match self {
+            Self::Inclusive => "input_includes_cache_reads",
+            Self::Anthropic => "input_excludes_cache_reads_and_creation",
+        }
+    }
+
     fn observe(self, usage: &LlmUsage, call: Option<u64>) -> Observation {
         let (total, uncached, accounting) = match self {
             Self::Inclusive => (
@@ -156,11 +163,7 @@ impl ChatBackend for ObservedBackend {
     }
     fn request_contract(&self) -> Option<crate::telemetry::bounds::RequestContract> {
         let mut contract = self.inner.request_contract()?;
-        contract.input_accounting = match self.accounting {
-            InputAccounting::Inclusive => "input_includes_cache_reads",
-            InputAccounting::Anthropic => "input_excludes_cache_reads_and_creation",
-        }
-        .into();
+        contract.input_accounting = self.accounting.contract_name().into();
         Some(contract)
     }
     fn streams_response(&self) -> bool {
@@ -168,6 +171,22 @@ impl ChatBackend for ObservedBackend {
     }
     fn stream_interruption(&self) -> Option<usize> {
         self.inner.stream_interruption()
+    }
+    fn streaming_capability(&self) -> crate::preview::Capability {
+        self.inner.streaming_capability()
+    }
+    fn set_preview_sink(
+        &self,
+        sink: std::sync::Arc<std::sync::Mutex<crate::preview::PreviewSink>>,
+    ) {
+        self.inner.set_preview_sink(sink)
+    }
+
+    fn set_live_preview(
+        &self,
+        live: std::sync::Arc<dyn Fn(&crate::preview::PreviewEvent) + Send + Sync>,
+    ) {
+        self.inner.set_live_preview(live)
     }
 
     fn tool_error_prefix(&self) -> &'static str {

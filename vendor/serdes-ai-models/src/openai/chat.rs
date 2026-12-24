@@ -682,6 +682,25 @@ impl Model for OpenAIChatModel {
 
         Ok(Box::pin(parser))
     }
+
+    async fn request_stream_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        let response = self.post_records(feed, settings, params, true).await?;
+
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let detail = crate::response::transport_detail(response).await?;
+            return Err(self.handle_error_response(status, detail));
+        }
+
+        let parser = OpenAIStreamParser::new(crate::response::stream(response));
+
+        Ok(Box::pin(parser))
+    }
 }
 
 impl OpenAIChatModel {

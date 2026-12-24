@@ -58,6 +58,7 @@ pub use request_budget::{
     PER_PART_OVERHEAD_BYTES, PER_REQUEST_OVERHEAD_BYTES,
 };
 
+pub(crate) mod context_projection;
 pub(crate) mod malformed_tool_call;
 mod memory;
 mod one_command;
@@ -142,6 +143,8 @@ pub struct CodingAgent {
     max_rounds: usize,
     unattended: bool,
     allow_shell: bool,
+    /// Discussion policy: `true` advertises no tools and refuses every call.
+    tools_disabled: bool,
     secrets: Vec<String>,
     /// Profile prompt-notes passed to the system prompt (reasoning effort wording).
     pub prompt_notes: Option<String>,
@@ -149,7 +152,7 @@ pub struct CodingAgent {
     pub context_limit: Option<u64>,
     checkpoint_requested: bool,
     pub shell_timeouts: crate::tools::ShellTimeoutPolicy,
-    emitter: std::sync::Mutex<crate::transcript::Emitter>,
+    emitter: std::sync::Arc<std::sync::Mutex<crate::transcript::Emitter>>,
     profiler: Option<crate::memory_profile::Profiler>,
     cache_output: Option<crate::cache_output::Output>,
 }
@@ -164,6 +167,7 @@ use crate::transport::TransportFailure;
 pub(crate) use helpers::budget_notice;
 use helpers::{final_summary_request, refuse_over_budget, split_over_budget, tool_call_record};
 mod config;
+pub(crate) use config::agent_prompt;
 pub use config::{coding_system_prompt, round_limit_message};
 
 struct TurnUsage {
@@ -182,6 +186,41 @@ struct AttemptState {
     ids: std::collections::HashSet<String>,
     usage: TurnUsage,
     budget_exhausted: bool,
+}
+
+/// The system prompt and completed prior turns, ahead of the new prompt.
+fn history_requests(
+    system: &str,
+    history: &crate::session::HistoryCursor,
+    mut read_round: impl FnMut(usize, usize) -> Result<RoundRecord, crate::session::StoreError>,
+) -> Result<Vec<ModelRequest>, crate::session::StoreError> {
+    let mut requests = vec![system_request(system)];
+    for (turn_index, turn) in history.iter().enumerate() {
+        requests.push(user_request(&turn.prompt));
+        let mut summary_in_round = false;
+        for ordinal in 0..turn.round_count {
+            let round = read_round(turn_index, ordinal)?;
+            if !round.assistant.is_empty()
+                || !round.calls.is_empty()
+                || round.continuation.is_some()
+            {
+                requests.extend(persisted_round_requests(&round));
+            }
+            summary_in_round |= !turn.summary.is_empty() && round.assistant == turn.summary;
+        }
+        if !turn.summary.is_empty() && !summary_in_round {
+            let summary = LlmResult {
+                continuation: None,
+                thinking: String::new(),
+                text: turn.summary.clone(),
+                calls: Vec::new(),
+                finish_reason: None,
+                usage: Default::default(),
+            };
+            requests.push(assistant_request(&summary));
+        }
+    }
+    Ok(requests)
 }
 
 impl CodingAgent {
@@ -219,6 +258,7 @@ impl CodingAgent {
             max_rounds: MAX_TURN_ROUNDS,
             unattended: false,
             allow_shell,
+            tools_disabled: false,
             secrets: config.secret_values(),
             prompt_notes: None,
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
@@ -254,6 +294,7 @@ impl CodingAgent {
             max_rounds: MAX_TURN_ROUNDS,
             unattended: false,
             allow_shell,
+            tools_disabled: false,
             secrets: Vec::new(),
             prompt_notes: None,
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
@@ -285,6 +326,7 @@ impl CodingAgent {
             max_rounds: MAX_TURN_ROUNDS,
             unattended: false,
             allow_shell,
+            tools_disabled: false,
             secrets: Vec::new(),
             prompt_notes: None,
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
@@ -330,43 +372,29 @@ impl CodingAgent {
         self.backend.request_calls()
     }
 
+    fn system_prompt(&self) -> config::AgentPrompt {
+        agent_prompt(
+            &self.cwd,
+            self.prompt_notes.as_deref().unwrap_or(""),
+            self.allow_shell,
+            if self.tools_disabled {
+                Some(0)
+            } else {
+                self.max_tool_calls
+            },
+        )
+    }
+
     fn materialize_requests(
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<Vec<ModelRequest>, crate::session::StoreError> {
-        let mut requests = vec![system_request(&coding_system_prompt(
-            &self.cwd,
-            self.prompt_notes.as_deref().unwrap_or(""),
-            self.allow_shell,
-            self.max_tool_calls,
-        ))];
-        for (turn_index, history) in reserved.history.iter().enumerate() {
-            requests.push(user_request(&history.prompt));
-            let mut summary_in_round = false;
-            for ordinal in 0..history.round_count {
-                let round = reserved.history.read_round(store, turn_index, ordinal)?;
-                if !round.assistant.is_empty()
-                    || !round.calls.is_empty()
-                    || round.continuation.is_some()
-                {
-                    requests.extend(persisted_round_requests(&round));
-                }
-                summary_in_round |=
-                    !history.summary.is_empty() && round.assistant == history.summary;
-            }
-            if !history.summary.is_empty() && !summary_in_round {
-                let summary = LlmResult {
-                    continuation: None,
-                    thinking: String::new(),
-                    text: history.summary.clone(),
-                    calls: Vec::new(),
-                    finish_reason: None,
-                    usage: Default::default(),
-                };
-                requests.push(assistant_request(&summary));
-            }
-        }
+        let system = self.system_prompt();
+        let mut requests =
+            history_requests(&system.text, &reserved.history, |turn_index, ordinal| {
+                reserved.history.read_round(store, turn_index, ordinal)
+            })?;
         requests.push(user_request(&reserved.prompt));
         Ok(requests)
     }
@@ -505,7 +533,11 @@ impl Turn<'_> {
                 ..Default::default()
             },
         )?;
-        let mut tools = crate::tools::tool_specs(self.allow_shell);
+        let mut tools = if self.tools_disabled {
+            Vec::new()
+        } else {
+            crate::tools::tool_specs(self.allow_shell)
+        };
         if mission.is_some() {
             tools.retain(|tool| tool.name == "run_shell_command");
         }
@@ -643,14 +675,8 @@ impl Turn<'_> {
             &raw_text,
             tool_started.elapsed(),
         );
-        let scrubbed = crate::redact::scrub_secrets(&raw_text, &self.secrets);
         attempt.usage.total_calls += 1;
-        let text = crate::redact::truncate_utf8(scrubbed, body_budget);
-        let text = if notice.is_empty() {
-            text
-        } else {
-            format!("{text}\n\n{notice}")
-        };
+        let text = bounded_tool_output(&raw_text, &self.secrets, body_budget, &notice);
         // Pre-entry compaction (#39): a bulk tool result is admitted before it joins
         // the request list and the round, so neither the next provider request nor
         // the checkpointed transcript ever carries raw bulk bytes. The same ingress
@@ -823,6 +849,21 @@ impl RoundFailure {
             }
             _ => None,
         }
+    }
+}
+
+fn bounded_tool_output(
+    raw_text: &str,
+    secrets: &[String],
+    body_budget: usize,
+    notice: &str,
+) -> String {
+    let scrubbed = crate::redact::scrub_secrets(raw_text, secrets);
+    let text = crate::redact::truncate_utf8(scrubbed, body_budget);
+    if notice.is_empty() {
+        text
+    } else {
+        format!("{text}\n\n{notice}")
     }
 }
 

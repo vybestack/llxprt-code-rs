@@ -1,4 +1,23 @@
 # Vendored local patches on serdes-ai 0.2.6
+## Issue #455: Chat Completions record-feed streaming
+
+`Model::request_stream_records` is a new feed-based streaming entry; the default
+refuses it, and `OpenAIChatModel` implements it through `post_records(..., true)`
+with the OpenAI SSE parser. The parser now records `finish_reason` and `usage`
+(including `prompt_tokens_details.cached_tokens`), closes thinking parts on
+finish, defers part closes when a chunk carries both a delta and a finish
+reason, surfaces `delta.refusal` as `ModelError::ContentFiltered`, and emits a
+terminal `StreamComplete` only after every open part has closed. Each SSE data
+field can carry text, thinking and several tool calls, with or without a space
+after the colon. The parser queues all fragments before reading another line,
+binds each tool index to its ID and name, and leaves raw argument assembly to
+the consumer. Contradictory identities fail the stream. A separate usage chunk
+can follow the finish reason. The bounded reader marks the first response bytes
+for telemetry. A stream that
+ends without a terminal event yields no complete response. `StreamLike` is
+re-exported from the crate root so the host can consume the stream without a
+new dependency. Responses, Anthropic Messages and Codex are not changed here
+and stay round-only in the host.
 
 ## Model HTTP pool idle timeout
 
@@ -289,7 +308,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `4db2ab32ba416ab43dca5e5d0711a630f46932fa12f11ed420278576b313844d`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `269df503987e2c2e3e717ee8b757f69f01ccef16db3f7efc8908a73508b3e918`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:

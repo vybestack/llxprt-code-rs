@@ -74,6 +74,7 @@ fn config(addr: std::net::SocketAddr) -> ModelConfig {
         timeout: None,
         model_params: None,
         context_limit: None,
+        streaming_enabled: false,
     }
 }
 

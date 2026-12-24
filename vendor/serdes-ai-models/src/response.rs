@@ -92,6 +92,9 @@ fn stream_bounded(
             }
             match inner.next().await {
                 Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        crate::telemetry::first_body();
+                    }
                     let next = total.checked_add(chunk.len());
                     match next {
                         Some(next) if next <= limit => Some((Ok(chunk), (inner, next, false))),

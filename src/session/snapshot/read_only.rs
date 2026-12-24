@@ -1,11 +1,20 @@
-//! Read-only manifest selection. Rendering happens after the shared lock is released.
+//! Read-only manifest selection. The shared lock lasts as long as the returned view.
 use super::*;
 
-pub(in crate::session) fn read_transcript(
+/// A verified view of one journal, opened without creating or repairing any file.
+pub(in crate::session) struct SharedRead {
+    pub head: journal::Head,
+    pub dir: openat::Dir,
+    pub loaded: LoadedStore,
+    /// Holds the shared lock while the view is alive.
+    _lock: std::fs::File,
+}
+
+pub(in crate::session) fn open_shared(
     session: &SessionId,
     root: &Path,
     id: Option<&str>,
-) -> Result<JournalTranscript, StoreError> {
+) -> Result<SharedRead, StoreError> {
     let config = crate::tools::open_root(root).map_err(StoreError::Io)?;
     let sessions = config
         .sub_dir("code-rs-sessions")
@@ -27,7 +36,6 @@ pub(in crate::session) fn read_transcript(
             Err(_) => return Err(StoreError::Lock("read lock failed".into())),
         }
     }
-    let _guard = SessionFileLock(&file);
     let (head, dir) = journal::select(&dir, &session.id, id)?;
     let manifest = read_manifest(&dir)?
         .ok_or_else(|| StoreError::Corrupt("session manifest is missing".into()))?;
@@ -43,7 +51,7 @@ pub(in crate::session) fn read_transcript(
                 false,
             )?;
             let frontier = &candidate.loaded.sidecar_frontier;
-            ledger::audit_through(
+            ledger::verify_through(
                 &dir,
                 &frontier.ledger,
                 &frontier.root.provider,
@@ -59,16 +67,32 @@ pub(in crate::session) fn read_transcript(
         }
         Err(ReplayError::Sidecar(error)) => return Err(error),
     };
-    let (state, frontier) = loaded.materialize(&dir)?;
+    Ok(SharedRead {
+        head,
+        dir,
+        loaded,
+        _lock: file,
+    })
+}
+
+pub(in crate::session) fn read_transcript(
+    session: &SessionId,
+    root: &Path,
+    id: Option<&str>,
+) -> Result<JournalTranscript, StoreError> {
+    let read = open_shared(session, root, id)?;
+    let (state, frontier) = read.loaded.materialize(&read.dir)?;
     validate_frontier(&state, &frontier)?;
     for row in &frontier.branches {
-        log::round_archive::audit_branch(&dir, row.branch, &row.rounds)?;
+        log::round_archive::audit_branch(&read.dir, row.branch, &row.rounds)?;
     }
-    let dir = head.path(&root.join("code-rs-sessions").join(&session.id));
+    let dir = read
+        .head
+        .path(&root.join("code-rs-sessions").join(&session.id));
     Ok(JournalTranscript {
         state,
-        journal_id: head.id,
-        generation: head.generation,
+        journal_id: read.head.id,
+        generation: read.head.generation,
         dir,
     })
 }

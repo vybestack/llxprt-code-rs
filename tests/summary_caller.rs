@@ -20,6 +20,7 @@ fn reply(text: &str, calls: Vec<Value>, finish: &str) -> Value {
 
 struct Fixture {
     requests: Arc<Mutex<Vec<Value>>>,
+    first_request: Arc<std::sync::OnceLock<Instant>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<loopback::Server<()>>,
     address: std::net::SocketAddr,
@@ -33,12 +34,15 @@ impl Fixture {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let recorded = requests.clone();
+        let first_request = Arc::new(std::sync::OnceLock::new());
+        let first = first_request.clone();
         let stopping = stop.clone();
         let thread = loopback::spawn(listener, move |listener| {
             listener.set_nonblocking(true).unwrap();
             while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        first.get_or_init(Instant::now);
                         let mut header = Vec::new();
                         while !header.ends_with(b"\r\n\r\n") {
                             let mut byte = [0];
@@ -83,6 +87,7 @@ impl Fixture {
         });
         Self {
             requests,
+            first_request,
             stop,
             thread: Some(thread),
             address,
@@ -102,7 +107,7 @@ struct Run {
     requests: Vec<Value>,
     state: Value,
     workspace: tempfile::TempDir,
-    elapsed: Duration,
+    elapsed_from_request: Option<Duration>,
     exit: i32,
 }
 
@@ -132,7 +137,6 @@ fn run_with_round_limit(replies: Vec<Value>, budget: u32, flags: &[&str], rounds
     // Isolated dummy profile/config and no ambient proxies or auth/profile switches.
     // This matches the existing compiled deadline fixtures; production is unchanged.
     command.env_clear();
-    let started = Instant::now();
     let output = command
         .env("LLXPRT_CONFIG_HOME", workspace.path())
         .args([
@@ -149,7 +153,8 @@ fn run_with_round_limit(replies: Vec<Value>, budget: u32, flags: &[&str], rounds
         .args(["-p", "bounded summary caller proof"])
         .output()
         .unwrap();
-    let elapsed = started.elapsed();
+    // Count both requests and process exit, excluding startup and session creation.
+    let elapsed_from_request = fixture.first_request.get().map(Instant::elapsed);
     let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(
             "{error}: stdout={} stderr={}",
@@ -172,7 +177,7 @@ fn run_with_round_limit(replies: Vec<Value>, budget: u32, flags: &[&str], rounds
         requests,
         state,
         workspace,
-        elapsed,
+        elapsed_from_request,
         exit: output.status.code().unwrap(),
     }
 }
@@ -407,7 +412,8 @@ fn budget_followup_shares_the_turn_deadline_and_preserves_prefix() {
     assert_eq!(run.exit, 6);
     assert_eq!(run.output["error"]["code"], "turn-time-exhausted");
     assert_eq!(run.requests.len(), 2);
-    assert!(run.elapsed < Duration::from_secs(3), "{:?}", run.elapsed);
+    let elapsed = run.elapsed_from_request.unwrap();
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     assert_answered_batch(
         run.requests[1]["messages"].as_array().unwrap(),
         &["unknown", "write"],

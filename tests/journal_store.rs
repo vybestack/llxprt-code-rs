@@ -117,44 +117,61 @@ fn inventory(dir: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
     rows
 }
 
-/// A format-12 session laid out as format 12 wrote it. `padding` grows the snapshot, which
-/// format 12 allowed up to about 36 MiB.
-fn format_12_session(root: &std::path::Path, id: &SessionId, padding: usize) -> std::path::PathBuf {
+/// Only the version probes may be needed to reject a foreign session.
+fn foreign_session(
+    root: &std::path::Path,
+    id: &SessionId,
+    version: u32,
+    padding: usize,
+) -> std::path::PathBuf {
     let dir = root.join("code-rs-sessions").join(&id.id);
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
     fs::write(
         dir.join("session.manifest.json"),
-        serde_json::json!({"format_version":12,"current":{"snapshot":"snapshot-old.json"}})
+        serde_json::json!({"format_version":version,"current":{"snapshot":"snapshot-old.json"}})
             .to_string(),
     )
     .unwrap();
     fs::write(
         dir.join("snapshot-old.json"),
-        serde_json::json!({"state":{"version":12,"padding":"p".repeat(padding)}}).to_string(),
+        serde_json::json!({"state":{"version":version,"padding":"p".repeat(padding)}}).to_string(),
     )
     .unwrap();
     dir
 }
 
-fn assert_refused_unchanged(root: &std::path::Path, id: &SessionId, dir: &std::path::Path) {
+fn assert_refused_unchanged(
+    root: &std::path::Path,
+    id: &SessionId,
+    dir: &std::path::Path,
+    version: u32,
+) {
     let before = inventory(dir);
     assert!(
-        matches!(SessionStore::load_at(id, root), Err(StoreError::UnsupportedFormat{found}) if found == 12)
+        matches!(SessionStore::load_at(id, root), Err(StoreError::UnsupportedFormat{found}) if found == version)
     );
     assert!(
-        matches!(SessionStore::read_transcript_at(id, root), Err(StoreError::UnsupportedFormat{found}) if found == 12)
+        matches!(SessionStore::read_transcript_at(id, root), Err(StoreError::UnsupportedFormat{found}) if found == version)
     );
     assert_eq!(before, inventory(dir));
 }
 
 #[test]
-fn format_12_refusal_leaves_tree_unchanged() {
-    assert_eq!(STORE_VERSION, 13);
+fn format_13_refusal_leaves_tree_unchanged() {
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::fresh();
-    let dir = format_12_session(root.path(), &id, 0);
-    assert_refused_unchanged(root.path(), &id, &dir);
+    let dir = foreign_session(root.path(), &id, 13, 0);
+    assert_refused_unchanged(root.path(), &id, &dir, 13);
+    assert_eq!(STORE_VERSION, 14);
+}
+
+#[test]
+fn format_12_refusal_leaves_tree_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SessionId::fresh();
+    let dir = foreign_session(root.path(), &id, 12, 0);
+    assert_refused_unchanged(root.path(), &id, &dir, 12);
 }
 
 /// Format 12 snapshots could exceed format 13's own 256 KiB snapshot limit. Such a
@@ -163,6 +180,6 @@ fn format_12_refusal_leaves_tree_unchanged() {
 fn large_format_12_snapshot_is_refused_not_reported_corrupt() {
     let root = tempfile::tempdir().unwrap();
     let id = SessionId::fresh();
-    let dir = format_12_session(root.path(), &id, 4 * 1024 * 1024);
-    assert_refused_unchanged(root.path(), &id, &dir);
+    let dir = foreign_session(root.path(), &id, 12, 4 * 1024 * 1024);
+    assert_refused_unchanged(root.path(), &id, &dir, 12);
 }

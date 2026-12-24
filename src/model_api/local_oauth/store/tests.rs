@@ -191,3 +191,29 @@ fn multiple_processes_serialize_complete_updates() {
         b"20"
     );
 }
+#[test]
+fn presence_is_read_only_and_rejects_symlink_tokens() {
+    let root = root();
+    let path = path(&root);
+    assert!(!presence(&path).unwrap());
+    assert!(!path.join("oauth").exists());
+
+    std::fs::create_dir(path.join("oauth")).unwrap();
+    std::fs::set_permissions(path.join("oauth"), Permissions::from_mode(0o700)).unwrap();
+    let external = root.path().join("external-token");
+    std::fs::write(&external, b"synthetic token marker").unwrap();
+    symlink(external, path.join("oauth/codex.json")).unwrap();
+    assert!(presence(&path).is_err());
+}
+
+#[test]
+fn logout_removes_only_valid_local_state_and_is_idempotent() {
+    let root = root();
+    let path = path(&root);
+    let store = LockedStore::open(&path).unwrap();
+    assert!(!store.remove().unwrap());
+    store.write(b"synthetic fake token").unwrap();
+    assert!(store.remove().unwrap());
+    assert!(!store.remove().unwrap());
+    assert_eq!(store.read().unwrap(), None);
+}

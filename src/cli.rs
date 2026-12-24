@@ -18,8 +18,8 @@ use clap::Parser;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-mod run;
-pub use run::run_profiled;
+pub(crate) mod run;
+pub use run::{run_discussion, run_profiled};
 
 /// Read-only capability document. This build loads only the current store format.
 pub fn session_state_versions() -> serde_json::Value {
@@ -167,6 +167,12 @@ pub struct Args {
     /// Print the resolved layered settings JSON and exit without constructing a backend.
     #[arg(long)]
     pub print_config: bool,
+
+    /// UI turn resolution: an in-memory profile resolved from a
+    /// saved connection/profile target and validated overrides.
+    /// Set only by `ui::run_turn`; never a CLI flag.
+    #[arg(skip)]
+    pub ui_pinned_profile: Option<crate::profile::Profile>,
 }
 
 /// Validate CLI-provided limits without resolving a profile or any other settings layer.
@@ -220,7 +226,10 @@ pub(crate) fn resolve_settings(args: &Args) -> Result<Settings, AppError> {
     resolve_settings_in(args, &root)
 }
 
-fn resolve_settings_in(args: &Args, root: &std::path::Path) -> Result<Settings, AppError> {
+pub(crate) fn resolve_settings_in(
+    args: &Args,
+    root: &std::path::Path,
+) -> Result<Settings, AppError> {
     use crate::settings::{self, SettingsBudgets, SettingsLayer, SettingsLayers, SettingsProvider};
     let profile = resolve_profile(args, root)?;
     let profile_max = match profile.ephemeral.max_tool_calls_per_prompt {

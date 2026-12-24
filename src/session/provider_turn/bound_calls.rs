@@ -153,13 +153,7 @@ impl SessionStore {
     pub(crate) fn calibration_pairs(&self) -> Result<Vec<CalibrationPair>, StoreError> {
         self.locked(|| {
             self.with_loaded(|loaded| {
-                let rows: Vec<Observation> = loaded
-                    .sidecar_frontier
-                    .root
-                    .provider
-                    .get(&self.dir, "observations")?
-                    .unwrap_or_default();
-                Ok(rows.into_iter().map(|r| r.pair).collect())
+                calibration_pairs_in(&self.dir, &loaded.sidecar_frontier.root.provider)
             })
         })
     }
@@ -169,24 +163,39 @@ impl SessionStore {
     ) -> Result<Option<AdmittedCall>, StoreError> {
         self.locked(|| {
             self.with_loaded(|loaded| {
-                let idx = &loaded.sidecar_frontier.root.provider;
-                let Some(anchor) = idx
-                    .get::<Option<Anchor>>(&self.dir, ("anchor", branch_id))?
-                    .flatten()
-                else {
-                    return Ok(None);
-                };
-                let fact = index::at(&self.dir, idx, branch_id, anchor.ordinal)?;
-                let reply = fact.reply(&self.dir)?;
-                Ok(Some(AdmittedCall {
-                    contract_hash: fact.intent.contract_hash,
-                    request_hash: fact.intent.request_hash,
-                    reported_input: anchor.reported,
-                    input_tokens: anchor.input,
-                    output_tokens: anchor.output,
-                    reply,
-                }))
+                admitted_call_in(&self.dir, &loaded.sidecar_frontier.root.provider, branch_id)
             })
         })
     }
+}
+
+pub(in crate::session) fn calibration_pairs_in(
+    dir: &openat::Dir,
+    index: &pages::Index,
+) -> Result<Vec<CalibrationPair>, StoreError> {
+    let rows: Vec<Observation> = index.get(dir, "observations")?.unwrap_or_default();
+    Ok(rows.into_iter().map(|r| r.pair).collect())
+}
+
+pub(in crate::session) fn admitted_call_in(
+    dir: &openat::Dir,
+    idx: &pages::Index,
+    branch_id: &str,
+) -> Result<Option<AdmittedCall>, StoreError> {
+    let Some(anchor) = idx
+        .get::<Option<Anchor>>(dir, ("anchor", branch_id))?
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let fact = index::at(dir, idx, branch_id, anchor.ordinal)?;
+    let reply = fact.reply(dir)?;
+    Ok(Some(AdmittedCall {
+        contract_hash: fact.intent.contract_hash,
+        request_hash: fact.intent.request_hash,
+        reported_input: anchor.reported,
+        input_tokens: anchor.input,
+        output_tokens: anchor.output,
+        reply,
+    }))
 }

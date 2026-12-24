@@ -3,7 +3,9 @@ use super::*;
 impl CodingAgent {
     /// Enable selected live transcript categories. Readable thinking is always enabled.
     pub fn with_emission(mut self, categories: Vec<crate::transcript::Emit>) -> Self {
-        self.emitter = std::sync::Mutex::new(crate::transcript::Emitter::new(categories));
+        self.emitter = std::sync::Arc::new(std::sync::Mutex::new(crate::transcript::Emitter::new(
+            categories,
+        )));
         self
     }
 
@@ -14,10 +16,10 @@ impl CodingAgent {
         rounds: &[RoundRecord],
         reply: &LlmResult,
     ) -> Result<(), AgentError> {
-        self.emitter
-            .lock()
-            .expect("transcript mutex poisoned")
-            .response(reserved.turn, rounds.len() + 1, reply, &self.secrets)
+        let mut emitter = self.emitter.lock().expect("transcript mutex poisoned");
+        let round = rounds.len() + 1;
+        emitter
+            .response(reserved.turn, round, reply, &self.secrets)
             .map_err(|error| self.dead(store, reserved, "transcript", &error.to_string(), rounds))
     }
 

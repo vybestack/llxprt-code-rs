@@ -148,8 +148,11 @@ const CONTRACT: &str = "host_render_contract";
 /// It can delimit continuity but cannot itself authorize private replay.
 pub(super) fn tag_parent(
     tail: &mut [ModelRequest],
-    store: &crate::session::SessionStore,
     reserved: &crate::session::ReservedRequest,
+    last_call: impl FnOnce(
+        &str,
+    )
+        -> Result<Option<crate::session::provider_turn::AdmittedCall>, StoreError>,
 ) -> Result<(), StoreError> {
     let Some(parent) = reserved.history.last() else {
         return Ok(());
@@ -165,7 +168,7 @@ pub(super) fn tag_parent(
             .iter()
             .all(|part| matches!(part, ModelResponsePart::Text(_)))
     {
-        if let Some(call) = store.last_admitted_call(&parent.branch_id)? {
+        if let Some(call) = last_call(&parent.branch_id)? {
             response.vendor_details = Some(serde_json::json!({(CONTRACT):call.contract_hash}));
         }
     }
