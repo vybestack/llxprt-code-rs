@@ -1,0 +1,163 @@
+//! Runtime exec child lifecycle: bounded waiting, SIGTERM/SIGKILL
+//! termination, and termination evidence from `top`.
+//!
+//! A dead runtime client, a closed pipe, or a released lock is not proof
+//! the worker stopped. Termination is verified only when `top` lists exactly
+//! the container init and its idle command.
+
+use crate::Record;
+use std::process::Child;
+use std::time::{Duration, Instant};
+
+/// Wait up to `timeout` for the child to exit. Returns the exit
+/// code, or `None` if still running at the deadline.
+pub fn wait_bounded(child: &mut Child, timeout: Duration) -> Option<i32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// SIGTERM the child, wait `grace`, then SIGKILL and wait briefly.
+/// This kills the runtime client; it does not by itself prove the
+/// worker stopped. Callers must follow with `verify_terminated`.
+pub fn terminate(child: &mut Child, grace: Duration) {
+    let pid = child.id() as i32;
+    kill_pid(pid, 15); // SIGTERM
+    if wait_bounded(child, grace).is_some() {
+        return;
+    }
+    kill_pid(pid, 9); // SIGKILL
+    let _ = wait_bounded(child, Duration::from_secs(5));
+}
+
+fn kill_pid(pid: i32, signal: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        kill(pid, signal);
+    }
+}
+
+/// Longest to wait for an exited exec to leave the process table.
+const SETTLE: Duration = Duration::from_secs(5);
+/// The managed image's `CMD`, run under its init.
+const IDLE: &str = "sleep infinity";
+
+/// Verify termination from the runtime's process inventory. Any failure to
+/// obtain or parse the inventory is unconfirmed.
+pub fn verify_terminated(
+    runtime: &dyn crate::runtime::Runtime,
+    record: &Record,
+) -> Result<(), String> {
+    let unconfirmed = |what: &str| {
+        format!(
+            "container-interrupted: {what} in container {}; termination unconfirmed",
+            record.container_id
+        )
+    };
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let out = runtime
+            .run(&["top", &record.container_id])
+            .map_err(|_| unconfirmed("runtime top failed"))?;
+        if only_idle_init(&String::from_utf8_lossy(&out.stdout)) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(unconfirmed("unexpected processes remain"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Docker and Podman differ in columns, but both name `PID` and `PPID` and
+/// put the command last.
+fn only_idle_init(table: &str) -> bool {
+    let mut lines = table.lines();
+    let header: Vec<&str> = lines.next().unwrap_or("").split_whitespace().collect();
+    let column = |name: &str| header.iter().position(|field| *field == name);
+    let (Some(pid), Some(ppid), Some(command)) = (
+        column("PID"),
+        column("PPID"),
+        column("CMD").or_else(|| column("COMMAND")),
+    ) else {
+        return false;
+    };
+    let rows: Vec<(&str, &str, String)> = lines
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            Some((
+                *fields.get(pid)?,
+                *fields.get(ppid)?,
+                fields.get(command..)?.join(" "),
+            ))
+        })
+        .collect();
+    let [first, second] = rows.as_slice() else {
+        return false;
+    };
+    let pair = |init: &(&str, &str, String), idle: &(&str, &str, String)| {
+        init.2.ends_with(&format!("tini -- {IDLE}")) && idle.1 == init.0 && idle.2 == IDLE
+    };
+    pair(first, second) || pair(second, first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn wait_bounded_returns_exit_code() {
+        let mut child = Command::new("true").spawn().unwrap();
+        assert_eq!(wait_bounded(&mut child, Duration::from_secs(5)), Some(0));
+    }
+
+    #[test]
+    fn wait_bounded_times_out_on_live_child() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        assert_eq!(wait_bounded(&mut child, Duration::from_millis(50)), None);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn terminate_kills_a_live_child() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        terminate(&mut child, Duration::from_secs(5));
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn terminate_is_noop_on_exited_child() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let _ = child.wait();
+        terminate(&mut child, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn inventory_accepts_only_the_init_and_idle_command() {
+        // Captured from `docker top` on a managed environment.
+        let idle = "UID   PID    PPID   C  STIME  TTY  TIME      CMD\n\
+                    10001 60543  60520  0  02:47  ?    00:00:00  /usr/bin/tini -- sleep infinity\n\
+                    10001 60554  60543  0  02:47  ?    00:00:00  sleep infinity\n";
+        assert!(only_idle_init(idle));
+        let busy = format!("{idle}10001 60999 60520 0 02:48 ? 00:00:00 sleep 30\n");
+        assert!(!only_idle_init(&busy));
+        assert!(!only_idle_init(""));
+    }
+
+    // verify_terminated needs a real runtime; covered by the
+    // opt-in Docker integration test in tests/attach_docker.rs.
+}

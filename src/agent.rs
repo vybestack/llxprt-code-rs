@@ -153,8 +153,54 @@ pub struct CodingAgent {
     emitter: std::sync::Mutex<crate::transcript::Emitter>,
     profiler: Option<crate::memory_profile::Profiler>,
     cache_output: Option<crate::cache_output::Output>,
+    /// Container selection for this agent, if any. `None` is the local
+    /// path: no registry, lease, helper, or runtime access.
+    container: Option<ContainerSelection>,
+    /// Live attachment for the current turn, if attached.
+    container_attachment: std::cell::RefCell<Option<container::WorkerAttachment>>,
 }
 
+/// A live container turn: the pinned registry record and its held lease.
+#[derive(Clone)]
+struct ContainerSelection {
+    record: container::RegistryRecord,
+    lease: std::sync::Arc<container::Lease>,
+}
+
+impl CodingAgent {
+    /// Run this agent's tools in the leased environment. Shell stays
+    /// enabled only when both the host flag and the grant allow it.
+    pub(crate) fn with_container(
+        mut self,
+        record: container::RegistryRecord,
+        lease: std::sync::Arc<container::Lease>,
+    ) -> CodingAgent {
+        self.allow_shell &= record.grants.iter().any(|g| g == "run_shell_command");
+        self.container = Some(ContainerSelection { record, lease });
+        self
+    }
+
+    /// Tool specs for advertisement: host policy intersected with
+    /// container grants when a container is selected.
+    pub(crate) fn advertised_tools(&self) -> Vec<crate::tools::ToolSpec> {
+        match &self.container {
+            Some(selection) => {
+                container::effective_specs(self.allow_shell, &selection.record.grants)
+            }
+            None => crate::tools::tool_specs(self.allow_shell),
+        }
+    }
+
+    /// Guest cwd shown to the model in container mode.
+    fn prompt_cwd(&self) -> &std::path::Path {
+        match self.container {
+            Some(_) => std::path::Path::new("/workspace"),
+            None => &self.cwd,
+        }
+    }
+}
+
+pub mod container;
 mod emission;
 mod history;
 use history::{History, SendView};
@@ -225,6 +271,8 @@ impl CodingAgent {
             emitter: Default::default(),
             profiler: None,
             cache_output: None,
+            container: None,
+            container_attachment: Default::default(),
         })
     }
 
@@ -260,6 +308,8 @@ impl CodingAgent {
             emitter: Default::default(),
             profiler: None,
             cache_output: None,
+            container: None,
+            container_attachment: Default::default(),
         })
     }
 
@@ -291,6 +341,8 @@ impl CodingAgent {
             emitter: Default::default(),
             profiler: None,
             cache_output: None,
+            container: None,
+            container_attachment: Default::default(),
         }
     }
 
@@ -330,7 +382,7 @@ impl CodingAgent {
 
     pub(crate) fn system_message(&self) -> ModelRequest {
         system_request(&coding_system_prompt(
-            &self.cwd,
+            self.prompt_cwd(),
             self.prompt_notes.as_deref().unwrap_or(""),
             self.allow_shell,
             self.max_tool_calls,
@@ -527,6 +579,52 @@ impl Turn<'_> {
         self.restore_calibration(store)
             .map_err(AgentError::from_store)?;
         let mission = self.mission_command(store, reserved)?.map(str::to_owned);
+        // Attach once, before any model request. Failure ends the turn
+        // before dispatch; there is no local fallback.
+        if let Some(selection) = &self.container {
+            let attachment =
+                container::WorkerAttachment::attach(&selection.lease, &selection.record)
+                    .map_err(|e| self.container_failure(store, reserved, e))?;
+            self.container_attachment.replace(Some(attachment));
+        }
+        let result = self.run_turn(store, reserved, mission);
+        let Some(attachment) = self.container_attachment.take() else {
+            return result;
+        };
+        // A failed turn keeps its own error; an unconfirmed close still
+        // leaves the helper's quarantine marker behind.
+        match (attachment.close(), result) {
+            (Err(error), Ok(_)) => {
+                let active = self.active(store, reserved);
+                let (store, reserved) = active.pair();
+                Err(self.container_failure(store, reserved, error))
+            }
+            (_, result) => result,
+        }
+    }
+
+    fn container_failure(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        error: container::ContainerError,
+    ) -> AgentError {
+        self.dead_coded(
+            store,
+            reserved,
+            error.envelope_code(),
+            error.code(),
+            &error.to_string(),
+            &[],
+        )
+    }
+
+    fn run_turn(
+        &self,
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        mission: Option<String>,
+    ) -> Result<CompletedRun, AgentError> {
         let requests = self.preflight_recovery(store, reserved)?;
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
@@ -538,7 +636,7 @@ impl Turn<'_> {
                 ..Default::default()
             },
         )?;
-        let mut tools = crate::tools::tool_specs(self.allow_shell);
+        let mut tools = self.advertised_tools();
         if mission.is_some() {
             tools.retain(|tool| tool.name == "run_shell_command");
         }
@@ -659,7 +757,7 @@ impl Turn<'_> {
             remaining_output.saturating_sub(notice.len().saturating_add(2))
         };
         let tool_started = std::time::Instant::now();
-        let (ok, raw_text) = self.dispatch_recorded(config, call, parsed, body_budget);
+        let (ok, raw_text) = self.dispatch_recorded(config, call, parsed, body_budget)?;
         self.observe_tool(
             attempt.rounds.len() + 1,
             call,
@@ -786,6 +884,11 @@ enum ToolCallFailure {
     Session(crate::session::StoreError),
     Invalid(String),
     OutputCap,
+    /// Container execution evidence was lost: fail the turn with
+    /// `container-interrupted`, never convert it into a tool result.
+    Interrupted(String),
+    /// The turn deadline cancelled a container call.
+    TurnTime,
 }
 
 enum RoundFailure {

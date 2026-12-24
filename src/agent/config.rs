@@ -119,6 +119,7 @@ impl super::CodingAgent {
                 max_shell_output: self.output_caps.shell,
                 timeouts: self.shell_timeouts,
                 allow_shell: shell_on,
+                guest_env: Vec::new(),
             },
         })
     }

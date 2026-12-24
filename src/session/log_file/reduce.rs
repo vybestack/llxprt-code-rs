@@ -33,6 +33,7 @@ pub(super) struct Turn {
     pub retry: Option<SendIntent>,
     phase: Phase,
     pub policy: Option<Policy>,
+    pub container: Option<ContainerBinding>,
     pub context: super::ContextState,
     telemetry: bool,
     stopped: bool,
@@ -77,6 +78,7 @@ impl Store {
             retry: None,
             phase: Phase::Prompt,
             policy: None,
+            container: s.container,
             context: self.head.context.clone(),
             telemetry: false,
             stopped: false,
@@ -417,6 +419,7 @@ impl Turn {
     pub fn advance(&self, previous: &Head, pos: Offset, completed: bool) -> Result<Head> {
         let mut head = previous.clone();
         head.context = self.context.clone();
+        head.container = self.container.clone();
         head.seed_tip = None;
         head.active_tip = Some(pos);
         if completed {

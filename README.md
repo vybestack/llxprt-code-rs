@@ -85,12 +85,30 @@ Design constraints kept on purpose, and why:
   a different cwd are rejected (`cwd-mismatch`) so a replayed/branched turn can
   never drift into another directory. A brand-new session is pinned before any tool runs.
 
+## Container execution
+
+`--container NAME` runs the agent's tools in a persistent local Docker or Podman
+environment managed by `llxprt-env`. Model access, credentials and the session journal
+stay on the host. To build and install the agent, `llxprt-env` and the Linux worker into
+one prefix:
+
+```sh
+scripts/container-install.sh --prefix "$HOME/opt/llxprt-container" --engine docker
+scripts/container-acceptance.py --prefix "$HOME/opt/llxprt-container" --engine docker
+```
+
+The second command checks the installation against the engine without calling a model.
+See [container execution](docs/container-execution.md) for requirements, network use,
+operation, failure diagnosis and upgrades.
+
 ## Shell risk
 
 The `run_shell_command` tool is **disabled by default**. When enabled with
 `--allow-shell`, the model may run arbitrary shell commands with your user privileges in the
 project `--cwd` (bounded output and timeout, nonzero exit returned to the model). This is
-real code execution. Enable it only when you trust both the prompt and the model. The runner
+real code execution. With `--container`, the command runs in the guest instead; see
+[container execution](docs/container-execution.md). Enable it only when you trust both the
+prompt and the model. The runner
 terminates the process group it creates, but a child that deliberately calls `setsid` can detach
 and outlive that group. This is not descendant containment or a sandbox. Use a container or VM
 when the command or generated build is untrusted. The parity `dsflash` scenarios opt in
@@ -194,7 +212,7 @@ Example success object:
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[15]}
+# {"session_state_versions":[18]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading
@@ -216,7 +234,7 @@ Keep `session::STORE_VERSION` and the file header version in sync. Bump both
 for incompatible layout changes. `tests/session_format_guard.rs` pins the
 storage sources including the framed log codecs, context, reasoning and
 telemetry. The guard deliberately detects even compatible source changes.
-This build reads and writes **format 15**. Use a matching build to open an
+This build reads and writes **format 18**. Use a matching build to open an
 older session or start a new one. There is no migration on open.
 
 ## `--session` and `--turn` semantics (documented current behavior)

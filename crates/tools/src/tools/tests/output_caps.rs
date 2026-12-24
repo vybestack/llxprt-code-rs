@@ -1,5 +1,5 @@
 use super::{run, tool_specs};
-use crate::tools::output_limits::{MAX_SHELL_OUTPUT_DEFAULT, MAX_TOOL_OUTPUT_DEFAULT};
+use crate::output_limits::{MAX_SHELL_OUTPUT_DEFAULT, MAX_TOOL_OUTPUT_DEFAULT};
 use serde_json::json;
 
 #[test]

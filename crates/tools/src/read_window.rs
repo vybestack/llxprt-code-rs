@@ -22,7 +22,10 @@ const FLOOR_MARGIN_DIVISOR: usize = 8;
 /// recipe beside the body, so the offered window must leave room for that framing; 512
 /// plus the worst realistic framing stays below 1024.
 const REFETCH_VERBATIM_MAX: usize = 512;
-use crate::tools::WorkspaceCap;
+use crate::tools::{
+    arg_str, arg_u64, drain_bytes, ensure_parent_dir_read, open_regular_at, resolve_comps, ws_root,
+    WorkspaceCap, MAX_FILE_BYTES,
+};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom};
@@ -30,20 +33,20 @@ use std::io::{Seek, SeekFrom};
 const CUT_MARKER: &str = "...";
 
 /// The effective per-call read bound plus the cause of any clamp (issue 125).
-pub(super) struct ReadLimits {
+pub(crate) struct ReadLimits {
     /// Effective bound on the whole model-visible read result.
-    pub(super) max_output: usize,
+    pub(crate) max_output: usize,
     /// Active digest admission floor; re-fetch windows stay strictly under it.
-    pub(super) digest_size_floor: usize,
+    pub(crate) digest_size_floor: usize,
     /// Configured per-result output cap (`ToolConfig::max_output_bytes`): the recipe's
     /// window must also be deliverable inside it, not merely under the floor.
-    pub(super) config_output: usize,
+    pub(crate) config_output: usize,
     /// The caller's explicit `max_output_bytes` as a window bound, when one was passed.
-    pub(super) requested_window: Option<usize>,
+    pub(crate) requested_window: Option<usize>,
 }
 
 /// A window guaranteed to stay under the digest admission floor.
-pub(super) fn safe_window(floor: usize) -> usize {
+pub(crate) fn safe_window(floor: usize) -> usize {
     floor.saturating_sub(floor / FLOOR_MARGIN_DIVISOR).max(1)
 }
 
@@ -51,7 +54,7 @@ pub(super) fn safe_window(floor: usize) -> usize {
 /// re-fetch is never digested on the way back in), at or below [`REFETCH_VERBATIM_MAX`]
 /// so the bulk seam's fixed threshold cannot digest the re-framed result either, and
 /// deliverable inside the configured per-result cap.
-pub(super) fn recipe_window(floor: usize, config_output: usize) -> usize {
+pub(crate) fn recipe_window(floor: usize, config_output: usize) -> usize {
     safe_window(floor)
         .min(config_output)
         .clamp(1, REFETCH_VERBATIM_MAX)
@@ -61,7 +64,7 @@ pub(super) fn recipe_window(floor: usize, config_output: usize) -> usize {
 /// know the original path or the caller's cap, so the instruction names the parameters and
 /// the safe window. A pure function of the floor, so checkpoint and finalize
 /// re-derivations of the same record stay byte-identical.
-pub(crate) fn digest_re_fetch_line(floor: usize) -> String {
+pub fn digest_re_fetch_line(floor: usize) -> String {
     let safe = safe_window(floor).clamp(1, REFETCH_VERBATIM_MAX);
     format!(
         "re-fetch: read_file windows of at most {safe} bytes via {{\"path\":...,\"offset\":...,\"max_output_bytes\":{safe}}}"
@@ -224,7 +227,7 @@ fn render_body(
 /// from the window numbers, and the assembled total is checked against `max_output`,
 /// degrading to the short truncated header (and refusing, when a recipe is required)
 /// rather than emitting a frame the per-result truncate would cut mid-recipe.
-pub(super) fn frame_read(
+pub(crate) fn frame_read(
     path: &str,
     offset: usize,
     shown: usize,
@@ -319,7 +322,7 @@ fn clamp_note(limit: usize) -> String {
 /// part that gets cut. A note that cannot fit (`clamp_note(limit).len() >= limit`) makes
 /// the reservation saturate to zero, so it is skipped instead: `limit` is returned
 /// unchanged and the outer bound never truncates the note into a false disclosure.
-pub(super) fn search_limit(limit: usize, budget_clamped: bool) -> usize {
+pub(crate) fn search_limit(limit: usize, budget_clamped: bool) -> usize {
     if budget_clamped && clamp_note(limit).len() < limit {
         limit - clamp_note(limit).len()
     } else {
@@ -331,7 +334,7 @@ pub(super) fn search_limit(limit: usize, budget_clamped: bool) -> usize {
 /// actually reached its bound: a coarse clamp flag with output far below it was not
 /// clamped, and disclosing it would be false (issue 125). A note the bound cannot carry
 /// is skipped, not truncated by the outer truncate.
-pub(super) fn append_search_clamp(out: String, limit: usize, budget_clamped: bool) -> String {
+pub(crate) fn append_search_clamp(out: String, limit: usize, budget_clamped: bool) -> String {
     if !budget_clamped
         || clamp_note(limit).len() >= limit
         || out.len() < search_limit(limit, budget_clamped)
@@ -343,30 +346,29 @@ pub(super) fn append_search_clamp(out: String, limit: usize, budget_clamped: boo
 
 /// Reads one framed window of a workspace file through the retained descriptor,
 /// resolving the path no-follow and rendering it with [`frame_read`].
-pub(super) fn read_file_tool(
+pub(crate) fn read_file_tool(
     cap: &WorkspaceCap,
     args: &BTreeMap<String, JsonValue>,
     max_output: usize,
     digest_size_floor: usize,
     config_output: usize,
 ) -> Result<String, String> {
-    super::reject_unknown(args, &["path", "offset", "limit", "max_output_bytes"])?;
-    let rel = super::arg_str(args, "path", true)?.ok_or("read_file: path is required")?;
-    let offset = super::arg_u64(args, "offset")?;
-    let limit = super::arg_u64(args, "limit")?;
-    let comps = super::resolve_comps(rel)?;
+    crate::tools::reject_unknown(args, &["path", "offset", "limit", "max_output_bytes"])?;
+    let rel = arg_str(args, "path", true)?.ok_or("read_file: path is required")?;
+    let offset = arg_u64(args, "offset")?;
+    let limit = arg_u64(args, "limit")?;
+    let comps = resolve_comps(rel)?;
     if comps.is_empty() {
         return Err("path must name a file".into());
     }
     let (leaf_last, parent_comps) = comps.split_last().unwrap();
-    let dir = super::ws_root(cap)?;
-    let parent = super::ensure_parent_dir_read(dir, parent_comps)?;
+    let dir = ws_root(cap)?;
+    let parent = ensure_parent_dir_read(dir, parent_comps)?;
     // The final entry is opened nonblocking/no-follow and its descriptor metadata is
     // checked: a regular file reads, everything else (FIFO, socket, device, directory)
     // is a typed error. A FIFO is opened with `O_NONBLOCK` and we return a typed
     // error without ever reading it (no blocking, no helper writer needed).
-    let file =
-        super::open_regular_at(&parent, leaf_last).map_err(|e| format!("open {leaf_last}: {e}"))?;
+    let file = open_regular_at(&parent, leaf_last).map_err(|e| format!("open {leaf_last}: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("fstat {leaf_last}: {e}"))?;
@@ -389,7 +391,7 @@ pub(super) fn read_file_tool(
     // MAX_FILE_BYTES, and max_output.
     let max_window = usize::try_from(fd_len)
         .unwrap_or(usize::MAX)
-        .min(super::MAX_FILE_BYTES)
+        .min(MAX_FILE_BYTES)
         .min(max_output);
     let cap = match limit {
         Some(n) => usize::try_from(n)
@@ -398,7 +400,7 @@ pub(super) fn read_file_tool(
             .min(max_window),
         None => max_window,
     };
-    let data = super::drain_bytes(file, cap).map_err(|error| format!("read {rel}: {error}"))?;
+    let data = drain_bytes(file, cap).map_err(|error| format!("read {rel}: {error}"))?;
     let shown = match limit {
         Some(n) => usize::try_from(n).unwrap_or(usize::MAX).min(data.len()),
         None => data.len(),
@@ -410,7 +412,7 @@ pub(super) fn read_file_tool(
         max_output,
         digest_size_floor,
         config_output,
-        requested_window: super::arg_u64(args, "max_output_bytes")
+        requested_window: arg_u64(args, "max_output_bytes")
             .ok()
             .flatten()
             .and_then(|value| usize::try_from(value).ok()),

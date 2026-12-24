@@ -165,7 +165,7 @@ impl super::Turn<'_> {
                 collect_bounded(&pin, COLLECT_BUDGET).map_err(AgentError::from_store)?,
             )
         };
-        let tools = crate::tools::tool_specs(self.allow_shell);
+        let tools = self.advertised_tools();
         if self.checkpoint_requested && !history.over_budget(&tools, self.context_limit) {
             self.cut(
                 store,
@@ -329,7 +329,7 @@ impl super::Turn<'_> {
             content::compact_narration(&mut candidate[..current], &history);
         }
         let results_changed = compact_observed_results(&mut candidate[current..], rounds, false);
-        let tools = crate::tools::tool_specs(self.allow_shell);
+        let tools = self.advertised_tools();
         let (folded, head) = turns::fold(&mut candidate, current, store, &reserved.history)
             .map_err(AgentError::from_store)?;
         let mut changed = folded || history_changed || results_changed;

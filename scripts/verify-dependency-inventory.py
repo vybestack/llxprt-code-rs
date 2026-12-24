@@ -93,7 +93,7 @@ def documented_records() -> dict[str, tuple[str, str, str, str]]:
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if len(cells) != 5 or cells[0] == "Crate" or set(cells[0]) == {"-"}:
             continue
-        source = "path" if cells[4].startswith("vendored ") else "registry"
+        source = "path" if cells[4].startswith(("vendored ", "path ")) else "registry"
         records[cells[0].split()[0]] = (cells[1], cells[2], cells[3], source)
     return records
 

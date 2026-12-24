@@ -30,6 +30,7 @@ The tool still returns failure; no timeout or permission policy is changed.
 
 - `agent::config::tests::shell_prompt_requires_terminal_success_and_exact_worktree_identity`
   pins the guidance and its absence when shell execution is disabled.
+  The two `tools::tests::worktree` tests below live in the `llxprt-tools` package.
 - `tools::tests::worktree::timed_out_creation_preserves_dirty_root_and_verified_retry_targets_worktree`
   creates a dirty fixture repository with a tracked deletion and untracked file.
   A deterministic interrupted-creation surrogate leaves an incomplete destination;

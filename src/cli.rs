@@ -110,8 +110,13 @@ pub struct Args {
     pub allow_insecure_http: bool,
 
     /// Use filesystem OAuth storage (0700 directory, 0600 files), never Keychain.
-    #[arg(long)]
+    #[arg(long, alias = "local-auth")]
     pub localoauth: bool,
+
+    /// Run agent tools in the named persistent container environment
+    /// (`llxprt-env attach`). Local sessions omit this flag.
+    #[arg(long, value_name = "NAME")]
+    pub container: Option<String>,
 
     /// Sign in using device authorization and save locally, then exit. Requires --localoauth.
     #[arg(long, requires = "localoauth", conflicts_with_all = ["prompt", "print_config", "mem_profile"])]
@@ -197,6 +202,22 @@ pub fn validate_cli_limits(args: &Args) -> Result<(), AppError> {
             "cache-output-mode",
             "cache observations require a live run, not read-only transcript",
         ));
+    }
+    if let Some(name) = &args.container {
+        if args.command.is_some() {
+            return Err(AppError::new(
+                Code::Usage,
+                "usage",
+                "--container is available only for agent turns",
+            ));
+        }
+        if !crate::agent::container::is_valid_name(name) {
+            return Err(AppError::new(
+                Code::Usage,
+                "usage",
+                format!("invalid --container name {name:?}"),
+            ));
+        }
     }
     if let Some(value) = args.max_tool_calls {
         crate::settings::validate_max_tool_calls(value)
@@ -330,11 +351,15 @@ fn profile_event(
 
 /// Kept separate from RunOutcome so errors retain the same lock through stdout.
 #[derive(Default)]
-pub struct RunGuard(Option<SessionStore>);
+pub struct RunGuard {
+    session: Option<SessionStore>,
+    /// Held until the terminal envelope has been printed.
+    lease: Option<std::sync::Arc<crate::agent::container::Lease>>,
+}
 impl RunGuard {
     pub fn profile_sample(&self) -> crate::memory_profile::EventData {
         crate::memory_profile::EventData {
-            journal_io: self.0.as_ref().map(SessionStore::io),
+            journal_io: self.session.as_ref().map(SessionStore::io),
             ..Default::default()
         }
     }
@@ -343,7 +368,7 @@ impl RunGuard {
         outcome: &Result<RunOutcome, AppError>,
         session_id: &str,
     ) -> serde_json::Value {
-        let checkpoint = self.0.as_ref().and_then(|s| {
+        let checkpoint = self.session.as_ref().and_then(|s| {
             s.log()
                 .ok()
                 .map(|log| log.head().context.checkpoint.clone())

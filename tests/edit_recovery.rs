@@ -40,6 +40,7 @@ fn block_as_whole_file_write_succeeds_but_destroys_preservation() {
                 maximum: Some(Duration::from_secs(1)),
             },
             allow_shell: false,
+            guest_env: Vec::new(),
         },
     };
     assert!(tool_specs(false).iter().any(|s| s.name == "write_file"));

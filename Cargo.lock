@@ -1059,6 +1059,8 @@ dependencies = [
  "fs2",
  "jsonschema",
  "libc",
+ "llxprt-tool-wire",
+ "llxprt-tools",
  "openat",
  "regex-lite",
  "reqwest",
@@ -1075,6 +1077,54 @@ dependencies = [
  "tokio",
  "toml",
  "url",
+]
+
+[[package]]
+name = "llxprt-env"
+version = "0.1.0"
+dependencies = [
+ "fs2",
+ "libc",
+ "llxprt-tool-wire",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "llxprt-tool-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "llxprt-tools"
+version = "0.1.0"
+dependencies = [
+ "fs2",
+ "libc",
+ "openat",
+ "regex-lite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "llxprt-worker"
+version = "0.1.0"
+dependencies = [
+ "llxprt-tool-wire",
+ "llxprt-tools",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

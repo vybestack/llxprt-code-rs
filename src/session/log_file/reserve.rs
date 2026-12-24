@@ -11,6 +11,15 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+enum Selected {
+    Replay(Box<Completed>),
+    Live {
+        target: u32,
+        parent: Option<Offset>,
+        previous: u32,
+    },
+}
+
 struct Completed {
     offset: Offset,
     end: TurnEnd,
@@ -29,6 +38,62 @@ impl Store {
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err(StoreError::Invalid("prompt exceeds session byte limit"));
         }
+        let (target, parent, previous) = match self.select(turn, branch, prompt)? {
+            Selected::Replay(completed) => return self.replay(*completed),
+            Selected::Live {
+                target,
+                parent,
+                previous,
+            } => (target, parent, previous),
+        };
+        if let Some(request) = self.resume_answer(parent, target, prompt)? {
+            return Ok(request);
+        }
+        let last = self
+            .head
+            .last_attempt
+            .as_ref()
+            .filter(|a| a.turn == target && a.parent == parent);
+        let retry = self.head.active_tip != self.head.latest_completed
+            && last.is_some_and(|a| a.prompt_hash == <[u8; 32]>::from(Sha256::digest(prompt)));
+        let attempt = previous
+            .max(last.map_or(0, |a| a.attempt))
+            .checked_add(1)
+            .ok_or(StoreError::Limit)?;
+        let start = TurnStart {
+            retry,
+            turn: target,
+            attempt,
+            branch: format!("b{}", self.head.next_branch_seq),
+            prompt: prompt.into(),
+            prompt_digest: prompt_digest(prompt),
+            workspace: self.head.workspace.clone(),
+            settings_digest: self.settings_digest,
+            parent,
+            container: self
+                .head
+                .container
+                .clone()
+                .or_else(|| self.pending_container.clone()),
+        };
+        self.reserve_turn(start)
+    }
+
+    /// Whether this request would return a completed turn without live work.
+    pub(crate) fn replays(
+        &self,
+        turn: Option<u32>,
+        branch: Option<&str>,
+        prompt: &str,
+    ) -> Result<bool> {
+        Ok(matches!(
+            self.select(turn, branch, prompt)?,
+            Selected::Replay(_)
+        ))
+    }
+
+    /// Resolve the request against the journal without appending anything.
+    fn select(&self, turn: Option<u32>, branch: Option<&str>, prompt: &str) -> Result<Selected> {
         let tip = match branch {
             Some(label) => Some(self.branch_end(label)?),
             None => self.head.latest_completed,
@@ -64,39 +129,18 @@ impl Store {
             parent = c.start.parent;
             if c.start.turn == target {
                 if c.start.prompt == prompt {
-                    return self.replay(c);
+                    return Ok(Selected::Replay(Box::new(c)));
                 }
                 previous = c.start.attempt;
                 break;
             }
             selected = parent.map(|pos| self.completed(pos)).transpose()?;
         }
-        if let Some(request) = self.resume_answer(parent, target, prompt)? {
-            return Ok(request);
-        }
-        let last = self
-            .head
-            .last_attempt
-            .as_ref()
-            .filter(|a| a.turn == target && a.parent == parent);
-        let retry = self.head.active_tip != self.head.latest_completed
-            && last.is_some_and(|a| a.prompt_hash == <[u8; 32]>::from(Sha256::digest(prompt)));
-        let attempt = previous
-            .max(last.map_or(0, |a| a.attempt))
-            .checked_add(1)
-            .ok_or(StoreError::Limit)?;
-        let start = TurnStart {
-            retry,
-            turn: target,
-            attempt,
-            branch: format!("b{}", self.head.next_branch_seq),
-            prompt: prompt.into(),
-            prompt_digest: prompt_digest(prompt),
-            workspace: self.head.workspace.clone(),
-            settings_digest: self.settings_digest,
+        Ok(Selected::Live {
+            target,
             parent,
-        };
-        self.reserve_turn(start)
+            previous,
+        })
     }
 
     fn prepare_workspace(&mut self, cwd: &Path) -> Result<()> {

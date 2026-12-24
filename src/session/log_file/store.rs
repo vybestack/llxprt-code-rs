@@ -61,6 +61,7 @@ pub struct Store {
     pub(crate) system_message: Option<Message>,
     pub(super) pending_policy: Option<Policy>,
     pub(super) pending_floor: Option<usize>,
+    pub(super) pending_container: Option<ContainerBinding>,
     pub(super) syncs: usize,
     pub(super) poisoned: bool,
 }
@@ -129,6 +130,7 @@ impl Store {
             context: Default::default(),
             workspace: workspace.unwrap_or_default(),
             last_attempt: None,
+            container: None,
         };
         let mut store = Self {
             pinned: Default::default(),
@@ -141,6 +143,7 @@ impl Store {
             system_message: None,
             pending_policy: None,
             pending_floor: None,
+            pending_container: None,
             syncs: 0,
             poisoned: false,
         };
@@ -174,6 +177,31 @@ impl Store {
         }
         self.settings_digest = settings_digest;
         self.pending_policy = policy;
+        Ok(())
+    }
+    fn open_turn(&self) -> Option<&Turn> {
+        self.active.as_ref().or(self.admitted.as_ref())
+    }
+    /// The session's container binding, including an open turn's.
+    pub(crate) fn container_binding(&self) -> Option<&ContainerBinding> {
+        self.open_turn()
+            .and_then(|turn| turn.container.as_ref())
+            .or(self.head.container.as_ref())
+    }
+    /// Whether any turn was ever reserved, including an open one.
+    pub(crate) fn has_turns(&self) -> bool {
+        self.open_turn().is_some() || self.head.turn_count > 0
+    }
+    /// Bind the first reservation. A session that already has a turn keeps
+    /// the execution mode it started with.
+    pub(crate) fn bind_container(&mut self, binding: ContainerBinding) -> Result<()> {
+        self.idle()?;
+        if self.has_turns() {
+            return Err(StoreError::Invalid(
+                "execution binding is fixed by the first turn",
+            ));
+        }
+        self.pending_container = Some(binding);
         Ok(())
     }
     pub(super) fn idle(&self) -> Result<()> {

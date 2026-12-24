@@ -84,10 +84,10 @@ pub(super) fn split_over_budget(
 
 /// A naming slip is a failed, charged call, not an uncharged budget refusal.
 /// Never dispatch it; only advertise capabilities enabled for this turn.
-pub(super) fn naming_failure(allow_shell: bool, name: &str) -> String {
-    let roster = crate::tools::tool_specs(allow_shell)
-        .into_iter()
-        .map(|spec| spec.name)
+pub(super) fn naming_failure(tools: &[crate::tools::ToolSpec], name: &str) -> String {
+    let roster = tools
+        .iter()
+        .map(|spec| spec.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
     format!("error: unknown or disabled tool {name}; available: {roster}")

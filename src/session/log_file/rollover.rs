@@ -155,6 +155,7 @@ impl Store {
         head.context = turn.context.clone();
         head.context.epochs = cache.clone();
         head.policy = policy;
+        head.container = turn.container.clone();
         head.progress = Some((r.branch_id.clone(), seed.rounds.len(), messages.len()));
         let mut batch = Batch::fresh();
         seed.context.evidence_tip = None;

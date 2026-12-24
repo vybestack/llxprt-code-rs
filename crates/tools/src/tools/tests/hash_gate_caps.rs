@@ -19,7 +19,7 @@ fn replace_with_budget(
     let config = crate::tools::ToolConfig {
         ws,
         max_output_bytes: tool_cap,
-        digest_size_floor: crate::context_ingress::filter::DEFAULT_DIGEST_SIZE_FLOOR,
+        digest_size_floor: crate::limits::DEFAULT_DIGEST_SIZE_FLOOR,
         shell: crate::tools::ShellConfig {
             max_shell_output: 64 * 1024,
             timeouts: crate::tools::ShellTimeoutPolicy {
@@ -27,6 +27,8 @@ fn replace_with_budget(
                 maximum: Some(std::time::Duration::from_secs(60)),
             },
             allow_shell: false,
+
+            guest_env: Vec::new(),
         },
     };
     let mut args = json!({"path": path, "old_string": old, "new_string": new});

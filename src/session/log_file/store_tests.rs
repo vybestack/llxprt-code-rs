@@ -436,6 +436,7 @@ fn invalid_turn_branch_prompt_and_workspace_do_not_append() {
     drop(s);
     assert!(Store::open(root, "chat", other.path()).is_err());
 }
+mod binding;
 mod continuation;
 mod policy;
 mod views;

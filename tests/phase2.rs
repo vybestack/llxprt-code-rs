@@ -647,6 +647,7 @@ fn normalized_empty_object_cannot_execute() {
                 maximum: Some(std::time::Duration::from_secs(5)),
             },
             allow_shell: false,
+            guest_env: Vec::new(),
         },
     };
     // SerdesAI normalizes malformed args to {}; {} must fail every tool because

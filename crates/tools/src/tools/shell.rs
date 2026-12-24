@@ -39,6 +39,7 @@ pub(super) fn shell_tool(
     args: &BTreeMap<String, JsonValue>,
     policy: ShellTimeoutPolicy,
     max_output: usize,
+    guest_env: &[(String, String)],
 ) -> Result<String, String> {
     reject_unknown(args, &["command", "timeout_seconds"])?;
     let command = arg_str(args, "command", true)?.unwrap();
@@ -51,7 +52,7 @@ pub(super) fn shell_tool(
         args: vec!["-c".to_string(), command.to_string()],
         cwd: None,
         cwd_fd: Some(fd),
-        env_add: Vec::new(),
+        env_add: guest_env.to_vec(),
         timeout,
         max_output,
     })?;

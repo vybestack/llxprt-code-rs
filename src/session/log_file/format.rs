@@ -9,7 +9,7 @@ pub const OVERHEAD: usize = RECORD_HEADER_SIZE + TAG_SIZE + TRAILER_SIZE;
 pub const MAX_BODY_SIZE: usize = 64 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"LLXSLOG\0";
 const VERSION: u16 = crate::session::STORE_VERSION as u16;
-pub(super) const TRAILER_MAGIC: u32 = u32::from_le_bytes(*b"SL15");
+pub(super) const TRAILER_MAGIC: u32 = u32::from_le_bytes(*b"SL18");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Offset(u64);

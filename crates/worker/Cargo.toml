@@ -1,0 +1,20 @@
+[package]
+name = "llxprt-worker"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+description = "Linux tool worker binary for llxprt-code-rs container execution"
+license = "Apache-2.0"
+
+[[bin]]
+name = "llxprt-code-rs-tools"
+path = "src/main.rs"
+
+[dependencies]
+llxprt-tools = { path = "../tools" }
+llxprt-tool-wire = { path = "../tool-wire" }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile = "3"

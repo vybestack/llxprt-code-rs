@@ -272,6 +272,7 @@ fn crate_tools_shell(cmd: &str) -> (bool, String) {
                 maximum: Some(Duration::from_secs(3)),
             },
             allow_shell: true,
+            guest_env: Vec::new(),
         },
     };
     llxprt_code_rs::tools::execute_tool(
