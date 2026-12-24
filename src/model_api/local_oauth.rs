@@ -1,12 +1,10 @@
-use super::credentials::{
-    parse_credential, Clock, CodexCredential, CredentialError, CredentialSource, SystemClock,
-};
+use super::credentials::{Clock, CodexCredential, CredentialError, CredentialSource, SystemClock};
+use super::oauth_store::{self, TokenStore};
 use crate::config::ConfigHomeRoot;
-use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-mod protocol;
-mod store;
+pub(super) mod protocol;
+pub(super) mod store;
 
 pub(crate) struct LocalCredentialSource {
     root: PathBuf,
@@ -21,81 +19,70 @@ impl LocalCredentialSource {
 }
 
 impl CredentialSource for LocalCredentialSource {
-    fn load(&self, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
-        let store = store::LockedStore::open(&self.root)?;
-        let bytes = store.read()?.ok_or_else(|| {
-            CredentialError::local("no token file; run --localoauth --oauth-login to sign in")
-        })?;
-        load_or_refresh(&store, &bytes, clock, |previous| {
-            block_on(protocol::Protocol::production()?.refresh(previous, clock))
+    fn validate_policy(&self, policy: &crate::profile::OAuthPolicy) -> Result<(), CredentialError> {
+        // Resolving "all" would require querying the keychain, which local mode never does.
+        match policy {
+            crate::profile::OAuthPolicy::Buckets(names) if names == &["default"] => Ok(()),
+            _ => Err(CredentialError::oauth(
+                "--localoauth supports only the single 'default' bucket; omit auth or set auth.buckets to [\"default\"]",
+            )),
+        }
+    }
+
+    fn recover_rejected(
+        &self,
+        bucket: &str,
+        rejected: &CodexCredential,
+        clock: &dyn Clock,
+    ) -> Result<CodexCredential, CredentialError> {
+        oauth_store::recover(&FileStore(&self.root), bucket, rejected, clock, |old| {
+            oauth_store::exchange(old, clock)
+        })
+    }
+
+    fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+        oauth_store::load(&FileStore(&self.root), bucket, clock, |old| {
+            oauth_store::exchange(old, clock)
         })
     }
 }
 
-fn load_or_refresh(
-    store: &store::LockedStore,
-    bytes: &[u8],
-    clock: &dyn Clock,
-    refresh: impl FnOnce(&Value) -> Result<Vec<u8>, CredentialError>,
-) -> Result<CodexCredential, CredentialError> {
-    // Validate the complete stored shape before allowing an expired token to be refreshed.
-    let expiry = super::credentials::validate_stored_credential(bytes)
-        .map_err(|_| CredentialError::local("invalid token file; login again"))?;
-    let previous: Value =
-        serde_json::from_slice(bytes).map_err(|_| CredentialError::local("invalid token file"))?;
-    let minimum = clock
-        .unix_seconds()?
-        .checked_add(super::credentials::CREDENTIAL_EXPIRY_SKEW_SECONDS)
-        .ok_or_else(|| CredentialError::local("clock overflow"))?;
-    if expiry > minimum {
-        return parse_credential(bytes, clock)
-            .map_err(|_| CredentialError::local("invalid token file"));
-    }
-    // The caller retains the stable lock through network refresh and publication. Waiters re-read.
-    let updated = refresh(&previous)?;
-    let credential = parse_credential(&updated, clock)
-        .map_err(|_| CredentialError::local("invalid refreshed token"))?;
-    store.write(&updated)?;
-    Ok(credential)
-}
-
 pub(crate) fn login() -> Result<(), String> {
     let root = ConfigHomeRoot::discover()?;
-    login_in(&root, &SystemClock).map_err(|error| error.to_string())
+    oauth_store::login(&FileStore(root.as_path()), "default", &SystemClock, || {
+        oauth_store::authorize(&SystemClock)
+    })
+    .map_err(|error| error.to_string())
 }
 
-fn login_in(root: &ConfigHomeRoot, clock: &dyn Clock) -> Result<(), CredentialError> {
-    let before = store::LockedStore::open(root.as_path())?.read()?;
-    let protocol = protocol::Protocol::production()?;
-    let bytes = block_on(protocol.login(clock))?;
-    let store = store::LockedStore::open(root.as_path())?;
-    publish_login(&store, before.as_deref(), &bytes, clock)
-}
+/// One token file. `validate_policy` admits only the 'default' bucket, so the
+/// bucket name does not select anything here.
+struct FileStore<'a>(&'a Path);
 
-fn publish_login(
-    store: &store::LockedStore,
-    before: Option<&[u8]>,
-    bytes: &[u8],
-    clock: &dyn Clock,
-) -> Result<(), CredentialError> {
-    if store.read()?.as_deref() != before {
-        return Err(CredentialError::local(
-            "token changed during login; concurrent update retained, start login again if needed",
-        ));
+impl TokenStore for FileStore<'_> {
+    type Lock = store::LockedStore;
+
+    fn lock(&self, _bucket: &str) -> Result<Self::Lock, CredentialError> {
+        store::LockedStore::open(self.0)
     }
-    parse_credential(bytes, clock).map_err(|_| CredentialError::local("invalid login token"))?;
-    store.write(bytes)
-}
 
-fn block_on<F, T>(future: F) -> Result<T, CredentialError>
-where
-    F: std::future::Future<Output = Result<T, CredentialError>>,
-{
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| CredentialError::local("cannot start OAuth runtime"))?
-        .block_on(future)
+    fn read(&self, lock: &Self::Lock, _bucket: &str) -> Result<Option<Vec<u8>>, CredentialError> {
+        lock.read()
+    }
+
+    fn write(&self, lock: Self::Lock, _bucket: &str, bytes: &[u8]) -> Result<(), CredentialError> {
+        lock.write(bytes)
+    }
+
+    fn missing(&self) -> CredentialError {
+        CredentialError::oauth("no token file; run --localoauth --oauth-login to sign in")
+    }
+
+    fn invalid(&self) -> CredentialError {
+        CredentialError::oauth(
+            "invalid token file; run --localoauth --oauth-login to sign in again",
+        )
+    }
 }
 
 #[cfg(test)]

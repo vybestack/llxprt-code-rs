@@ -139,7 +139,7 @@ impl Store {
     }
 
     /// Only SendIntent records in this generation have a recoverable status.
-    /// A seed carries round history, not the predecessor's provider ledger.
+    /// A seed points at earlier rounds, not at the predecessor's provider ledger.
     pub fn inspect(&self) -> Result<Vec<ProviderTurn>> {
         let mut turns = vec![];
         for start in self.selected_starts()? {
@@ -185,9 +185,15 @@ impl Store {
         let seed = frame.kind == RecordKind::Seed;
         let mut view = if seed {
             let carry = super::rollover::Seed::decode(&frame)?;
+            let older = self
+                .ancestor(self.log.generation - 1, &carry)?
+                .project(carry.origin, false)?;
+            if older.start.branch != carry.start.branch {
+                return Err(StoreError::Corrupt);
+            }
             let mut view = Projection::new(self.validate_start(&frame, carry.start)?);
-            view.rounds = carry.rounds;
-            view.retries = carry.retries;
+            view.rounds = older.rounds;
+            view.retries = older.retries;
             view
         } else {
             Projection::new(self.read_start(&frame)?)

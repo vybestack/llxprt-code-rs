@@ -1,8 +1,8 @@
 # Session storage format 18
 
-A session has one encrypted, append-only log per generation. The CLI keeps the
-current generation and at most its immediate predecessor. For example, after
-one successful compression the configuration home contains:
+A session has one encrypted, append-only log per generation. Every generation
+stays on disk, unchanged, after a compression. For example, after one
+successful compression the configuration home contains:
 
 ```text
 code-rs-sessions/
@@ -28,7 +28,7 @@ logical path `<config>/code-rs-sessions/demo`; the CLI does not create it.
 A CLI session name is 1 to 64 ASCII letters, digits, hyphens or underscores.
 File generation numbers start at 1, in decimal with at least four digits. The
 store discovers files by name, checks the spelling and numeric order, and
-accepts a single generation or two consecutive ones. A file's header must
+accepts any run of one or more consecutive generations. A file's header must
 agree with its name. The request's logical generation starts at zero. Journal
 IDs, branch labels such as `b3` and provider tool IDs are independent of byte
 offsets.
@@ -102,7 +102,7 @@ limit can still be too large when encoded in a record.
 | 2 `TurnStart` | 4 MiB | Branch, parent, turn, attempt, prompt, settings, workspace identity and container binding |
 | 3 `Message` | 64 MiB | System, user, assistant or tool-return message for request history |
 | 4 `SendIntent` | 8 KiB | Request identity, hashes, class, allowance, prefix and retry ordinal |
-| 5 `Reply` | 64 MiB | Admitted response, usage and ordered execution intents |
+| 5 `Reply` | 64 MiB | Admitted response, usage, ordered execution intents, and the serving and failed OAuth bucket names |
 | 6 `ToolStart` | 4 KiB | Call ID, name, argument digest and read-only flag |
 | 7 `ToolResult` | 64 MiB | Tool outcome, optional compact text and any sanitized admission with checkpoint and events |
 | 8 `Policy` | By payload | Render binding, digest floor, checkpoint, epoch, usage or copied evidence |
@@ -162,14 +162,15 @@ resolve what reached disk before attempting more work.
 
 ## Compression and restart
 
-A successful history reduction creates a self-contained successor. Ordinary
-appends and ineffective reductions do not rotate the log. The writer syncs the
-current file, removes any older predecessor under lock and syncs the directory
-before creating the successor. It retains the current lock while it writes the
-new `Seed`, selected messages, relinked evidence, policy and `Head`, then syncs
-the successor and directory before switching. The new file can continue even
-when its predecessor is no longer retained. If both exist, the seed must match
-the predecessor's name and final tag. A writer can discard an unfinished
+A successful compression creates a successor. Ordinary appends and ineffective
+reductions do not rotate the log. The writer syncs the current file and syncs
+the directory before creating the successor. It retains the current lock while
+it writes the new `Seed`, selected messages, policy and `Head`, then syncs the
+successor and directory before switching. Earlier rounds and older tool output
+are not copied. The successor refers to them by generation and offset, so a
+session needs all of its log files and reports the name of a missing one when
+it has to read it. Older generations stay on disk, unchanged. The seed must
+match the predecessor's name and final tag. A writer can discard an unfinished
 successor without a `Head` when the predecessor is available. Transcript reads
 report the incomplete rollover rather than repairing it.
 
@@ -205,12 +206,13 @@ tail, head, recovery suffix and applicable generation link. Request history
 follows the selected chain and authenticates messages as it reads them. A
 random read uses the preceding tag bytes without recursively reading every
 earlier body. Damage in an unselected branch can therefore go unnoticed.
-Listing all attempts can read branches a normal turn skips. `--previous` and
-`--journal ID` are alternative selectors for retained history.
+Listing all attempts can read branches a normal turn skips. `--previous` reads
+the immediate predecessor. `--journal ID` searches every older generation for
+the journal with that ID.
 
-[`verify`](../src/session/log_file/verify.rs) walks every retained file from
+[`verify`](../src/session/log_file/verify.rs) walks every generation from
 byte 64 in physical order. It checks framing, lengths, kinds, reserved bytes,
-all authentication tags, back links to known earlier frame starts and retained
+all authentication tags, back links to known earlier frame starts and
 generation links. It rechecks the file list and reports incomplete tails rather
 than repairing them. It checks physical integrity, not every application-level
 transition or the effects of a command. Changed, moved, swapped or missing

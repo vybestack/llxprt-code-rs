@@ -98,7 +98,12 @@ impl LogFile {
         writable: bool,
     ) -> Result<Self, LogError> {
         let path = log_name(name, generation)?;
-        let file = ownership::acquire(&dir, &path, writable)?;
+        let file = ownership::acquire(&dir, &path, writable).map_err(|error| match error {
+            LogError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                LogError::MissingLog(path.clone())
+            }
+            error => error,
+        })?;
         let end = file.metadata()?.len();
         let header = FileHeader::decode(reader::read(&file, 0)?)?;
         if header.generation != generation {

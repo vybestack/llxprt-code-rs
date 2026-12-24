@@ -22,7 +22,7 @@ fn actual_pressure_cut_is_one_invalidation_then_only_appends_across_turns() {
         Ok(stop_reply()),
     ]));
     let agent = CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().into(), false)
-        .with_context_limit(Some(16_000));
+        .with_context_limit(Some(20_000));
     agent.run(&store, &reserved).unwrap();
     // The cut publishes a child journal; the source keeps only its uncut epoch.
     let old = store.log().unwrap().previous_store().unwrap();
@@ -71,13 +71,12 @@ fn actual_pressure_cut_is_one_invalidation_then_only_appends_across_turns() {
 }
 
 #[test]
-fn explicit_request_uses_existing_compactor_but_idle_turn_does_not_cut() {
-    let (cwd, store, reserved) = recovery_store_with_prior(
-        "epoch-explicit",
-        "current prompt verbatim",
-        "Full completed summary retained",
-        &[super::compactable_round()],
-    );
+fn explicit_request_compresses_but_idle_turn_does_not_cut() {
+    let (cwd, store) = super::summaries::open("epoch-explicit");
+    super::summaries::four_turns(&cwd, &store);
+    let reserved = store
+        .start_request(None, None, "current prompt verbatim", cwd.path())
+        .unwrap();
     let backend = std::sync::Arc::new(RecoveryBackend::new(vec![Ok(stop_reply())]));
     CodingAgent::with_backend(Box::new(backend), cwd.path().into(), false)
         .with_checkpoint_request()

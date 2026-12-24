@@ -7,7 +7,7 @@ pub(super) fn round(s: &mut Store, r: &Request, id: &str) {
     s.complete_tool(r, &tool(id)).unwrap();
 }
 #[test]
-fn three_cuts_keep_two_files_and_the_completed_frontier() {
+fn three_cuts_keep_every_file_and_the_completed_frontier() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut s = open(root);
@@ -23,10 +23,13 @@ fn three_cuts_keep_two_files_and_the_completed_frontier() {
         r = s.promote(&old, candidate, SeedCarry::default()).unwrap();
         assert_eq!(s.generation(), n);
         assert_eq!(s.seed_progress(&r), Some((n as usize, 1)));
-        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            usize::try_from(n).unwrap() + 2
+        );
         assert_eq!(s.history(&r).unwrap().offsets().len(), 1);
         assert!(s.history(&old).is_err());
-        assert_eq!(s.seed_rounds().unwrap().len(), n as usize);
+        assert_eq!(s.rounds(&r).unwrap().len(), n as usize);
         assert!(s
             .promote(&r, vec![user_request("hello")], SeedCarry::default())
             .is_err());
@@ -170,4 +173,72 @@ fn stream_retry_only_syncs_with_reissue() {
             reason: Some(Interruption::SendIntent("second".into()))
         }
     );
+}
+
+/// The selected offsets and prefix digest must match a walk that starts with nothing cached.
+fn assert_matches_uncached_walk(s: &mut Store, r: &Request) {
+    let selected = |s: &Store| {
+        let history = s.history(r).unwrap();
+        let prefix = history.prefix(0).unwrap();
+        let (offsets, encoded_bytes) = history.into_pin();
+        (offsets, encoded_bytes, prefix.array_len, prefix.tail_digest)
+    };
+    let cached = selected(s);
+    s.pinned = Default::default();
+    assert_eq!(cached, selected(s));
+}
+fn large_round(s: &mut Store, r: &Request, id: &str) {
+    let _permit = s.send_intent(r, intent(r, id)).unwrap();
+    admit(s, r, id, &[id]).unwrap();
+    let mut call = tool(id);
+    // Three of these exceed the frame cache, so rereading older messages costs log reads.
+    call.result_live = "x".repeat(100 * 1024);
+    s.complete_tool(r, &call).unwrap();
+}
+#[test]
+fn later_history_walks_read_only_the_records_added_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let r = start(&mut s, root);
+    let mut reads = Vec::new();
+    for n in 0..8 {
+        large_round(&mut s, &r, &format!("tool{n}"));
+        let before = s.io().payload_read_bytes;
+        s.history(&r).unwrap().prefix(0).unwrap();
+        let first = s.io().payload_read_bytes;
+        s.history(&r).unwrap().prefix(0).unwrap();
+        assert_eq!(s.io().payload_read_bytes, first, "nothing was appended");
+        reads.push(first - before);
+    }
+    // Early rounds fill the frame cache. After that each walk costs one round, not all.
+    let one_round = reads[4];
+    for later in &reads[5..] {
+        assert!(later.abs_diff(one_round) < 1024, "{reads:?}");
+    }
+    assert_matches_uncached_walk(&mut s, &r);
+}
+#[test]
+fn cached_walks_match_uncached_ones_across_late_system_and_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let r = start(&mut s, root);
+    // Cache the bare prompt before the system message that must precede it is bound.
+    let bare = s.history(&r).unwrap();
+    bare.prefix(0).unwrap();
+    let prompt = bare.offsets()[0];
+    s.bind_root_system(&r, || crate::adapter::system_request("instructions"))
+        .unwrap();
+    assert_eq!(s.history(&r).unwrap().offsets()[1], prompt);
+    assert_matches_uncached_walk(&mut s, &r);
+    s.history(&r).unwrap().prefix(0).unwrap();
+    round(&mut s, &r, "one");
+    assert_matches_uncached_walk(&mut s, &r);
+    let r = s
+        .promote(&r, vec![user_request("hello")], SeedCarry::default())
+        .unwrap();
+    assert_eq!(s.history(&r).unwrap().offsets().len(), 1);
+    round(&mut s, &r, "two");
+    assert_matches_uncached_walk(&mut s, &r);
 }

@@ -2,13 +2,12 @@
 
 mod accounting;
 mod assistant_framing;
-mod assistant_pairs;
 mod boundaries;
-mod bounded_cuts;
 mod diagnostics;
 mod effective_compaction;
 mod epochs;
 mod findings;
+mod summaries;
 
 use super::tests::shared_config_home;
 use super::*;
@@ -22,12 +21,17 @@ use std::sync::Mutex;
 struct RecoveryBackend {
     replies: Mutex<std::collections::VecDeque<Result<LlmResult, String>>>,
     requests: Mutex<Vec<Vec<serdes_ai::core::ModelRequest>>>,
+    /// Compression calls, answered with `summary` and kept out of `requests`.
+    summary_calls: Mutex<Vec<Vec<serdes_ai::core::ModelRequest>>>,
+    summary: Result<String, String>,
 }
 impl RecoveryBackend {
     fn new(replies: Vec<Result<LlmResult, String>>) -> Self {
         Self {
             replies: Mutex::new(replies.into()),
             requests: Mutex::new(Vec::new()),
+            summary_calls: Mutex::new(Vec::new()),
+            summary: Ok("scripted summary".into()),
         }
     }
 }
@@ -38,6 +42,14 @@ impl ChatBackend for RecoveryBackend {
         _: &'a [ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
         Box::pin(async move {
+            if compression::is_summary_call(requests) {
+                self.summary_calls.lock().unwrap().push(requests.to_vec());
+                let text = self.summary.clone()?;
+                return Ok(LlmResult {
+                    text,
+                    ..stop_reply()
+                });
+            }
             self.requests.lock().unwrap().push(requests.to_vec());
             self.replies
                 .lock()

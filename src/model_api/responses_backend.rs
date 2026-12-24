@@ -20,6 +20,7 @@ enum ResponsesModel {
 
 pub(crate) struct ResponsesBackend {
     model: ResponsesModel,
+    buckets: Option<super::failover::Buckets>,
     model_settings: ModelSettings,
     context_epoch: std::cell::Cell<u64>,
     continuation_scope: std::cell::RefCell<Option<String>>,
@@ -43,6 +44,7 @@ impl ResponsesBackend {
     fn with_model(model: ResponsesModel, model_settings: ModelSettings) -> Self {
         Self {
             model,
+            buckets: None,
             model_settings,
             context_epoch: Default::default(),
             continuation_scope: Default::default(),
@@ -52,9 +54,42 @@ impl ResponsesBackend {
         }
     }
 
+    pub(super) fn with_buckets(mut self, buckets: super::failover::Buckets) -> Self {
+        self.buckets = Some(buckets);
+        self
+    }
     pub(crate) fn with_secrets(mut self, secrets: Vec<String>) -> Self {
         self.secrets = secrets;
         self
+    }
+
+    fn websocket(&self) -> bool {
+        match &self.model {
+            ResponsesModel::Codex(model) => !model.uses_http(),
+            ResponsesModel::OpenAi(_) => false,
+        }
+    }
+
+    fn send<'a>(
+        &'a self,
+        input: Input<'a>,
+        tools: &'a [crate::tools::ToolSpec],
+    ) -> crate::adapter::ModelFuture<'a> {
+        Box::pin(async move {
+            self.interrupted.set(None);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let request = self.request_async(input, tools);
+            // HTTP owns its timeout through the diagnostic body. Only WebSocket
+            // needs a host deadline, including when writing from a saved feed. A
+            // call that starts there keeps it through its HTTP fallback.
+            if let Some(limit) = self.model_settings.timeout.filter(|_| self.websocket()) {
+                tokio::time::timeout(limit, request)
+                    .await
+                    .map_err(|_| BackendError::from_model(serdes_ai::models::ModelError::Timeout))?
+            } else {
+                request.await
+            }
+        })
     }
 
     async fn request_async(
@@ -73,8 +108,20 @@ impl ResponsesBackend {
             settings.extra.get_or_insert_with(|| serde_json::json!({}))["continuation_scope"] =
                 serde_json::json!(scope);
         }
+        let attempt;
+        let mut secrets = self.secrets.clone();
         let model: &dyn serdes_ai::models::Model = match &self.model {
-            ResponsesModel::Codex(model) => model,
+            ResponsesModel::Codex(model) => {
+                if let Some(pool) = &self.buckets {
+                    let credential = pool.credential().ok_or("unbound OAuth attempt")?;
+                    secrets.extend(credential.secret_values().map(str::to_owned));
+                    attempt =
+                        model.codex_attempt(credential.access_token(), credential.account_id());
+                    &attempt
+                } else {
+                    model
+                }
+            }
             ResponsesModel::OpenAi(model) => model.as_ref(),
         };
         let response = match input {
@@ -91,49 +138,56 @@ impl ResponsesBackend {
         }
         .map_err(|error| {
             if let serdes_ai::models::ModelError::StreamInterrupted { events } = &error {
+                if self.buckets.is_some() && *events > 0 {
+                    return BackendError::Message(format!("responses stream interrupted after {events} stream events; request not replayed"));
+                }
                 self.interrupted.set(Some(*events));
             }
-            BackendError::from_model(error)
+            let mut error = BackendError::from_model(error);
+            if self.buckets.is_some() {
+                if let BackendError::Transport(failure) = &mut error {
+                    failure.body_prefix = None;
+                }
+            }
+            error
         })?;
-        Ok(LlmResult::from_response(&response, &self.secrets))
+        let result = LlmResult::from_response(&response, &secrets);
+        if self.buckets.is_some() {
+            if let Some(state) = &result.continuation {
+                state.validate(&secrets)?;
+            }
+            if result.contains_secret(&secrets) {
+                return Err("model response contained a configured secret".into());
+            }
+        }
+        Ok(result)
     }
 }
 
 impl ChatBackend for ResponsesBackend {
+    fn buckets(&self) -> Option<&dyn crate::adapter::buckets::BucketControl> {
+        self.buckets.as_ref().map(|pool| pool as _)
+    }
     fn provider_class(&self) -> crate::context_gateway::ProviderClass {
-        // Codex WebSocket state is not attested stateless; HTTP requests are complete.
-        if self.streams_history() {
-            crate::context_gateway::ProviderClass::StatelessAttested
-        } else {
-            crate::context_gateway::ProviderClass::AtMostOneAttempt
-        }
+        // A chained turn continues only from a reply in the supplied history.
+        crate::context_gateway::ProviderClass::StatelessAttested
     }
 
     fn set_context_epoch(&self, epoch: u64) {
         self.context_epoch.set(epoch);
     }
-    fn needs_resident_frame(&self) -> bool {
-        !self.streams_history()
-    }
     fn set_continuation_scope(&self, scope: &str) {
         self.continuation_scope.replace(Some(scope.to_owned()));
     }
     fn streams_history(&self) -> bool {
-        match &self.model {
-            ResponsesModel::Codex(model) => model.uses_http(),
-            ResponsesModel::OpenAi(_) => true,
-        }
+        true
     }
     fn request_records<'a>(
         &'a self,
         feed: std::sync::Arc<dyn RecordFeed>,
         tools: &'a [crate::tools::ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
-        Box::pin(async move {
-            self.interrupted.set(None);
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.request_async(Input::Feed(feed), tools).await
-        })
+        self.send(Input::Feed(feed), tools)
     }
     fn streams_response(&self) -> bool {
         matches!(self.model, ResponsesModel::Codex(_))
@@ -165,27 +219,7 @@ impl ChatBackend for ResponsesBackend {
         history: &'a SharedHistory,
         tools: &'a [crate::tools::ToolSpec],
     ) -> crate::adapter::ModelFuture<'a> {
-        Box::pin(async move {
-            self.interrupted.set(None);
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            // HTTP applies its own timeout through the body, retaining received
-            // status on diagnostic-read failure. Only WebSocket needs a host timer.
-            let host_timer = match &self.model {
-                ResponsesModel::Codex(model) if !model.uses_http() => self.model_settings.timeout,
-                _ => None,
-            };
-            match host_timer {
-                Some(limit) => {
-                    tokio::time::timeout(limit, self.request_async(Input::Resident(history), tools))
-                        .await
-                        .map_err(|_| {
-                            BackendError::from_model(serdes_ai::models::ModelError::Timeout)
-                        })
-                        .and_then(|result| result)
-                }
-                None => self.request_async(Input::Resident(history), tools).await,
-            }
-        })
+        self.send(Input::Resident(history), tools)
     }
 
     fn request_calls(&self) -> usize {
@@ -201,6 +235,8 @@ mod stream_retry_tests;
 mod telemetry_tests;
 #[cfg(test)]
 mod transport_tests;
+#[cfg(test)]
+mod websocket_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -256,9 +292,16 @@ pub(super) mod tests {
             },
         );
 
+        assert!(backend.streams_history());
+        assert!(!backend.needs_resident_frame());
+        assert_eq!(
+            backend.provider_class(),
+            crate::context_gateway::ProviderClass::StatelessAttested
+        );
+        let feed = std::sync::Arc::new(SharedHistory::new(vec![ModelRequest::default()]).lease());
         let started = std::time::Instant::now();
         let error = test_runtime()
-            .block_on(backend.request(&[ModelRequest::default()], &[]))
+            .block_on(backend.request_records(feed, &[]))
             .expect_err("silent server must trip the backend timeout");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(4),
@@ -664,3 +707,6 @@ Connection: close
 
     mod wire_identity_tests;
 }
+
+#[cfg(test)]
+mod bucket_tests;

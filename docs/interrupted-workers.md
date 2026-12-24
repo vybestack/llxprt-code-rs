@@ -9,7 +9,8 @@ llxprt-code-rs verify --session TASK_ID
 
 Both commands take an exclusive lock and return `session busy` if another
 process holds it. Neither repairs the file. Add `--turn N` to the transcript
-command to select a turn or `--previous` for the retained predecessor.
+command to select a turn, `--previous` for the immediate predecessor, or
+`--journal ID` for a journal in any older generation.
 
 Look for `turns[].lifecycle` equal to `interrupted`. The `cancellation` object
 can identify an unresolved provider send in `send` and lists unfinished calls

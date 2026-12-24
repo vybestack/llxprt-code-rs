@@ -78,15 +78,15 @@ test('pure rendering preserves the intended HostImageResizeSettings paragraph', 
 });
 
 
-test('pure renderer preserves the actual Chat and Codex HTTP cache contract', () => {
+test('pure renderer preserves the actual Chat and Codex cache contract', () => {
   const cacheParagraph = (markdown) => markdown.split('\n\n').find((p) =>
     p.startsWith('Responses reasoning requires'));
   const paragraph = cacheParagraph(renderMarkdown(artifact));
   assert.ok(paragraph);
   assert.equal(paragraph, cacheParagraph(doc));
-  assert.match(paragraph, /OpenAI Chat and Codex HTTP also\nuse the session label as a cache routing key unless caching is `off`/);
+  assert.match(paragraph, /OpenAI Chat and Codex also\nuse the session label as a cache routing key unless caching is `off`/);
   assert.match(paragraph, /without using it\nfor response continuation/);
-  assert.match(paragraph, /Codex sends neither a session header nor a retention request/);
+  assert.match(paragraph, /Codex also sends the label as the `session_id` header, and sends\nno retention request/);
   assert.match(paragraph, /stateless prompt caching/);
   assert.doesNotMatch(paragraph, /Codex WebSocket/);
 });

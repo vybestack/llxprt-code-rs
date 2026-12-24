@@ -5,19 +5,21 @@
 //! implementation that drives a Responses API endpoint:
 //!
 //! - **WebSocket transport** (`wss://…/v1/responses`): sends
-//!   `{"type":"response.create","response":{…}}` frames and maps the event
-//!   stream onto `ModelResponseStreamEvent`s.
+//!   flat `{"type":"response.create","model":…,"input":…}` frames and maps the
+//!   event stream onto `ModelResponseStreamEvent`s.
 //! - **Session-stateful mode**: the model keeps `previous_response_id` in the
 //!   socket session and sends `store: false` plus only the *new* input items
-//!   each turn, instead of replaying the full history every run. When a
+//!   when the previous reply is in the history of the turn. When a
 //!   continuation fails (`previous_response_not_found`) the cached id is
 //!   dropped and the full input replayed; when the server enforces its
 //!   connection lifetime (`websocket_connection_limit_reached`) the socket is
-//!   reconnected and the turn replayed, mirroring codex CLI behavior.
+//!   reconnected and the turn replayed. A socket lost mid-turn is returned to
+//!   the caller, never replayed.
 //! - **HTTP stateful mode** (`POST /v1/responses`, `store: true` +
-//!   `previous_response_id`) for endpoints without websockets, including the
-//!   codex endpoint shape (`{base_url}/responses` with a bearer token, e.g.
-//!   `chatgpt.com/backend-api/codex`).
+//!   `previous_response_id`) for endpoints without websockets.
+//! - **Codex** ([`OpenResponsesModel::codex`]): the ChatGPT codex contract over
+//!   a websocket, with stateless SSE over HTTP as the fallback when the
+//!   handshake fails.
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {

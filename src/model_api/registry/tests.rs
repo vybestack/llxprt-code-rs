@@ -85,7 +85,7 @@ struct InMemorySource {
 }
 
 impl CredentialSource for InMemorySource {
-    fn load(&self, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn load(&self, _bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         parse_credential(
             br#"{"access_token":"token-value","account_id":"account-value","expiry":1031,"token_type":"Bearer"}"#,
@@ -102,10 +102,19 @@ fn codex_transport_identity_is_fixed() {
     );
     assert_eq!(
         draft.endpoint().responses_url(),
-        "https://chatgpt.com/backend-api/codex/responses"
+        "wss://chatgpt.com/backend-api/codex/responses"
     );
     assert_eq!(CODEX_RESPONSES_BETA, "responses=experimental");
     assert_eq!(ORIGINATOR, "llxprt-code");
+}
+
+#[test]
+fn codex_cache_key_is_also_sent_as_the_session_id_header() {
+    assert_eq!(
+        super::codex_cache_affinity(Some("session-a".into())),
+        Some(("session_id", "session-a".to_string()))
+    );
+    assert_eq!(super::codex_cache_affinity(None), None);
 }
 
 #[test]

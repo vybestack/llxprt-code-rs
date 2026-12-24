@@ -140,7 +140,6 @@ pub struct BodyWriter {
 
 /// A validation or lookahead pass can traverse many records between writes.
 /// Check cancellation at the same boundary even when no chunk is queued yet.
-#[cfg(any(feature = "anthropic", feature = "openai"))]
 mod records {
     use super::*;
     use crate::history::{RecordFeed, RecordSource, SourceError};
@@ -148,7 +147,8 @@ mod records {
     struct Pass(Box<dyn RecordSource>, Arc<Shared>);
 
     impl BodyWriter {
-        pub(crate) fn records(&self, feed: Arc<dyn RecordFeed>) -> impl RecordFeed {
+        /// Stop a record pass on cancellation, even when skipping a long prefix.
+        pub fn records(&self, feed: Arc<dyn RecordFeed>) -> impl RecordFeed {
             Feed(feed, Arc::clone(&self.shared))
         }
     }
@@ -255,11 +255,17 @@ impl Stream for BodyStream {
     type Item = Result<Bytes, io::Error>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.shared.consumer.register(cx.waker());
-        let mut state = self.shared.lock();
+        self.shared.poll_chunk(cx)
+    }
+}
+
+impl Shared {
+    fn poll_chunk(&self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
+        self.consumer.register(cx.waker());
+        let mut state = self.lock();
         if let Some(chunk) = state.queue.pop_front() {
             drop(state);
-            self.shared.space.notify_one();
+            self.space.notify_one();
             return Poll::Ready(Some(Ok(chunk)));
         }
         match state.phase {
@@ -341,6 +347,30 @@ impl Upload {
             }
         })
         .await
+    }
+
+    /// Drain a non-HTTP upload with the same backpressure as the HTTP body. Only a
+    /// successful producer (including digest publication) can yield a clean end.
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, ModelError> {
+        let next = std::future::poll_fn(|cx| self.shared.poll_chunk(cx)).await;
+        match next {
+            Some(Ok(chunk)) => Ok(Some(chunk)),
+            Some(Err(_)) => {
+                self.join().await?;
+                Err(self.shared.take_failure().unwrap_or(ModelError::Cancelled))
+            }
+            None => {
+                self.join().await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Stop a non-HTTP upload on a transport error, preserving any producer failure.
+    pub async fn abort(mut self) -> Result<(), ModelError> {
+        self.shared.cancel();
+        self.join().await?;
+        self.shared.take_failure().map_or(Ok(()), Err)
     }
 
     fn body(&self) -> reqwest::Body {

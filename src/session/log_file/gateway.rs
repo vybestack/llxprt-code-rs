@@ -31,6 +31,7 @@ pub struct InheritedPrefix {
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Calls {
+    codex_bucket: Option<crate::session::buckets::ServingBucket>,
     pairs: Vec<CalibrationPair>,
     anchor: Option<Anchor>,
 }
@@ -52,6 +53,9 @@ impl Calls {
     ) {
         if send.kind != TurnKind::Conversation {
             return;
+        }
+        if let Some(bucket) = &reply.codex_bucket {
+            self.codex_bucket = Some(bucket.clone());
         }
         if self
             .anchor
@@ -91,6 +95,9 @@ impl Store {
     }
     fn calls(&self) -> &Calls {
         self.active.as_ref().map_or(&self.head.calls, |t| &t.calls)
+    }
+    pub(crate) fn codex_bucket(&self) -> Option<crate::session::buckets::ServingBucket> {
+        self.calls().codex_bucket.clone()
     }
     pub fn calibration_pairs(&self) -> Result<Vec<CalibrationPair>> {
         Ok(self.calls().pairs.clone())

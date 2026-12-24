@@ -109,27 +109,53 @@ pub fn request_hash_from(
     requests: &mut (impl RequestSource + ?Sized),
     version: u64,
 ) -> Result<String, super::GatewayError> {
-    let mut hasher = Sha256::new();
-    let mut out = HashWriter(&mut hasher);
-    let identity = |_| super::GatewayError::Identity;
-    std::io::Write::write_all(&mut out, b"[\"context-request\",").map_err(identity)?;
-    serde_json::to_writer(&mut out, contract_hash).map_err(|_| super::GatewayError::Identity)?;
-    std::io::Write::write_all(&mut out, b",").map_err(identity)?;
-    serde_json::to_writer(&mut out, &version).map_err(|_| super::GatewayError::Identity)?;
-    std::io::Write::write_all(&mut out, b",[").map_err(identity)?;
-    let mut first = true;
+    let mut hash = RequestHash::new(contract_hash, version)?;
     while let Some(request) = requests
         .next_request()
         .map_err(|error| super::GatewayError::Source(error.to_string()))?
     {
-        if !first {
-            std::io::Write::write_all(&mut out, b",").map_err(identity)?;
-        }
-        first = false;
-        serde_json::to_writer(&mut out, request).map_err(|_| super::GatewayError::Identity)?;
+        hash.push(request)?;
     }
-    std::io::Write::write_all(&mut out, b"]]").map_err(identity)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hash.digest())
+}
+
+/// The state of [`request_hash_from`] between records, so a pass that already reads the
+/// requests for another check can hash them too.
+#[derive(Clone)]
+pub(crate) struct RequestHash {
+    hasher: Sha256,
+    empty: bool,
+}
+
+impl RequestHash {
+    pub(crate) fn new(contract_hash: &str, version: u64) -> Result<Self, super::GatewayError> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"[\"context-request\",");
+        serde_json::to_writer(HashWriter(&mut hasher), contract_hash)
+            .map_err(|_| super::GatewayError::Identity)?;
+        hasher.update(b",");
+        serde_json::to_writer(HashWriter(&mut hasher), &version)
+            .map_err(|_| super::GatewayError::Identity)?;
+        hasher.update(b",[");
+        Ok(Self {
+            hasher,
+            empty: true,
+        })
+    }
+
+    pub(crate) fn push(&mut self, request: &ModelRequest) -> Result<(), super::GatewayError> {
+        if !self.empty {
+            self.hasher.update(b",");
+        }
+        self.empty = false;
+        serde_json::to_writer(HashWriter(&mut self.hasher), request)
+            .map_err(|_| super::GatewayError::Identity)
+    }
+
+    /// The hash of the requests pushed so far.
+    pub(crate) fn digest(&self) -> String {
+        format!("{:x}", self.hasher.clone().chain_update(b"]]").finalize())
+    }
 }
 /// Structural call/result legality at the actual send boundary. The typed kernel
 /// remains the region/lane legality authority; this checks provider pairing/order.
@@ -150,30 +176,40 @@ pub fn legal_requests_from(
         .next_request()
         .map_err(|error| super::GatewayError::Source(error.to_string()))?
     {
-        for part in &request.parts {
-            match part {
-                ModelRequestPart::ModelResponse(response) => calls.open(response)?,
-                ModelRequestPart::ToolReturn(result) => calls.close(result)?,
-                _ if !calls.pending.is_empty() => return Err(super::GatewayError::Transition),
-                _ => {}
-            }
-        }
+        calls.push(request)?;
     }
-    if calls.pending.is_empty() {
-        Ok(())
-    } else {
-        Err(super::GatewayError::Transition)
-    }
+    calls.finish()
 }
 
 /// Tool calls awaiting results and every identity seen so far.
 #[derive(Default)]
-struct CallLedger {
+pub(crate) struct CallLedger {
     pending: std::collections::BTreeMap<String, String>,
     seen: std::collections::BTreeSet<String>,
 }
 
 impl CallLedger {
+    pub(crate) fn push(&mut self, request: &ModelRequest) -> Result<(), super::GatewayError> {
+        for part in &request.parts {
+            match part {
+                ModelRequestPart::ModelResponse(response) => self.open(response)?,
+                ModelRequestPart::ToolReturn(result) => self.close(result)?,
+                _ if !self.pending.is_empty() => return Err(super::GatewayError::Transition),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Every call has its result once the last request is read.
+    pub(crate) fn finish(&self) -> Result<(), super::GatewayError> {
+        if self.pending.is_empty() {
+            Ok(())
+        } else {
+            Err(super::GatewayError::Transition)
+        }
+    }
+
     /// A model reply: no earlier call may still wait, and each new call needs a fresh
     /// identity within the length and table limits.
     fn open(&mut self, response: &ModelResponse) -> Result<(), super::GatewayError> {

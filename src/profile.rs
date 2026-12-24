@@ -17,9 +17,12 @@ pub(crate) const RESPONSE_SHAPE_KEYS: &[&str] = &["n", "best_of"];
 mod anthropic;
 mod chat;
 mod codex;
+mod compression;
+pub use compression::CompressionSettings;
 mod host;
 mod openai_responses;
 mod parsing;
+pub(crate) use parsing::{validate_bucket_name, OAuthPolicy};
 /// Provider-neutral settings carriers: read by `model_api` when it interprets a
 /// parsed profile, so the types are visible at the crate boundary but the parse
 /// itself stays private.
@@ -44,6 +47,7 @@ pub struct Profile {
     /// `model_api` owns resolution and compatibility.
     pub provider_selection: crate::target::ProviderId,
     pub api_selection: Option<crate::target::ApiSelector>,
+    pub(crate) auth: Option<OAuthPolicy>,
     /// Provider-scoped settings carried neutrally; `model_api` interprets these
     /// into backend drafts.
     pub(crate) anthropic_settings: Option<provider_settings::AnthropicSettings>,
@@ -251,6 +255,11 @@ pub const DEFAULT_CALLS: usize = 16;
 pub const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 120;
 pub const MAX_SHELL_TIMEOUT_SECONDS: u64 = 7_200;
 
+/// Every `reasoning.effort` value OpenAI documents for the Responses API. Which
+/// values a model accepts is model-dependent; the provider rejects unsupported ones.
+pub(crate) const OPENAI_REASONING_EFFORTS: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 impl MaxToolCalls {
     /// Strict parse in the file's sibling-key error style: only a JSON
     /// integer is accepted; 0, out-of-range values, strings, floats, and
@@ -311,6 +320,7 @@ pub struct EphemeralSettings {
     /// The raw inline `auth-key` bytes, preserved for the transport. Never rendered.
     pub auth_key: Option<String>,
     pub context_limit: Option<u64>,
+    pub compression: CompressionSettings,
     pub shell_timeouts: crate::tools::ShellTimeoutPolicy,
     pub host_image_resize: HostImageResizeSettings,
     pub max_output_tokens: Option<u64>,
@@ -386,6 +396,7 @@ impl std::fmt::Debug for EphemeralSettings {
             .field("auth_key", &"[redacted]")
             .field("auth_keyfile_orig", &"[redacted keyfile]")
             .field("context_limit", &self.context_limit)
+            .field("compression", &self.compression)
             .field("shell_timeouts", &self.shell_timeouts)
             .field("host_image_resize", &self.host_image_resize)
             .field("max_output_tokens", &self.max_output_tokens)
@@ -505,6 +516,10 @@ pub fn parse_profile_value(value: &serde_json::Value, name: &str) -> Result<Prof
     let provider_value = obj
         .get("provider")
         .ok_or_else(|| format!("profile {name:?} missing 'provider'"))?;
+    let auth = obj
+        .get("auth")
+        .map(|value| parsing::parse_auth(value, provider_value))
+        .transpose()?;
     let provider_id = crate::target::ProviderId::parse(provider_value, name)?;
     let provider = provider_id.as_str().to_string();
 
@@ -522,13 +537,20 @@ pub fn parse_profile_value(value: &serde_json::Value, name: &str) -> Result<Prof
     // resolves the backend target and interprets those settings.
     let selection = selection::parse(provider_id, obj.get("ephemeralSettings"), name)?;
     let provider_settings::ParsedProviderSettings {
-        ephemeral,
+        mut ephemeral,
         model_params,
         anthropic_settings,
         codex_settings,
         openai_responses_settings,
         chat_missing_discriminator,
     } = provider_settings::parse(obj, name, &selection)?;
+    ephemeral.compression = compression::parse(
+        obj.get("ephemeralSettings").and_then(|v| v.as_object()),
+        name,
+    )?;
+    ephemeral
+        .unsupported
+        .retain(|key| !compression::is_key(key));
     let shell_default = ephemeral
         .shell_default_timeout_seconds
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS);
@@ -549,6 +571,7 @@ pub fn parse_profile_value(value: &serde_json::Value, name: &str) -> Result<Prof
         ephemeral,
         provider_selection: selection.provider,
         api_selection: selection.api,
+        auth,
         anthropic_settings,
         codex_settings,
         openai_responses_settings,

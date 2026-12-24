@@ -104,6 +104,8 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 jsonschema = { version = "=0.33.0", default-features = false }
+# The loopback WebSocket server of the Codex transport tests, already locked for the client.
+tungstenite = "0.28"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

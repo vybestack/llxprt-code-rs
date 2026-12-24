@@ -1,4 +1,5 @@
 //! The only agent-to-provider dispatch boundary, for every transport attempt.
+use super::history::{Audit, Shape};
 use super::*;
 use crate::context_gateway::{self as gateway, Capability, RenderPublication, TurnKind};
 
@@ -15,6 +16,8 @@ impl Turn<'_> {
     ) -> Result<LlmResult, RoundFailure> {
         let (store, reserved) = context;
         let publication = self.render_publication(tools)?;
+        let resumed = self.resumed_call(store, reserved, &publication.contract_hash)?;
+        let mut audit = Audit::new(&publication.contract_hash, epoch, resumed);
         let (feed, frame, projected);
         let requests = match (requests, self.backend.replay_target()) {
             (SendView::Saved(raw), Some(target)) => {
@@ -32,7 +35,7 @@ impl Turn<'_> {
                 );
                 self.backend.set_continuation_scope(&scope);
                 feed = raw
-                    .project(target, context, &publication.contract_hash)
+                    .project(target, context, &publication.contract_hash, &mut audit)
                     .map_err(RoundFailure::RetryStore)?;
                 projected = if self.backend.needs_resident_frame() {
                     frame = feed.frame().map_err(RoundFailure::RetryStore)?;
@@ -42,9 +45,14 @@ impl Turn<'_> {
                 };
                 &projected
             }
-            _ => requests,
+            _ => {
+                requests
+                    .audit(&mut audit)
+                    .map_err(RoundFailure::RetryStore)?;
+                requests
+            }
         };
-        self.dispatch_projection(requests, tools, reattempt, context, epoch, publication)
+        self.dispatch_projection(requests, tools, reattempt, context, publication, &audit)
     }
 
     fn dispatch_projection(
@@ -53,26 +61,26 @@ impl Turn<'_> {
         tools: &[crate::tools::ToolSpec],
         reattempt: bool,
         context: (&SessionStore, &ReservedRequest),
-        epoch: u64,
         publication: RenderPublication,
+        audit: &Audit,
     ) -> Result<LlmResult, RoundFailure> {
         let (store, reserved) = context;
-        self.check_environment_projection(requests, tools)?;
-        gateway::legal_requests_from(&mut *requests.source())
-            .map_err(|e| RoundFailure::Model(e.to_string()))?;
+        let epoch = audit.epoch();
+        let shape = requests.shape();
+        self.check_projection(audit, &shape, tools)?;
         let changed = store
             .publish_render_contract(reserved, publication.clone())
             .map_err(RoundFailure::RetryStore)?;
         if changed {
-            self.check_quoted_request(requests, tools)?;
+            self.check_request_bound(&shape, tools)?;
         }
         let basis = request_budget::baseline::SendBasis {
             branch_id: &reserved.branch_id,
             epoch,
             contract_hash: &publication.contract_hash,
         };
-        self.restore_baseline(store, reserved, requests, &basis)?;
-        let admission = self.admission(&requests.shape(), tools, &basis);
+        self.restore_baseline(audit, &shape, &basis)?;
+        let admission = self.admission(&shape, tools, &basis);
         let intent = SendIntent {
             identity: String::new(),
             branch: reserved.branch_id.clone(),
@@ -87,8 +95,8 @@ impl Turn<'_> {
             retry: 0,
             prefix: None,
             context_version: epoch,
-            request_hash: publication
-                .request_hash_from(&mut *requests.source(), epoch)
+            request_hash: audit
+                .request_hash()
                 .map_err(|e| RoundFailure::Model(e.to_string()))?,
             contract_hash: publication.contract_hash.clone(),
             class: self.backend.provider_class(),
@@ -104,7 +112,7 @@ impl Turn<'_> {
         let reply = match self.round_once(store, requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
-                Self::reject_failure(store, reserved, &admitted, &error)?;
+                self.reject_failure(store, reserved, &admitted, &error)?;
                 return Err(error);
             }
         };
@@ -136,6 +144,7 @@ impl Turn<'_> {
         Ok(reply)
     }
     fn reject_failure(
+        &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
         admitted: &SendIntent,
@@ -144,7 +153,11 @@ impl Turn<'_> {
         // A scheduled SSE retry records its own rejection with the schedule.
         if !matches!(error, RoundFailure::StreamInterrupted(_)) {
             let retryable = match error {
-                RoundFailure::ModelTransport(failure) => failure.permits_replay(),
+                RoundFailure::ModelTransport(failure) => {
+                    failure.permits_replay()
+                        || (self.backend.buckets().is_some()
+                            && crate::adapter::buckets::Rejection::classify(failure).is_some())
+                }
                 _ => false,
             };
             store
@@ -163,26 +176,28 @@ impl Turn<'_> {
             .reject_send(reserved, &identity, false)
             .map_err(RoundFailure::RetryStore)
     }
-    fn check_environment_projection(
+    fn check_projection(
         &self,
-        requests: &SendView<'_>,
+        audit: &Audit,
+        shape: &Shape,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<(), RoundFailure> {
-        crate::context_kernel::security::legal_quotes_from(&mut *requests.source())
+        audit
+            .quotes()
             .map_err(|e| RoundFailure::Model(e.to_string()))?;
-        if requests.shape().has_tool_returns() {
-            self.check_quoted_request(requests, tools)?;
+        if shape.has_tool_returns() {
+            self.check_request_bound(shape, tools)?;
         }
-        Ok(())
+        audit
+            .calls()
+            .map_err(|e| RoundFailure::Model(e.to_string()))
     }
-    fn check_quoted_request(
+    fn check_request_bound(
         &self,
-        requests: &SendView<'_>,
+        shape: &Shape,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<(), RoundFailure> {
-        crate::context_kernel::security::legal_quotes_from(&mut *requests.source())
-            .map_err(|e| RoundFailure::Model(e.to_string()))?;
-        if requests.shape().total_bytes(tools) > materialization_budget(self.context_limit) {
+        if shape.total_bytes(tools) > materialization_budget(self.context_limit) {
             return Err(RoundFailure::RequestBound {
                 limit: self.context_limit.unwrap_or(0),
             });
@@ -229,7 +244,7 @@ impl Turn<'_> {
                 reply,
                 executions,
                 self.latest_usage.get().input,
-                &message,
+                (&message, self.backend.buckets().map(|b| b.serving())),
             )
             .map_err(RoundFailure::RetryStore)?;
         if !reply.calls.is_empty() || reply.text.trim().is_empty() {

@@ -5,6 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 
+mod pool;
+pub(super) use pool::CredentialPool;
+
 const MAX_CREDENTIAL_BYTES: usize = 65_536;
 const MAX_CREDENTIAL_FIELDS: usize = 32;
 const MAX_ACCESS_TOKEN_BYTES: usize = 4_096;
@@ -15,49 +18,54 @@ const MAX_UNKNOWN_STRING_BYTES: usize = 16_384;
 pub(crate) const CREDENTIAL_EXPIRY_SKEW_SECONDS: i64 = 30;
 
 const CREDENTIAL_REMEDIATION: &str =
-    "Codex OAuth credential is unavailable or invalid; sign in again with LLxprt Code using the native macOS keychain";
+    "Codex OAuth credential is unavailable or invalid; run --oauth-login to sign in again (with --localoauth for file storage)";
 #[cfg(not(target_os = "macos"))]
 const UNSUPPORTED_PLATFORM: &str =
-    "Codex OAuth credentials require the native macOS keychain on this platform";
+    "Codex OAuth keychain store requires macOS; run --localoauth --oauth-login";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CredentialError {
-    diagnostic: String,
+pub(crate) enum CredentialError {
+    Unavailable,
+    Expired,
+    EmptyPool,
+    ListingFailed,
+    /// The stored token expired and could not be renewed; another bucket may still work.
+    RefreshFailed(String),
+    Exhausted(Vec<String>),
+    Diagnostic(String),
 }
 
 impl CredentialError {
-    pub(crate) fn local(message: &str) -> Self {
-        Self {
-            diagnostic: format!("local OAuth: {message}"),
-        }
+    pub(crate) fn oauth(message: &str) -> Self {
+        Self::Diagnostic(format!("Codex OAuth: {message}"))
     }
 
     pub(crate) fn remediation() -> Self {
-        Self {
-            diagnostic: CREDENTIAL_REMEDIATION.to_owned(),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn keychain_timeout(service: &str, account: &str) -> Self {
-        Self {
-            diagnostic: format!(
-                "The macOS keychain prompt for service={service}, account={account} went unanswered for 10s in a headless run. Run once from an interactive Terminal and click Always Allow, or pre-grant with security set-generic-password-partition-list.",
-            ),
-        }
+        Self::Unavailable
     }
 
     #[cfg(not(target_os = "macos"))]
     fn unsupported() -> Self {
-        Self {
-            diagnostic: UNSUPPORTED_PLATFORM.to_owned(),
-        }
+        Self::Diagnostic(UNSUPPORTED_PLATFORM.to_owned())
     }
 }
 
 impl fmt::Display for CredentialError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.diagnostic)
+        match self {
+            Self::Unavailable | Self::Expired => formatter.write_str(CREDENTIAL_REMEDIATION),
+            Self::EmptyPool => {
+                formatter.write_str("no Codex OAuth buckets found in this CLI's macOS keychain items; run --oauth-login")
+            }
+            Self::ListingFailed => {
+                formatter.write_str("could not list Codex OAuth buckets in the macOS keychain")
+            }
+            Self::Exhausted(buckets) => write!(
+                formatter,
+                "no usable Codex OAuth credential in buckets {buckets:?}; {CREDENTIAL_REMEDIATION}"
+            ),
+            Self::RefreshFailed(message) | Self::Diagnostic(message) => formatter.write_str(message),
+        }
     }
 }
 
@@ -80,7 +88,33 @@ impl Clock for SystemClock {
 }
 
 pub(crate) trait CredentialSource: Send + Sync {
-    fn load(&self, clock: &dyn Clock) -> Result<CodexCredential, CredentialError>;
+    fn validate_policy(
+        &self,
+        _policy: &crate::profile::OAuthPolicy,
+    ) -> Result<(), CredentialError> {
+        Ok(())
+    }
+
+    fn list_accounts(&self) -> Result<Vec<String>, CredentialError> {
+        Err(CredentialError::ListingFailed)
+    }
+
+    fn load(&self, bucket: &str, clock: &dyn Clock) -> Result<CodexCredential, CredentialError>;
+
+    /// A source that owns its store exchanges a rejected pair for a fresh one;
+    /// a read-only source just re-reads and reports whether the pair changed.
+    fn recover_rejected(
+        &self,
+        bucket: &str,
+        rejected: &CodexCredential,
+        clock: &dyn Clock,
+    ) -> Result<CodexCredential, CredentialError> {
+        let current = self.load(bucket, clock)?;
+        if current.access_token == rejected.access_token {
+            return Err(CredentialError::Unavailable);
+        }
+        Ok(current)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -88,7 +122,11 @@ pub(crate) struct UnsupportedCredentialSource;
 
 #[cfg(not(target_os = "macos"))]
 impl CredentialSource for UnsupportedCredentialSource {
-    fn load(&self, _clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn list_accounts(&self) -> Result<Vec<String>, CredentialError> {
+        Err(CredentialError::unsupported())
+    }
+
+    fn load(&self, _bucket: &str, _clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         Err(CredentialError::unsupported())
     }
 }
@@ -197,7 +235,7 @@ impl CredentialFields {
                 .checked_add(CREDENTIAL_EXPIRY_SKEW_SECONDS)
                 .ok_or_else(CredentialError::remediation)?;
             if expiry <= minimum_expiry {
-                return Err(CredentialError::remediation());
+                return Err(CredentialError::Expired);
             }
         }
         Ok(CodexCredential {
@@ -348,5 +386,7 @@ fn is_header_value_byte(byte: u8) -> bool {
     (32..=126).contains(&byte)
 }
 
+#[cfg(test)]
+pub(super) mod fake_keychain;
 #[cfg(test)]
 mod tests;

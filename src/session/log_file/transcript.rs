@@ -2,6 +2,7 @@
 //! cannot change which branch a round ordinal addresses.
 use super::{
     format::OVERHEAD,
+    generations,
     records::{Head, Outcome, Payload},
     rollover::Seed,
     store::Result,
@@ -54,6 +55,19 @@ pub struct TranscriptBranch {
     pub rounds: Vec<RoundRecord>,
 }
 
+fn mark_continued(view: &mut TranscriptView, seed: &Seed) {
+    // The tail is a snapshot at a successful cut. The successor proves
+    // this attempt continued rather than dying at the cut.
+    if let Some(branch) = view
+        .branches
+        .last_mut()
+        .filter(|b| b.branch_id == seed.start.branch)
+    {
+        branch.lifecycle = TranscriptLifecycle::Pending;
+        branch.cancellation = None;
+    }
+}
+
 impl Store {
     pub fn transcript(&self, selection: TranscriptSelection<'_>) -> Result<TranscriptView> {
         let branches = match selection {
@@ -84,17 +98,33 @@ impl Store {
     ) -> Result<TranscriptView> {
         let (previous, seed) = self.predecessor()?;
         let mut view = previous.transcript(selection)?;
-        // The retained tail is a snapshot at a successful cut. The successor
-        // proves this attempt continued rather than dying at the cut.
-        if let Some(branch) = view
-            .branches
-            .last_mut()
-            .filter(|b| b.branch_id == seed.start.branch)
-        {
-            branch.lifecycle = TranscriptLifecycle::Pending;
-            branch.cancellation = None;
-        }
+        mark_continued(&mut view, &seed);
         Ok(view)
+    }
+
+    /// Walks back from the newest generation. Each older file is opened once and checked
+    /// against the Seed of the file after it.
+    pub fn journal_transcript(
+        &self,
+        journal_id: &str,
+        selection: TranscriptSelection<'_>,
+    ) -> Result<TranscriptView> {
+        if self.journal_id() == journal_id {
+            return self.transcript(selection);
+        }
+        let generations = generations::list(&self.log.dir, &self.log.name)?;
+        let mut newer: Option<Self> = None;
+        for &generation in generations.iter().rev().skip(1) {
+            let seed = newer.as_ref().unwrap_or(self).seed()?;
+            let older = self.ancestor(generation, &seed)?;
+            if older.journal_id() == journal_id {
+                let mut view = older.transcript(selection)?;
+                mark_continued(&mut view, &seed);
+                return Ok(view);
+            }
+            newer = Some(older);
+        }
+        Err(StoreError::Invalid("journal not retained"))
     }
 
     fn all_attempts(&self) -> Result<Vec<TranscriptBranch>> {
@@ -185,16 +215,25 @@ impl Store {
         if self.generation() == 0 {
             return Err(StoreError::Invalid("no previous generation"));
         }
+        let seed = self.seed()?;
+        let previous = self.ancestor(self.log.generation - 1, &seed)?;
+        Ok((previous, seed))
+    }
+
+    fn seed(&self) -> Result<Seed> {
+        Ok(Seed::decode(&self.log.read_at(Offset::FIRST)?)?)
+    }
+
+    /// Opens an older generation. `seed` comes from the file that follows it.
+    pub(super) fn ancestor(&self, generation: u64, seed: &Seed) -> Result<Self> {
         let mut old = LogFile::locked(
             self.log.dir.try_clone().map_err(LogError::Io)?,
             &self.log.name,
-            self.log.generation - 1,
+            generation,
             false,
         )?;
         old.restore_tail()?;
-        let seed = Seed::decode(&self.log.read_at(Offset::FIRST)?)?;
         seed.check(&old)?;
-        let previous = Self::from_log(old, Some(self.head.workspace.clone()))?;
-        Ok((previous, seed))
+        Self::from_log(old, Some(self.head.workspace.clone()))
     }
 }

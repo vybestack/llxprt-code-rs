@@ -77,7 +77,7 @@ impl Store {
             result,
             executions,
             input_tokens,
-            &assistant_request(result),
+            (&assistant_request(result), None),
         )
     }
     pub(crate) fn admit_projected_reply(
@@ -87,11 +87,13 @@ impl Store {
         result: &LlmResult,
         executions: Vec<ExecutionIntent>,
         input_tokens: Option<u64>,
-        message: &Message,
+        projection: (&Message, Option<crate::session::buckets::ServingBucket>),
     ) -> Result<()> {
         let turn = self.current(r)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));
+        let (message, codex_bucket) = projection;
         let reply = Reply {
+            codex_bucket,
             input_tokens,
             identity: identity.into(),
             response: serde_json::to_string(result).map_err(|_| StoreError::Invalid("reply"))?,

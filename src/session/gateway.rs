@@ -56,11 +56,14 @@ impl SessionStore {
         reply: &crate::session::conversation::LlmResult,
         executions: Vec<ExecutionIntent>,
         input: Option<u64>,
-        message: &log_file::records::Message,
+        projection: (
+            &log_file::records::Message,
+            Option<crate::session::buckets::ServingBucket>,
+        ),
     ) -> Result<(), StoreError> {
         Ok(self
             .log()?
-            .admit_projected_reply(&r.request, identity, reply, executions, input, message)?)
+            .admit_projected_reply(&r.request, identity, reply, executions, input, projection)?)
     }
     pub(crate) fn calibration_pairs(&self) -> Result<Vec<CalibrationPair>, StoreError> {
         Ok(self.log()?.calibration_pairs()?)

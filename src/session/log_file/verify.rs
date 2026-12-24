@@ -12,42 +12,60 @@ fn at(generation: u64, offset: u64, source: LogError) -> LogError {
     }
 }
 
-/// Hold the retained logs through verification. Do not inspect the tail first:
-/// damage later in the file must not hide an earlier error.
+/// Lock the newest file first and hold it to the end, so no writer can
+/// run. Then walk oldest to newest keeping only the immediate predecessor
+/// open for the link check. Do not inspect the tail first: damage later in
+/// the file must not hide an earlier error.
 pub fn verify(root: &Path, name: &str) -> Result<(), LogError> {
     let dir = ownership::directory(root)?;
     let generations = list(&dir, name)?;
     if generations.is_empty() {
         return Err(LogError::Generation);
     }
-    let mut held = Vec::new();
-    for &generation in &generations {
+    // The newest lock is held for the whole walk, so a writer cannot run
+    // and the file set cannot change underneath the check.
+    let latest = generations[generations.len() - 1];
+    let mut newest =
+        LogFile::locked(dir.try_clone()?, name, latest, false).map_err(|e| at(latest, 0, e))?;
+    let mut held: Option<LogFile> = None;
+    for &generation in &generations[..generations.len() - 1] {
         let mut log = LogFile::locked(dir.try_clone()?, name, generation, false)
             .map_err(|e| at(generation, 0, e))?;
         verify_records(&log)?;
         log.restore_tail()?;
-        if let Some(old) = held.last() {
-            use super::{
-                records::{Head, Payload},
-                rollover::Seed,
-            };
-            let frame = log.read_at(Offset::FIRST)?;
-            // Low-level LogFile users may store opaque bodies. A published
-            // Store head always requires a typed link, even for a malformed Seed.
-            let published = log
-                .scan_back_to(RecordKind::Head)?
-                .found
-                .is_some_and(|h| Head::decode(&h).is_ok());
-            if published || Seed::decode(&frame).is_ok() {
-                let seed = Seed::decode(&frame).map_err(|_| LogError::Generation)?;
-                seed.check(old)
-                    .map_err(|e| at(generation, Offset::FIRST.get(), e))?;
-            }
-        }
-        held.push(log);
+        check_link(&log, held.as_ref())?;
+        held = Some(log);
+    }
+    verify_records(&newest)?;
+    newest.restore_tail()?;
+    if let Some(old) = held.as_ref() {
+        check_link(&newest, Some(old))?;
     }
     if list(&dir, name)? != generations {
         return Err(LogError::Stale);
+    }
+    Ok(())
+}
+
+fn check_link(log: &LogFile, old: Option<&LogFile>) -> Result<(), LogError> {
+    let Some(old) = old else {
+        return Ok(());
+    };
+    use super::{
+        records::{Head, Payload},
+        rollover::Seed,
+    };
+    let frame = log.read_at(Offset::FIRST)?;
+    // Low-level LogFile users may store opaque bodies. A published
+    // Store head always requires a typed link, even for a malformed Seed.
+    let published = log
+        .scan_back_to(RecordKind::Head)?
+        .found
+        .is_some_and(|h| Head::decode(&h).is_ok());
+    if published || Seed::decode(&frame).is_ok() {
+        let seed = Seed::decode(&frame).map_err(|_| LogError::Generation)?;
+        seed.check(old)
+            .map_err(|e| at(log.generation(), Offset::FIRST.get(), e))?;
     }
     Ok(())
 }

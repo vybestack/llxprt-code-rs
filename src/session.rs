@@ -9,6 +9,7 @@ use std::{
 };
 
 pub const STORE_VERSION: u32 = 18;
+pub mod buckets;
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
 pub const MAX_BRANCHES: usize = 4096;
 pub const MAX_TOOL_ENTRIES: usize = 20_000;
@@ -92,6 +93,7 @@ impl HistoryCursor {
         Self { turns }
     }
 
+    #[cfg(test)]
     pub(crate) fn read_round(
         &self,
         store: &SessionStore,
@@ -468,6 +470,11 @@ impl SessionStore {
     pub fn profile_branch_count(&self) -> Option<u64> {
         self.log().ok()?.branch_count()
     }
+    /// Whether the turn is between sends, which is the only point it can move to a new log.
+    pub(crate) fn can_cut(&self, r: &ReservedRequest) -> Result<bool, StoreError> {
+        Ok(self.log()?.can_cut(&r.request)?)
+    }
+
     pub(crate) fn seed_progress(&self, r: &ReservedRequest) -> Option<(usize, usize)> {
         self.inner
             .lock()

@@ -1,27 +1,19 @@
-//! Preservation-oriented history compaction for context recovery.
+//! Recovery when a request is over the context limit.
 
-pub(super) mod content;
 mod diagnostics;
-mod executions;
-mod turns;
 
 use diagnostics::over_limit_message;
 
-/// Replace only previously observed results with their successfully admitted durable
-/// projection. The newest tool round is mandatory live evidence; neither it nor the
-/// call/return framing, instructions, correction notices or usage counters are changed.
-fn compact_observed_results(
+/// Replace this turn's earlier results and its newest read with their stored projections.
+fn use_stored_results(
     requests: &mut [serdes_ai::core::ModelRequest],
     rounds: &[crate::session::RoundRecord],
-    latest_read_handles: bool,
 ) -> bool {
     use serdes_ai::core::ModelRequestPart;
     let mut changed = false;
-    let observed = rounds
+    let calls: std::collections::HashMap<_, _> = rounds
         .iter()
         .enumerate()
-        .filter(|(index, _)| latest_read_handles || *index + 1 < rounds.len());
-    let calls: std::collections::HashMap<_, _> = observed
         .flat_map(|(index, round)| {
             round
                 .calls
@@ -51,6 +43,22 @@ fn compact_observed_results(
     changed
 }
 
+/// Locate this turn's prompt in the actual resumed request projection.
+fn current_prompt_start(requests: &[serdes_ai::core::ModelRequest], prompt: &str) -> usize {
+    requests
+        .iter()
+        .rposition(|request| {
+            request.parts.iter().any(|part| {
+                if let serdes_ai::core::ModelRequestPart::UserPrompt(p) = part {
+                    p.content.as_text() == Some(prompt)
+                } else {
+                    false
+                }
+            })
+        })
+        .map_or(0, |index| index + 1)
+}
+
 /// Total estimated bytes including serialized tool schemas.
 pub(crate) fn request_total_bytes(
     requests: &[serdes_ai::core::ModelRequest],
@@ -64,83 +72,9 @@ pub(crate) fn request_total_bytes(
     bytes.saturating_add(crate::adapter::estimate_tool_schema_bytes(tools))
 }
 
-/// Estimated bytes of the original history one compaction may hold; the candidate is
-/// charged separately and never exceeds it, since compaction only shrinks content.
-const COMPACTION_HISTORY_MAX: usize = 128 << 20;
-/// Bytes of summaries and narration digests one compaction's facts pass may collect.
-const COMPACTION_FACTS_MAX: usize = 32 << 20;
-
 use super::{AttemptState, History};
 use crate::agent::{AgentError, LlmResult};
 use crate::session::{ReservedRequest, RoundRecord, SessionStore};
-
-#[derive(Default)]
-pub(super) struct CompactionFacts {
-    summaries: std::collections::HashSet<String>,
-    assistant_text_digests: std::collections::HashSet<[u8; 32]>,
-    /// Some summarized turn still has nonempty narration besides its summary.
-    narration_eligible: bool,
-}
-
-impl CompactionFacts {
-    fn from_history(
-        store: &SessionStore,
-        history: &crate::session::HistoryCursor,
-    ) -> Result<Self, crate::session::StoreError> {
-        let mut facts = Self::default();
-        let mut charged = 0usize;
-        let mut charge = |bytes: usize| -> Result<(), crate::session::StoreError> {
-            charged = charged.saturating_add(bytes);
-            if charged > COMPACTION_FACTS_MAX {
-                return Err(crate::session::StoreError::Invalid(format!(
-                    "compaction facts exceed {COMPACTION_FACTS_MAX} bytes"
-                )));
-            }
-            Ok(())
-        };
-        // Whole-turn folds need no archived rounds or narration digests.
-        for (turn_index, turn) in history.iter().enumerate().rev().take(turns::KEEP) {
-            if turn.summary_len == 0 {
-                continue;
-            }
-            charge(turn.summary_len)?;
-            let summary = turn.read_summary(store)?;
-            for ordinal in 0..turn.round_count {
-                let round = history.read_round(store, turn_index, ordinal)?;
-                if round.continuation.is_none() && round.assistant != summary {
-                    facts.narration_eligible |= !round.assistant.is_empty();
-                    charge(32)?;
-                    facts
-                        .assistant_text_digests
-                        .insert(Self::digest(&round.assistant));
-                }
-            }
-            facts.summaries.insert(summary);
-        }
-        Ok(facts)
-    }
-
-    fn digest(text: &str) -> [u8; 32] {
-        use sha2::Digest;
-        sha2::Sha256::digest(text.as_bytes()).into()
-    }
-}
-
-/// Test view of main's `compact_history`: reports whether the history has
-/// eligible narration and clears it from `requests` the way a committed
-/// compaction does.
-#[cfg(test)]
-pub(super) fn compact_history_narration(
-    store: &SessionStore,
-    reserved: &ReservedRequest,
-    requests: &mut [serdes_ai::core::ModelRequest],
-) -> bool {
-    let facts = CompactionFacts::from_history(store, &reserved.history).unwrap();
-    if facts.narration_eligible {
-        content::compact_narration(requests, &facts);
-    }
-    facts.narration_eligible
-}
 
 impl super::Turn<'_> {
     /// Materialize the first request after one preservation-oriented recovery attempt.
@@ -165,8 +99,8 @@ impl super::Turn<'_> {
                 collect_bounded(&pin, COLLECT_BUDGET).map_err(AgentError::from_store)?,
             )
         };
-        let tools = self.advertised_tools();
-        if self.checkpoint_requested && !history.over_budget(&tools, self.context_limit) {
+        let tools = crate::tools::tool_specs(self.allow_shell);
+        if self.checkpoint_requested && !self.needs_compression(&history, &tools) {
             self.cut(
                 store,
                 reserved,
@@ -176,7 +110,7 @@ impl super::Turn<'_> {
                 crate::context_policy::cache::CutTrigger::ExplicitRequest,
             )?;
         }
-        if !history.over_budget(&tools, self.context_limit) {
+        if !self.needs_compression(&history, &tools) {
             return Ok(history);
         }
         let original = history.shape().total_bytes(&tools);
@@ -267,107 +201,8 @@ impl super::Turn<'_> {
         }
     }
 
-    /// Commit recovery only for an eligible strict content reduction. Internal
-    /// serialization timestamps still count in admission, never retry eligibility.
-    #[cfg(test)]
-    pub(super) fn compact_provider_context(
-        &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-        requests: &mut History,
-        rounds: &[RoundRecord],
-    ) -> Result<bool, AgentError> {
-        self.compact_history(store, reserved, requests, rounds, true)
-    }
-
-    /// Compaction works on the requests as a vector, collected under the bounded adapter
-    /// limit, and leaves the history resident.
-    pub(super) fn compact_history(
-        &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-        history: &mut History,
-        rounds: &[RoundRecord],
-        remember: bool,
-    ) -> Result<bool, AgentError> {
-        let requests = history.requests().map_err(AgentError::from_store)?;
-        let changed = self.compact_with(store, reserved, requests, rounds, remember)?;
-        history.reindex();
-        Ok(changed)
-    }
-
-    /// `remember` records a committed narration clear for the rest of the turn;
-    /// the explicit checkpoint probe in preflight does not.
-    fn compact_with(
-        &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-        requests: &mut Vec<serdes_ai::core::ModelRequest>,
-        rounds: &[RoundRecord],
-        remember: bool,
-    ) -> Result<bool, AgentError> {
-        let original = super::request_budget::estimate_request_bytes(requests);
-        if original > COMPACTION_HISTORY_MAX {
-            return Err(self.dead(
-                store,
-                reserved,
-                "context-limit",
-                &format!(
-                    "request history (about {original} bytes) exceeds the {COMPACTION_HISTORY_MAX} byte compaction bound; no request sent"
-                ),
-                rounds,
-            ));
-        }
-        let history = CompactionFacts::from_history(store, &reserved.history)
-            .map_err(AgentError::from_store)?;
-        let mut candidate = requests.clone();
-        // The resumed prefix can include live projections absent from the
-        // transcript. Never splice it by a re-materialized transcript length.
-        let current = content::current_prompt_start(requests, &reserved.prompt);
-        let history_changed = history.narration_eligible && !self.narration_cleared.get();
-        if history_changed {
-            content::compact_narration(&mut candidate[..current], &history);
-        }
-        let results_changed = compact_observed_results(&mut candidate[current..], rounds, false);
-        let tools = self.advertised_tools();
-        let (folded, head) = turns::fold(&mut candidate, current, store, &reserved.history)
-            .map_err(AgentError::from_store)?;
-        let mut changed = folded || history_changed || results_changed;
-        // Admitted results and completed summaries are the least destructive cut.
-        // If they cannot fit (or a provider rejected an otherwise unchanged request),
-        // reclaim older complete executions, never half of a call/result pair.
-        if crate::agent::round_budget_exceeded(&candidate, &tools, self.context_limit) || !changed {
-            changed |= executions::elide_oldest(&mut candidate, &history);
-        }
-        if !changed {
-            changed = self.compact_latest_read(&mut candidate, rounds, &reserved.prompt, &tools);
-        }
-        if !changed {
-            return Ok(false);
-        }
-        content::checkpoint_head(&mut candidate, head);
-        while crate::agent::round_budget_exceeded(&candidate, &tools, self.context_limit) {
-            if !executions::elide_oldest(&mut candidate, &history) {
-                break;
-            }
-        }
-        // Only pressure remaining after all eligible older regions permits an
-        // opted-in latest read to use its admitted durable handle.
-        self.compact_latest_read(&mut candidate, rounds, &reserved.prompt, &tools);
-        if !content::content_shrank(requests, &candidate) {
-            return Ok(false);
-        }
-        self.checkpoint_pending.set(Some(
-            crate::context_policy::cache::CutTrigger::BudgetPressure,
-        ));
-        *requests = candidate;
-        if remember {
-            self.narration_cleared.set(true);
-        }
-        Ok(true)
-    }
-
-    fn compact_latest_read(
+    /// A single newest read that does not fit on its own is replaced by its stored handle.
+    pub(super) fn shorten_latest_read(
         &self,
         candidate: &mut [serdes_ai::core::ModelRequest],
         rounds: &[RoundRecord],
@@ -380,8 +215,8 @@ impl super::Turn<'_> {
         {
             return false;
         }
-        let current = content::current_prompt_start(candidate, prompt);
-        compact_observed_results(&mut candidate[current..], rounds, true)
+        let current = current_prompt_start(candidate, prompt);
+        use_stored_results(&mut candidate[current..], rounds)
     }
 
     pub(super) fn bound_unchanged_dead(
@@ -425,7 +260,7 @@ impl super::Turn<'_> {
         tools: &[crate::tools::ToolSpec],
         rounds: &[RoundRecord],
     ) -> Result<(), AgentError> {
-        if !requests.over_budget(tools, self.context_limit) {
+        if !self.needs_compression(requests, tools) {
             return Ok(());
         }
         let original = requests.shape().total_bytes(tools);

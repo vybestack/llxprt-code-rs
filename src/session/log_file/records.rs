@@ -204,6 +204,7 @@ pub struct SendIntent {
 
 #[derive(Serialize, Deserialize)]
 pub struct Reply {
+    pub codex_bucket: Option<crate::session::buckets::ServingBucket>,
     pub identity: String,
     /// Exact UTF-8 JSON bytes of the validated adapter LlmResult.
     pub response: String,
@@ -255,7 +256,7 @@ impl ToolResult {
 /// A drop stub must never replace the evidence in a range read.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Admission {
-    pub(crate) previous: Option<Offset>,
+    pub(crate) previous: Option<super::EvidencePlace>,
     pub(crate) checkpoint: super::ContextCheckpoint,
     pub(crate) events: Vec<serde_json::Value>,
     pub(crate) start: u64,

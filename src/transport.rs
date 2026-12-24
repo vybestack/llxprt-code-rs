@@ -228,13 +228,18 @@ impl TransportFailure {
     /// No HTTP refusal is fabricated: stream failures cannot authorize replay.
     fn from_sse_category(message: &str, code: Option<&str>) -> Option<Self> {
         let kind = match code {
+            Some("sse_provider_quota_before_output") => TransportKind::QuotaExhausted,
             Some("sse_provider_server_error") => TransportKind::TransientServer,
             Some("sse_provider_rate_limit_exceeded") => TransportKind::RateLimit,
             _ => return None,
         };
         Some(Self {
             kind,
-            origin: "sse-provider",
+            origin: if kind == TransportKind::QuotaExhausted {
+                "sse-quota-before-output"
+            } else {
+                "sse-provider"
+            },
             url_class: None,
             status: None,
             body_prefix: Some(bounded_prefix(message)),

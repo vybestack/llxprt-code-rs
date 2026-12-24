@@ -137,7 +137,7 @@ pub(super) fn request_for_sizing(request: &ModelRequest) -> Cow<'_, ModelRequest
     Cow::Owned(projected)
 }
 
-use crate::request_source::{BatchKey, Projection, ReplayTarget, RequestSource};
+use crate::request_source::{BatchKey, Projection, ReplayTarget};
 use crate::session::StoreError;
 use serdes_ai::core::{ModelResponse, ModelResponsePart};
 use std::sync::Arc;
@@ -164,6 +164,27 @@ const BINDING: &str = "host_reasoning_binding";
 
 fn bound(response: &ModelResponse) -> Option<&str> {
     response.vendor_details.as_ref()?.get(BINDING)?.as_str()
+}
+
+/// The host tags of one recorded reply that decide whether its private parts may replay.
+#[derive(Clone)]
+pub(super) struct ReplyTag {
+    binding: Option<String>,
+    contract: Option<String>,
+}
+
+impl ReplyTag {
+    pub(super) fn of(response: &ModelResponse) -> Self {
+        let contract = response
+            .vendor_details
+            .as_ref()
+            .and_then(|details| details.get(CONTRACT))
+            .and_then(Value::as_str);
+        Self {
+            binding: bound(response).map(str::to_owned),
+            contract: contract.map(str::to_owned),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -265,35 +286,25 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn scan(
-        source: &mut dyn RequestSource<Error = StoreError>,
+    pub(super) fn new<'a>(
+        replies: impl Iterator<Item = &'a ReplyTag>,
         target: ReplayTarget,
         journal: &str,
         contract: &str,
-    ) -> Result<Arc<Self>, StoreError> {
+    ) -> Arc<Self> {
         let mut first = 0;
-        let mut batch = 0;
-        while let Some(request) = source.next_request()? {
-            for part in &request.parts {
-                if let ModelRequestPart::ModelResponse(response) = part {
-                    batch += 1;
-                    let plain_contract = response
-                        .vendor_details
-                        .as_ref()
-                        .and_then(|d| d.get(CONTRACT))
-                        .and_then(Value::as_str);
-                    if bound(response) != Some(target.binding()) && plain_contract != Some(contract)
-                    {
-                        first = batch;
-                    }
-                }
+        for (index, tag) in replies.enumerate() {
+            if tag.binding.as_deref() != Some(target.binding())
+                && tag.contract.as_deref() != Some(contract)
+            {
+                first = index as u64 + 1;
             }
         }
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             target,
             journal: journal.to_owned(),
             first,
-        }))
+        })
     }
 
     pub(super) fn pass(self: &Arc<Self>) -> Pass {

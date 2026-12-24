@@ -54,7 +54,8 @@ fn active_input_scaling() {
     require_release();
     // Anthropic joins once its OAuth route is ported (#439).
     for provider in ["openai", "openai-responses"] {
-        active_pairs(provider, &[32768, 131072, 245760], 5);
+        // The largest input stays under the default compression threshold of the window.
+        active_pairs(provider, &[32768, 131072, 212992], 5);
     }
 }
 
@@ -227,7 +228,7 @@ fn active_pairs(provider: &'static str, targets: &[u64], repeats: usize) {
             }
             let body = std::str::from_utf8(&sample.posts[0]).unwrap();
             assert!(body.contains("report pad-1."));
-            assert!(!body.contains("Context checkpoint:"));
+            assert!(sample.summaries.is_empty());
             samples.push(sample);
         }
         if i % 2 != 0 {
@@ -291,10 +292,13 @@ fn pressure_sequence(sequence: usize, cycles: usize) {
             let added = f.run(seed.path(), None, &id, "done", None);
             assert_eq!(check_files(seed.path()), i as u64 + 1);
             let body = std::str::from_utf8(&added.posts[1]).unwrap();
-            assert_eq!(body.matches(&"n".repeat(12288)).count(), j + 1);
+            // The two turns the last cut kept still carry their narration.
+            let kept = if i == 0 { 0 } else { 2 };
+            assert_eq!(body.matches(&"n".repeat(12288)).count(), kept + j + 1);
             assert_eq!(tool_groups(&added.posts[1]), prior_groups + j + 1);
         }
-        f.window(seed.path(), 16384);
+        // Room for the two kept turns, but not for the four since the last cut.
+        f.window(seed.path(), 24576);
         let id = format!("cycle-{i:04}");
         let s = f.run(seed.path(), None, &id, "done", Some(&format!("turn-{i}")));
         let generation = check_files(seed.path());
@@ -376,7 +380,7 @@ fn check_pressure_posts(s: &Sample, i: usize) {
     assert!(messages[2]["content"]
         .as_str()
         .unwrap()
-        .starts_with("Context checkpoint:"));
+        .ends_with(wire::SUMMARY));
     let users: Vec<_> = messages
         .iter()
         .filter(|m| m["role"] == "user")
@@ -386,16 +390,21 @@ fn check_pressure_posts(s: &Sample, i: usize) {
     assert!(messages
         .iter()
         .filter(|m| m["tool_calls"].is_array())
-        .all(|m| m["content"] == ""));
+        .all(|m| m["content"] == "n".repeat(12288)));
     assert_eq!(tool_groups(&s.posts[0]), 2);
     assert_eq!(tool_groups(&s.posts[1]), 3);
-    let head = messages[2]["content"].as_str().unwrap();
-    assert!(head.contains("Earlier turns"));
+    // Each summary is written from the last one and the turns that left the context since.
+    assert!(!s.summaries.is_empty());
+    let read: String = s
+        .summaries
+        .iter()
+        .map(|body| std::str::from_utf8(body).unwrap())
+        .collect();
     if i > 0 {
-        assert!(head.contains(&format!("cycle-{:04}", i - 1)));
-    }
-    if i < 4 {
-        assert!(head.contains("add-0000-1"));
+        assert!(read.contains(&format!("cycle-{:04}", i - 1)));
+        assert!(read.contains("report each id."));
+    } else {
+        assert!(read.contains("add-0000-1"));
     }
 }
 

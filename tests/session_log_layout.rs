@@ -14,7 +14,7 @@ use std::{
 fn inventory(home: &Path, generation: u64) {
     let root = home.join("code-rs-sessions");
     let mut expected = vec![".key".to_owned()];
-    for n in generation.saturating_sub(1).max(1)..=generation {
+    for n in 1..=generation {
         expected.push(format!("journal.{n:04}.log"));
     }
     let mut names = Vec::new();
@@ -57,7 +57,7 @@ fn inventory(home: &Path, generation: u64) {
 }
 
 #[test]
-fn cli_retains_only_current_and_previous_across_three_cuts() {
+fn cli_keeps_every_generation_across_three_cuts() {
     let f = Fixture::new("layout", "openai", 256);
     let home = f.seed(262144);
     let home = home.path();
@@ -113,13 +113,14 @@ fn only_durable_turn_boundaries_sync() {
             replies.push(wire::reply("openai", "sync", true, "reading"));
         }
         replies.push(wire::reply("openai", "sync", false, "answer"));
-        let (output, posts) =
+        let (output, served) =
             loopback::run_listener(f.listener.try_clone().unwrap(), &mut cmd, |peer, _| {
                 wire::serve(peer, "openai", home, None, &replies)
             })
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(posts.len(), replies.len());
+        assert_eq!(served.posts.len(), replies.len());
+        assert!(served.summaries.is_empty());
         let events = read_events(&path);
         let calls: Vec<_> = events
             .iter()

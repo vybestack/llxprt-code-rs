@@ -3,7 +3,7 @@ fn explicit_local_source_failure_does_not_load_native_keychain() {
     let root = tempfile::tempdir().unwrap();
     let home = ConfigHomeRoot::for_test(root.path().canonicalize().unwrap()).unwrap();
     let error = select_credential_source(&home, true, false)
-        .load(&FixedClock(1_000))
+        .load("default", &FixedClock(1_000))
         .unwrap_err();
     assert!(error.to_string().contains("--localoauth --oauth-login"));
     assert!(!error.to_string().contains("keychain"));
@@ -38,7 +38,7 @@ struct InMemorySource {
 }
 
 impl CredentialSource for InMemorySource {
-    fn load(&self, _clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
+    fn load(&self, _bucket: &str, _clock: &dyn Clock) -> Result<CodexCredential, CredentialError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Err(CredentialError::remediation())
     }
@@ -116,7 +116,7 @@ fn test_constructor_injects_all_dependencies_and_one_root() {
     assert_eq!(dependencies.registrations(), TEST_REGISTRATIONS);
     assert!(dependencies
         .credential_source()
-        .load(dependencies.clock())
+        .load("default", dependencies.clock())
         .is_err());
 }
 

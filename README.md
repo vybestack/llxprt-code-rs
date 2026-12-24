@@ -149,8 +149,9 @@ account `<name>`; the native keychain on macOS). A name neither layer holds fail
 fixed value-free refusal: the name is never treated as a path and no filesystem access is
 attempted for it. Anthropic profiles use the Messages API, append `/v1/messages` to their configured base URL,
 and authenticate with `x-api-key` plus `anthropic-version: 2023-06-01` (not bearer auth).
-Codex is separate. On macOS it loads the native Codex OAuth credential from Keychain and does
-not use API-key profile fields.
+Codex is separate and does not use API-key profile fields. Sign in with `--oauth-login`; on macOS
+the credential is stored in this CLI's own Keychain items, and `--localoauth` selects a token file
+instead. Credentials saved by llxprt-code are not read. See [Codex OAuth storage](docs/local-oauth.md).
 
 A profile with a **loopback** base URL and no `auth-key`/`auth-keyfile` is credential-less:
 local OpenAI-compatible servers (LM Studio, ollama, llama.cpp server) take any or no key,
@@ -240,7 +241,7 @@ older session or start a new one. There is no migration on open.
 ## `--session` and `--turn` semantics (documented current behavior)
 
 - `--session ID` names a series of generation logs under `<config>/code-rs-sessions/`. Turn numbers
-  restart per session and are 1-based. OpenAI Chat, public OpenAI Responses, and Codex HTTP
+  restart per session and are 1-based. OpenAI Chat, public OpenAI Responses, and Codex
   use this validated label as `prompt_cache_key` unless prompt caching is `off`; it is
   independent of response-continuation state. See [prompt caching](docs/prompt-caching.md).
   Omitting `--session` generates a fresh label. Pass `--session default` explicitly
@@ -255,8 +256,9 @@ older session or start a new one. There is no migration on open.
   and does not corrupt the other turns' transcripts. Turn 0 is a usage error; a gap above
   `latest+1` is rejected.
 - Use `--branch` to select another lineage. `transcript --session ID --previous`
-  reads the retained predecessor. `verify --session ID` checks all retained logs
-  without changing them. The envelope's `session_dir` is a logical path.
+  reads the immediate predecessor. `transcript --session ID --journal ID` finds
+  a journal in any older generation. `verify --session ID` checks every
+  generation without changing them. The envelope's `session_dir` is a logical path.
 - `--cwd` is pinned to the session on its first turn; subsequent turns on the same session
   with a different cwd are rejected. `-p`/`--prompt` sets the prompt; when it is
   omitted the entire stdin is the prompt.
@@ -377,7 +379,9 @@ distributions is recorded in `THIRD_PARTY_LICENSES/SERDES-AI-MIT.txt`.
 
 Reasoning behavior depends on the selected API. Public OpenAI Responses and Codex Responses
 forward their validated reasoning effort and summary settings (default summary `auto`),
-request encrypted reasoning, and replay returned private continuation state. Readable
+request encrypted reasoning, and replay returned private continuation state. Both accept
+every documented OpenAI effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)
+and send it unchanged; which values a model supports is decided by the provider. Readable
 thinking is emitted and persisted by default, separate from that private state. Anthropic
 signed/redacted blocks and compatible Chat `reasoning_content` are retained for tool
 continuation; no opaque fields enter transcript display. Public Responses also supports
@@ -598,8 +602,8 @@ all pass.
 - **Interactive mode**, emoji filters, hooks/permissions system, `--param`, and the full
   llxprt-code tool catalog are not ported.
 - **User-facing streaming, telemetry, and token-usage logging** are absent. OpenAI Chat and
-  public Responses use non-streaming HTTP requests. Codex consumes provider WebSocket stream
-  events internally and returns one completed model response to the tool loop.
+  public Responses use non-streaming HTTP requests. Codex consumes provider WebSocket or SSE
+  stream events internally and returns one completed model response to the tool loop.
 - The `context-limit` preflight uses a 3-bytes-per-token request-size heuristic. It is not the
   provider's tokenizer and cannot guarantee acceptance at the model's exact token boundary. The
   separate hard byte caps still bound request construction and transport.
@@ -693,14 +697,26 @@ retains the accumulated progress count without claiming a partial completion.
 The exact prefix, identifier and envelope rules are documented in
 [PATCHES.md](PATCHES.md#issue-404-responses-sse-protocol-evolution).
 
-### Preterminal Responses SSE transport loss
+### Codex transport
 
-A folded Codex HTTP request whose body transfer fails (or cleanly ends) before a
+Codex requests use one WebSocket for the whole process. After a completed reply, the
+next round sends only the new input and names the previous response, provided that reply
+is in the history being sent. Otherwise the round sends the full history. A new process,
+a new socket or a change of credential also starts with the full history.
+
+If the WebSocket handshake fails, the call goes to the Codex HTTP endpoint, which replays
+the full history every round. A refused connection, a connect timeout or an unexpected
+status keeps the process on HTTP. Status 429 moves only that call. Statuses 401, 402 and
+403 are reported as credential or billing failures and do not fall back.
+
+### Preterminal Responses stream loss
+
+A Codex request whose WebSocket or SSE stream fails (or cleanly ends) before a
 terminal event is reissued at most **three times**, with **250ms, 500ms and 1000ms**
 backoff. Each reissue uses the same history, tool schemas, backend and existing
 request-identity policy. No partial reply, argument bytes or tool calls enter model
 history or execution. The original turn deadline also bounds the backoff.
-Malformed SSE frames, protocol/lifecycle contradictions, provider error events
+Malformed frames, protocol/lifecycle contradictions, provider error events
 (including quota/auth refusals), and failures after a terminal event still fail fast.
 Typed HTTP/connectivity failures use the bounded policy above, sharing the same
 per-request cap with stream-loss retries.

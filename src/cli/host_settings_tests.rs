@@ -1,4 +1,5 @@
 use super::*;
+use clap::Parser;
 
 #[test]
 fn named_native_profile_preserves_fixture_bytes_and_host_policy() {

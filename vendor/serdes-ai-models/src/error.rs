@@ -146,6 +146,19 @@ impl TransportDetail {
         crate::response::transport_detail(response).await
     }
 
+    /// The same facts as [`Self::from_response`] for a refusal that did not arrive
+    /// through reqwest, such as a websocket handshake.
+    #[cfg(any(feature = "openai", feature = "anthropic"))]
+    pub fn from_refusal(
+        status: u16,
+        headers: &reqwest::header::HeaderMap,
+        body: &[u8],
+        body_bytes: usize,
+    ) -> Self {
+        let retry_after = crate::response::parse_retry_after(headers);
+        crate::response::refusal_detail(status, retry_after, body, body_bytes)
+    }
+
     /// Derive the retryability class from the origin, the status, and the bounded body.
     pub fn classify(&self) -> TransportClass {
         match self.origin {
@@ -222,7 +235,10 @@ pub fn classify_status(status: u16, body: &str) -> TransportClass {
 
 /// Whether a bounded provider body reads as a quota or billing hard stop.
 fn quota_body(body: &str) -> bool {
-    const MARKERS: [&str; 6] = [
+    const MARKERS: [&str; 9] = [
+        "usage_limit_reached",
+        "quota_exceeded",
+        "billing_hard_limit_reached",
         "insufficient_quota",
         "usage limit",
         "usage cap",
