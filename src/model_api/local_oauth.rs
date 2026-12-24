@@ -55,6 +55,16 @@ pub(crate) fn login() -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+pub(crate) fn local_presence(root: &std::path::Path) -> Result<bool, String> {
+    store::presence(root).map_err(|error| error.to_string())
+}
+
+pub(crate) fn logout(root: &std::path::Path) -> Result<bool, String> {
+    store::LockedStore::open(root)
+        .and_then(|store| store.remove())
+        .map_err(|error| error.to_string())
+}
+
 /// One token file. `validate_policy` admits only the 'default' bucket, so the
 /// bucket name does not select anything here.
 struct FileStore<'a>(&'a Path);

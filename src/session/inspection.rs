@@ -19,10 +19,20 @@ impl SessionStore {
     }
     pub fn snapshot(&self) -> Result<SessionState, StoreError> {
         let log = self.log()?;
-        let head = log.head();
         let view = log.transcript(TranscriptSelection::All)?;
-        let branches = view
-            .branches
+        self.inspection(&log, view.branches)
+    }
+    pub(crate) fn headings(&self) -> Result<SessionState, StoreError> {
+        let log = self.log()?;
+        self.inspection(&log, log.headings()?)
+    }
+    pub(crate) fn inspection(
+        &self,
+        log: &Store,
+        rows: Vec<TranscriptBranch>,
+    ) -> Result<SessionState, StoreError> {
+        let head = log.head();
+        let branches = rows
             .into_iter()
             .map(BranchRecord::try_from)
             .collect::<Result<Vec<_>, _>>()?;
@@ -41,7 +51,7 @@ impl SessionStore {
             round_count_total: branches.iter().map(|b| b.round_count).sum(),
             render_contracts,
             version: STORE_VERSION,
-            session_id: view.session_id,
+            session_id: self.session_id.clone(),
             cwd: (!workspace.cwd.is_empty()).then(|| workspace.cwd.clone()),
             cwd_dev: workspace.dev,
             cwd_ino: workspace.ino,

@@ -67,11 +67,7 @@ pub(crate) fn construct_backend(
             construct_codex(profile, &resolved, session_id, dependencies)
         }
     }?;
-    let accounting = if matches!(registration.constructor, ConstructorKind::AnthropicMessages) {
-        super::cache_observation::InputAccounting::Anthropic
-    } else {
-        super::cache_observation::InputAccounting::Inclusive
-    };
+    let accounting = input_accounting(registration.constructor);
     constructed.backend = Box::new(super::cache_observation::ObservedBackend::new(
         Box::new(super::reasoning::BoundBackend::new(
             constructed.backend,
@@ -80,6 +76,41 @@ pub(crate) fn construct_backend(
         accounting,
     ));
     Ok(constructed)
+}
+
+fn input_accounting(constructor: ConstructorKind) -> super::cache_observation::InputAccounting {
+    if matches!(constructor, ConstructorKind::AnthropicMessages) {
+        super::cache_observation::InputAccounting::Anthropic
+    } else {
+        super::cache_observation::InputAccounting::Inclusive
+    }
+}
+
+/// What [`construct_backend`] would send under, without building a backend: no
+/// credential is read and nothing is opened.
+pub(crate) fn describe_route(
+    profile: &Profile,
+    dependencies: &RuntimeDependencies,
+    model_params_mode: crate::settings::ModelParamsMode,
+) -> Result<
+    (
+        crate::request_source::ReplayTarget,
+        crate::telemetry::bounds::RequestContract,
+    ),
+    String,
+> {
+    let resolved = crate::model_api::interpret::ResolvedProfile::interpret(profile)?;
+    apply_model_params_policy(profile, &resolved, model_params_mode)?;
+    let registration = dependencies
+        .registrations()
+        .iter()
+        .find(|registration| registration.target == resolved.target)
+        .ok_or_else(|| "selected model API is not registered".to_string())?;
+    let (target, mut contract) = super::reasoning::route(profile);
+    contract.input_accounting = input_accounting(registration.constructor)
+        .contract_name()
+        .into();
+    Ok((target, contract))
 }
 
 /// The single request-timeout policy consumed at backend construction. The settings
@@ -227,6 +258,7 @@ fn construct_openai_responses(
         timeout: Some(resolved_timeout(profile)),
         model_params: Some(profile.model_params.clone()),
         context_limit: profile.ephemeral.context_limit,
+        streaming_enabled: false,
     };
     let secret_values = secret_config.secret_values();
     let model = serdes_ai::models::openai::OpenAIResponsesModel::new(&profile.model, api_key)
@@ -327,6 +359,7 @@ fn construct_anthropic(
         timeout: Some(timeout),
         model_params: Some(profile.model_params.clone()),
         context_limit: profile.ephemeral.context_limit,
+        streaming_enabled: false,
     };
     let secret_values = secret_config.secret_values();
     let model_settings = anthropic_model_settings(profile, timeout);

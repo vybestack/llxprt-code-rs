@@ -1,0 +1,13 @@
+{
+  "crate": "unicode-segmentation",
+  "version": "1.14.0",
+  "source": "https://crates.io/api/v1/crates/unicode-segmentation/1.14.0/download",
+  "repository": "https://github.com/unicode-rs/unicode-segmentation",
+  "source_commit": "35ee5c10a5ff119d9e9197a475bd27fbe260978f",
+  "archive_sha256": "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "registry-vendor/unicode-segmentation-1.14.0/LICENSE-MIT",
+    "registry-vendor/unicode-segmentation-1.14.0/LICENSE-APACHE"
+  ]
+}

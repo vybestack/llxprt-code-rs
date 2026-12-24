@@ -391,7 +391,7 @@ pub(super) fn public_only(response: &mut ModelResponse) -> Result<(), StoreError
             _ => {
                 return Err(StoreError::Corrupt(
                     "unsupported portable assistant part".into(),
-                ))
+                ));
             }
         }
     }

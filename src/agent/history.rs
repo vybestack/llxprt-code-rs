@@ -191,6 +191,43 @@ impl History {
         })
     }
 
+    /// A changed policy needs a checkpoint. Keep the saved conversation, including
+    /// any compaction, and collect it only when the agent head must change.
+    pub(super) fn refresh_system(
+        &mut self,
+        system: &config::AgentPrompt,
+    ) -> Result<bool, StoreError> {
+        let unchanged =
+            |head: &str| !head.starts_with(config::AGENT_INTRO) || system.same_policy(head);
+        if let Some(origin) = &self.origin {
+            let mut cursor = origin.records();
+            if !cursor.advance()? {
+                return Ok(false);
+            }
+            let [ModelRequestPart::SystemPrompt(head)] = cursor.current().parts.as_slice() else {
+                return Ok(false);
+            };
+            if head.dynamic_ref.is_some() || unchanged(&head.content) {
+                return Ok(false);
+            }
+        }
+        let Some(ModelRequestPart::SystemPrompt(head)) = self
+            .requests()?
+            .first_mut()
+            .and_then(|request| request.parts.first_mut())
+        else {
+            // Direct library callers can commit turns without an agent. There is
+            // no inherited permission note to replace in those histories.
+            return Ok(false);
+        };
+        if head.dynamic_ref.is_some() || unchanged(&head.content) {
+            return Ok(false);
+        }
+        head.content.clone_from(&system.text);
+        self.reindex();
+        Ok(true)
+    }
+
     pub(super) fn push(&mut self, mut request: ModelRequest) {
         if let Some(target) = self.target.get() {
             target.tag_batch(&mut request, self.shape.len());
@@ -263,6 +300,17 @@ impl History {
         let epoch = store.seal_messages(reserved, self.shape.len())?;
         Arc::make_mut(&mut self.kept).append(&mut self.pending);
         Ok(epoch)
+    }
+
+    /// The requests a seal would make the send read, without saving anything.
+    pub(super) fn unsealed_feed(&self) -> Arc<SavedFeed> {
+        Arc::new(SavedFeed {
+            target: Arc::default(),
+            plan: None,
+            origin: self.origin.clone(),
+            live: Arc::new(self.pending.clone()),
+            shape: self.shape.clone(),
+        })
     }
 
     /// The saved prefix as a feed of quoted requests, for routes that stream their body.
@@ -421,6 +469,34 @@ impl SavedFeed {
             feed.shape
                 .push_sized(request, request_budget::estimate_one_request(request));
             audit.push(request);
+        }
+        Ok(Arc::new(feed))
+    }
+
+    /// Projects a feed for callers that already own its journal scope.
+    pub(super) fn projected(
+        &self,
+        target: ReplayTarget,
+        scope: &str,
+        contract: &str,
+    ) -> Result<Arc<Self>, StoreError> {
+        let plan = send_projection::Plan::new(
+            self.shape.entries.iter().flat_map(|entry| &entry.replies),
+            target,
+            scope,
+            contract,
+        );
+        let mut feed = Self {
+            target: Arc::clone(&self.target),
+            plan: Some(plan),
+            origin: self.origin.clone(),
+            live: Arc::clone(&self.live),
+            shape: Shape::default(),
+        };
+        let mut source = feed.source();
+        while let Some(request) = source.next_request()? {
+            feed.shape
+                .push_sized(request, request_budget::estimate_one_request(request));
         }
         Ok(Arc::new(feed))
     }

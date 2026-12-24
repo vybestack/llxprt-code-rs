@@ -130,6 +130,40 @@ impl Store {
             .filter(|a| a.branch == parent)
             .map(|a| a.prefix))
     }
+    pub(crate) fn inherited_prefix_for(
+        &self,
+        request: &Request,
+        parent: &str,
+    ) -> Result<Option<InheritedPrefix>> {
+        Ok(self
+            .selected_calls(request.end)?
+            .anchor
+            .filter(|anchor| anchor.branch == parent)
+            .map(|anchor| anchor.prefix))
+    }
+    pub(crate) fn last_admitted_call_for(
+        &self,
+        request: &Request,
+        branch: &str,
+    ) -> Result<Option<AdmittedCall>> {
+        let calls = self.selected_calls(request.end)?;
+        let Some(anchor) = calls.anchor.filter(|anchor| anchor.branch == branch) else {
+            return Ok(None);
+        };
+        let reply = Reply::decode(&self.log.read_at(anchor.reply)?)?;
+        Ok(Some(AdmittedCall {
+            contract_hash: anchor.contract_hash,
+            request_hash: anchor.request_hash,
+            reported_input: reply.usage.request_tokens,
+            input_tokens: reply.input_tokens,
+            output_tokens: reply.usage.response_tokens,
+            reply: reply.response.into_bytes(),
+        }))
+    }
+    pub(crate) fn calibration_pairs_for(&self, request: &Request) -> Result<Vec<CalibrationPair>> {
+        Ok(self.selected_calls(request.end)?.pairs)
+    }
+
     pub fn record_stream_retry(&mut self, r: &Request, record: StreamRetryRecord) -> Result<()> {
         let turn = self.current(r)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));

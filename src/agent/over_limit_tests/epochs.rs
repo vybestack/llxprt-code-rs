@@ -8,6 +8,43 @@ fn epochs(store: &SessionStore) -> crate::context_policy::cache::EpochCache {
 }
 
 #[test]
+fn tool_policy_switch_checkpoints_only_the_system_head() {
+    let (cwd, store) = store_at("epoch-tool-switch");
+    let backend = std::sync::Arc::new(RecoveryBackend::new(vec![
+        Ok(stop_reply()),
+        Ok(stop_reply()),
+        Ok(stop_reply()),
+        Ok(stop_reply()),
+    ]));
+    for (prompt, disabled, shell, count) in [
+        ("list files", true, false, 1),
+        ("try again", false, true, 2),
+        ("once more", false, true, 2),
+        ("discussion only", true, false, 3),
+    ] {
+        let reserved = store.start_request(None, None, prompt, cwd.path()).unwrap();
+        CodingAgent::with_backend(Box::new(backend.clone()), cwd.path().into(), shell)
+            .with_tools_disabled(disabled)
+            .with_max_tool_calls(Some(9))
+            .run(&store, &reserved)
+            .unwrap();
+        let sent = backend.requests.lock().unwrap();
+        let current = sent.last().unwrap();
+        let budget = if disabled { 0 } else { 9 };
+        let system = coding_system_prompt(cwd.path(), "", shell, Some(budget));
+        let [serdes_ai::core::ModelRequestPart::SystemPrompt(head)] = &current[0].parts[..] else {
+            panic!("missing system prompt");
+        };
+        assert_eq!(head.content, system, "{prompt}");
+        if sent.len() > 1 {
+            let prior = &sent[sent.len() - 2];
+            assert!(current[1..].starts_with(&prior[1..]));
+        }
+        assert_eq!(epochs(&store).records().len(), count);
+    }
+}
+
+#[test]
 fn actual_pressure_cut_is_one_invalidation_then_only_appends_across_turns() {
     let (cwd, store, reserved) = recovery_store("epoch-live-cut");
     std::fs::write(

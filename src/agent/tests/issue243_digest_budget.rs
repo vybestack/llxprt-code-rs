@@ -216,12 +216,10 @@ fn agent_refusal_digest_is_whole_or_omitted_under_a_shrinking_turn_budget() {
     let caps = [
         40usize, 96, 160, 224, 288, 352, 416, 480, 544, 608, 700, 1024, 4096,
     ];
-    // The inner cut sits at turn_cap - (reserved notice + "\n\n" + marker) bytes, so a window
-    // anchored on digest_at alone never lands inside the digest. Sweep past the whole recorded
-    // result so every effective cut offset is covered, including every position inside the
-    // digest token itself.
-    let exhaustive: Vec<usize> = (digest_at + 1..=uncut.len() + 1).collect();
-    for turn_cap in caps.into_iter().chain(exhaustive) {
+    // Exercise the registered tool and the complete turn at representative caps. The
+    // per-byte boundary sweep below tests the exact post-scrub truncation applied by
+    // `run_one_call` without starting a fresh session and model round for every byte.
+    for turn_cap in caps {
         let Turn {
             run,
             store,
@@ -258,6 +256,20 @@ fn agent_refusal_digest_is_whole_or_omitted_under_a_shrinking_turn_budget() {
             "turn cap {turn_cap}: a refusal must not write"
         );
         assert_eq!(run.tool_count, 1, "turn cap {turn_cap}");
+    }
+
+    let notice = "\n\n[budget: 15 of 16 tool calls left]";
+    let body = uncut
+        .strip_suffix(notice)
+        .expect("the last-call budget notice is reserved after the tool body");
+    for body_budget in digest_at + 1..=body.len() + 1 {
+        let seen = super::super::bounded_tool_output(body, &[], body_budget, notice);
+        assert_digest_whole_or_absent(
+            uncut.as_str(),
+            &seen,
+            &digest,
+            &format!("post-scrub body budget {body_budget}"),
+        );
     }
 }
 

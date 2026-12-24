@@ -1,13 +1,13 @@
 //! Lookback adapter. A branch owns its display rounds, so filtering by turn
 //! cannot change which branch a round ordinal addresses.
 use super::{
-    format::OVERHEAD,
+    format::{RecordHeader, OVERHEAD},
     generations,
-    records::{Head, Outcome, Payload},
+    records::{Head, Outcome, Payload, TurnEnd},
     rollover::Seed,
     store::Result,
     views::Projection,
-    Cancellation, LogError, LogFile, Offset, Store, StoreError,
+    Cancellation, LogError, LogFile, Offset, RecordKind, Store, StoreError,
 };
 use crate::session::{RoundRecord, StreamRetryRecord};
 
@@ -127,6 +127,54 @@ impl Store {
         Err(StoreError::Invalid("journal not retained"))
     }
 
+    /// Load one branch heading without enumerating the other turns.
+    pub(crate) fn page_heading(
+        &self,
+        branch: Option<&str>,
+        latest: bool,
+    ) -> Result<Option<TranscriptBranch>> {
+        let (start, end) = match branch {
+            Some(branch) => self.branch_bounds(branch)?,
+            None if latest => {
+                let Some(start) = self.latest_start()? else {
+                    return Ok(None);
+                };
+                (start, None)
+            }
+            None => {
+                if let Some(end) = self.head.latest_completed {
+                    let terminal = TurnEnd::decode(&self.log.read_at(end)?)?;
+                    (terminal.start, Some(end))
+                } else {
+                    let Some(start) = self.latest_start()? else {
+                        return Ok(None);
+                    };
+                    (start, None)
+                }
+            }
+        };
+        if let Some(end) = end {
+            let frame = self.log.read_at(end)?;
+            let terminal = TurnEnd::decode(&frame)?;
+            if terminal.start != start {
+                return Err(StoreError::Corrupt);
+            }
+            let initial = self.read_start(&self.log.read_at(start)?)?;
+            let mut view = Projection::new(initial, None);
+            view.outcome = Some(terminal.outcome);
+            let mut row = self.display(view)?;
+            row.round_count = terminal.totals.rounds;
+            row.summary.clear();
+            row.error.clear();
+            return Ok(Some(row));
+        }
+        let view = self.project_mode(start, false, Some(usize::MAX))?;
+        let count = view.round_count;
+        let mut row = self.display(view)?;
+        row.round_count = count;
+        Ok(Some(row))
+    }
+
     fn all_attempts(&self) -> Result<Vec<TranscriptBranch>> {
         let mut branches = Vec::new();
         let mut pos = Offset::FIRST.get();
@@ -154,11 +202,13 @@ impl Store {
         let cancellation = view.cancellation(&[]);
         // ToolStart is interruption evidence, not a completed tool round.
         // Keep the round when an earlier call in this batch did finish.
-        if cancellation.as_ref().is_some_and(|c| !c.tools.is_empty())
-            && view.rounds.last().is_some_and(|r| r.calls.is_empty())
-        {
+        let incomplete_only_round = cancellation
+            .as_ref()
+            .is_some_and(|c| !c.tools.is_empty() && view.round_tool_entries == 0);
+        if incomplete_only_round && view.rounds.last().is_some_and(|r| r.calls.is_empty()) {
             view.rounds.pop();
         }
+        let round_count = view.round_count - usize::from(incomplete_only_round);
         let start = view.start;
         let (parent_branch, parent_turn, parent_attempt) = match start.parent {
             Some(pos) => {
@@ -200,7 +250,7 @@ impl Store {
             cancellation,
             telemetry: view.telemetry.map(|t| t.0),
             stream_retries: view.retries,
-            round_count: view.rounds.len(),
+            round_count,
             rounds: view.rounds,
         })
     }
@@ -235,5 +285,58 @@ impl Store {
         old.restore_tail()?;
         seed.check(&old)?;
         Self::from_log(old, Some(self.head.workspace.clone()))
+    }
+}
+
+impl Store {
+    /// Keep only headings. Read the tagged start and end, skipping payloads
+    /// between them. An unfinished tail has no durable totals yet.
+    pub(crate) fn headings(&self) -> Result<Vec<TranscriptBranch>> {
+        let mut rows = Vec::new();
+        let mut pos = Offset::FIRST.get();
+        let mut open = None;
+        while pos < self.log.end {
+            let header = RecordHeader::decode(self.log.read_metadata(pos)?)?;
+            let offset = Offset::new(pos)?;
+            match header.kind {
+                RecordKind::Seed | RecordKind::TurnStart => {
+                    if open.is_some() {
+                        return Err(StoreError::Corrupt);
+                    }
+                    let mut start = self.read_start(&self.log.read_at(offset)?)?;
+                    start.prompt = String::new();
+                    open = Some((offset, start));
+                }
+                RecordKind::TurnEnd => {
+                    let (at, start) = open.take().ok_or(StoreError::Corrupt)?;
+                    let end = TurnEnd::decode(&self.log.read_at(offset)?)?;
+                    if end.start != at {
+                        return Err(StoreError::Corrupt);
+                    }
+                    let mut view = Projection::new(start, None);
+                    view.outcome = Some(end.outcome);
+                    let mut row = self.display(view)?;
+                    row.round_count = end.totals.rounds;
+                    row.summary = String::new();
+                    row.error = String::new();
+                    rows.push(row);
+                }
+                _ => (),
+            }
+            pos += (OVERHEAD + header.body_len()) as u64;
+        }
+        if pos != self.log.end {
+            return Err(StoreError::Corrupt);
+        }
+        if let Some((at, _)) = open {
+            let mut row = self.display(self.project_mode(at, false, Some(usize::MAX))?)?;
+            row.prompt = String::new();
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+    pub(crate) fn branch_prompt(&self, branch: &str) -> Result<String> {
+        let (start, _) = self.branch_bounds(branch)?;
+        Ok(self.read_start(&self.log.read_at(start)?)?.prompt)
     }
 }

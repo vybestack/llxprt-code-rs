@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llxprt-chat mockup</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <div id="transcript" tabindex="0" role="log" aria-label="Conversation transcript">
+    <div id="transcript-inner"></div>
+    <div id="new-output" role="button" tabindex="0" hidden>new output below [End]</div>
+  </div>
+
+  <div id="queue" hidden>
+    <div class="qhead-row">
+      <button type="button" id="queue-toggle" aria-expanded="true"><span class="caret" aria-hidden="true">▾</span> queue <span id="queue-count"></span> <span id="queue-state"></span></button>
+      <button type="button" id="queue-pause-btn">pause</button>
+      <button type="button" id="queue-clear-btn">clear</button>
+    </div>
+    <ol id="queue-list"></ol>
+  </div>
+
+  <div id="composer-row">
+    <span id="prompt" aria-hidden="true">&gt;</span>
+    <textarea id="composer" rows="3" aria-label="Prompt composer" placeholder=""></textarea>
+  </div>
+
+  <div id="sep" aria-hidden="true"></div>
+  <div id="status" aria-live="off"></div>
+</div>
+
+<div id="overlay" hidden>
+  <div id="panel-host"></div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

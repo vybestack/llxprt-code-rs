@@ -1,0 +1,99 @@
+//! Launch arguments.
+
+use llxprt_chat::bridge;
+use llxprt_chat::chat::bindings::Bindings;
+use llxprt_chat::terminal::CopyRoute;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone)]
+pub struct LaunchArgs {
+    pub profile: String,
+    pub cwd: PathBuf,
+    pub session: Option<String>,
+    pub localoauth: bool,
+    pub yolo: bool,
+    pub worker: PathBuf,
+    /// Program given a confirmed link as its only argument.
+    pub opener: PathBuf,
+    /// Start with mouse reporting on.
+    pub mouse: bool,
+    pub copy_route: CopyRoute,
+    pub hyperlinks: bool,
+    pub bindings: Bindings,
+}
+
+pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
+    let mut args = LaunchArgs {
+        profile: String::new(),
+        cwd: PathBuf::new(),
+        session: None,
+        localoauth: false,
+        yolo: false,
+        worker: PathBuf::new(),
+        opener: PathBuf::from(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        }),
+        mouse: false,
+        copy_route: CopyRoute::default(),
+        hyperlinks: true,
+        bindings: Bindings::default(),
+    };
+    let mut overrides = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = &argv[i];
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let next = |i: &mut usize| -> Result<String, String> {
+            if let Some(v) = &inline {
+                return Ok(v.clone());
+            }
+            *i += 1;
+            argv.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {key}"))
+        };
+        match key.as_str() {
+            "--profile" => args.profile = next(&mut i)?,
+            "--cwd" => args.cwd = PathBuf::from(next(&mut i)?),
+            "--session" => args.session = Some(next(&mut i)?),
+            "--localoauth" => args.localoauth = true,
+            "--yolo" if inline.is_none() => args.yolo = true,
+            "--yolo" => return Err("--yolo takes no value".into()),
+            "--worker" => args.worker = PathBuf::from(next(&mut i)?),
+            "--opener" => args.opener = PathBuf::from(next(&mut i)?),
+            "--mouse" => args.mouse = true,
+            "--copy" => args.copy_route = next(&mut i)?.parse()?,
+            "--no-hyperlinks" => args.hyperlinks = false,
+            "--bind" => overrides.push(next(&mut i)?),
+            "--help" | "-h" => {
+                return Err(
+                    "usage: llxprt-chat --profile NAME --cwd PATH [--session ID] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]..."
+                        .to_string(),
+                )
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+        i += 1;
+    }
+    args.bindings.remap(&overrides).map_err(|e| e.to_string())?;
+    if args.profile.is_empty() {
+        return Err("--profile is required".to_string());
+    }
+    if args.cwd.as_os_str().is_empty() || !args.cwd.is_dir() {
+        return Err("--cwd must be an existing directory".to_string());
+    }
+    if let Some(session) = &args.session {
+        if !bridge::valid_session_id(session) {
+            return Err("--session must match [A-Za-z0-9_-]{1,64}".to_string());
+        }
+    }
+    if args.worker.as_os_str().is_empty() {
+        args.worker = bridge::resolve_worker();
+    }
+    Ok(args)
+}

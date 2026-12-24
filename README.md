@@ -19,6 +19,19 @@ prompt-caching settings remain independent; see [prompt caching](docs/prompt-cac
 See [transcript emission and look-back](docs/transcripts.md) for categories, limits,
 reasoning availability, human viewing caps and branch lineage.
 
+## Install the terminal chat and worker
+
+Download the archive and matching `.sha256` file for your machine from
+[Releases](https://github.com/vybestack/llxprt-code-rs/releases). Run
+`shasum -a 256 -c <archive>.sha256` in the download directory. Extract the
+archive and keep `llxprt-chat` and `llxprt-code-rs` together on your `PATH`.
+See the [chat guide](llxprt-chat/README.md) for profiles, keys and controls.
+
+The Release workflow publishes a nightly prerelease from `main` at 05:17 UTC
+or on manual dispatch. Linux publishes first. Available Mac builds attach to
+the same release after the Mac jobs finish. A `v*` tag creates a draft that
+publishes only after Linux, Apple Silicon and Intel Mac packages are present.
+
 The project also ships a reusable library API ([`crate::cli`]), a black-box parity
 harness ([`llxprt-parity`]), and scenario grading. The API key is only ever held
 in memory; it is never logged or persisted.
@@ -195,7 +208,7 @@ Example success object:
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[17]}
+# {"session_state_versions":[18]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading
@@ -217,7 +230,7 @@ Keep `session::STORE_VERSION` and the file header version in sync. Bump both
 for incompatible layout changes. `tests/session_format_guard.rs` pins the
 storage sources including the framed log codecs, context, reasoning and
 telemetry. The guard deliberately detects even compatible source changes.
-This build reads and writes **format 17**. Use a matching build to open an
+This build reads and writes **format 18**. Use a matching build to open an
 older session or start a new one. There is no migration on open.
 
 ## `--session` and `--turn` semantics (documented current behavior)

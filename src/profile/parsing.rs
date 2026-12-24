@@ -10,6 +10,9 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "name",
     "_note",
     "type",
+    // Worker-owned revision marker written by `profiles.save` (#453); read by
+    // `profiles_ui`, inert for profile parsing.
+    "llxprt-revision",
 ];
 
 pub(super) const LOAD_BALANCER_UNSUPPORTED_MESSAGE: &str =

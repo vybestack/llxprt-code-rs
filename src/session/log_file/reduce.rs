@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, VecDeque};
 #[derive(Clone)]
 enum Phase {
     Prompt,
+    Replacement,
     Ready,
     Sent,
     Assistant,
@@ -126,6 +127,8 @@ impl Turn {
             return Err(StoreError::Transition);
         }
         match (&self.phase, frame.kind) {
+            (Phase::Replacement, RecordKind::Message) => self.message(frame)?,
+            (Phase::Replacement, _) => return Err(StoreError::Transition),
             (Phase::ResultMessage(_), RecordKind::Message) => self.tool_result(frame)?,
             (Phase::ResultMessage(_), _) => return Err(StoreError::Transition),
             (_, RecordKind::Message) => self.message(frame)?,
@@ -151,21 +154,32 @@ impl Turn {
                 self.phase = Phase::ResultMessage(Box::new(result));
             }
             (phase, RecordKind::Policy) if !matches!(phase, Phase::Prompt) => {
-                use super::policy::Delta;
-                match Delta::decode(frame)? {
-                    Delta::Binding(p) if self.sends.is_empty() && self.policy.is_none() => {
-                        self.policy = Some(p)
-                    }
-                    Delta::Floor(_) if !self.sends.is_empty() => {
-                        return Err(StoreError::Transition);
-                    }
-                    change => self.context.apply(change)?,
-                }
+                self.apply_policy(frame)?;
             }
             (_, RecordKind::Telemetry) => self.telemetry(frame)?,
             _ => return Err(StoreError::Transition),
         }
         self.tip = frame.offset;
+        Ok(())
+    }
+    fn apply_policy(&mut self, frame: &Record) -> Result<()> {
+        use super::policy::Delta;
+        match Delta::decode(frame)? {
+            Delta::Binding(p) if self.sends.is_empty() && self.policy.is_none() => {
+                self.policy = Some(p)
+            }
+            change @ Delta::SystemHead { .. } => {
+                if !self.can_cut() || !self.sends.is_empty() || self.parent.is_none() {
+                    return Err(StoreError::Transition);
+                }
+                self.context.apply(change)?;
+                self.phase = Phase::Replacement;
+            }
+            Delta::Floor(_) if !self.sends.is_empty() => {
+                return Err(StoreError::Transition);
+            }
+            change => self.context.apply(change)?,
+        }
         Ok(())
     }
     fn tool_result(&mut self, frame: &Record) -> Result<()> {
@@ -266,6 +280,7 @@ impl Turn {
         use serdes_ai::core::ModelRequestPart::*;
         let message = Message::decode(frame)?;
         self.phase = match (&self.phase, message.parts.as_slice()) {
+            (Phase::Replacement, [SystemPrompt(_)]) => Phase::Ready,
             (Phase::Prompt, [SystemPrompt(_)])
                 if self.parent.is_none() && self.tip == self.request.start =>
             {

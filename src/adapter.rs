@@ -10,6 +10,8 @@
 //! The agent talks to the model through the [`ChatBackend`] trait so tests can drive the
 //! whole turn loop against a mock with no network.
 
+mod stream_fold;
+
 use crate::model::{ModelConfig, SerdeAiParams, SerdeAiSettings};
 pub use crate::session::conversation::{
     assistant_request, persisted_round_requests, system_request, tool_return_request, user_request,
@@ -144,6 +146,34 @@ pub trait ChatBackend {
     fn streams_response(&self) -> bool {
         false
     }
+
+    /// Typed preview posture for this route. `Incremental` only when the
+    /// route streams and the profile opted in; every other route is
+    /// explicitly round-only with a reason, never silently streamed.
+    fn streaming_capability(&self) -> crate::preview::Capability {
+        crate::preview::Capability::RoundOnly {
+            reason: "route is round-only".to_string(),
+        }
+    }
+
+    /// Install the provisional preview sink for the next round. The
+    /// backend emits only public text / readable thinking while it
+    /// streams; tool-call arguments are never previewed.
+    fn set_preview_sink(
+        &self,
+        _sink: std::sync::Arc<std::sync::Mutex<crate::preview::PreviewSink>>,
+    ) {
+        // Default: no preview. Backends that do not stream ignore the sink.
+    }
+
+    /// Install a live preview callback for the next round. Fired from
+    /// inside the stream fold, so a held-open stream reaches stderr
+    /// before the round returns. Default: no live emission.
+    fn set_live_preview(
+        &self,
+        _live: std::sync::Arc<dyn Fn(&crate::preview::PreviewEvent) + Send + Sync>,
+    ) {
+    }
     /// Typed preterminal SSE interruption from the most recent request only.
     /// Implementations clear this before every call; ordinary errors never set it.
     fn stream_interruption(&self) -> Option<usize> {
@@ -240,7 +270,15 @@ pub struct ModelAdapter {
     max_output_tokens: Option<u64>,
     model_params: Option<crate::profile::ModelParams>,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    streaming_enabled: bool,
+    preview:
+        std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<crate::preview::PreviewSink>>>>,
+    live_preview: std::sync::Mutex<Option<LivePreviewFn>>,
+    /// Events received by the last request if its stream stopped early.
+    interrupted: std::sync::Mutex<Option<usize>>,
 }
+
+pub(crate) type LivePreviewFn = std::sync::Arc<dyn Fn(&crate::preview::PreviewEvent) + Send + Sync>;
 
 /// Adapter error that maps onto the CLI error surface.
 pub struct ModelErrorAdapter {
@@ -263,6 +301,21 @@ impl std::fmt::Debug for ModelErrorAdapter {
 }
 
 impl std::error::Error for ModelErrorAdapter {}
+fn wire_effort(
+    effort: crate::profile::DsflashEffort,
+) -> serdes_ai::models::openai::ChatTemplateReasoningEffort {
+    use crate::profile::DsflashEffort as Profile;
+    use serdes_ai::models::openai::ChatTemplateReasoningEffort as Wire;
+    match effort {
+        Profile::Minimal => Wire::Minimal,
+        Profile::Low => Wire::Low,
+        Profile::Medium => Wire::Medium,
+        Profile::High => Wire::High,
+        Profile::Xhigh => Wire::Xhigh,
+        Profile::Max => Wire::Max,
+    }
+}
+
 /// Build the adapter from a resolved config; the key is read here and stays on the adapter.
 pub fn make_adapter(config: &ModelConfig) -> Result<ModelAdapter, ModelErrorAdapter> {
     let base_url = config.base_url.full().to_string();
@@ -315,26 +368,7 @@ pub fn make_adapter(config: &ModelConfig) -> Result<ModelAdapter, ModelErrorAdap
         .as_ref()
         .and_then(|params| params.chat_template_kwargs.as_ref())
     {
-        let wire_effort = spec.reasoning_effort.map(|effort| match effort {
-            crate::profile::DsflashEffort::Minimal => {
-                serdes_ai::models::openai::ChatTemplateReasoningEffort::Minimal
-            }
-            crate::profile::DsflashEffort::Low => {
-                serdes_ai::models::openai::ChatTemplateReasoningEffort::Low
-            }
-            crate::profile::DsflashEffort::Medium => {
-                serdes_ai::models::openai::ChatTemplateReasoningEffort::Medium
-            }
-            crate::profile::DsflashEffort::High => {
-                serdes_ai::models::openai::ChatTemplateReasoningEffort::High
-            }
-            crate::profile::DsflashEffort::Xhigh => {
-                serdes_ai::models::openai::ChatTemplateReasoningEffort::Xhigh
-            }
-            crate::profile::DsflashEffort::Max => {
-                serdes_ai::models::openai::ChatTemplateReasoningEffort::Max
-            }
-        });
+        let wire_effort = spec.reasoning_effort.map(wire_effort);
         request_settings.chat_template_kwargs =
             Some(serdes_ai::models::openai::ChatTemplateKwargs {
                 enable_thinking: spec.enable_thinking,
@@ -349,6 +383,10 @@ pub fn make_adapter(config: &ModelConfig) -> Result<ModelAdapter, ModelErrorAdap
         max_output_tokens: config.max_output_tokens,
         model_params: config.model_params.clone(),
         calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        streaming_enabled: config.streaming_enabled,
+        preview: std::sync::Mutex::new(None),
+        live_preview: std::sync::Mutex::new(None),
+        interrupted: std::sync::Mutex::new(None),
     })
 }
 
@@ -443,6 +481,9 @@ impl ModelAdapter {
         feed: std::sync::Arc<dyn RecordFeed>,
         tools: &[crate::tools::ToolSpec],
     ) -> Result<LlmResult, BackendError> {
+        if self.streaming_enabled {
+            return self.request_stream_records_async(feed, tools).await;
+        }
         let (settings, params) = self.call_inputs(tools);
         let resp = self
             .inner
@@ -450,6 +491,39 @@ impl ModelAdapter {
             .await
             .map_err(BackendError::from_model)?;
         Ok(LlmResult::from_response(&resp, &[]))
+    }
+
+    async fn request_stream_records_async(
+        &self,
+        feed: std::sync::Arc<dyn RecordFeed>,
+        tools: &[crate::tools::ToolSpec],
+    ) -> Result<LlmResult, BackendError> {
+        let (settings, params) = self.call_inputs(tools);
+        let mut stream = self
+            .inner
+            .request_stream_records(feed, &settings, &params)
+            .await
+            .map_err(BackendError::from_model)?;
+        let sink_arc = self.preview.lock().expect("preview mutex poisoned").clone();
+        let sink_ref: Option<&std::sync::Mutex<crate::preview::PreviewSink>> = sink_arc.as_deref();
+        let live_arc = self
+            .live_preview
+            .lock()
+            .expect("preview mutex poisoned")
+            .clone();
+        let live_ref: Option<&crate::preview::LivePreview> = live_arc.as_ref();
+        match stream_fold::fold_stream(&mut stream, sink_ref, live_ref).await {
+            Ok(resp) => Ok(LlmResult::from_response(&resp, &[])),
+            Err(error) => {
+                if let serdes_ai::models::ModelError::StreamInterrupted { events } = &error {
+                    *self
+                        .interrupted
+                        .lock()
+                        .expect("interruption mutex poisoned") = Some(*events);
+                }
+                Err(BackendError::from_model(error))
+            }
+        }
     }
 }
 
@@ -506,6 +580,34 @@ impl ChatBackend for ModelAdapter {
 
     fn streams_history(&self) -> bool {
         true
+    }
+
+    fn streaming_capability(&self) -> crate::preview::Capability {
+        if self.streaming_enabled {
+            crate::preview::Capability::Incremental
+        } else {
+            crate::preview::Capability::RoundOnly {
+                reason: "streaming disabled in profile".to_string(),
+            }
+        }
+    }
+
+    fn set_preview_sink(
+        &self,
+        sink: std::sync::Arc<std::sync::Mutex<crate::preview::PreviewSink>>,
+    ) {
+        *self.preview.lock().expect("preview mutex poisoned") = Some(sink);
+    }
+
+    fn set_live_preview(&self, live: LivePreviewFn) {
+        *self.live_preview.lock().expect("preview mutex poisoned") = Some(live);
+    }
+
+    fn stream_interruption(&self) -> Option<usize> {
+        self.interrupted
+            .lock()
+            .expect("interruption mutex poisoned")
+            .take()
     }
 
     fn request_records<'a>(
