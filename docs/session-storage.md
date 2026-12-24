@@ -1,4 +1,4 @@
-# Session storage format 18
+# Session storage format 17
 
 A session has one encrypted, append-only log per generation. Every generation
 stays on disk, unchanged, after a compression. For example, after one
@@ -17,7 +17,7 @@ read the session. When a log already exists, a missing key is an error. The
 writer does not silently generate a replacement.
 
 Use `llxprt-code-rs --session-state-versions` to check support without opening
-a session. This build reads and writes only format 18. It refuses an existing
+a session. This build reads and writes only format 17. It refuses an existing
 session directory before creating a key or repairing a log. Use a matching
 build to read older sessions, or start a fresh session under another name.
 There is no conversion on open. The envelope's `session_dir` remains the
@@ -54,7 +54,7 @@ integers. Each file begins with this 64-byte header:
 | Byte offsets, inclusive | Contents |
 | --- | --- |
 | 0..7 | ASCII `LLXSLOG` and a zero byte |
-| 8..9 | Version 18 (`u16`) |
+| 8..9 | Version 17 (`u16`) |
 | 10..15 | Zero |
 | 16..31 | Random 16-byte file salt |
 | 32..39 | File generation (`u64`, nonzero) |
@@ -74,7 +74,7 @@ length. There is no padding between frames.
 | 16..27 | Random 12-byte nonce |
 | Next `N` | Encrypted JSON body |
 | Next 16 | AES-256-GCM authentication tag |
-| Last 8 | `N` again (`u32`), then ASCII `SL18` |
+| Last 8 | `N` again (`u32`), then ASCII `SL17` |
 
 The repeated length and magic allow a backward walk from the end. A nonzero
 back link points to an earlier record in the same file. For example, a
@@ -82,7 +82,7 @@ back link points to an earlier record in the same file. For example, a
 The physical authentication chain always follows append order, across branches.
 
 [Key derivation](../src/session/log_file/key.rs) uses HKDF-SHA256 with the
-32-byte user key, the file salt and the info bytes `llxprt/session-log/v18`
+32-byte user key, the file salt and the info bytes `llxprt/session-log/v17`
 followed by a zero byte and the session name. Each record gets a new OS-random
 nonce. [The codec](../src/session/log_file/frame.rs) authenticates the file
 header, record header, absolute record offset (`u64`) and preceding physical
@@ -99,7 +99,7 @@ limit can still be too large when encoded in a record.
 | Kind | Body limit | Purpose |
 | --- | ---: | --- |
 | 1 `Seed` | 64 MiB | Predecessor name and final tag, active turn, carried rounds, IDs, counters, policy and context at a cut |
-| 2 `TurnStart` | 4 MiB | Branch, parent, turn, attempt, prompt, settings, workspace identity and container binding |
+| 2 `TurnStart` | 4 MiB | Branch, parent, turn, attempt, prompt, settings and workspace identity |
 | 3 `Message` | 64 MiB | System, user, assistant or tool-return message for request history |
 | 4 `SendIntent` | 8 KiB | Request identity, hashes, class, allowance, prefix and retry ordinal |
 | 5 `Reply` | 64 MiB | Admitted response, usage, ordered execution intents, and the serving and failed OAuth bucket names |
@@ -108,7 +108,7 @@ limit can still be too large when encoded in a record.
 | 8 `Policy` | By payload | Render binding, digest floor, checkpoint, epoch, usage or copied evidence |
 | 9 `Telemetry` | 1 MiB | Terminal observations or tagged retry and rejection entries |
 | 10 `TurnEnd` | 8 MiB | Outcome, totals and links for the attempt |
-| 11 `Head` | 256 KiB | Current and completed tips, next branch sequence, workspace, container binding, policy and context |
+| 11 `Head` | 256 KiB | Current and completed tips, next branch sequence, workspace, policy and context |
 
 A policy value is limited to 64 KiB, a [tagged policy delta](../src/session/log_file/policy.rs)
 to 64 KiB plus 64 bytes, and a [copied sanitized span](../src/session/log_file/evidence.rs)
@@ -123,23 +123,38 @@ Evidence reads follow the admission chain to each return `Message`, then its
 authenticated `back` link to the admission metadata. A drop verdict keeps the
 sanitized evidence in the admission because the message contains only a stub.
 
-## Execution binding
+## Container sessions
 
-A container session records the environment name and registry generation in
-`TurnStart`, the rollover `Seed` (through its turn start) and `Head`. A local
-session omits the field. The first reservation fixes the choice. Branches,
-later turns, recovery and compression keep it, and a session with a turn
-cannot be bound afterwards.
+The host reserves the first generation path as a private directory for a
+container session. For session `review`, `review.0001.log/binding.json` names
+the environment and generation. The directory contains its own
+`code-rs-sessions` store. Both execution modes use the format 17 journal.
+Local sessions keep their original paths and keys. A client without container
+support cannot open a directory as a writable generation file.
 
-The CLI compares `--container` with the recorded name under the session lock,
-so omitting it or naming another environment is refused before a replay. A
-completed turn then replays without the registry or the environment lease. Live
-work takes the lease and compares the registry generation before reserving.
+Keep the whole directory when backing up a container session. An incomplete
+claim or an unreadable binding stops the turn. Transcript and verify resolve
+the private journal without consulting the container runtime.
 
-A format-17 or older build would ignore the field and could run a bound session
-on the host. The header version, trailer magic and key derivation changed in
-format 18 so that such a build refuses the file. Format-17 and older sessions
-are refused in turn, including local ones.
+### Check compatibility with the pre-container client
+
+Run these commands from the repository root with the locked dependencies for
+both revisions cached. Put the old source outside the current Cargo workspace.
+
+```sh
+cargo build --offline --locked --bin llxprt-code-rs
+export LLXPRT_CANDIDATE_BIN="$PWD/target/debug/llxprt-code-rs"
+old=$(mktemp -d)
+git archive d53396ca3722ff1eda3b4d65ab1ebce3e2558caa | tar -x -C "$old"
+cp scripts/container-session-proof.rs "$old/tests/container_session_proof.rs"
+(cd "$old" && cargo test --offline --locked --test container_session_proof -- --nocapture)
+```
+
+The archived store writes a completed local turn from fixed input. Both clients
+must replay it without changing the files. The candidate then reserves a guest
+session and fails to attach to an absent target. Both clients must refuse a
+local turn on that name without changing the journal. The candidate must also
+render and verify both sessions without a runtime or model.
 
 ## When a turn becomes durable
 

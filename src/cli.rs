@@ -17,6 +17,7 @@ use crate::settings::Settings;
 use std::io::IsTerminal;
 
 mod args;
+mod namespace;
 mod run;
 pub use args::Args;
 pub use run::{run_guarded, run_profiled};
@@ -88,7 +89,7 @@ pub fn validate_cli_limits(args: &Args) -> Result<(), AppError> {
         ));
     }
     if let Some(name) = &args.container {
-        if args.command.is_some() {
+        if args.command.is_some() || args.print_config || args.oauth_login {
             return Err(AppError::new(
                 Code::Usage,
                 "usage",
@@ -257,7 +258,7 @@ impl RunGuard {
                 .ok()
                 .map(|log| log.head().context.checkpoint.clone())
         });
-        envelope_with_context(outcome, session_id, checkpoint.unwrap_or_default()).to_value()
+        envelope_with_context(outcome, session_id, checkpoint).to_value()
     }
 }
 
@@ -266,7 +267,7 @@ impl RunGuard {
 /// `error_session_id` supplies identity only when `outcome` is an error. For successful
 /// outcomes a debug-only assertion checks that it agrees with [`RunOutcome`]'s validated session.
 pub fn envelope(outcome: &Result<RunOutcome, AppError>, error_session_id: &str) -> Envelope {
-    envelope_with_context(outcome, error_session_id, Default::default())
+    envelope_with_context(outcome, error_session_id, None)
 }
 fn profiling_envelope(error_session_id: &str, error: &AppError) -> Envelope {
     let mut envelope = Envelope::profiling_error(
@@ -285,11 +286,13 @@ fn profiling_envelope(error_session_id: &str, error: &AppError) -> Envelope {
 fn envelope_with_context(
     outcome: &Result<RunOutcome, AppError>,
     error_session_id: &str,
-    declared: crate::session::log_file::ContextCheckpoint,
+    checkpoint: Option<crate::session::log_file::ContextCheckpoint>,
 ) -> Envelope {
     use crate::context_policy::progress::TerminalOutcome;
+    let opened = checkpoint.is_some();
     let mut envelope = match outcome {
         Ok(o) => {
+            let declared = checkpoint.unwrap_or_default();
             debug_assert_eq!(error_session_id, o.session.id);
             let summary = if declared.preserved.is_empty() {
                 o.run.summary.clone()
@@ -349,7 +352,10 @@ fn envelope_with_context(
         }
     };
     if let Envelope::Error(detail) = &mut envelope {
-        detail.session_state_version = crate::session::persisted_version(error_session_id);
+        // An open journal already passed the format check, even in a private guest store.
+        detail.session_state_version = opened
+            .then_some(crate::session::STORE_VERSION)
+            .or_else(|| crate::session::persisted_version(error_session_id));
     }
     envelope
 }

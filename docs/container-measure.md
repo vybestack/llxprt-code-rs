@@ -36,65 +36,57 @@ scripts/container-measure.py \
 
 For a live series, add `--samples 30` and replace `--preflight-only` with `--run`. Use
 the matching engine-specific installed prefix, and choose a separate fixture and output
-path for Podman. `glimmer-mi300x` is available as an explicit profile option but was
-not used for the measurements described below.
+path for Podman. `glimmer-mi300x` is an explicit option, but was not used for the
+measurements below.
 
-## What counts
+## Recorded evidence and interpretation
 
-The JSON CLI envelope provides `telemetry.turn_wall_ms`, per-model-call
-`telemetry.rounds[].wall_ms`, and `telemetry.tools[].wall_ms`. The driver also parses
-emitted tool events. A no-tool sample is verified only when the envelope reports zero
-tool calls and the event stream contains no calls or results. A five-tool sample is
-verified only when the emitted calls and results are successful and ordered exactly as
-`list_directory`, `read_file`, `search_file_content`, `replace`, `run_shell_command`,
-and the envelope's per-tool timing records match. A zero process exit by itself is not
-a successful workload outcome.
+The captured series used installed release binaries under
+`tmp/llxprt-evidence/issue467/v2/{podman,docker}-prefix` and only
+`qwen4-dell1 --local-auth`. Batches are in `tmp/llxprt-evidence/issue467/v2/{podman,docker}-series`.
+Each engine completed 30 samples for each of direct no-tool, attached no-tool, and
+attached five-tool workloads. Docker verified all 30 direct and attached no-tool turns
+and all 30 attached five-tool turns. Podman verified 28 direct no-tool, 27 attached
+no-tool, and 30 attached five-tool turns. Two direct and three Podman no-tool rows
+were outcome divergences despite exit code zero, and are excluded from statistics.
 
-Only successful, verified outcomes with valid turn timing appear in
-`verified_outcomes_by_mode`. Each workload and mode reports its valid count, median,
-nearest-rank p95, individual turn times, phase and model-round telemetry, and per-tool
-telemetry. No-tool container/direct deltas are paired by sample index and reported only
-when both corresponding samples are valid. Provider divergences are retained separately
-in `provider-divergences.jsonl` and excluded from comparable statistics. The runner
-prints one progress line per recorded sample. Provider endpoint failures stop the run
-early; failures and divergences encountered before that point remain in sample records
-and private stdout/stderr captures. `samples.jsonl`, `warmups.jsonl`, `lifecycle.jsonl`,
-`provider-divergences.jsonl` and private captures are preserved under the output
-directory. Captures may contain workspace content and provider output.
+Turn-wall medians and nearest-rank p95s were:
 
-## Qwen series
+| Engine/workload | Verified | Median (ms) | p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Docker direct no-tool | 30 | 1,613 | 9,073 |
+| Docker attached no-tool | 30 | 2,956 | 10,441 |
+| Docker attached five-tool | 30 | 57,802 | 114,511 |
+| Podman direct no-tool | 28 | 1,615 | 3,995 |
+| Podman attached no-tool | 27 | 4,254 | 11,810 |
+| Podman attached five-tool | 30 | 52,608.5 | 98,848 |
 
-The completed series used `qwen4-dell1 --local-auth` and the installed prefixes under
-`tmp/llxprt-evidence/issue467/v2/{podman,docker}-prefix`. Each engine was run serially in
-batches of at most four samples, with a fresh disposable README-only fixture in the host
-temp directory for each batch. The batch evidence, including separate warmups, sample
-records, streams, lifecycle records, and summaries, is under
-`tmp/llxprt-evidence/issue467/v2/{podman,docker}-series`. The combined verified-count,
-median and nearest-rank p95 report is `tmp/llxprt-evidence/issue467/v2/qwen-series-summary.json`.
-The earlier attempt under `tmp/llxprt-evidence/qwen-dell/series` is preserved.
+These are real inference turns, not an isolated measure of attach cost. The turn includes
+provider wait and varying prompt/output work. Do not interpret attached-minus-direct
+turn time as container or helper overhead, and do not compare the five-tool workload to
+a direct five-tool control. The latter remains disabled to avoid model-directed host
+shell execution. Batch summaries and raw records are preserved in the v2 evidence.
+The v2 series summary is `tmp/llxprt-evidence/issue467/v2/qwen-series-summary.json`.
 
-Each engine completed 30 full samples per workload. Docker had 30 verified direct and
-container no-tool outcomes, and 30 verified container five-tool outcomes. Its turn-wall
-median/p95 were 1,613/9,073 ms for direct no-tool, 2,956/10,441 ms for container
-no-tool, and 57,802/114,511 ms for container five-tool. Podman had 28 verified direct
-no-tool, 27 verified container no-tool, and 30 verified container five-tool outcomes.
-Its median/p95 were 1,615/3,995 ms for direct no-tool, 4,254/11,810 ms for container
-no-tool, and 52,608.5/98,848 ms for container five-tool. Invalid outcomes are excluded
-from these statistics. There were two direct and three Podman no-tool divergences; all
-had a zero process exit but failed outcome verification. Docker had no divergences.
-Direct five-tool execution remains disabled because it would permit model-controlled
-host shell execution. These measurements do not establish a general performance ranking.
+The content-free export `scripts/container-measure-report.py` reads only timing,
+outcome and sample-index fields from the sanitized `samples.jsonl` rows. It excludes
+prompts, paths, stream contents, tool arguments/results, secrets and provider error text.
+Run it against the v2 evidence to create the phase-484 export:
 
-Podman's batch 06 was interrupted by the shell execution ceiling. It contains one
-complete sample index and two no-tool records from the next index, but is excluded as a
-whole from the 30-sample aggregate. Its evidence remains separately at
-`podman-series/batch-06` and it has no completed lifecycle record. No leftover
-`measure-*` Podman environment was present after the interruption. The interrupted
-batch's host fixture was removed manually after confirming it contained only the test
-README. All eight completed Podman and Docker batch environments recorded successful
-stop and clean operations (8/8 each), with no lifecycle failures. The runner removed
-each temporary guest fixture on exit; the other host fixtures were managed by
-temporary-directory cleanup.
+```sh
+scripts/container-measure-report.py \
+  --evidence tmp/llxprt-evidence/issue467/v2 \
+  --output tmp/llxprt-evidence/issue467/phase484/sanitized-timings.json
+```
 
-The CLI does not expose separate lease/attach timing, provider wait split, framed byte
-counts, helper launch counts, host RSS or guest memory.
+Its paired no-tool values pair verified direct and attached rows by batch and sample
+index. This preserves the recorded serial order, not a randomized or contemporaneous
+pair. The pair delta remains an inference-turn difference, not isolated overhead. The
+export records that limitation and unavailable metrics explicitly.
+
+The CLI envelope exposes turn-wall, model-round and tool wall times. It does not expose
+separate lease/attach timing, provider wait split, control-frame bytes, host peak RSS,
+guest memory, or worker/helper launch counts. Those values are unavailable for the
+captured v2 runs. Existing raw output captures are not safe to publish because provider
+output can contain arbitrary text; the phase-484 export contains no such content. No
+synthetic values or mocked inference comparisons are used.

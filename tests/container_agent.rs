@@ -69,13 +69,17 @@ fn a_bound_session_refuses_another_mode_name_or_generation() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().canonicalize().unwrap();
     let registry = root.join(".config/llxprt-env");
+    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(&registry).unwrap();
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o700)).unwrap();
     let register = |name: &str, generation: &str| {
         let record = serde_json::json!({
-            "name": name, "generation": generation, "container_id": "absent",
+            "version": 1, "name": name, "generation": generation, "container_id": "absent",
             "worker_build": "absent", "protocol": llxprt_tool_wire::PROTOCOL_VERSION, "grants": [],
         });
-        std::fs::write(registry.join(format!("{name}.json")), record.to_string()).unwrap();
+        let path = registry.join(format!("{name}.json"));
+        std::fs::write(&path, record.to_string()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     };
     register("first", "gen-1");
     register("second", "gen-1");
@@ -91,4 +95,21 @@ fn a_bound_session_refuses_another_mode_name_or_generation() {
     assert_eq!(request(&["--container", "second"]), mismatch);
     register("first", "gen-2");
     assert_eq!(request(&["--container", "first"]), mismatch);
+}
+
+#[test]
+fn container_selector_is_only_for_agent_turns() {
+    let scratch = tempfile::tempdir().unwrap();
+    for mode in ["--print-config", "--oauth-login"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_llxprt-code-rs"))
+            .env_clear()
+            .env("HOME", scratch.path())
+            .args([mode, "--container", "review"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error"]["code"], "usage");
+    }
+    assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
 }

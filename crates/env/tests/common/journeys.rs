@@ -6,6 +6,149 @@ use std::time::Duration;
 
 use super::common::Harness;
 
+pub fn replaced_volume(h: &Harness) {
+    let name = h.name("replaced");
+    h.create(&name, &[]);
+    let rec = h.record(&name);
+    let volume = rec["mounts"][0]["volume_id"].as_str().unwrap();
+    h.rt_ok(&["rm", &h.id(&name)]);
+    h.rt_ok(&["volume", "rm", volume]);
+    h.rt_ok(&["volume", "create", volume]);
+    let preview = h.env(&["clean", &name]);
+    let confirm = h.env(&["clean", &name, "--yes"]);
+    assert!(h.rt(&["volume", "inspect", volume]).status.success());
+    for out in [preview, confirm] {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ownership"));
+    }
+    assert_eq!(h.record(&name), rec);
+    h.rt_ok(&["volume", "rm", volume]);
+    h.ok(&["clean", &name, "--yes"]);
+}
+
+fn force_partial(h: &Harness, owned: &str, record: &serde_json::Value, volume: &str) {
+    let holder = format!("llxprt-env-{owned}-holder");
+    h.rt_ok(&[
+        "create",
+        "--name",
+        &holder,
+        "--network",
+        "none",
+        "--mount",
+        &format!("type=volume,source={volume},target=/held"),
+        record["image_digest"].as_str().unwrap(),
+        "sleep",
+        "infinity",
+    ]);
+    let failed = h.env(&["clean", owned, "--yes"]);
+    println!("initial clean={}", failed.status);
+    assert_eq!(failed.status.code(), Some(1));
+    let partial = h.record(owned);
+    assert_eq!(partial["partial"], serde_json::json!([volume]));
+    assert!(h.rt(&["volume", "inspect", volume]).status.success());
+
+    h.rt_ok(&["rm", &holder]);
+}
+
+pub fn replaced_pending_volume(h: &Harness) {
+    let name = h.name("pending");
+    h.create(&name, &[]);
+    let rec = h.record(&name);
+    let volume = rec["mounts"][0]["volume_id"].as_str().unwrap();
+    force_partial(h, &name, &rec, volume);
+    let partial = h.record(&name);
+    h.rt_ok(&["volume", "rm", volume]);
+    let label = format!("llxprt.generation={}", rec["generation"].as_str().unwrap());
+    h.rt_ok(&["volume", "create", "--label", &label, volume]);
+    let preview = h.env(&["clean", &name]);
+    let confirm = h.env(&["clean", &name, "--yes"]);
+    let inspect = h.rt(&["volume", "inspect", volume]);
+    println!(
+        "preview={} confirm={} inspect={}",
+        preview.status, confirm.status, inspect.status
+    );
+    assert!(
+        inspect.status.success(),
+        "removed a replacement with copied labels"
+    );
+    for out in [preview, confirm] {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ownership"));
+    }
+    assert_eq!(h.record(&name), partial);
+    h.rt_ok(&["volume", "rm", volume]);
+    h.ok(&["clean", &name, "--yes"]);
+}
+
+pub fn partial_cleanup_retry(h: &Harness) {
+    let owned = h.name("retry");
+    let other = h.name("other");
+    let bind = h.source("retry-bind");
+    std::fs::write(bind.join("host-marker"), "preserve-bind").unwrap();
+    h.create(&owned, &[]);
+    h.create(
+        &other,
+        &["--mount", &format!("{}:/workspace", bind.display())],
+    );
+    h.ok(&["start", &other]);
+    h.exec_ok(&h.id(&other), "echo keep-other > /deps/marker");
+    h.ok(&["stop", &other]);
+    h.ok(&["start", &owned]);
+    h.exec_ok(&h.id(&owned), "echo preserve-env > /deps/marker");
+    h.ok(&["stop", &owned]);
+
+    let record = h.record(&owned);
+    let volume = record["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["dest"] == "/deps")
+        .unwrap()["volume_id"]
+        .as_str()
+        .unwrap();
+    force_partial(h, &owned, &record, volume);
+    assert_eq!(
+        std::fs::read_to_string(bind.join("host-marker")).unwrap(),
+        "preserve-bind"
+    );
+    assert_eq!(h.record(&other)["name"], other);
+    // An unrelated volume can reuse a name that the first clean already released.
+    let released = record["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["dest"] == "/build")
+        .unwrap()["volume_id"]
+        .as_str()
+        .unwrap();
+    assert!(!h.rt(&["volume", "inspect", released]).status.success());
+    h.rt_ok(&[
+        "volume",
+        "create",
+        "--label",
+        "fixture=replacement",
+        released,
+    ]);
+    let preview = h.ok(&["clean", &owned]);
+    h.ok(&["clean", &owned, "--yes"]);
+    let info: serde_json::Value =
+        serde_json::from_str(&h.rt_ok(&["volume", "inspect", released])).unwrap();
+    assert_eq!(info[0]["Labels"]["fixture"], "replacement");
+    assert!(!h.rt(&["volume", "inspect", volume]).status.success());
+    h.rt_ok(&["volume", "rm", released]);
+    assert!(
+        preview.contains(volume) && !preview.contains(released),
+        "{preview}"
+    );
+    assert!(!h.registry.join(format!("{owned}.json")).exists());
+    assert!(bind.join("host-marker").exists());
+    assert!(h.registry.join(format!("{other}.json")).exists());
+    h.ok(&["start", &other]);
+    assert_eq!(h.exec_ok(&h.id(&other), "cat /deps/marker"), "keep-other");
+    h.ok(&["stop", &other]);
+    h.ok(&["clean", &other, "--yes"]);
+}
+
 pub fn lifecycle(h: &Harness) {
     let name = h.name("life");
     h.create(&name, &["--grant", "list_directory"]);

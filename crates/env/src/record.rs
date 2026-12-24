@@ -61,10 +61,49 @@ pub struct Record {
     pub limits: Limits,
     pub created_at: String,
     #[serde(default)]
+    pub volume_stamps: BTreeMap<String, String>,
+    #[serde(default)]
     pub partial: Vec<String>,
 }
 
 impl Record {
+    pub fn volume_stamp(&self, name: &str) -> Result<&str, EnvError> {
+        self.volume_stamps
+            .get(name)
+            .map(String::as_str)
+            .filter(|stamp| !stamp.is_empty())
+            .ok_or_else(|| {
+                EnvError::Isolation(format!("missing ownership evidence for volume {name}"))
+            })
+    }
+
+    fn validate_volumes(&self) -> Result<(), EnvError> {
+        let mut owned = std::collections::BTreeSet::new();
+        for mount in &self.mounts {
+            let valid = match (mount.kind.as_str(), mount.volume_id.as_deref()) {
+                ("bind", None) => true,
+                ("volume", Some(id)) => {
+                    id == mount.source && !id.is_empty() && !id.starts_with('-') && owned.insert(id)
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(EnvError::Isolation(
+                    "invalid volume ownership record".into(),
+                ));
+            }
+        }
+        let mut pending = std::collections::BTreeSet::new();
+        for id in &self.partial {
+            if !owned.contains(id.as_str()) || !pending.insert(id) {
+                return Err(EnvError::Isolation(
+                    "invalid partial volume inventory".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), EnvError> {
         if self.version != 1 {
             return Err(EnvError::Usage(format!(
@@ -73,6 +112,7 @@ impl Record {
             )));
         }
         crate::registry::validate_name(&self.name)?;
+        self.validate_volumes()?;
         if self.protocol != crate::PROTOCOL_VERSION {
             return Err(EnvError::Isolation(format!(
                 "protocol {} != expected {}",
@@ -80,7 +120,10 @@ impl Record {
                 crate::PROTOCOL_VERSION
             )));
         }
-        if self.container_id.is_empty() || self.image_digest.is_empty() {
+        if self.generation.is_empty()
+            || self.container_id.is_empty()
+            || self.image_digest.is_empty()
+        {
             return Err(EnvError::Isolation(
                 "record missing container or image identity".into(),
             ));

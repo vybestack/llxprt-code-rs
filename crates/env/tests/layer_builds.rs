@@ -251,3 +251,151 @@ fn podman_dependency_fetch_and_offline_restart() {
         dependency_journey(&h);
     }
 }
+
+fn python_example(h: &Harness) {
+    let name = h.name("python");
+    h.create(&name, &["--layer", "python"]);
+    h.ok(&["start", &name]);
+    let id = h.id(&name);
+    let output = h.exec_ok(&id, "cd /workspace && printf 'print(\"python-opt-in=463\")\\n' > example.py && python3 example.py");
+    expect(&output, &["python-opt-in=463"]);
+    h.ok(&["stop", &name]);
+    h.ok(&["clean", &name, "--yes"]);
+}
+
+fn node_example(h: &Harness) {
+    let name = h.name("node");
+    h.create(&name, &["--layer", "node"]);
+    h.ok(&["start", &name]);
+    let id = h.id(&name);
+    let output = h.exec_ok(&id, "cd /workspace && printf 'console.log(\"node-opt-in=463\")\\n' > example.js && node example.js");
+    expect(&output, &["node-opt-in=463"]);
+    h.ok(&["stop", &name]);
+    h.ok(&["clean", &name, "--yes"]);
+}
+
+fn recipe_and_environment(h: &Harness) {
+    let config = h.dir.join("recipe-equivalence.json");
+    std::fs::write(
+        &config,
+        serde_json::json!({
+            "version": 1,
+            "runtime": h.runtime,
+            "layers": ["rust"],
+            "env": {"CARGO_BUILD_JOBS": "2", "RUST_BACKTRACE": "full"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let cfg_name = h.name("recipe-config");
+    h.ok(&["create", &cfg_name, "--config", config.to_str().unwrap()]);
+    let inline_name = h.name("recipe-inline");
+    let mut inline_create = h.env_command(&[
+        "create",
+        &inline_name,
+        "--runtime",
+        h.runtime,
+        "--layer",
+        "rust",
+        "--env",
+        "CARGO_BUILD_JOBS=2",
+        "--env",
+        "RUST_BACKTRACE=full",
+    ]);
+    let inline_output = inline_create
+        .env("HOST_ONLY_SECRET", "must-not-enter-guest")
+        .output()
+        .unwrap();
+    common::checked("create explicit-env recipe", &inline_output);
+    for name in [&cfg_name, &inline_name] {
+        let record = h.record(name);
+        assert_eq!(record["runtime"], h.runtime);
+        assert_eq!(record["layers"], serde_json::json!(["rust"]));
+        assert_eq!(
+            record["env"],
+            serde_json::json!({"CARGO_BUILD_JOBS":"2", "RUST_BACKTRACE": "full"})
+        );
+        let mut start = h.env_command(&["start", name]);
+        let started = start
+            .env("HOST_ONLY_SECRET", "must-not-enter-guest")
+            .output()
+            .unwrap();
+        common::checked("start explicit-env recipe", &started);
+        let id = h.id(name);
+        let guest_env = h.exec_ok(&id, "env | sort");
+        expect(&guest_env, &["CARGO_BUILD_JOBS=2", "RUST_BACKTRACE=full"]);
+        assert!(!guest_env.contains("HOST_ONLY_SECRET"), "{guest_env}");
+        let initial = h.exec_ok(
+            &id,
+            "env | sort | grep -E '^(CARGO_BUILD_JOBS|RUST_BACKTRACE)='",
+        );
+        h.ok(&["stop", name]);
+        h.ok(&["start", name]);
+        let restarted = h.exec_ok(
+            &id,
+            "env | sort | grep -E '^(CARGO_BUILD_JOBS|RUST_BACKTRACE)='",
+        );
+        assert_eq!(restarted, initial, "environment changed after restart");
+        h.ok(&["stop", name]);
+        h.ok(&["clean", name, "--yes"]);
+    }
+
+    for (args, diagnostic) in [
+        (vec!["--env", "RUST_BACKTRACE=bad"], "RUST_BACKTRACE"),
+        (vec!["--env", "HOME=/tmp"], "not configurable"),
+        (
+            vec!["--env", "CARGO_BUILD_JOBS=2"],
+            "requires the rust layer",
+        ),
+        (vec!["--env", "CARGO_BUILD_JOBS=$HOST"], "literal string"),
+    ] {
+        let mut create = vec!["create", "i463-invalid-env", "--runtime", h.runtime];
+        create.extend(args);
+        let out = h.env(&create);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{create:?}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{create:?}: {stderr}");
+    }
+}
+
+#[test]
+fn docker_python_opt_in_example() {
+    if let Some(h) = Harness::new("docker", "py") {
+        python_example(&h);
+    }
+}
+
+#[test]
+fn podman_python_opt_in_example() {
+    if let Some(h) = Harness::new("podman", "py") {
+        python_example(&h);
+    }
+}
+
+#[test]
+fn docker_node_opt_in_example() {
+    if let Some(h) = Harness::new("docker", "node") {
+        node_example(&h);
+    }
+}
+
+#[test]
+fn podman_node_opt_in_example() {
+    if let Some(h) = Harness::new("podman", "node") {
+        node_example(&h);
+    }
+}
+
+#[test]
+fn docker_recipe_environment_restarts_and_rejections() {
+    if let Some(h) = Harness::new("docker", "recipe") {
+        recipe_and_environment(&h);
+    }
+}
+
+#[test]
+fn podman_recipe_environment_restarts_and_rejections() {
+    if let Some(h) = Harness::new("podman", "recipe") {
+        recipe_and_environment(&h);
+    }
+}

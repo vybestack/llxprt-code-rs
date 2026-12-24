@@ -77,7 +77,9 @@ impl Options {
             SessionId::parse(&self.session).map_err(|e| Error::new(Code::Usage, "session", e))?;
         let error =
             |e: crate::session::StoreError| Error::new(Code::Session, "transcript", e.to_string());
-        let store = SessionStore::open_in(&session, root, None, true).map_err(error)?;
+        let root = crate::session_location::root(root, &session)
+            .map_err(|e| Error::new(Code::Session, "transcript", e.to_string()))?;
+        let store = SessionStore::open_in(&session, &root, None, true).map_err(error)?;
         let log = store.log().map_err(error)?;
         let selection = self
             .branch
@@ -141,6 +143,8 @@ impl Command {
                     SessionId::parse(session).map_err(|e| Error::new(Code::Usage, "session", e))?;
                 let root = crate::config::std_profile_dir()
                     .map_err(|e| Error::new(Code::Config, "config-home", e))?;
+                let root = crate::session_location::root(&root, &id)
+                    .map_err(|e| Error::new(Code::Session, "verify", e.to_string()))?;
                 SessionStore::verify_at(&id, &root)
                     .map_err(|e| Error::new(Code::Session, "verify", e.to_string()))?;
                 Ok(format!(

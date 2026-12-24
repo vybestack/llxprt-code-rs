@@ -12,7 +12,7 @@ pub(super) fn header() -> FileHeader {
 #[test]
 fn layout_vectors() {
     let bytes = hex(concat!(
-        "4c4c58534c4f47001200000000000000",
+        "4c4c58534c4f47001100000000000000",
         "000102030405060708090a0b0c0d0e0f",
         "08070605040302011817161514131211",
         "00000000000000000000000000000000"
@@ -35,7 +35,7 @@ fn layout_vectors() {
         RecordHeader::decode(raw.try_into().unwrap()).unwrap(),
         record
     );
-    assert_eq!(record.trailer(), *b"\x05\0\0\0SL18");
+    assert_eq!(record.trailer(), *b"\x05\0\0\0SL17");
     assert_eq!(trailer_len(record.trailer()).unwrap(), 5);
     assert_eq!(record.frame_len(), 57);
 }
@@ -99,7 +99,7 @@ fn bounds_are_checked_without_allocating_a_body() {
         Err(LogError::TooLarge(_))
     ));
     assert!(matches!(
-        trailer_len(*b"\xff\xff\xff\xffSL18"),
+        trailer_len(*b"\xff\xff\xff\xffSL17"),
         Err(LogError::TooLarge(_))
     ));
     for invalid in [0, 63, u64::MAX] {

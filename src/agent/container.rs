@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -110,11 +110,24 @@ fn registry_file(name: &str, suffix: &str) -> Result<PathBuf, ContainerError> {
 
 fn registered_record(name: &str) -> Result<PathBuf, ContainerError> {
     let path = registry_file(name, "json")?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| ContainerError::Attach("registry has no parent directory".into()))?;
+    let dir_meta = std::fs::symlink_metadata(dir)
+        .map_err(|_| ContainerError::Attach(format!("environment {name} is not registered")))?;
+    // Do not repair permissions here. Only the manager may establish the private registry.
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    if !dir_meta.is_dir() || dir_meta.uid() != uid || dir_meta.mode() & 0o777 != 0o700 {
+        return Err(ContainerError::Attach(
+            "registry directory is not a private directory owned by the current user".into(),
+        ));
+    }
     let meta = std::fs::symlink_metadata(&path)
         .map_err(|_| ContainerError::Attach(format!("environment {name} is not registered")))?;
-    if !meta.is_file() {
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 {
         return Err(ContainerError::Attach(format!(
-            "registry record for {name} is not a regular file"
+            "registry record for {name} is not an owner-only regular file"
         )));
     }
     Ok(path)
@@ -122,7 +135,25 @@ fn registered_record(name: &str) -> Result<PathBuf, ContainerError> {
 
 /// Read and validate only the fields the agent needs. No writes.
 pub fn read_record(name: &str) -> Result<RegistryRecord, ContainerError> {
-    let text = std::fs::read_to_string(registered_record(name)?).map_err(|e| {
+    let path = registered_record(name)?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            ContainerError::Attach(format!("cannot read registry record for {name}: {e}"))
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ContainerError::Attach(e.to_string()))?;
+    // SAFETY: getuid has no preconditions.
+    if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o777 != 0o600 {
+        return Err(ContainerError::Attach(format!(
+            "registry record for {name} is not an owner-only regular file"
+        )));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|e| {
         ContainerError::Attach(format!("cannot read registry record for {name}: {e}"))
     })?;
     let json: serde_json::Value = serde_json::from_str(&text)
@@ -160,7 +191,10 @@ pub fn read_record(name: &str) -> Result<RegistryRecord, ContainerError> {
         worker_build: field("worker_build")?,
         grants,
     };
-    if record.name != name {
+    if record.name != name
+        || json.get("version").and_then(|v| v.as_u64()) != Some(1)
+        || record.container_id.is_empty()
+    {
         return Err(ContainerError::Attach(format!(
             "registry record for {name} is inconsistent"
         )));
@@ -202,6 +236,18 @@ impl Lease {
             .custom_flags(libc::O_NOFOLLOW)
             .open(registry_file(name, "lease")?)
             .map_err(|e| ContainerError::Attach(format!("cannot open lease for {name}: {e}")))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| ContainerError::Attach(format!("cannot inspect lease for {name}: {e}")))?;
+        // SAFETY: getuid has no preconditions.
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::getuid() }
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err(ContainerError::Attach(format!(
+                "lease for {name} is not an owner-only regular file"
+            )));
+        }
         // SAFETY: flock on an owned open file descriptor.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = io::Error::last_os_error();
@@ -325,6 +371,19 @@ fn wait_ready(fd: RawFd, events: libc::c_short, until: Option<Instant>) -> io::R
     }
 }
 
+fn wait_child_until(child: &mut Child, until: Instant) -> io::Result<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(10).min(left));
+    }
+}
+
 fn frame(kind: Kind, id: u64, fields: Vec<(&str, serde_json::Value)>) -> Frame {
     let mut map = serde_json::Map::new();
     for (k, v) in fields {
@@ -376,6 +435,14 @@ fn call_fields(
     fields
 }
 
+fn result_cap(name: &str, requested: usize, shell_cap: usize) -> usize {
+    if name == "run_shell_command" {
+        requested.min(shell_cap).max(1)
+    } else {
+        requested.max(1)
+    }
+}
+
 /// When the reply is overdue. `None` for an unlimited shell.
 fn reply_bound(name: &str, config: &ToolConfig) -> Option<Instant> {
     let wait = if name == "run_shell_command" {
@@ -403,8 +470,10 @@ impl Drop for WorkerAttachment {
     fn drop(&mut self) {
         drop(self.stdin.take());
         let _ = self.control.shutdown(std::net::Shutdown::Both);
-        // The helper bounds its own teardown.
-        let _ = self.helper.wait();
+        if wait_child_until(&mut self.helper, Instant::now() + CLOSE_BOUND).is_err() {
+            let _ = self.helper.kill();
+            let _ = self.helper.wait();
+        }
     }
 }
 
@@ -467,7 +536,10 @@ impl WorkerAttachment {
     fn attach_failure(mut self, name: &str) -> ContainerError {
         drop(self.stdin.take());
         let _ = self.control.shutdown(std::net::Shutdown::Both);
-        let _ = self.helper.wait();
+        if wait_child_until(&mut self.helper, Instant::now() + CLOSE_BOUND).is_err() {
+            let _ = self.helper.kill();
+            let _ = self.helper.wait();
+        }
         let mut diagnostic = String::new();
         if let Some(stderr) = self.helper.stderr.take() {
             // An unreadable diagnostic leaves the generic attach class.
@@ -498,7 +570,7 @@ impl WorkerAttachment {
             return Err(());
         }
         let build = serde_json::Value::from(record.worker_build.as_str());
-        self.send(&frame(Kind::Hello, 0, vec![("build", build)]))
+        self.send(&frame(Kind::Hello, 0, vec![("build", build)]), Some(until))
             .map_err(|_| ())?;
         let reply = self.receive(until).map_err(|_| ())?;
         if reply.kind != Kind::Ready
@@ -509,13 +581,15 @@ impl WorkerAttachment {
         Ok(())
     }
 
-    fn send(&mut self, frame: &Frame) -> Result<(), WireError> {
+    fn send(&mut self, frame: &Frame, deadline: Option<Instant>) -> Result<(), WireError> {
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(WireError::Io("attachment input is closed".into()));
         };
+        let frame_until = Instant::now() + FRAME_BOUND;
+        let until = deadline.map_or(frame_until, |deadline| deadline.min(frame_until));
         let mut writer = BoundedWrite {
             inner: stdin,
-            until: Instant::now() + FRAME_BOUND,
+            until,
         };
         llxprt_tool_wire::write_frame(&mut writer, frame)
     }
@@ -530,7 +604,11 @@ impl WorkerAttachment {
     /// `None` when no frame began by `start_by`; the stream stays in step.
     fn next_reply(&mut self, start_by: Option<Instant>) -> Result<Option<Frame>, WireError> {
         match wait_ready(self.stdout.as_raw_fd(), libc::POLLIN, start_by) {
-            Ok(()) => self.receive(Instant::now() + FRAME_BOUND).map(Some),
+            Ok(()) => {
+                let frame_until = Instant::now() + FRAME_BOUND;
+                let until = start_by.map_or(frame_until, |start_by| start_by.min(frame_until));
+                self.receive(until).map(Some)
+            }
             Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -578,9 +656,15 @@ impl WorkerAttachment {
         let unusable = || CallFailure::Lost(ExecutionLost::ChannelLost);
         let id = self.ids.next_id().ok_or_else(unusable)?;
         let args = serde_json::to_string(&call.args).map_err(|_| unusable())?;
-        // The wire requires a positive cap; a zero budget is applied below.
-        let cap = call.result_cap.max(1);
-        self.send(&frame(Kind::Call, id, call_fields(call.name, cap, config)))?;
+        // The host independently applies the shell-specific bound even if the worker
+        // returns more data than its advertised shell cap.
+        let cap = result_cap(call.name, call.result_cap, config.shell.max_shell_output);
+        let overdue = reply_bound(call.name, config);
+        let write_deadline = [deadline, overdue].into_iter().flatten().min();
+        self.send(
+            &frame(Kind::Call, id, call_fields(call.name, cap, config)),
+            write_deadline,
+        )?;
         let mut rest = args.as_str();
         let mut seq = 0u64;
         while !rest.is_empty() {
@@ -589,16 +673,18 @@ impl WorkerAttachment {
                 end -= 1;
             }
             let (chunk, tail) = rest.split_at(end);
-            self.send(&frame(
-                Kind::Args,
-                id,
-                vec![("seq", seq.into()), ("data", chunk.into())],
-            ))?;
+            self.send(
+                &frame(
+                    Kind::Args,
+                    id,
+                    vec![("seq", seq.into()), ("data", chunk.into())],
+                ),
+                write_deadline,
+            )?;
             rest = tail;
             seq += 1;
         }
-        self.send(&frame(Kind::End, id, vec![]))?;
-        let overdue = reply_bound(call.name, config);
+        self.send(&frame(Kind::End, id, vec![]), write_deadline)?;
         let mut outcome = self.collect(id, cap, overdue, deadline)?;
         if call.result_cap == 0 {
             outcome.text.clear();
@@ -625,7 +711,7 @@ impl WorkerAttachment {
                 if cancelled || !expired {
                     return Err(unusable());
                 }
-                self.send(&frame(Kind::Cancel, id, vec![]))?;
+                self.send(&frame(Kind::Cancel, id, vec![]), None)?;
                 cancelled = true;
                 until = Instant::now().checked_add(CANCEL_BOUND);
                 continue;
@@ -668,7 +754,7 @@ impl WorkerAttachment {
             return Err(unconfirmed("execution channel was lost"));
         }
         let until = Instant::now() + CLOSE_BOUND;
-        self.send(&frame(Kind::Close, 0, vec![]))
+        self.send(&frame(Kind::Close, 0, vec![]), Some(until))
             .map_err(|_| unconfirmed("close could not be sent"))?;
         if self.receive(until).map(|reply| reply.kind) != Ok(Kind::Closed) {
             return Err(unconfirmed("worker did not confirm close"));
@@ -680,7 +766,7 @@ impl WorkerAttachment {
             return Err(unconfirmed("termination is unconfirmed"));
         }
         drop(self.stdin.take());
-        if !self.helper.wait().is_ok_and(|status| status.success()) {
+        if !wait_child_until(&mut self.helper, until).is_ok_and(|status| status.success()) {
             return Err(unconfirmed("helper did not exit cleanly"));
         }
         Ok(())
@@ -711,5 +797,12 @@ mod tests {
         assert!(effective_specs(false, &["run_shell_command".into()]).is_empty());
         assert!(admitted("read_file", false, &["read_file".into()]));
         assert!(!admitted("read_file", false, &[]));
+    }
+
+    #[test]
+    fn shell_results_use_the_shell_cap_before_wire_assembly() {
+        assert_eq!(result_cap("run_shell_command", 4096, 64), 64);
+        assert_eq!(result_cap("read_file", 4096, 64), 4096);
+        assert_eq!(result_cap("run_shell_command", 32, 64), 32);
     }
 }

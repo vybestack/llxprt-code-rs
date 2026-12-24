@@ -35,6 +35,7 @@ pub mod redact;
 pub mod request_source;
 mod safe_file;
 pub mod session;
+mod session_location;
 pub mod settings;
 pub mod telemetry;
 pub mod tools;

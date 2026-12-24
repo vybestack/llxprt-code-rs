@@ -68,6 +68,14 @@ pub fn verify_terminated(
     };
     let deadline = Instant::now() + SETTLE;
     loop {
+        let inspect = runtime
+            .inspect_container(&record.container_id)
+            .map_err(|_| unconfirmed("runtime inspect failed"))?;
+        if !same_running_container(&inspect, &record.container_id) {
+            return Err(unconfirmed(
+                "runtime identity changed or exec remains pending",
+            ));
+        }
         let out = runtime
             .run(&["top", &record.container_id])
             .map_err(|_| unconfirmed("runtime top failed"))?;
@@ -79,6 +87,20 @@ pub fn verify_terminated(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn same_running_container(inspect: &str, expected_id: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(inspect) else {
+        return false;
+    };
+    let Some(container) = parsed.as_array().and_then(|containers| containers.first()) else {
+        return false;
+    };
+    container["Id"].as_str() == Some(expected_id)
+        && container["State"]["Running"].as_bool() == Some(true)
+        && container.get("ExecIDs").is_none_or(|exec_ids| {
+            exec_ids.is_null() || exec_ids.as_array().is_some_and(Vec::is_empty)
+        })
 }
 
 /// Docker and Podman differ in columns, but both name `PID` and `PPID` and
@@ -160,4 +182,41 @@ mod tests {
 
     // verify_terminated needs a real runtime; covered by the
     // opt-in Docker integration test in tests/attach_docker.rs.
+}
+#[cfg(test)]
+mod close_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_close_evidence_rejects_identity_drift_and_pending_execs() {
+        let expected = "container-1";
+        assert!(same_running_container(
+            r#"[{"Id":"container-1","State":{"Running":true},"ExecIDs":[]}]"#,
+            expected
+        ));
+        assert!(same_running_container(
+            r#"[{"Id":"container-1","State":{"Running":true},"ExecIDs":null}]"#,
+            expected
+        ));
+        assert!(same_running_container(
+            r#"[{"Id":"container-1","State":{"Running":true}}]"#,
+            expected
+        ));
+        assert!(!same_running_container(
+            r#"[{"Id":"other","State":{"Running":true},"ExecIDs":[]}]"#,
+            expected
+        ));
+        assert!(!same_running_container(
+            r#"[{"Id":"container-1","State":{"Running":false},"ExecIDs":[]}]"#,
+            expected
+        ));
+        assert!(!same_running_container(
+            r#"[{"Id":"container-1","State":{"Running":true},"ExecIDs":["exec-1"]}]"#,
+            expected
+        ));
+        assert!(!same_running_container(
+            r#"[{"Id":"container-1","State":{"Running":true},"ExecIDs":{}}]"#,
+            expected
+        ));
+    }
 }

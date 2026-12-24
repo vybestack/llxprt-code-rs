@@ -4,7 +4,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
@@ -66,7 +66,7 @@ fn check_owner_only_dir(dir: &Path) -> Result<(), EnvError> {
         return Err(unsafe_path("is not owned by the current user", dir));
     }
     if meta.mode() & 0o777 != 0o700 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        return Err(unsafe_path("does not have owner-only permissions", dir));
     }
     for ancestor in std::fs::canonicalize(dir)?.ancestors().skip(1) {
         let m = std::fs::metadata(ancestor)?;

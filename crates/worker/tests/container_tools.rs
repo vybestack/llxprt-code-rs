@@ -775,6 +775,234 @@ fn worker_handles_split_utf8_in_args_chunks() {
     assert!(ok && read.contains("héllo wörld"), "read back: {read}");
     w.close();
 }
+#[test]
+fn worker_backpressures_large_results_until_stalled_consumer_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "x".repeat(40_000);
+    std::fs::write(dir.path().join("large.txt"), &content).unwrap();
+    let mut worker = Worker::spawn(dir.path());
+    for id in [1_u64, 2] {
+        write_frame(
+            worker.stdin.as_mut().unwrap(),
+            &json!({"v": PROTOCOL_VERSION, "kind": "call", "id": id,
+                    "name": "read_file", "result_cap": 50_000}),
+        )
+        .unwrap();
+        let args = serde_json::to_string(&json!({"path": "large.txt"})).unwrap();
+        write_frame(
+            worker.stdin.as_mut().unwrap(),
+            &json!({"v": PROTOCOL_VERSION, "kind": "args", "id": id, "seq": 0,
+                    "data": args}),
+        )
+        .unwrap();
+        write_frame(
+            worker.stdin.as_mut().unwrap(),
+            &json!({"v": PROTOCOL_VERSION, "kind": "end", "id": id}),
+        )
+        .unwrap();
+    }
+
+    // No stdout is read while the worker fills the pipe with bounded chunks.
+    std::thread::sleep(Duration::from_millis(100));
+    for id in [1_u64, 2] {
+        let (ok, text, _) = worker.collect(id);
+        assert!(ok, "large response {id} failed");
+        assert!(
+            text.contains(&"x".repeat(1024)),
+            "response {id} was incomplete"
+        );
+    }
+    worker.close();
+}
+
+#[test]
+fn worker_cancellation_kills_active_shell_and_serves_queued_request() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_note(dir.path());
+    let pidfile = dir.path().join("shell.pid");
+    let mut worker = Worker::spawn(dir.path());
+    let first_id = worker.next_id;
+    worker.next_id += 1;
+    let command = format!("echo $$ > '{}'; exec sleep 30", pidfile.display());
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "call", "id": first_id,
+                "name": "run_shell_command", "result_cap": 4096}),
+    )
+    .unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "args", "id": first_id, "seq": 0,
+                "data": serde_json::to_string(&json!({"command": command})).unwrap()}),
+    )
+    .unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "end", "id": first_id}),
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid: i32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&pidfile) {
+            if let Ok(pid) = text.trim().parse() {
+                break pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shell did not publish its child pid"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "cancel", "id": first_id}),
+    )
+    .unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "call", "id": first_id + 1,
+                "name": "read_file", "result_cap": 4096}),
+    )
+    .unwrap();
+    let next_args = serde_json::to_string(&json!({"path": "note"})).unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "args", "id": first_id + 1, "seq": 0,
+                "data": next_args}),
+    )
+    .unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "end", "id": first_id + 1}),
+    )
+    .unwrap();
+
+    assert_eq!(
+        read_frame(&mut worker.stdout).unwrap(),
+        json!({"v": PROTOCOL_VERSION, "kind": "cancelled", "id": first_id})
+    );
+    let (ok, text, _) = worker.collect(first_id + 1);
+    assert!(
+        ok && text.contains("red"),
+        "queued request did not complete: {text}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let alive = Command::new("/bin/kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancelled shell child {pid} survived"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    worker.close();
+}
+
+#[test]
+fn direct_and_worker_match_for_all_six_tools_on_success_and_error() {
+    use llxprt_tools::{
+        execute_tool_with_limit, ShellConfig, ShellTimeoutPolicy, ToolConfig, WorkspaceCap,
+    };
+
+    let direct_root = tempfile::tempdir().unwrap();
+    let worker_root = tempfile::tempdir().unwrap();
+    for root in [direct_root.path(), worker_root.path()] {
+        seed_note(root);
+        std::fs::write(root.join("other.txt"), "blue red\n").unwrap();
+    }
+    let direct_config = ToolConfig {
+        ws: WorkspaceCap::open(direct_root.path()).unwrap(),
+        max_output_bytes: 16 * 1024 * 1024,
+        digest_size_floor: 1024,
+        shell: ShellConfig {
+            max_shell_output: 32 * 1024,
+            timeouts: ShellTimeoutPolicy::default(),
+            allow_shell: true,
+            guest_env: Vec::new(),
+        },
+    };
+    let mut worker = Worker::spawn(worker_root.path());
+    let cases = [
+        (
+            "list_directory",
+            json!({"path": "."}),
+            "list_directory",
+            json!({"path": "../outside"}),
+        ),
+        (
+            "read_file",
+            json!({"path": "note"}),
+            "read_file",
+            json!({"path": "missing"}),
+        ),
+        (
+            "search_file_content",
+            json!({"pattern": "red"}),
+            "search_file_content",
+            json!({"pattern": "["}),
+        ),
+        (
+            "replace",
+            json!({"path": "note", "old_string": "red", "new_string": "blue"}),
+            "replace",
+            json!({"path": "note", "old_string": "absent", "new_string": "blue"}),
+        ),
+        (
+            "write_file",
+            json!({"path": "sixth.txt", "content": "six"}),
+            "write_file",
+            json!({"path": "../outside", "content": "no"}),
+        ),
+        (
+            "run_shell_command",
+            json!({"command": "printf shell-ok"}),
+            "run_shell_command",
+            json!({"command": "exit 7"}),
+        ),
+    ];
+
+    for (success_name, success_args, error_name, error_args) in cases {
+        for (name, args, expected_ok) in [
+            (success_name, success_args, true),
+            (error_name, error_args, false),
+        ] {
+            let direct = execute_tool_with_limit(
+                std::path::Path::new("."),
+                name,
+                args.clone(),
+                &direct_config,
+                4096,
+            );
+            let guest = worker.call(name, args, 4096);
+            assert_eq!(direct.0, expected_ok, "direct {name} outcome: {}", direct.1);
+            assert_eq!(guest.0, expected_ok, "worker {name} outcome: {}", guest.1);
+            assert_eq!(guest.0, direct.0, "success status differs for {name}");
+            assert_eq!(guest.1, direct.1, "result differs for {name}");
+        }
+    }
+
+    assert_eq!(read_note(direct_root.path()), read_note(worker_root.path()));
+    assert_eq!(read_note(worker_root.path()), "blue");
+    assert_eq!(
+        std::fs::read(direct_root.path().join("sixth.txt")).unwrap(),
+        std::fs::read(worker_root.path().join("sixth.txt")).unwrap()
+    );
+    assert!(!direct_root.path().join("outside").exists());
+    assert!(!worker_root.path().join("outside").exists());
+    worker.close();
+}
 
 // ---------------------------------------------------------------------------
 // Opt-in container runs: launch the built worker inside Docker/Podman.

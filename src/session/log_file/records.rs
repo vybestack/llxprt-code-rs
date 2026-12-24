@@ -156,13 +156,6 @@ pub struct Workspace {
     pub ino: u64,
 }
 
-/// The container environment a session executes in. Absent means local.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContainerBinding {
-    pub name: String,
-    pub generation: String,
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct TurnStart {
     /// A fork also increments attempt. Keep the reservation decision here so
@@ -177,8 +170,6 @@ pub struct TurnStart {
     pub workspace: Workspace,
     pub settings_digest: [u8; 32],
     pub parent: Option<Offset>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container: Option<ContainerBinding>,
 }
 
 pub type Message = serdes_ai::core::ModelRequest;
@@ -331,6 +322,4 @@ pub struct Head {
     pub context: super::ContextState,
     pub workspace: Workspace,
     pub last_attempt: Option<LastAttempt>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container: Option<ContainerBinding>,
 }

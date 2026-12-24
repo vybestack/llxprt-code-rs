@@ -386,6 +386,7 @@ def lifecycle(op, worker_sha):
 
     refusals(op)
     interrupted(op)
+    pending_exec_close(op)
 
     op.manage("stop", name)
     check(op.inspect()["observed_running"] is False, "stop stops the environment")
@@ -411,6 +412,23 @@ def lifecycle(op, worker_sha):
 def refusals(op):
     record_path = op.registry / f"{op.name}.json"
     original = record_path.read_bytes()
+    # Keep the live environment, image and registry in agreement. Only the
+    # worker in a private copy of the installation differs.
+    alternate = op.work / "alternate-install"
+    alternate.mkdir()
+    for binary in BINARIES:
+        shutil.copy2(op.bin / binary, alternate / binary)
+    agent = alternate / "llxprt-code-rs"
+    status, _, hits = op.agent(binary=agent)
+    check(status == 5 and hits >= 1, "matching installation reaches the connection counter",
+          f"exit={status} hits={hits}")
+    worker = alternate / "llxprt-code-rs-tools"
+    with worker.open("ab") as stream:
+        stream.write(b"changed-installation")
+    op.refuses("different installed worker", "container-attach", binary=agent)
+    worker.unlink()
+    op.refuses("missing installed worker", "container-attach", binary=agent)
+    check(record_path.read_bytes() == original, "installation refusals preserve the registry record")
     for label, field, value in (
         ("stale worker build", "worker_build", "0" * 64),
         ("stale worker protocol", "protocol", 1),
@@ -451,6 +469,67 @@ def refusals(op):
         status == 5 and hits >= 1,
         "local agent without container components reaches the model endpoint",
         f"exit={status} hits={hits} {envelope}",
+    )
+
+
+def pending_exec_close(op):
+    """A clean worker close cannot clear quarantine while a detached exec lives."""
+    record = json.loads((op.registry / f"{op.name}.json").read_text())
+    idle_inspect = op.engine_run("inspect", "--type", "container", record["container_id"])
+    check(idle_inspect.returncode == 0, "inspect reports idle container", idle_inspect.stderr)
+    idle_container = json.loads(idle_inspect.stdout)[0]
+    print(
+        f"     {op.engine} idle inspect ExecIDs "
+        f"{'absent' if 'ExecIDs' not in idle_container else json.dumps(idle_container['ExecIDs'])}",
+        flush=True,
+    )
+    attachment = Attachment(op)
+    started = op.engine_run("exec", "-d", record["container_id"], "sleep", "120")
+    check(started.returncode == 0, "detached runtime exec starts", started.stderr)
+    inspected = op.engine_run("inspect", "--type", "container", record["container_id"])
+    check(inspected.returncode == 0, "inspect reports detached exec state", inspected.stderr)
+    containers = json.loads(inspected.stdout)
+    check(len(containers) == 1, "inspect returns exactly the attached container")
+    exec_ids = containers[0].get("ExecIDs")
+    print(
+        f"     {op.engine} inspect ExecIDs "
+        f"{'absent' if 'ExecIDs' not in containers[0] else json.dumps(exec_ids)}",
+        flush=True,
+    )
+    check(
+        "ExecIDs" not in containers[0] or exec_ids is None or isinstance(exec_ids, list),
+        "runtime ExecIDs uses its supported shape",
+        repr(exec_ids),
+    )
+    top = op.engine_run("top", record["container_id"])
+    check(
+        top.returncode == 0 and "sleep 120" in top.stdout,
+        "detached exec appears in live runtime inventory",
+        top.stdout + top.stderr,
+    )
+    attachment.send("close", 0)
+    closed = attachment.receive()["kind"]
+    evidence = attachment.control_frame()["kind"]
+    attachment.helper.stdin.close()
+    status = attachment.helper.wait(timeout=60)
+    attachment._release()
+    check(
+        (closed, evidence, status) == ("closed", "diagnostic", 1),
+        "pending detached exec prevents verified close",
+        f"{closed} {evidence} {status}",
+    )
+    marker = op.registry / f"{op.name}.active"
+    check(marker.exists(), "unverified close retains quarantine marker")
+    op.refuses("pending detached exec quarantines attach", "container-quarantined")
+    op.manage("stop", op.name)
+    check(not marker.exists(), "verified stop clears pending-exec quarantine")
+    op.manage("start", op.name)
+    record = json.loads((op.registry / f"{op.name}.json").read_text())
+    top = op.engine_run("top", record["container_id"])
+    check(
+        top.returncode == 0 and "sleep 120" not in top.stdout,
+        "verified stop removes detached exec descendant",
+        top.stdout + top.stderr,
     )
 
 

@@ -19,6 +19,7 @@ const CLIENT_DIRS: &[&str] = &[
 
 pub trait Runtime {
     fn kind(&self) -> &'static str;
+    fn endpoint(&self) -> &str;
     /// A client command with the cleared environment already applied.
     fn command(&self) -> Command;
     /// Engine-specific `create`/`run` flags needed to meet the
@@ -32,9 +33,30 @@ pub trait Runtime {
     fn inspect_image(&self, reference: &str) -> Result<String, EnvError>;
     fn is_running(&self, id: &str) -> Result<bool, EnvError>;
     fn is_present(&self, id: &str) -> Result<bool, EnvError>;
-    fn create_volume(&self, name: &str) -> Result<(), EnvError>;
+    fn create_volume(&self, name: &str, generation: &str, image: &str) -> Result<String, EnvError>;
+    fn volume_stamp(&self, name: &str, generation: &str, image: &str) -> Result<String, EnvError>;
+    fn verify_volume(
+        &self,
+        name: &str,
+        generation: &str,
+        image: &str,
+        expected: &str,
+    ) -> Result<(), EnvError> {
+        if self.volume_stamp(name, generation, image)? != expected {
+            return Err(EnvError::Isolation(format!(
+                "volume ownership changed: {name}"
+            )));
+        }
+        Ok(())
+    }
     fn volume_exists(&self, name: &str) -> Result<bool, EnvError>;
-    fn remove_volume(&self, name: &str) -> Result<(), EnvError>;
+    fn remove_volume(
+        &self,
+        name: &str,
+        generation: &str,
+        image: &str,
+        expected: &str,
+    ) -> Result<(), EnvError>;
     fn stop(&self, id: &str) -> Result<(), EnvError>;
     fn start(&self, id: &str) -> Result<(), EnvError>;
     fn remove_container(&self, id: &str) -> Result<(), EnvError>;
@@ -88,9 +110,66 @@ fn parse_human_bytes(s: &str) -> Option<u64> {
     Some((value * mult as f64) as u64)
 }
 
+/// Restrictions shared by the environment container and helpers that
+/// mount its volumes.
+pub(crate) fn restriction_args(rt: &dyn Runtime) -> Vec<&'static str> {
+    let mut args = vec![
+        "--user",
+        "agent",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--ipc",
+        "private",
+        "--cgroupns",
+        "private",
+    ];
+    args.extend_from_slice(rt.create_flags());
+    args
+}
+
+// Docker exposes CreatedAt only to the second. A same-name replacement can
+// share that second. Read the directory inode and birth time, never its files.
+fn docker_volume_stamp(
+    rt: &dyn Runtime,
+    image: &str,
+    name: &str,
+    created: &str,
+) -> Result<String, EnvError> {
+    let mount = format!("type=volume,source={name},target=/measured,readonly,volume-nocopy");
+    let mut args = vec!["run", "--rm", "--pull=never", "--network", "none"];
+    args.extend(restriction_args(rt));
+    args.extend_from_slice(&[
+        "--entrypoint",
+        "/usr/bin/stat",
+        "--mount",
+        &mount,
+        image,
+        "-c",
+        "%i:%w",
+        "/measured",
+    ]);
+    let out = rt.run(&args)?;
+    let identity = std::str::from_utf8(&out.stdout)
+        .ok()
+        .map(str::trim)
+        .filter(|v| {
+            v.split_once(':').is_some_and(|(inode, birth)| {
+                inode.parse::<u64>().is_ok() && !birth.is_empty() && birth != "-"
+            })
+        })
+        .ok_or_else(|| {
+            EnvError::Isolation(format!("missing ownership identity for volume {name}"))
+        })?;
+    Ok(format!("{created}:{identity}"))
+}
+
 pub struct Adapter {
     kind_name: &'static str,
     client: PathBuf,
+    endpoint: String,
     env: Vec<(&'static str, String)>,
 }
 
@@ -153,6 +232,7 @@ fn docker_adapter() -> Result<Adapter, EnvError> {
     let mut adapter = Adapter {
         kind_name: "docker",
         client: resolve_client("docker")?,
+        endpoint: String::new(),
         env: base_env()?,
     };
     // Read the selected context with the user's configuration, then
@@ -169,6 +249,7 @@ fn docker_adapter() -> Result<Adapter, EnvError> {
             "docker endpoint {endpoint:?} is not local; remote runtimes are unsupported"
         )));
     }
+    adapter.endpoint = endpoint.clone();
     adapter.env.push(("DOCKER_HOST", endpoint));
     adapter.env.push(("DOCKER_CONFIG", docker_client_config()?));
     // Provenance attestations would give an identical rebuild a new
@@ -189,6 +270,7 @@ fn podman_adapter() -> Result<Adapter, EnvError> {
     let adapter = Adapter {
         kind_name: "podman",
         client: resolve_client("podman")?,
+        endpoint: "unix://local".into(),
         env,
     };
     let out = adapter.run(&["system", "connection", "list", "--format", "json"])?;
@@ -210,6 +292,10 @@ fn podman_adapter() -> Result<Adapter, EnvError> {
 impl Runtime for Adapter {
     fn kind(&self) -> &'static str {
         self.kind_name
+    }
+
+    fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     fn command(&self) -> Command {
@@ -291,9 +377,39 @@ impl Runtime for Adapter {
             .any(|found| found == id))
     }
 
-    fn create_volume(&self, name: &str) -> Result<(), EnvError> {
-        self.run(&["volume", "create", name])?;
-        Ok(())
+    fn create_volume(&self, name: &str, generation: &str, image: &str) -> Result<String, EnvError> {
+        // Docker treats an existing name as a successful create.
+        if self.volume_exists(name)? {
+            return Err(EnvError::AlreadyExists(name.into()));
+        }
+        let label = format!("llxprt.generation={generation}");
+        self.run(&["volume", "create", "--label", &label, name])?;
+        self.volume_stamp(name, generation, image)
+    }
+
+    fn volume_stamp(&self, name: &str, generation: &str, image: &str) -> Result<String, EnvError> {
+        let out = self.run(&["volume", "inspect", name])?;
+        let info: serde_json::Value =
+            serde_json::from_slice(&out.stdout).map_err(|e| EnvError::Runtime(e.to_string()))?;
+        if info[0]["Name"].as_str() != Some(name)
+            || info[0]["Driver"].as_str() != Some("local")
+            || info[0]["Labels"]["llxprt.generation"].as_str() != Some(generation)
+        {
+            return Err(EnvError::Isolation(format!(
+                "cannot verify ownership of volume {name}"
+            )));
+        }
+        let created = info[0]["CreatedAt"]
+            .as_str()
+            .filter(|stamp| !stamp.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                EnvError::Isolation(format!("missing ownership timestamp for volume {name}"))
+            })?;
+        if self.kind() == "docker" {
+            return docker_volume_stamp(self, image, name, &created);
+        }
+        Ok(created)
     }
 
     fn volume_exists(&self, name: &str) -> Result<bool, EnvError> {
@@ -303,7 +419,14 @@ impl Runtime for Adapter {
             .any(|found| found == name))
     }
 
-    fn remove_volume(&self, name: &str) -> Result<(), EnvError> {
+    fn remove_volume(
+        &self,
+        name: &str,
+        generation: &str,
+        image: &str,
+        expected: &str,
+    ) -> Result<(), EnvError> {
+        self.verify_volume(name, generation, image, expected)?;
         self.run(&["volume", "rm", name])?;
         Ok(())
     }
@@ -351,7 +474,16 @@ pub fn adapter_for(kind: &str) -> Result<Box<dyn Runtime>, EnvError> {
 }
 
 pub fn adapter_for_record(rec: &Record) -> Result<Box<dyn Runtime>, EnvError> {
-    adapter_for(&rec.runtime)
+    let adapter = adapter_for(&rec.runtime)?;
+    if adapter.endpoint() != rec.endpoint {
+        return Err(EnvError::RuntimeUnavailable(format!(
+            "{} endpoint changed: record {:?} != selected {:?}",
+            rec.runtime,
+            rec.endpoint,
+            adapter.endpoint()
+        )));
+    }
+    Ok(adapter)
 }
 
 /// Spawn the worker attach exec. Private to the helper; no TTY.

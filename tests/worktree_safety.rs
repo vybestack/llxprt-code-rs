@@ -60,17 +60,25 @@ fn compiled_cli_sends_worktree_safety_prompt_and_retains_timeout_and_refusal() {
         .to_string(),
     )
     .unwrap();
+    let worktree_root = root.path().to_path_buf();
     let server = loopback::spawn(listener, move |listener| {
         serve(
             listener,
             vec![
                 reply(
                     "create",
-                    Some("mkdir incomplete; printf creation-started; sleep 3"),
+                    Some(&format!(
+                        "mkdir '{}/incomplete'; printf creation-started; sleep 3",
+                        worktree_root.display()
+                    )),
                 ),
                 reply(
                     "guard",
-                    Some("test -e incomplete/.git && touch must-not-exist"),
+                    Some(&format!(
+                        "test -e '{}/incomplete/.git' && touch '{}/must-not-exist'",
+                        worktree_root.display(),
+                        worktree_root.display()
+                    )),
                 ),
                 reply("final", None),
             ],

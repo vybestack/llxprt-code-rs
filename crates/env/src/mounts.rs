@@ -241,12 +241,8 @@ fn reject_protected(source: &Path, registry_dir: &Path, home: &Path) -> Result<(
     // the registry dir (under the temp root used in tests) and the
     // source may share a lexical prefix only after resolution.
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    // Only existing protected trees can be overlapped. A missing
-    // ~/.config/llxprt-env must not block a mount under a parent
-    // directory that merely shares a prefix in tests.
     let protected: Vec<PathBuf> = protected_trees(registry_dir, home)
         .iter()
-        .filter(|p| p.exists())
         .map(|p| canon(p))
         .collect();
     let source = canon(source);
@@ -282,6 +278,10 @@ fn reject_protected(source: &Path, registry_dir: &Path, home: &Path) -> Result<(
         )));
     }
     Ok(())
+}
+
+pub fn verify_protected(source: &Path, registry_dir: &Path, home: &Path) -> Result<(), EnvError> {
+    reject_protected(source, registry_dir, home)
 }
 
 pub fn to_record(

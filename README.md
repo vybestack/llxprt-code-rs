@@ -213,7 +213,7 @@ Example success object:
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[18]}
+# {"session_state_versions":[17]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading
@@ -235,7 +235,7 @@ Keep `session::STORE_VERSION` and the file header version in sync. Bump both
 for incompatible layout changes. `tests/session_format_guard.rs` pins the
 storage sources including the framed log codecs, context, reasoning and
 telemetry. The guard deliberately detects even compatible source changes.
-This build reads and writes **format 18**. Use a matching build to open an
+This build reads and writes **format 17**. Use a matching build to open an
 older session or start a new one. There is no migration on open.
 
 ## `--session` and `--turn` semantics (documented current behavior)

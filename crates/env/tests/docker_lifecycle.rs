@@ -18,7 +18,10 @@ macro_rules! journey {
     };
 }
 
+journey!(replaced_volume, "rv");
+journey!(replaced_pending_volume, "rp");
 journey!(lifecycle, "l");
+journey!(partial_cleanup_retry, "pr");
 journey!(usage_and_limits, "u");
 journey!(drift, "d");
 journey!(invalid_inputs, "i");

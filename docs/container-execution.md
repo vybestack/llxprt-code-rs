@@ -15,7 +15,8 @@ An installation is three binaries built from one checkout, kept in one directory
 
 The agent looks for `llxprt-env` beside its own executable, and `llxprt-env` looks for
 the worker beside its own. Neither searches `PATH` or the project directory.
-`LLXPRT_WORKER_BIN` overrides the worker path; leave it unset for an installed prefix.
+`LLXPRT_WORKER_BIN` overrides the worker path for creation and attachment. It must be
+absolute. Leave it unset for an installed prefix.
 
 ## Requirements
 
@@ -258,10 +259,11 @@ not rerun a tool on its own, and it never falls back to running it on the host.
 
 ## Upgrade and remove
 
-An environment keeps the worker it was created with, and nothing compares that worker
-with the one in your installation. Before switching prefixes, `stop` and `clean` your
-environments with the old installation. Create them again with the new one and start new
-sessions.
+An environment keeps the worker it was created with. Before attachment, `llxprt-env`
+compares the installed worker's SHA-256 with the registry and the running container's
+build label. A missing or different worker stops the turn before the model request.
+Before switching prefixes, save any files you need, then `stop` and `clean` the old
+environments. Recreate them with the new installation and start new sessions.
 
 The agent checks the worker protocol before contacting the model. Protocol 2 carries
 per-call output limits and shell deadlines. Environments built with protocol 1 require
@@ -278,11 +280,46 @@ Bind directories and their edits, images, sessions and transcript captures remai
 Cleanup cannot undo a write. Remove an installation by deleting its prefix once no
 environment depends on it.
 
+If a volume is still in use, release it and run `clean NAME` again before confirming.
+The preview and retry include only the remaining volumes. Both check the local driver,
+volume name, `llxprt.generation` label and engine creation timestamp against the record.
+Docker timestamps have only second precision, so a networkless helper mounts the volume
+read-only and checks the directory inode and birth time. Missing or changed ownership
+evidence stops cleanup. Older environments without this evidence require manual
+ownership verification. Do not replace volumes while cleanup runs: Docker and Podman
+inspect and remove a named volume in separate operations.
+
 The registry is `~/.config/llxprt-env/`. Do not edit or delete its record, lease or
 marker files to get past an error.
 
-## Not covered here
+## Recheck an installation
 
-Turn overhead has not been measured, and no latency figure is claimed. Release
-acceptance for issue 467 also calls for live model turns on both engines, which the
-script above does not replace.
+Install into `docker-prefix` and `podman-prefix` under the same directory. Use a
+new evidence directory outside your checkout. The following command makes live
+model requests and enables networking in a separate guest to fetch a Rust dependency.
+It stores private streams, command exits and artifact hashes in the evidence directory.
+
+```sh
+scripts/container-operator.py --run --local-auth --profile glimmer-mi300x \
+  --prefixes "$HOME/opt/container-builds" --evidence "$HOME/operator-check-1"
+```
+
+The agent lists a read-only project, reads its README and answers a second
+question supplied on stdin. After cleanup the first turn must replay, and a
+different prompt must fail to attach. The Rust check runs fixed commands in a
+disposable guest. It fetches
+`itoa`, restarts the guest and runs `cargo test --locked --offline`. A fresh guest
+with networking off must report the missing dependency. These commands do not
+measure model-driven build performance. See [measurement limits](container-measure.md).
+
+For live budget and shell checks, use a second private evidence directory. This
+run allows model-selected shell commands only in disposable, network-off guests.
+It records each producer exit separately. A different tool sequence or extra
+round fails the batching check even if the turn exits successfully.
+The two missing-permission cases and the empty grant set use explicit one-command
+missions. They must exit 6 before dispatch, with no tool events or journaled calls.
+
+```sh
+python3 scripts/container-missions.py --run --local-auth --profile glimmer-mi300x \
+  --prefixes "$HOME/opt/container-builds" --evidence "$HOME/mission-check-1"
+```

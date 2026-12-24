@@ -16,7 +16,7 @@ use std::ops::Range;
 /// at or above this baseline is an in-session *relaxation* of the same table (the
 /// floor is an admission parameter, not a rule-table change, so `rule_version`
 /// semantics stay pinned); a floor below it is a tightening the registry refuses.
-pub use llxprt_tools::limits::DEFAULT_DIGEST_SIZE_FLOOR;
+pub const DEFAULT_DIGEST_SIZE_FLOOR: usize = 1024;
 
 /// Filter content class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

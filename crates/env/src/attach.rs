@@ -92,6 +92,16 @@ pub fn run(name: &str) -> Result<(), String> {
     }
     crate::isolation::verify_inspect(&record, &inspect_json).map_err(|e| map_error(&e))?;
     crate::isolation::verify_mount_identities(&record).map_err(|e| map_error(&e))?;
+    for mount in record.mounts.iter().filter(|mount| mount.kind == "bind") {
+        crate::mounts::verify_protected(
+            std::path::Path::new(&mount.source),
+            &crate::registry::registry_dir().map_err(|e| map_error(&e))?,
+            &crate::registry::home_dir().map_err(|e| map_error(&e))?,
+        )
+        .map_err(|e| map_error(&e))?;
+        crate::mounts::scan_tree(std::path::Path::new(&mount.source)).map_err(|e| map_error(&e))?;
+    }
+    crate::isolation::verify_enforced(runtime.as_ref(), &record).map_err(|e| map_error(&e))?;
     verify_identity(&record, &inspect_json).map_err(|e| map_error(&e))?;
 
     let invocation = format!("{}:{}", std::process::id(), record.generation);
@@ -179,7 +189,8 @@ fn verify_identity(record: &crate::Record, inspect_json: &str) -> Result<(), Env
     if image.map(bare) != Some(bare(&record.image_digest)) {
         return Err(EnvError::Isolation("image digest drift".into()));
     }
-    if build != Some(record.worker_build.as_str()) {
+    let (_, installed) = crate::lifecycle::installed_worker()?;
+    if build != Some(record.worker_build.as_str()) || installed != record.worker_build {
         return Err(EnvError::Isolation("worker build drift".into()));
     }
     Ok(())

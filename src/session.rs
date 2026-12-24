@@ -1,14 +1,14 @@
 //! Session domain API. One locked log per open store, including across generation changes.
 pub(crate) mod conversation;
 pub mod log_file;
-use log_file::{records::ContainerBinding, LogError, Store};
+use log_file::{LogError, Store};
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
-pub const STORE_VERSION: u32 = 18;
+pub const STORE_VERSION: u32 = 17;
 pub mod buckets;
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
 pub const MAX_BRANCHES: usize = 4096;
@@ -367,30 +367,6 @@ impl SessionStore {
     pub fn session_root(&self) -> &Path {
         &self.session_dir
     }
-    pub(crate) fn container_binding(&self) -> Result<Option<ContainerBinding>, StoreError> {
-        Ok(self.log()?.container_binding().cloned())
-    }
-
-    /// Whether any turn has been reserved in this session.
-    pub(crate) fn has_turns(&self) -> Result<bool, StoreError> {
-        Ok(self.log()?.has_turns())
-    }
-
-    /// Whether this request returns a completed turn from the journal.
-    pub(crate) fn replays_request(
-        &self,
-        turn: Option<u32>,
-        branch: Option<&str>,
-        prompt: &str,
-    ) -> Result<bool, StoreError> {
-        Ok(self.log()?.replays(turn, branch, prompt)?)
-    }
-
-    /// Bind an unused session; the binding rides its first reservation.
-    pub(crate) fn bind_container(&self, binding: ContainerBinding) -> Result<(), StoreError> {
-        Ok(self.log()?.bind_container(binding)?)
-    }
-
     pub fn verify_workspace_identity(&self, identity: (u64, u64)) -> Result<(), StoreError> {
         let log = self.log()?;
         let ws = &log.head().workspace;

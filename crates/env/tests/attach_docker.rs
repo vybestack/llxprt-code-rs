@@ -143,6 +143,99 @@ fn call(
 }
 
 #[test]
+fn docker_attach_rejects_limit_drift_and_unsafe_bind_changes() {
+    attach_preflight("docker");
+}
+
+#[test]
+fn podman_attach_rejects_limit_drift_and_unsafe_bind_changes() {
+    attach_preflight("podman");
+}
+
+fn attach_preflight(runtime: &str) {
+    let flag = format!("LLXPRT_ATTACH_{}_TESTS", runtime.to_ascii_uppercase());
+    if std::env::var_os(flag).is_none_or(|v| v != "1") {
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch_root = scratch.path().canonicalize().unwrap();
+    let env = Environment {
+        registry: scratch_root.join("llxprt-env"),
+        name: format!("i462-preflight-{runtime}-{}", std::process::id()),
+    };
+    let bind = scratch_root.join("workspace");
+    std::fs::create_dir(&bind).unwrap();
+    manage_ok(
+        &env.registry,
+        &[
+            "create",
+            &env.name,
+            "--runtime",
+            runtime,
+            "--grant",
+            "list_directory",
+            "--mount",
+            &format!("{}:/workspace", bind.display()),
+        ],
+    );
+    manage_ok(&env.registry, &["start", &env.name]);
+    let id = serde_json::from_slice::<serde_json::Value>(
+        &std::fs::read(env.registry.join(format!("{}.json", env.name))).unwrap(),
+    )
+    .unwrap()["container_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let socket_path = scratch.path().join("socket");
+    let socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+    drop(socket);
+    std::fs::rename(socket_path, bind.join("unsafe.sock")).unwrap();
+    let lease = lock(&env.registry, &env.name);
+    let (mut helper, control) = spawn_attach(&env, &lease);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while helper.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let rejected_before_exec = helper.try_wait().unwrap().is_some();
+    if !rejected_before_exec {
+        helper.kill().unwrap();
+    }
+    let refused = helper.wait_with_output().unwrap();
+    drop(control);
+    assert!(rejected_before_exec, "attach accepted a newly added socket");
+    assert!(
+        !refused.status.success(),
+        "attach accepted a newly added socket"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("socket"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    drop(lease);
+    std::fs::remove_file(bind.join("unsafe.sock")).unwrap();
+
+    let update = Command::new(runtime)
+        .args(["update", "--memory=2g", "--memory-swap=2g", &id])
+        .status()
+        .unwrap();
+    assert!(update.success(), "runtime limit update failed");
+    let lease = lock(&env.registry, &env.name);
+    let (helper, control) = spawn_attach(&env, &lease);
+    let refused = helper.wait_with_output().unwrap();
+    drop(control);
+    assert!(!refused.status.success(), "attach accepted limit drift");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("Memory"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    drop(lease);
+    manage_ok(&env.registry, &["stop", &env.name]);
+}
+
+#[test]
 fn docker_attach_runs_the_real_worker_and_tracks_termination() {
     attach_journey("docker");
 }

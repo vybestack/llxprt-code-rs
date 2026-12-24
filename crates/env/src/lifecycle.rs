@@ -7,31 +7,29 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::recipe::CreateRequest;
-use crate::runtime::{adapter_for, adapter_for_record, image_id_for, worker_build_for, Runtime};
+use crate::runtime::{
+    adapter_for, adapter_for_record, image_id_for, restriction_args, worker_build_for, Runtime,
+};
 use crate::{EnvError, Limits, MountRecord, Record};
 
 pub const PRIVATE_ROOTS: &[&str] = &["/workspace", "/deps", "/build"];
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let d = Sha256::digest(bytes);
-    d.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The Linux worker baked into the base image: `LLXPRT_WORKER_BIN`,
-/// else the sibling of this executable. The image build runs it, so a
-/// binary for the wrong platform fails creation.
-fn find_worker_binary() -> Result<PathBuf, EnvError> {
+/// Creation and attachment must agree on the same installed Linux worker.
+pub(crate) fn installed_worker() -> Result<(PathBuf, String), EnvError> {
     let path = match std::env::var_os("LLXPRT_WORKER_BIN") {
         Some(p) => PathBuf::from(p),
         None => std::env::current_exe()?.with_file_name("llxprt-code-rs-tools"),
     };
-    if !path.is_file() {
+    if !path.is_absolute() || !path.is_file() {
         return Err(EnvError::Runtime(format!(
             "Linux worker binary {} not found; set LLXPRT_WORKER_BIN",
             path.display()
         )));
     }
-    Ok(path)
+    let mut file = std::fs::File::open(&path)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    Ok((path, format!("{:x}", digest.finalize())))
 }
 
 /// Build one image from an isolated context holding only the
@@ -68,26 +66,6 @@ fn build_image(
     Ok(reference)
 }
 
-/// Restrictions shared by the environment container and helpers that
-/// mount its volumes.
-fn restriction_args(rt: &dyn Runtime) -> Vec<&'static str> {
-    let mut args = vec![
-        "--user",
-        "agent",
-        "--read-only",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges:true",
-        "--ipc",
-        "private",
-        "--cgroupns",
-        "private",
-    ];
-    args.extend_from_slice(rt.create_flags());
-    args
-}
-
 pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
     crate::registry::validate_name(name)?;
     req.validate()?;
@@ -103,9 +81,7 @@ pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
     let home = crate::registry::home_dir()?;
     let reg_dir = crate::registry::registry_dir()?;
     let identities = crate::mounts::validate_mounts(&req.mounts, &reg_dir, &home)?;
-    let worker = find_worker_binary()?;
-    let worker_bytes = std::fs::read(&worker)?;
-    let worker_sha = sha256_hex(&worker_bytes);
+    let (worker, worker_sha) = installed_worker()?;
 
     let generation = crate::registry::new_generation();
     let gen8 = generation[..8].to_string();
@@ -113,6 +89,9 @@ pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
 
     let build_root = reg_dir.join("build").join(format!("{name}-{gen8}"));
     std::fs::create_dir_all(&build_root)?;
+    let mut created_volumes = BTreeMap::new();
+    let mut volume_image = String::new();
+    let mut created_container: Option<String> = None;
     let result = (|| -> Result<Record, EnvError> {
         // Build base, then each layer in order.
         let mut image_ref = build_image(
@@ -132,7 +111,7 @@ pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
             )?;
         }
         let image_inspect = rt.inspect_image(&image_ref)?;
-        let image_digest = image_id_for(&image_inspect)?;
+        volume_image = image_id_for(&image_inspect)?;
         // The final image must carry the same worker build stamp as
         // the base; a mismatch means a stale or wrong image was
         // selected, and create must fail rather than register it.
@@ -145,12 +124,11 @@ pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
 
         // Volumes for private roots not replaced by a bind.
         let mut volume_names: BTreeMap<String, String> = BTreeMap::new();
-        let mut created_volumes: Vec<String> = Vec::new();
         for root in PRIVATE_ROOTS {
             if !req.mounts.iter().any(|m| m.dest == *root) {
                 let vol = format!("llxprt-env-{name}-{gen8}-{}", root.trim_start_matches('/'));
-                rt.create_volume(&vol)?;
-                created_volumes.push(vol.clone());
+                let created_at = rt.create_volume(&vol, &generation, &volume_image)?;
+                created_volumes.insert(vol.clone(), created_at);
                 volume_names.insert(root.to_string(), vol);
             }
         }
@@ -179,11 +157,11 @@ pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
             name: name.to_string(),
             generation: generation.clone(),
             runtime: req.runtime.clone(),
-            endpoint: "unix://local".into(),
+            endpoint: rt.endpoint().to_string(),
             container_id: String::new(),
             container_name: container_name.clone(),
             image_ref: image_ref.clone(),
-            image_digest,
+            image_digest: volume_image.clone(),
             worker_build: worker_sha.clone(),
             protocol: crate::PROTOCOL_VERSION,
             layers: req.layers.clone(),
@@ -194,6 +172,7 @@ pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
             gpu: req.gpu.clone(),
             limits: Limits::default(),
             created_at: crate::registry::now_rfc3339(),
+            volume_stamps: created_volumes.clone(),
             partial: Vec::new(),
         };
         let mut args: Vec<String> = vec!["create".into(), "--name".into()];
@@ -266,6 +245,7 @@ pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
         if container_id.is_empty() {
             return Err(EnvError::Runtime("create returned no container id".into()));
         }
+        created_container = Some(container_id.clone());
         let mut rec = draft;
         rec.container_id = container_id;
         let inspect = rt.inspect_container(&rec.container_id)?;
@@ -284,10 +264,11 @@ pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
     if result.is_err() {
         // Best-effort rollback of the container name and any volumes
         // this attempt created, so a failed create leaves no orphans.
-        let _ = rt.run(&["rm", "-f", &container_name]);
-        for root in PRIVATE_ROOTS {
-            let vol = format!("llxprt-env-{name}-{gen8}-{}", root.trim_start_matches('/'));
-            let _ = rt.run(&["volume", "rm", &vol]);
+        if let Some(id) = &created_container {
+            let _ = rt.remove_container(id);
+        }
+        for (vol, stamp) in &created_volumes {
+            let _ = rt.remove_volume(vol, &generation, &volume_image, stamp);
         }
         let _ = std::fs::remove_dir_all(&build_root);
     }
@@ -311,8 +292,13 @@ pub fn start(name: &str) -> Result<Record, EnvError> {
     }
     // Refuse drift before anything runs.
     crate::isolation::verify_inspect(&rec, &rt.inspect_container(&rec.container_id)?)?;
-    // A socket or submount may have appeared in a bind since creation.
+    // A protected tree, socket or submount may have appeared since creation.
     for m in rec.mounts.iter().filter(|m| m.kind == "bind") {
+        crate::mounts::verify_protected(
+            Path::new(&m.source),
+            &crate::registry::registry_dir()?,
+            &crate::registry::home_dir()?,
+        )?;
         crate::mounts::scan_tree(Path::new(&m.source))?;
     }
     let was_running = rt.is_running(&rec.container_id)?;
@@ -467,11 +453,18 @@ pub fn usage(name: &str) -> Result<UsageReport, EnvError> {
     }
     for m in &rec.mounts {
         match &m.volume_id {
+            Some(volume) if !rec.partial.is_empty() && !rec.partial.contains(volume) => continue,
             Some(volume) => report.volumes.push(VolumeUsage {
                 dest: m.dest.clone(),
                 volume: volume.clone(),
                 // `run` would silently create a missing volume.
                 bytes: if rt.volume_exists(volume)? {
+                    rt.verify_volume(
+                        volume,
+                        &rec.generation,
+                        &rec.image_digest,
+                        rec.volume_stamp(volume)?,
+                    )?;
                     volume_bytes(&*rt, &rec, volume).ok()
                 } else {
                     None
@@ -498,66 +491,76 @@ fn running(name: &str) -> EnvError {
     EnvError::Busy(format!("{name} (running; stop it before clean)"))
 }
 
-pub fn clean_preview(name: &str) -> Result<CleanPreview, EnvError> {
-    let rec = crate::registry::read_record(name)?;
-    if crate::registry::active_marker(name)?.is_some() {
-        return Err(EnvError::Quarantined(name.to_string()));
+fn cleanup_plan(rec: &Record, rt: &dyn Runtime) -> Result<CleanPreview, EnvError> {
+    if rt.is_present(&rec.container_id)? {
+        if rt.is_running(&rec.container_id)? {
+            return Err(running(&rec.name));
+        }
+        let inspect = rt.inspect_container(&rec.container_id)?;
+        crate::isolation::verify_stopped(rec, &inspect)?;
     }
-    let rt = adapter_for_record(&rec)?;
-    if rt.is_present(&rec.container_id)? && rt.is_running(&rec.container_id)? {
-        return Err(running(name));
+    let mut volumes = Vec::new();
+    for mount in rec.mounts.iter().filter(|m| m.kind == "volume") {
+        let volume = mount
+            .volume_id
+            .as_ref()
+            .ok_or_else(|| EnvError::Isolation("private volume has no identity".into()))?;
+        // A partial cleanup has relinquished all names outside its remainder.
+        if !rec.partial.is_empty() && !rec.partial.contains(volume) {
+            continue;
+        }
+        if rt.volume_exists(volume)? {
+            rt.verify_volume(
+                volume,
+                &rec.generation,
+                &rec.image_digest,
+                rec.volume_stamp(volume)?,
+            )?;
+            volumes.push(volume.clone());
+        }
     }
-    let volumes: Vec<String> = rec
-        .mounts
-        .iter()
-        .filter(|m| m.kind == "volume")
-        .filter_map(|m| m.volume_id.clone())
-        .collect();
     Ok(CleanPreview {
-        name: name.to_string(),
-        container_id: rec.container_id,
+        name: rec.name.clone(),
+        container_id: rec.container_id.clone(),
         volumes,
         state: "stopped".into(),
     })
 }
 
-pub fn clean(name: &str) -> Result<CleanPreview, EnvError> {
-    // The lease must be held across the whole removal, including the
-    // preview checks, so a concurrent start cannot slip in between
-    // the stopped check and the container removal.
-    let _lease = crate::registry::acquire_lease(name)?;
+fn cleanup_record(name: &str) -> Result<Record, EnvError> {
     let rec = crate::registry::read_record(name)?;
     if crate::registry::active_marker(name)?.is_some() {
         return Err(EnvError::Quarantined(name.to_string()));
     }
+    Ok(rec)
+}
+
+pub fn clean_preview(name: &str) -> Result<CleanPreview, EnvError> {
+    let rec = cleanup_record(name)?;
     let rt = adapter_for_record(&rec)?;
-    if rt.is_present(&rec.container_id)? {
-        if rt.is_running(&rec.container_id)? {
-            return Err(running(name));
-        }
-        // Confirm a full stop (no exec sessions) before removing.
-        let inspect = rt.inspect_container(&rec.container_id)?;
-        crate::isolation::verify_stopped(&rec, &inspect)?;
-    }
-    let volumes: Vec<String> = rec
-        .mounts
-        .iter()
-        .filter(|m| m.kind == "volume")
-        .filter_map(|m| m.volume_id.clone())
-        .collect();
-    let preview = CleanPreview {
-        name: name.to_string(),
-        container_id: rec.container_id.clone(),
-        volumes: volumes.clone(),
-        state: "stopped".into(),
-    };
+    cleanup_plan(&rec, &*rt)
+}
+
+pub fn clean(name: &str) -> Result<CleanPreview, EnvError> {
+    // Keep the lease from the stopped check through the final registry update.
+    let _lease = crate::registry::acquire_lease(name)?;
+    let rec = cleanup_record(name)?;
+    let rt = adapter_for_record(&rec)?;
+    let preview = cleanup_plan(&rec, &*rt)?;
     if rt.is_present(&rec.container_id)? {
         rt.remove_container(&rec.container_id)?;
     }
-    let mut remaining: Vec<String> = Vec::new();
-    for vol in &volumes {
-        // Already-removed volumes must not keep a retry partial.
-        if rt.volume_exists(vol)? && rt.remove_volume(vol).is_err() {
+    let mut remaining = Vec::new();
+    for vol in &preview.volumes {
+        if rt
+            .remove_volume(
+                vol,
+                &rec.generation,
+                &rec.image_digest,
+                rec.volume_stamp(vol)?,
+            )
+            .is_err()
+        {
             remaining.push(vol.clone());
         }
     }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{session::conversation::user_request, session::StreamRetryRecord};
 
-pub(super) fn round(s: &mut Store, r: &Request, id: &str) {
+fn round(s: &mut Store, r: &Request, id: &str) {
     let _permit = s.send_intent(r, intent(r, id)).unwrap();
     admit(s, r, id, &[id]).unwrap();
     s.complete_tool(r, &tool(id)).unwrap();
