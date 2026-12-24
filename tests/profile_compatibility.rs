@@ -284,7 +284,7 @@ fn inventory_counts_are_exact() {
         "installed provider=anthropic profiles"
     );
     assert_eq!(a.counts.load_balancer, 3);
-    assert_eq!(a.counts.unsupported_providers, 5);
+    assert_eq!(a.counts.unsupported_providers, 3);
     assert_eq!(a.counts.inventory_total_entries, 124);
     assert_eq!(a.counts.inventory_distinct_keys, 123);
     assert_eq!(a.counts.duplicate_groups, 1);
@@ -464,7 +464,7 @@ fn load_balancer_and_unsupported_rows_are_present() {
         );
         assert!(row.reason.contains("unsupported-load-balancing"));
     }
-    assert_eq!(a.profiles.unsupported_providers.len(), 5);
+    assert_eq!(a.profiles.unsupported_providers.len(), 3);
     for row in &a.profiles.unsupported_providers {
         assert!(!row.provider.is_empty());
         assert!(!row.files.is_empty());

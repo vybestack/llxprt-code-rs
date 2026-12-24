@@ -105,3 +105,14 @@ test('removed tool spelling is rejected, not classified as a host alias', () => 
   assert.match(paragraph(doc), /not parsed or translated/);
   assert.match(paragraph(doc), /unknown `ephemeralSettings` key as inert/);
 });
+
+
+test('Fireworks and LM Studio are supported Chat providers in generated classifications', () => {
+  const rows = artifact.profiles.synthetic.filter((row) =>
+    ['supported.fireworks.synthetic.json', 'supported.lm-studio.synthetic.json'].includes(row.file));
+  assert.deepEqual(rows.map((row) => row.kind), [
+    'supported-chat-provider-shape',
+    'supported-chat-provider-shape',
+  ]);
+  assert.ok(rows.every((row) => row.expectedOutcome.includes('Chat Completions target resolves offline')));
+});

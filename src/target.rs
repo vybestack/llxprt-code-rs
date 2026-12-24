@@ -18,6 +18,9 @@ pub enum ProviderId {
     OpenAiResponses,
     OpenAiVercel,
     OpenAiCompatible,
+    OpenRouter,
+    LmStudio,
+    Fireworks,
     Anthropic,
     Codex,
 }
@@ -34,6 +37,9 @@ impl ProviderId {
             "openai-responses" => Ok(Self::OpenAiResponses),
             "openaivercel" => Ok(Self::OpenAiVercel),
             "openai-compatible" => Ok(Self::OpenAiCompatible),
+            "OpenRouter" => Ok(Self::OpenRouter),
+            "LM Studio" => Ok(Self::LmStudio),
+            "Fireworks" => Ok(Self::Fireworks),
             "anthropic" => Ok(Self::Anthropic),
             "codex" => Ok(Self::Codex),
             _ => Err(format!(
@@ -49,6 +55,9 @@ impl ProviderId {
             Self::OpenAiResponses => "openai-responses",
             Self::OpenAiVercel => "openaivercel",
             Self::OpenAiCompatible => "openai-compatible",
+            Self::OpenRouter => "OpenRouter",
+            Self::LmStudio => "LM Studio",
+            Self::Fireworks => "Fireworks",
             Self::Anthropic => "anthropic",
             Self::Codex => "codex",
         }
@@ -140,12 +149,21 @@ pub const fn resolve_api(provider: ProviderId, selector: Option<ApiSelector>) ->
         (ProviderId::OpenAiResponses, Some(ApiSelector::Chat)) => ModelApi::ChatCompletions,
         (ProviderId::OpenAiResponses, Some(ApiSelector::Responses) | None) => ModelApi::Responses,
         (
-            ProviderId::OpenAiVercel | ProviderId::OpenAiCompatible,
+            ProviderId::OpenAiVercel
+            | ProviderId::OpenAiCompatible
+            | ProviderId::OpenRouter
+            | ProviderId::LmStudio
+            | ProviderId::Fireworks,
             Some(ApiSelector::Chat) | None,
         ) => ModelApi::ChatCompletions,
-        (ProviderId::OpenAiVercel | ProviderId::OpenAiCompatible, Some(ApiSelector::Responses)) => {
-            ModelApi::Responses
-        }
+        (
+            ProviderId::OpenAiVercel
+            | ProviderId::OpenAiCompatible
+            | ProviderId::OpenRouter
+            | ProviderId::LmStudio
+            | ProviderId::Fireworks,
+            Some(ApiSelector::Responses),
+        ) => ModelApi::Responses,
         (ProviderId::Codex, Some(ApiSelector::Chat)) => ModelApi::ChatCompletions,
         (ProviderId::Codex, Some(ApiSelector::Responses) | None) => ModelApi::Responses,
     }
@@ -177,6 +195,13 @@ mod tests {
             resolve_api(ProviderId::OpenAiCompatible, None),
             ModelApi::ChatCompletions
         );
+        for provider in [
+            ProviderId::OpenRouter,
+            ProviderId::LmStudio,
+            ProviderId::Fireworks,
+        ] {
+            assert_eq!(resolve_api(provider, None), ModelApi::ChatCompletions);
+        }
         assert_eq!(resolve_api(ProviderId::Codex, None), ModelApi::Responses);
     }
 
@@ -213,11 +238,17 @@ mod tests {
             ProviderId::OpenAiResponses,
             ProviderId::OpenAiVercel,
             ProviderId::OpenAiCompatible,
+            ProviderId::OpenRouter,
+            ProviderId::LmStudio,
+            ProviderId::Fireworks,
             ProviderId::Anthropic,
             ProviderId::Codex,
         ] {
             let parsed = ProviderId::parse_str(provider.as_str(), "p").unwrap();
             assert_eq!(parsed, provider);
+        }
+        for near_spelling in ["openrouter", "lm-studio", "lmstudio", "fireworks"] {
+            assert!(ProviderId::parse_str(near_spelling, "p").is_err());
         }
         assert!(ProviderId::parse_str("nope", "p").is_err());
         assert_eq!(

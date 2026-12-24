@@ -76,7 +76,7 @@ fn production_registration_slice_is_exact_and_typed() {
         .iter()
         .map(|registration| registration.target)
         .collect::<Vec<_>>();
-    assert_eq!(targets.len(), 7);
+    assert_eq!(targets.len(), 10);
     assert!(targets.contains(&ModelTarget {
         provider: ProviderId::Anthropic,
         api: ModelApi::AnthropicMessages,
@@ -87,6 +87,17 @@ fn production_registration_slice_is_exact_and_typed() {
         api: ModelApi::Responses,
         transport: TransportKind::Http,
     }));
+    for provider in [
+        ProviderId::OpenRouter,
+        ProviderId::LmStudio,
+        ProviderId::Fireworks,
+    ] {
+        assert!(targets.contains(&ModelTarget {
+            provider,
+            api: ModelApi::ChatCompletions,
+            transport: TransportKind::Http,
+        }));
+    }
     assert!(targets.contains(&ModelTarget {
         provider: ProviderId::OpenAiResponses,
         api: ModelApi::Responses,
