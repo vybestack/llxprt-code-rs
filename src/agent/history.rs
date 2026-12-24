@@ -501,12 +501,7 @@ impl SavedFeed {
         scope: &str,
         contract: &str,
     ) -> Result<Arc<Self>, StoreError> {
-        let plan = send_projection::Plan::new(
-            self.shape.entries.iter().flat_map(|entry| &entry.replies),
-            target,
-            scope,
-            contract,
-        );
+        let plan = send_projection::Plan::new(self.shape.reply_tags(), target, scope, contract);
         let mut feed = Self {
             target: Arc::clone(&self.target),
             plan: Some(plan),
