@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'scheduled-audit' || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'scheduled' || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 defaults:
@@ -133,7 +133,6 @@ jobs:
           test -z "$(find "$CARGO_HOME/registry" -mindepth 1 ! -name CACHEDIR.TAG 2>/dev/null)"
 
   test:
-    if: github.event_name != 'schedule'
     name: ${{ matrix.os }} (Rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -142,9 +141,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # GitHub is short of arm64 macOS runners and cancels jobs that wait too
+        # long, so pull requests and pushes use Intel; the daily run covers arm64.
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest"]' || '["ubuntu-latest","macos-26-intel"]') }}
         rust: [stable, '1.88.0']
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-latest","rust":"1.88.0"}]' || '[]') }}
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-26-intel","rust":"1.88.0"}]' || '[]') }}
     steps:
       # actions/checkout@v4
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -170,7 +171,7 @@ jobs:
       # Lint compiles only Linux code; keychain, memory sampling and other
       # target_os = "macos" code is linted here.
       - name: Workspace Clippy for macOS-only code (warnings denied)
-        if: matrix.os == 'macos-latest' && matrix.rust == 'stable'
+        if: runner.os == 'macOS' && matrix.rust == 'stable'
         run: cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
       - name: Direct vendored SerdesAI Clippy and tests
         run: bash scripts/test-vendor-crates.sh
