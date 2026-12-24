@@ -63,9 +63,15 @@ pub(crate) fn supervise_helper(child: std::process::Child, bound: Duration) -> H
 /// outer deadline expires first and reports a timeout the inner helper never caused.
 pub(crate) const HELPER_BOUND: Duration = Duration::from_secs(120);
 
-/// Deadline for one helper's own bounded step (a pid registration, a boundary kill, a
-/// confirmed death): a dead path fails the helper instead of hanging it.
+/// Deadline for one helper's own bounded step (a boundary kill, a confirmed death): a dead
+/// path fails the helper instead of hanging it.
 pub(crate) const HELPER_STEP_BOUND: Duration = Duration::from_secs(30);
+
+/// Deadline for the wrapper's pid registration. macOS checks every new executable on its
+/// first `exec`, one at a time, so a busy machine can hold a fresh wrapper for more than
+/// 30 s before its first line runs. Together with one `HELPER_STEP_BOUND` for the kill
+/// that follows, this stays inside `HELPER_BOUND`.
+const REGISTRATION_BOUND: Duration = Duration::from_secs(80);
 
 /// `poll(2)` tick while supervising a helper, short enough that the deadline and a kill are
 /// noticed promptly and long enough that an idle wait costs nothing.
@@ -727,19 +733,26 @@ fn spawn_wrapper_target(dir: &Path, arg: &str) -> std::process::Child {
         })
 }
 
-/// Read the pid the wrapper in `dir` registered, bounded by the helper's step bound so
-/// a wrapper that never registers fails instead of hanging. The target child is passed
-/// in so the same invariant holds on every failing path out of here: it is killed and
-/// reaped before the panic leaves this process.
+/// Read the pid the wrapper in `dir` registered, bounded by `REGISTRATION_BOUND` so a
+/// wrapper that never registers fails instead of hanging. A wrapper that exits without
+/// registering fails at once with its exit status. The target child is passed in so the
+/// same invariant holds on every failing path out of here: it is killed and reaped before
+/// the panic leaves this process.
 fn registered_pid(pid_file: PathBuf, child: &mut std::process::Child) -> u32 {
     eventually(
         "the wrapper to register its pid",
-        HELPER_STEP_BOUND,
+        REGISTRATION_BOUND,
         child,
-        |_| {
-            fs::read_to_string(&pid_file)
+        |child| {
+            // Taken before the read, so a pid written just before the exit still counts.
+            let exited = child.try_wait().expect("poll the wrapper target");
+            let registered = fs::read_to_string(&pid_file)
                 .map(|s| s.trim().parse::<u32>().is_ok())
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if let (Some(status), false) = (exited, registered) {
+                panic!("the wrapper exited before registering its pid: {status}");
+            }
+            registered
         },
     );
     fs::read_to_string(&pid_file)
