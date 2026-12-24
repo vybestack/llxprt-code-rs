@@ -4529,13 +4529,13 @@
       "key": "reasoning.effortWireFormat",
       "classification": "rejected",
       "owner": "common",
-      "note": "chat-only: openai sends reasoning.effort as reasoning_effort; inert elsewhere"
+      "note": "chat-only: openai sends reasoning.effort as reasoning_effort; openrouter sends it in the reasoning object; inert elsewhere"
     },
     {
       "key": "reasoning.enabledWireFormat",
       "classification": "rejected",
       "owner": "common",
-      "note": "rejected"
+      "note": "chat-only: openrouter sends reasoning.enabled in the reasoning object; inert elsewhere"
     },
     {
       "key": "reasoning.format",

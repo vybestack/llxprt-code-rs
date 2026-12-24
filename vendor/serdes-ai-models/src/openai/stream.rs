@@ -2,7 +2,7 @@
 //!
 //! This module provides streaming support for OpenAI chat completions.
 
-use super::types::ChatCompletionChunk;
+use super::types::{reasoning_text, ChatCompletionChunk};
 use crate::error::ModelError;
 use bytes::Bytes;
 use futures::Stream;
@@ -217,31 +217,31 @@ fn parse_sse_line(
                     }
 
                     // Handle reasoning/thinking content (for models like GLM-4)
-                    if let Some(reasoning) = delta.reasoning_content {
-                        if !reasoning.is_empty() {
-                            // Start thinking part if not started
-                            if !*thinking_started {
-                                *thinking_started = true;
-                                *current_thinking_index = Some(*next_part_index);
-                                *next_part_index += 1;
+                    if let Some(reasoning) =
+                        reasoning_text(delta.reasoning_content, delta.reasoning)
+                    {
+                        // Start thinking part if not started
+                        if !*thinking_started {
+                            *thinking_started = true;
+                            *current_thinking_index = Some(*next_part_index);
+                            *next_part_index += 1;
 
-                                // Include the first content in the PartStart
-                                let start = PartStartEvent::new(
-                                    current_thinking_index.unwrap(),
-                                    ModelResponsePart::Thinking(ThinkingPart::new(&reasoning)),
-                                );
-                                return Some(Ok(ModelResponseStreamEvent::PartStart(start)));
-                            }
-
-                            // Emit thinking delta for subsequent content
-                            let delta_event = PartDeltaEvent {
-                                index: current_thinking_index.unwrap(),
-                                delta: serdes_ai_core::messages::ModelResponsePartDelta::Thinking(
-                                    ThinkingPartDelta::new(reasoning),
-                                ),
-                            };
-                            return Some(Ok(ModelResponseStreamEvent::PartDelta(delta_event)));
+                            // Include the first content in the PartStart
+                            let start = PartStartEvent::new(
+                                current_thinking_index.unwrap(),
+                                ModelResponsePart::Thinking(ThinkingPart::new(&reasoning)),
+                            );
+                            return Some(Ok(ModelResponseStreamEvent::PartStart(start)));
                         }
+
+                        // Emit thinking delta for subsequent content
+                        let delta_event = PartDeltaEvent {
+                            index: current_thinking_index.unwrap(),
+                            delta: serdes_ai_core::messages::ModelResponsePartDelta::Thinking(
+                                ThinkingPartDelta::new(reasoning),
+                            ),
+                        };
+                        return Some(Ok(ModelResponseStreamEvent::PartDelta(delta_event)));
                     }
 
                     // Handle tool calls
@@ -402,6 +402,38 @@ mod tests {
         } else {
             panic!("Second event should be PartDelta, got {:?}", events[1]);
         }
+    }
+
+    #[tokio::test]
+    async fn test_parse_reasoning_field_names() {
+        let deltas = [
+            r#"{"reasoning":"one"}"#,
+            r#"{"reasoning_content":"","reasoning":" two"}"#,
+            r#"{"reasoning_content":" three","reasoning":" three"}"#,
+            r#"{"reasoning":{"opaque":true}}"#,
+            r#"{"reasoning":null}"#,
+        ];
+        let bytes = deltas.map(|delta| {
+            Ok::<_, ModelError>(make_chunk_bytes(&format!(
+                r#"{{"id":"1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{{"index":0,"delta":{delta}}}]}}"#
+            )))
+        });
+        let mut parser = OpenAIStreamParser::new(stream::iter(bytes));
+        let mut text = String::new();
+        while let Some(event) = parser.next().await {
+            match event.unwrap() {
+                ModelResponseStreamEvent::PartStart(start) => match start.part {
+                    ModelResponsePart::Thinking(part) => text.push_str(&part.content),
+                    other => panic!("expected thinking, got {other:?}"),
+                },
+                ModelResponseStreamEvent::PartDelta(delta) => match delta.delta {
+                    ModelResponsePartDelta::Thinking(part) => text.push_str(&part.content_delta),
+                    other => panic!("expected thinking, got {other:?}"),
+                },
+                _ => {}
+            }
+        }
+        assert_eq!(text, "one two three");
     }
 
     #[tokio::test]

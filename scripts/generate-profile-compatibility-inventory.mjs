@@ -623,8 +623,8 @@ export function buildClassificationTable() {
   add('reasoning.maxTokens', rej, common, 'rejected');
   add('reasoning.budgetTokens', rej, common, 'rejected');
   add('reasoning.adaptiveThinking', meta, codex, 'codex requires true');
-  add('reasoning.effortWireFormat', rej, common, 'chat-only: openai sends reasoning.effort as reasoning_effort; inert elsewhere');
-  add('reasoning.enabledWireFormat', rej, common, 'rejected');
+  add('reasoning.effortWireFormat', rej, common, 'chat-only: openai sends reasoning.effort as reasoning_effort; openrouter sends it in the reasoning object; inert elsewhere');
+  add('reasoning.enabledWireFormat', rej, common, 'chat-only: openrouter sends reasoning.enabled in the reasoning object; inert elsewhere');
   add('reasoning.format', rej, common, 'rejected');
   add('reasoning.fieldName', rej, common, 'rejected');
   add('reasoning.update', rej, common, 'rejected');

@@ -382,6 +382,9 @@ pub struct EphemeralSettings {
     /// `reasoning.effort` as the top-level Chat Completions `reasoning_effort`
     /// field instead of a prompt note.
     pub chat_reasoning_effort_on_wire: bool,
+    /// The Chat body's `reasoning` object, present only when an `"openrouter"`
+    /// reasoning wire format has something to send.
+    pub chat_reasoning: Option<serde_json::Map<String, serde_json::Value>>,
     /// Raw `tool-format`/`toolFormat` (equal-value aliases); normalized value
     /// `auto`/`openai` is accepted, anything else rejects at target-settings time.
     pub tool_format: Option<String>,
@@ -435,6 +438,7 @@ impl std::fmt::Debug for EphemeralSettings {
                 "chat_reasoning_effort_on_wire",
                 &self.chat_reasoning_effort_on_wire,
             )
+            .field("chat_reasoning", &self.chat_reasoning)
             .field("tool_format", &self.tool_format)
             .finish()
     }

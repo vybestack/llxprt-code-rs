@@ -134,6 +134,9 @@ fn construct_chat(
             .expect("the Chat parse requires reasoning.effort for the wire format");
         forwarded.insert("reasoning_effort".to_string(), serde_json::json!(effort));
     }
+    if let Some(reasoning) = profile.ephemeral.chat_reasoning.clone() {
+        forwarded.insert("reasoning".to_string(), reasoning.into());
+    }
     if profile.ephemeral.prompt_caching
         != Some(crate::profile::provider_settings::PromptCachingSetting::Off)
     {
