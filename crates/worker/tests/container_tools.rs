@@ -13,7 +13,7 @@
 //! `--ignored`. No container runtime is required for the non-ignored tests.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -26,20 +26,7 @@ const HELLO_BUILD: &str = "issue461-worker-1";
 // Small helpers (real files, real processes; no mocks).
 // ---------------------------------------------------------------------------
 
-fn worker_path() -> PathBuf {
-    // The worker belongs to another package, so Cargo sets no `CARGO_BIN_EXE_*`
-    // here. `cargo test --workspace` puts it one level above this test's `deps`
-    // directory, whatever the target directory is.
-    let exe = std::env::current_exe().expect("current_exe");
-    let profile = exe.parent().and_then(Path::parent).expect("profile dir");
-    let worker = profile.join("llxprt-code-rs-tools");
-    assert!(
-        worker.is_file(),
-        "worker binary missing at {}; run `cargo build -p llxprt-worker`",
-        worker.display()
-    );
-    worker
-}
+const WORKER: &str = env!("CARGO_BIN_EXE_llxprt-code-rs-tools");
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -102,7 +89,7 @@ struct Worker {
 
 impl Worker {
     fn spawn(workspace: &Path) -> Worker {
-        let mut child = Command::new(worker_path())
+        let mut child = Command::new(WORKER)
             .arg("--root")
             .arg(workspace)
             .arg("--build")
@@ -459,7 +446,7 @@ fn worker_guest_environment_is_explicit_not_inherited() {
 fn worker_cancel_retires_open_call_and_stale_end_fails_fast() {
     let dir = tempfile::tempdir().unwrap();
     seed_note(dir.path());
-    let mut child = Command::new(worker_path())
+    let mut child = Command::new(WORKER)
         .arg("--root")
         .arg(dir.path())
         .arg("--build")
@@ -514,7 +501,7 @@ fn worker_cancel_retires_open_call_and_stale_end_fails_fast() {
 fn worker_cancel_of_non_open_id_fails_fast() {
     let dir = tempfile::tempdir().unwrap();
     seed_note(dir.path());
-    let mut child = Command::new(worker_path())
+    let mut child = Command::new(WORKER)
         .arg("--root")
         .arg(dir.path())
         .arg("--build")
@@ -547,7 +534,7 @@ fn worker_concurrent_calls_keep_ids_separate() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "AAA").unwrap();
     std::fs::write(dir.path().join("b.txt"), "BBB").unwrap();
-    let mut child = Command::new(worker_path())
+    let mut child = Command::new(WORKER)
         .arg("--root")
         .arg(dir.path())
         .arg("--build")
@@ -631,7 +618,7 @@ fn worker_concurrent_calls_keep_ids_separate() {
 fn worker_guest_env_is_injected_explicitly() {
     let dir = tempfile::tempdir().unwrap();
     seed_note(dir.path());
-    let mut child = Command::new(worker_path())
+    let mut child = Command::new(WORKER)
         .arg("--root")
         .arg(dir.path())
         .arg("--build")
@@ -693,7 +680,7 @@ fn worker_rejects_oversized_and_zero_length_frames() {
     let dir = tempfile::tempdir().unwrap();
     seed_note(dir.path());
     // Zero-length frame: worker must fail fast, not hang or accept.
-    let mut child = Command::new(worker_path())
+    let mut child = Command::new(WORKER)
         .arg("--root")
         .arg(dir.path())
         .arg("--build")
@@ -714,7 +701,7 @@ fn worker_rejects_oversized_and_zero_length_frames() {
     assert!(!status.success(), "zero-length frame must not succeed");
 
     // Oversized length prefix (65537): reject before allocation.
-    let mut child = Command::new(worker_path())
+    let mut child = Command::new(WORKER)
         .arg("--root")
         .arg(dir.path())
         .arg("--build")
@@ -739,7 +726,7 @@ fn worker_rejects_oversized_and_zero_length_frames() {
 fn worker_rejects_build_mismatch_on_hello() {
     let dir = tempfile::tempdir().unwrap();
     seed_note(dir.path());
-    let mut child = Command::new(worker_path())
+    let mut child = Command::new(WORKER)
         .arg("--root")
         .arg(dir.path())
         .arg("--build")
@@ -813,11 +800,11 @@ fn container_worker_reads_note_and_completes_write() {
     };
     let dir = tempfile::tempdir().unwrap();
     seed_note(dir.path());
-    let worker = worker_path();
+    let worker = WORKER;
     // Copy the worker binary into the workspace so the container can run
     // the exact artifact the host built (no registry, no image rebuild).
     let staged = dir.path().join("llxprt-code-rs-tools");
-    std::fs::copy(&worker, &staged).expect("stage worker into workspace");
+    std::fs::copy(worker, &staged).expect("stage worker into workspace");
     let guest = dir.path().join("guest");
     std::fs::create_dir(&guest).unwrap();
     std::fs::write(guest.join("note"), "red").unwrap();
