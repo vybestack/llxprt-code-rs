@@ -25,10 +25,7 @@ const POLL: Duration = Duration::from_millis(5);
 pub(crate) fn dechunk_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Err(eof("chunk size line"));
-        }
+        let line = framing_line(reader, "the end of a chunk size line")?;
         let line = line
             .strip_suffix("\r\n")
             .ok_or_else(|| malformed("chunk size line without CRLF"))?;
@@ -48,16 +45,18 @@ pub(crate) fn dechunk_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
             return Err(malformed("chunk data without CRLF terminator"));
         }
     }
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if line == "\r\n" {
-            break;
-        }
-    }
+    while framing_line(reader, "the end of the trailer")? != "\r\n" {}
     Ok(body)
+}
+
+/// Read one line. A line without its ending was cut by the end of the input.
+fn framing_line<R: BufRead>(reader: &mut R, context: &str) -> io::Result<String> {
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if !line.ends_with('\n') {
+        return Err(eof(context));
+    }
+    Ok(line)
 }
 
 fn malformed(reason: &str) -> io::Error {
@@ -878,15 +877,19 @@ mod chunked_body_tests {
         for (wire, kind) in [
             (&b"z\r\nx\r\n0\r\n\r\n"[..], io::ErrorKind::InvalidData),
             (&b"\r\n"[..], io::ErrorKind::InvalidData),
-            (&b"5\r\nhel"[..], io::ErrorKind::UnexpectedEof),
-            // Both terminator bytes present but not CRLF; one byte alone is truncation.
+            // Both terminator bytes present but not CRLF.
             (&b"5\r\nhelloXY"[..], io::ErrorKind::InvalidData),
-            (&b"5\r\nhelloX"[..], io::ErrorKind::UnexpectedEof),
-            (&b""[..], io::ErrorKind::UnexpectedEof),
+            (&b"5\nhello"[..], io::ErrorKind::InvalidData),
         ] {
             let mut reader = BufReader::new(wire);
             let error = dechunk_body(&mut reader).expect_err("malformed framing must fail");
             assert_eq!(error.kind(), kind, "wire: {wire:?}: {error}");
+        }
+        // A read may end anywhere, including inside a size line or the trailer.
+        let wire = b"5\r\nhello\r\n0\r\n\r\n";
+        for end in 0..wire.len() {
+            let error = dechunk_body(&mut &wire[..end]).expect_err("cut body must fail");
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "cut at {end}");
         }
     }
 }
