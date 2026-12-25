@@ -10,7 +10,6 @@ const MAX_STDOUT: usize = 1024;
 const MAX_STDERR: usize = 512;
 const INSTRUCTION: &str = "Open https://auth.openai.com/codex/device and enter code ";
 const INSTRUCTION_END: &str = ". Authorization can wait up to 15 minutes.";
-const FAILURE: &str = "Local device sign-in failed.";
 
 pub(super) enum Update {
     Code(String),
@@ -28,19 +27,19 @@ pub(super) struct DeviceLogin {
     stderr_eof: bool,
     code_sent: bool,
     session_id: String,
+    localoauth: bool,
     deadline: Instant,
     terminal: bool,
 }
 
 impl DeviceLogin {
-    pub(super) fn start(worker: &Path, generation: u64) -> io::Result<Self> {
-        let mut child = Command::new(worker)
-            .args([
-                "--localoauth",
-                "--oauth-login",
-                "--session",
-                &format!("login-{generation}"),
-            ])
+    pub(super) fn start(worker: &Path, generation: u64, localoauth: bool) -> io::Result<Self> {
+        let mut command = Command::new(worker);
+        if localoauth {
+            command.arg("--localoauth");
+        }
+        let mut child = command
+            .args(["--oauth-login", "--session", &format!("login-{generation}")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -57,6 +56,7 @@ impl DeviceLogin {
             stderr_eof: false,
             code_sent: false,
             session_id: format!("login-{generation}"),
+            localoauth,
             deadline: Instant::now() + DEADLINE,
             terminal: false,
         };
@@ -110,7 +110,7 @@ impl DeviceLogin {
                 || !self.stdout_eof
                 || !self.stderr_eof
                 || !self.code_sent
-                || !valid_reply(&self.stdout_bytes, &self.session_id)
+                || !valid_reply(&self.stdout_bytes, &self.session_id, self.localoauth)
             {
                 return self.fail();
             }
@@ -122,7 +122,11 @@ impl DeviceLogin {
 
     fn fail(&mut self) -> Option<Update> {
         self.stop();
-        Some(Update::Failed(FAILURE))
+        Some(Update::Failed(if self.localoauth {
+            "Codex sign-in failed (disk)."
+        } else {
+            "Codex sign-in failed (Keychain)."
+        }))
     }
     fn stop(&mut self) {
         let _ = self.child.kill();
@@ -195,7 +199,8 @@ fn instruction(bytes: &[u8], eof: bool) -> Result<Option<String>, ()> {
     Ok(Some(code.to_owned()))
 }
 
-fn valid_reply(bytes: &[u8], expected_session: &str) -> bool {
+fn valid_reply(bytes: &[u8], expected_session: &str, localoauth: bool) -> bool {
+    let storage = if localoauth { "local" } else { "keychain" };
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
@@ -208,7 +213,7 @@ fn valid_reply(bytes: &[u8], expected_session: &str) -> bool {
     object.len() == 3
         && object.get("session_id").and_then(Value::as_str) == Some(expected_session)
         && object.get("status").and_then(Value::as_str) == Some("ok")
-        && object.get("oauth_storage").and_then(Value::as_str) == Some("local")
+        && object.get("oauth_storage").and_then(Value::as_str) == Some(storage)
 }
 
 #[cfg(test)]
@@ -229,9 +234,13 @@ mod tests {
     }
 
     fn collect(body: &str) -> Vec<Update> {
+        collect_for(body, true)
+    }
+
+    fn collect_for(body: &str, localoauth: bool) -> Vec<Update> {
         let dir = tempdir().unwrap();
         let worker = executable(dir.path(), body);
-        let mut login = DeviceLogin::start(&worker, 7).unwrap();
+        let mut login = DeviceLogin::start(&worker, 7, localoauth).unwrap();
         let mut updates = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -257,6 +266,20 @@ mod tests {
     fn emits_only_valid_code_then_success_after_valid_exit() {
         let updates = collect(VALID);
         assert!(matches!(&updates[..], [Update::Code(code), Update::Complete] if code == "AB-12"));
+    }
+
+    #[test]
+    fn login_requires_the_requested_store_in_both_directions() {
+        let default = VALID.replace("--localoauth ", "");
+        let keychain = default.replace("\"local\"", "\"keychain\"");
+        let updates = collect_for(&keychain, false);
+        assert!(matches!(&updates[..], [Update::Code(code), Update::Complete] if code == "AB-12"));
+        assert!(matches!(
+            collect_for(&default, false).last(),
+            Some(Update::Failed(_))
+        ));
+        let wrong = VALID.replace("\"local\"", "\"keychain\"");
+        assert!(matches!(collect(&wrong).last(), Some(Update::Failed(_))));
     }
 
     #[test]
@@ -286,7 +309,7 @@ mod tests {
     fn drop_cancels_and_reaps_worker() {
         let dir = tempdir().unwrap();
         let worker = executable(dir.path(), "exec sleep 30");
-        let login = DeviceLogin::start(&worker, 8).unwrap();
+        let login = DeviceLogin::start(&worker, 8, true).unwrap();
         let pid = login.child.id() as i32;
         drop(login);
         let result = unsafe { libc::kill(pid, 0) };
@@ -297,7 +320,7 @@ mod tests {
     fn expiry_reaps_the_child_without_a_success_notice() {
         let dir = tempdir().unwrap();
         let worker = executable(dir.path(), "exec sleep 30");
-        let mut login = DeviceLogin::start(&worker, 8).unwrap();
+        let mut login = DeviceLogin::start(&worker, 8, true).unwrap();
         login.deadline = std::time::Instant::now();
         assert!(matches!(
             login.poll(),

@@ -4,6 +4,48 @@ use llxprt_chat::chat::providers::{AuthenticationStatus, ConnectionRow};
 use llxprt_chat::chat::reducer::{reduce, Action};
 use llxprt_chat::chat::state::Effect;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn default_login_uses_keychain_and_leaves_the_draft_unsent() {
+    let registry = chat_registry().unwrap();
+    let mut state = build_app_state(&registry, "codex");
+    state.chat.editor.insert("keep this draft");
+    reduce(&mut state, &registry, Action::OpenAuthenticationPicker);
+    let generation = state.chat.picker_generation;
+    reduce(
+        &mut state,
+        &registry,
+        Action::AuthenticationConnectionsLoaded {
+            generation,
+            result: Ok(vec![]),
+        },
+    );
+    assert!(reduce(&mut state, &registry, Action::PickerConfirm).is_empty());
+    assert_eq!(
+        state.chat.picker.selected_id.as_deref(),
+        Some("device:cancel")
+    );
+    assert!(state.chat.picker.rows[0].label.contains("Keychain"));
+    reduce(&mut state, &registry, Action::PickerNext);
+    assert_eq!(
+        reduce(&mut state, &registry, Action::PickerConfirm),
+        [Effect::StartDeviceLogin { generation }]
+    );
+    let effects = reduce(
+        &mut state,
+        &registry,
+        Action::DeviceFinished {
+            generation,
+            result: Ok(()),
+        },
+    );
+    assert_eq!(effects, [Effect::RestoreFocus]);
+    assert_eq!(state.chat.editor.text, "keep this draft");
+    assert!(state.chat.notice.as_deref().unwrap().contains("Keychain"));
+    assert!(!state.chat.localoauth);
+    assert!(state.chat.panel_stack.is_empty());
+}
+
 #[test]
 fn saved_connection_must_still_match_when_consent_is_given() {
     let registry = chat_registry().unwrap();

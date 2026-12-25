@@ -11,7 +11,7 @@ impl App {
         if !active(&self.state.chat, generation) || self.login.is_some() {
             return;
         }
-        match DeviceLogin::start(&self.launch.worker, generation) {
+        match DeviceLogin::start(&self.launch.worker, generation, self.launch.localoauth) {
             Ok(child) => self.login = Some((generation, child)),
             Err(_) => {
                 self.reduce(Action::DeviceFinished {

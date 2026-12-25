@@ -44,10 +44,17 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             message,
             exit,
         } => {
-            let error = if chat.localoauth
-                && (code == "auth_required" || message.contains("--localoauth --oauth-login"))
+            let login_hint = if chat.localoauth {
+                "--localoauth --oauth-login"
+            } else {
+                "run --oauth-login"
+            };
+            let error = if super::device::available(chat.localoauth) && message.contains(login_hint)
             {
-                "Ctrl+K → Authentication to sign in. Recover the failed prompt to retry.".into()
+                "Ctrl+K → Authentication → Sign in to Codex. Recover the failed prompt to retry."
+                    .into()
+            } else if code == "auth_required" {
+                "Check the connection credentials in Ctrl+K → Authentication. Recover the failed prompt to retry.".into()
             } else {
                 format!("turn failed ({code}, exit {exit}): {message}")
             };
