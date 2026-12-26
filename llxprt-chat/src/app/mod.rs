@@ -92,12 +92,23 @@ impl App {
         reduce(&mut self.state, &self.registry, action)
     }
 
-    /// Show the chat named at launch.
-    pub fn open_launch_session(&mut self) {
-        if let Some(session) = self.launch.session.clone() {
+    /// Resolve the ID once, before the first prompt or queued turn.
+    pub fn open_launch_session(&mut self) -> Result<(), String> {
+        let selected = if self.launch.resume {
+            self.latest_session()?
+        } else {
+            self.launch.session.clone()
+        };
+        if let Some(session) = selected {
             self.state.chat.session_id = Some(session.clone());
             self.open_history(&session);
+        } else {
+            self.reduce(Action::NewChat);
+            if self.launch.resume {
+                self.state.chat.notice = Some("No session here. Started a new chat.".into());
+            }
         }
+        Ok(())
     }
 
     pub fn drain_bridge(&mut self) {

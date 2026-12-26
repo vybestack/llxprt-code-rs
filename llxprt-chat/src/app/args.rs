@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub struct LaunchArgs {
     pub profile: String,
     pub cwd: PathBuf,
+    pub resume: bool,
     pub session: Option<String>,
     pub localoauth: bool,
     pub yolo: bool,
@@ -27,6 +28,7 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
         profile: String::new(),
         cwd: PathBuf::new(),
         session: None,
+        resume: false,
         localoauth: false,
         yolo: false,
         worker: PathBuf::new(),
@@ -60,6 +62,8 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
         match key.as_str() {
             "--profile" => args.profile = next(&mut i)?,
             "--cwd" => args.cwd = PathBuf::from(next(&mut i)?),
+            "--continue" if inline.is_none() => args.resume = true,
+            "--continue" => return Err("--continue takes no value".into()),
             "--session" => args.session = Some(next(&mut i)?),
             "--localoauth" => args.localoauth = true,
             "--yolo" if inline.is_none() => args.yolo = true,
@@ -72,7 +76,7 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
             "--bind" => overrides.push(next(&mut i)?),
             "--help" | "-h" => {
                 return Err(
-                    "usage: llxprt-chat --profile NAME --cwd PATH [--session ID] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]..."
+                    "usage: llxprt-chat --profile NAME --cwd PATH [--session ID | --continue] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]..."
                         .to_string(),
                 )
             }
@@ -88,6 +92,9 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
         return Err("--cwd must be an existing directory".to_string());
     }
     if let Some(session) = &args.session {
+        if args.resume {
+            return Err("--continue cannot be combined with --session".into());
+        }
         if !bridge::valid_session_id(session) {
             return Err("--session must match [A-Za-z0-9_-]{1,64}".to_string());
         }

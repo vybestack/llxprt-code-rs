@@ -25,10 +25,14 @@ with open(os.path.join(base, "requests.jsonl"), "a") as log:
 op = request["op"]
 if op == "capabilities":
     data = {"ops": ["capabilities", "turn.run"]}
+elif op == "sessions.list":
+    data = {"items": json.loads(os.environ.get("TEST_SESSIONS", "[]"))}
+elif op == "sessions.get":
+    data = {"branch_heads": []}
 elif op == "turn.run":
     with open(os.path.join(base, "reply.txt"), encoding="utf-8") as f:
         reply = f.read()
-    data = {"status": "ok", "session_id": "s1", "branch_id": "b1", "turn": 1, "summary": reply}
+    data = {"status": "ok", "session_id": request["session"], "branch_id": "b1", "turn": 1, "summary": reply}
 else:
     error = {"code": "unsupported", "message": "unsupported", "retryable": False, "exit": 2}
     print(json.dumps({"v": 1, "id": request["id"], "ok": False, "error": error}))
@@ -284,13 +288,21 @@ impl Pty {
     }
 
     /// Prompts of every turn the worker was asked to run.
+    pub fn turn_sessions(&self) -> Vec<String> {
+        self.turn_fields("session")
+    }
+
     pub fn prompts(&self) -> Vec<String> {
+        self.turn_fields("prompt")
+    }
+
+    fn turn_fields(&self, field: &str) -> Vec<String> {
         let log =
             std::fs::read_to_string(self.dir.path().join("requests.jsonl")).unwrap_or_default();
         log.lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|request| request["op"] == "turn.run")
-            .map(|request| request["prompt"].as_str().unwrap_or_default().to_string())
+            .map(|request| request[field].as_str().unwrap_or_default().to_string())
             .collect()
     }
 

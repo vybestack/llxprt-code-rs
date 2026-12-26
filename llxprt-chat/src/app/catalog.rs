@@ -7,6 +7,37 @@ use llxprt_chat::chat::reducer::Action;
 use llxprt_chat::chat::state::AppState;
 use std::path::PathBuf;
 
+#[derive(serde::Deserialize)]
+struct Session {
+    id: String,
+    matches_workspace: bool,
+    workspace_error: Option<String>,
+    branch_heads: Vec<Head>,
+}
+
+#[derive(serde::Deserialize)]
+struct Head {
+    branch_id: String,
+}
+
+impl Session {
+    fn row(self) -> Row {
+        let hint = match self.workspace_error {
+            Some(reason) => format!("Unavailable: {reason}"),
+            None => format!(
+                "{}|",
+                self.branch_heads.first().map_or("", |h| &h.branch_id)
+            ),
+        };
+        Row {
+            label: self.id.clone(),
+            id: self.id,
+            hint,
+            enabled: true,
+        }
+    }
+}
+
 impl App {
     pub(super) fn load_providers(&mut self, generation: u64) {
         match bridge::call_op(&self.launch.worker, "providers", "providers.list", None) {
@@ -121,62 +152,31 @@ impl App {
         }
     }
 
+    fn sessions(&self, limit: usize) -> Result<Vec<Session>, String> {
+        let request = serde_json::json!({"v":1, "id":"sessions", "op":"sessions.list",
+            "cwd":self.launch.cwd, "limit":limit});
+        let mut data =
+            bridge::request_op(&self.launch.worker, &request).map_err(|e| e.to_string())?;
+        serde_json::from_value(data["items"].take()).map_err(|e| format!("sessions.list: {e}"))
+    }
+
+    pub(super) fn latest_session(&self) -> Result<Option<String>, String> {
+        // The worker checks directory identity and ranks before applying the limit.
+        Ok(self
+            .sessions(1)?
+            .into_iter()
+            .find(|s| s.matches_workspace)
+            .map(|s| s.id))
+    }
+
     pub(super) fn load_sessions(&mut self, generation: u64) {
-        let request =
-            serde_json::json!({"v": 1, "id": "sessions", "op": "sessions.list", "limit": 50});
-        match bridge::run_process(&self.launch.worker, &request) {
-            Ok(outcome) => {
-                let Some(reply) = outcome.reply else {
-                    self.reduce(Action::OpFailed(
-                        "sessions.list produced no reply".to_string(),
-                    ));
-                    return;
-                };
-                if !reply.ok {
-                    self.reduce(Action::OpFailed(
-                        reply
-                            .error
-                            .map(|e| format!("{}: {}", e.code, e.message))
-                            .unwrap_or_else(|| "sessions.list failed".to_string()),
-                    ));
-                    return;
-                }
-                let rows: Vec<Row> = reply
-                    .data
-                    .and_then(|d| d.get("items").cloned())
-                    .and_then(|v| serde_json::from_value::<Vec<serde_json::Value>>(v).ok())
-                    .map(|sessions| {
-                        sessions
-                            .into_iter()
-                            .map(|s| {
-                                let id = s
-                                    .get("id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let branch = s
-                                    .get("branch_heads")
-                                    .and_then(|v| v.as_array())
-                                    .and_then(|a| a.first())
-                                    .and_then(|h| h.get("branch_id"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                Row {
-                                    id: id.clone(),
-                                    label: id,
-                                    hint: format!("{branch}|"),
-                                    enabled: s.get("state").and_then(|v| v.as_str())
-                                        != Some("missing"),
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+        match self.sessions(50) {
+            Ok(items) => {
+                let rows = items.into_iter().map(Session::row).collect();
                 self.reduce(Action::CompletePicker { generation, rows });
             }
             Err(e) => {
-                self.reduce(Action::OpFailed(format!("sessions.list spawn failed: {e}")));
+                self.reduce(Action::OpFailed(e));
             }
         }
     }

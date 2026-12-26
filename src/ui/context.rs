@@ -174,10 +174,14 @@ fn check_session(view: Option<&ReadView>, query: &Query<'_>) -> Result<Option<St
     let identity = crate::tools::WorkspaceCap::open(&query.cwd)
         .map_err(|message| Failure::new("cwd", message))?
         .identity();
-    if view.is_some_and(|view| !view.state().pins(&query.cwd, identity)) {
+    if let Some(pinned) = view
+        .map(ReadView::state)
+        .filter(|state| !state.pins(&query.cwd, identity))
+        .and_then(|state| state.cwd.as_deref())
+    {
         return Err(Failure::new(
             "workspace_mismatch",
-            "the session is pinned to a different workspace",
+            super::workspace::reason(pinned, &query.cwd),
         ));
     }
     Ok(revision)

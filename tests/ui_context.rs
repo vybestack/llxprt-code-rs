@@ -406,3 +406,55 @@ fn a_recreated_workspace_directory_is_refused_like_a_turn() {
     assert_eq!(reply["error"]["code"], "workspace_mismatch", "{reply}");
     assert_eq!(code, Some(2));
 }
+
+#[test]
+fn workspace_ranking_precedes_paging_and_rejects_replaced_directories() {
+    let fx = Fixture::new(Wire::Chat);
+    fx.turn("older", "one");
+    fx.turn("older", "two");
+    fx.turn("default", "newest here");
+    let other = fx.dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let mut turn = json!({"v":1,"id":"t","op":"turn.run","cwd":other,"profile":"ctx","tools":"none","prompt":"other"});
+    assert_eq!(fx.ui(turn.clone()).0["error"]["code"], "missing_session");
+    for i in 0..51 {
+        turn["session"] = json!(format!("remote-{i}"));
+        let (reply, status) = fx.ui(turn.clone());
+        assert_eq!(status, Some(0), "{reply}");
+    }
+    let list = || {
+        fx.ui(json!({"v":1,"id":"s","op":"sessions.list","cwd":fx.cwd,"limit":3}))
+            .0
+    };
+    let page = list();
+    let items = &page["data"]["items"];
+    assert_eq!(items[0]["id"], "default", "{page}");
+    assert_eq!(items[0]["matches_workspace"], true);
+    assert_eq!(items[1]["id"], "older");
+    assert!(items[2]["workspace_error"]
+        .as_str()
+        .unwrap()
+        .contains(other.canonicalize().unwrap().to_str().unwrap()));
+    turn["session"] = json!("default");
+    let err = fx.ui(turn.clone()).0;
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("--cwd")
+            && message.contains("New chat")
+            && message.contains(fx.cwd.canonicalize().unwrap().to_str().unwrap()),
+        "{err}"
+    );
+    std::fs::rename(&fx.cwd, fx.dir.path().join("original")).unwrap();
+    std::fs::create_dir(&fx.cwd).unwrap();
+    assert_eq!(list()["data"]["items"][0]["matches_workspace"], false);
+    turn["cwd"] = json!(fx.cwd);
+    let err = fx.ui(turn).0;
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("replaced"),
+        "{err}"
+    );
+    assert_eq!(fx.calls.load(Ordering::SeqCst), 54);
+}

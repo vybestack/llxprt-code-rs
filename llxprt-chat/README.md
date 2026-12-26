@@ -183,19 +183,25 @@ profiles and unknown top-level settings are refused too. See
   --cwd /path/to/your/project --session notes-1
 ```
 
-For a **fresh session**, give `--session` an ID you have not used: letters,
-digits, `_` and `-`, up to 64 characters. The ID may be sent to the provider as
-a cache key, so keep project names and secrets out of it. If you omit
-`--session`, the turn goes to the saved session named `default`.
+Omit both session flags for a **fresh session**. Chat generates an ID once per
+launch and keeps using it until you switch chats.
 
-To **reopen**, quit and run the same command with the same `--session` and
-`--cwd`. A session is bound to its first directory. List saved IDs with:
+Use `--continue` to reopen the most recently written session in `--cwd`. If
+none matches, chat tells you and starts fresh. Don't combine it with `--session`.
+
+Use `--session ID` to create or reopen a named session, including `default`.
+IDs allow letters, digits, `_` and `-`, up to 64 characters. The ID may be sent
+to the provider as a cache key, so keep project names and secrets out of it.
+
+**Sessions** shows this directory's sessions first. Other entries show their
+pinned directory. Relaunch with that `--cwd` to continue there. If the directory
+was replaced, use **New chat** instead. List saved IDs with:
 
 ```sh
 ui '{"v":1,"id":"s1","op":"sessions.list","limit":50}'
 ```
 
-This build reads and writes **session format 14** only. Earlier sessions are
+This build reads and writes **session format 18** only. Earlier sessions are
 refused and there is no migration. See
 [session storage](../docs/session-storage.md).
 

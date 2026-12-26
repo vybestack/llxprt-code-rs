@@ -46,15 +46,8 @@ pub(super) fn sessions_list(req: Request) -> (UiReply, i32) {
             2,
         );
     };
-    match crate::session::sessions_list::list_sessions(&root, offset, limit) {
-        Ok((items, states, next)) => ok(
-            req.id,
-            serde_json::json!({
-                "items": items,
-                "states": states,
-                "next_cursor": next.map(|n| n.to_string()),
-            }),
-        ),
+    match workspace::page(&root, req.cwd.as_deref(), offset, limit) {
+        Ok(data) => ok(req.id, data),
         Err(e) => err(req.id, "session", e.to_string(), false, 2),
     }
 }
@@ -82,7 +75,10 @@ pub(super) fn sessions_get(req: Request) -> (UiReply, i32) {
         );
     };
     match crate::session::sessions_list::get_session(&session, &root) {
-        Ok(Some(summary)) => ok(req.id, serde_json::to_value(summary).unwrap_or_default()),
+        Ok(Some(mut summary)) => {
+            summary.last_activity = workspace::activity(&root, &summary);
+            ok(req.id, serde_json::to_value(summary).unwrap_or_default())
+        }
         Ok(None) => err(
             req.id,
             "session_not_found",
