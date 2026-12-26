@@ -35,7 +35,7 @@ Login reads the existing item before it opens device authorization, so a refused
 
 `--localoauth` selects the token file. It does not read or modify Keychain items.
 
-A Codex profile used with `--localoauth` must omit `auth` or select `{"type":"oauth","buckets":["default"]}`. Local storage holds one credential. Local mode rejects the `all` selector and any `--oauth-bucket` other than `default`.
+A Codex profile used with `--localoauth` may omit `auth`, select `{"type":"oauth","buckets":["default"]}`, or use `{"type":"oauth","bucketSelector":"all"}`. The `all` selector resolves through the worker's local credential source to its only bucket, `default`. It does not inspect the token file while listing accounts or call Keychain. Local storage holds one credential, and local mode rejects explicitly named buckets other than `default`, including mixed bucket lists. The `--oauth-bucket` option is only for login and accepts only `default` in local mode.
 
 Sign in with a fresh device authorization:
 
