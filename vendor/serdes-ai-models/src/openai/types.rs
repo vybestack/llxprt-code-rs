@@ -527,6 +527,23 @@ pub struct ResponseMessage {
     /// Reasoning/thinking content (for models like GLM-4 that support chain-of-thought).
     /// This is returned by some OpenAI-compatible providers when the model does reasoning.
     pub reasoning_content: Option<String>,
+    /// The same text under the name OpenRouter and Ollama use; read with [`reasoning_text`].
+    pub reasoning: Option<JsonValue>,
+}
+
+/// The reasoning text of a message or delta: `reasoning_content` when it has text,
+/// otherwise a string `reasoning`. Other `reasoning` shapes carry no readable text.
+pub(crate) fn reasoning_text(
+    reasoning_content: Option<String>,
+    reasoning: Option<JsonValue>,
+) -> Option<String> {
+    let alternate = match reasoning {
+        Some(JsonValue::String(text)) => Some(text),
+        _ => None,
+    };
+    reasoning_content
+        .filter(|text| !text.is_empty())
+        .or(alternate.filter(|text| !text.is_empty()))
 }
 
 /// Response tool call.
@@ -623,6 +640,8 @@ pub struct ChunkDelta {
     pub refusal: Option<String>,
     /// Reasoning/thinking content delta (for models like GLM-4).
     pub reasoning_content: Option<String>,
+    /// The same text under the name OpenRouter and Ollama use; read with [`reasoning_text`].
+    pub reasoning: Option<JsonValue>,
 }
 
 /// Chunk tool call.

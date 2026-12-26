@@ -461,10 +461,10 @@ impl OpenAIChatModel {
         }
 
         // Handle reasoning_content (chain-of-thought from models like GLM-4)
-        if let Some(reasoning) = choice.message.reasoning_content {
-            if !reasoning.is_empty() {
-                parts.push(ModelResponsePart::Thinking(ThinkingPart::new(reasoning)));
-            }
+        if let Some(reasoning) =
+            reasoning_text(choice.message.reasoning_content, choice.message.reasoning)
+        {
+            parts.push(ModelResponsePart::Thinking(ThinkingPart::new(reasoning)));
         }
 
         if let Some(content) = choice.message.content {
@@ -682,6 +682,25 @@ impl Model for OpenAIChatModel {
 
         Ok(Box::pin(parser))
     }
+
+    async fn request_stream_records(
+        &self,
+        feed: Arc<dyn RecordFeed>,
+        settings: &ModelSettings,
+        params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        let response = self.post_records(feed, settings, params, true).await?;
+
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let detail = crate::response::transport_detail(response).await?;
+            return Err(self.handle_error_response(status, detail));
+        }
+
+        let parser = OpenAIStreamParser::new(crate::response::stream(response));
+
+        Ok(Box::pin(parser))
+    }
 }
 
 impl OpenAIChatModel {
@@ -787,6 +806,52 @@ mod tests {
         let model = OpenAIChatModel::new("gpt-4o", "sk-test-key");
         assert_eq!(model.name(), "gpt-4o");
         assert_eq!(model.system(), "openai");
+    }
+
+    #[test]
+    fn test_parse_response_reasoning_field_names() {
+        let cases = [
+            (serde_json::json!({"reasoning_content": "a"}), Some("a")),
+            (serde_json::json!({"reasoning": "b"}), Some("b")),
+            (
+                serde_json::json!({"reasoning_content": "", "reasoning": "b"}),
+                Some("b"),
+            ),
+            (
+                serde_json::json!({"reasoning_content": "a", "reasoning": "b"}),
+                Some("a"),
+            ),
+            (serde_json::json!({"reasoning": {"opaque": true}}), None),
+            (serde_json::json!({"reasoning": null}), None),
+        ];
+        for (fields, expected) in cases {
+            let mut message = serde_json::json!({"role": "assistant", "content": "done"});
+            message
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let response = serde_json::from_value(serde_json::json!({
+                "id": "1", "object": "chat.completion", "created": 1, "model": "m",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]
+            }))
+            .unwrap();
+            let parsed = OpenAIChatModel::new("m", "k")
+                .parse_response(response)
+                .unwrap();
+            let thinking: Vec<_> = parsed
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    ModelResponsePart::Thinking(part) => Some(part.content.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                thinking,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{fields}"
+            );
+        }
     }
 
     #[test]

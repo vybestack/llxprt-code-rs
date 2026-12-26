@@ -515,3 +515,32 @@ impl SessionStore {
         Ok(())
     }
 }
+
+impl SessionStore {
+    pub(crate) fn checkpoint_system(
+        &self,
+        r: &super::ReservedRequest,
+        head: &super::log_file::records::Message,
+    ) -> Result<(), StoreError> {
+        use crate::context_policy::cache::CutTrigger;
+        let ingress = self
+            .ingress
+            .lock()
+            .map_err(|_| StoreError::Lock("ingress".into()))?;
+        let mut log = self.log()?;
+        let checkpoint = &log.context().checkpoint;
+        if !checkpoint.mode.writable()
+            || checkpoint.quiesce.is_some()
+            || ingress.as_ref().is_some_and(|runtime| {
+                !runtime
+                    .policy
+                    .checkpoint_allowed(CutTrigger::ExplicitRequest)
+            })
+        {
+            return Err(StoreError::Invalid(
+                "policy governor refused the system checkpoint".into(),
+            ));
+        }
+        Ok(log.replace_system(&r.request, head)?)
+    }
+}

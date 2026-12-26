@@ -88,7 +88,7 @@ fn nested_native_cleanup() {
                 ("OWNERSHIP_PIDFILE".into(), pidfile.display().to_string()),
                 ("OWNERSHIP_MODE".into(), mode.into()),
             ],
-            Duration::from_secs(10),
+            Duration::from_secs(30),
         );
         let mut command = Command::new(&spec.program);
         command
@@ -97,7 +97,7 @@ fn nested_native_cleanup() {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut worker = TestChild(command.spawn().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let pid = await_leaf(&mut worker, &pidfile, deadline, mode);
         if mode == "assertion_failure" {
             let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -160,8 +160,9 @@ fn outer_native_worker() {
     let outcome = run_sh(
         &script,
         None,
+        // Long enough for the nested test binary to start and publish its leaf.
         if mode == "timeout" {
-            Duration::from_secs(2)
+            Duration::from_secs(10)
         } else {
             Duration::from_secs(30)
         },

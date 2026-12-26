@@ -238,7 +238,7 @@ pub use error::{
 pub use fallback::{FallbackModel, RetryOn};
 pub use mock::{FunctionModel, MockModel, TestModel};
 pub use model::{
-    BoxedModel, Model, ModelCapability, ModelRequestParameters, ModelWithMetadata,
+    BoxedModel, Model, ModelCapability, ModelRequestParameters, ModelWithMetadata, StreamLike,
     StreamedResponse, ToolChoice,
 };
 pub use profile::{

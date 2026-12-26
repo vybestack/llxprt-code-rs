@@ -8,20 +8,23 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-pub const STORE_VERSION: u32 = 17;
+pub const STORE_VERSION: u32 = 18;
 pub mod buckets;
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
 pub const MAX_BRANCHES: usize = 4096;
 pub const MAX_TOOL_ENTRIES: usize = 20_000;
 
 mod gateway;
+pub mod history_page;
 mod ingress;
 mod inspection;
 pub(crate) mod keyed_digest;
 pub(crate) mod messages;
 mod output_ownership;
-mod paths;
+pub(crate) mod paths;
+pub(crate) mod read_view;
 pub(crate) mod records;
+pub mod sessions_list;
 mod telemetry;
 mod turn;
 pub use turn::ToolResultProjection;

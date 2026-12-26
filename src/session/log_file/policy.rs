@@ -95,7 +95,7 @@ pub struct ContextState {
     pub rules: Vec<FilterRules>,
     pub vocabularies: Vec<VocabularySnapshot>,
     pub checkpoint: ContextCheckpoint,
-    // Destructive edits start a generation, so only one local epoch is live.
+    // Compression starts a generation. Permission changes cut the epoch in place.
     pub epochs: EpochCache,
 }
 impl Default for ContextState {
@@ -117,6 +117,11 @@ pub(super) enum Delta {
     Floor(usize),
     Checkpoint(Box<ContextCheckpoint>),
     Epoch(EpochCache),
+    SystemHead {
+        digest: String,
+        requests: usize,
+        invalidated: u64,
+    },
     Usage {
         epoch: u64,
         input: Option<u64>,
@@ -139,10 +144,7 @@ impl ContextState {
         self.rules.last().expect("validated baseline").size_floor
     }
     pub(super) fn validate(&self) -> std::result::Result<(), PayloadError> {
-        if self.rules.first() != Some(&FilterRules::v1())
-            || self.epochs.records().len() > 1
-            || self.epochs.validate().is_err()
-        {
+        if self.rules.first() != Some(&FilterRules::v1()) || self.epochs.validate().is_err() {
             return Err(PayloadError::Json(RecordKind::Policy));
         }
         Ok(())
@@ -170,6 +172,24 @@ impl ContextState {
                     return Err(StoreError::Transition);
                 }
                 self.checkpoint = *next;
+            }
+            Delta::SystemHead {
+                digest,
+                requests,
+                invalidated,
+            } => {
+                use crate::context_policy::cache::{CheckpointCut, CutTrigger};
+                self.epochs
+                    .cut(CheckpointCut {
+                        head_digest: digest,
+                        head_requests: requests,
+                        trigger: CutTrigger::ExplicitRequest,
+                        armed: false,
+                        bytes_reclaimed: 0,
+                        bytes_invalidated: invalidated,
+                        tokens_invalidated: None,
+                    })
+                    .map_err(|_| StoreError::Limit)?;
             }
             Delta::Epoch(cache) => {
                 if !self.epochs.records().is_empty() || cache.records().len() != 1 {
@@ -269,5 +289,31 @@ impl Store {
                 armed,
             },
         )
+    }
+}
+
+impl Store {
+    /// Publish the governor-approved change before the first send. Only a
+    /// completed turn can pass the replacement on to its descendants.
+    pub(crate) fn replace_system(&mut self, r: &Request, head: &Message) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let turn = self.current(r)?;
+        let history = self.history(r)?;
+        let prior = history.prefix(0)?;
+        let mut hash = Sha256::new_with_prefix(b"[");
+        hash.update(head.encode()?);
+        for &offset in history.offsets().iter().skip(1) {
+            hash.update(b",");
+            hash.update(self.log.read_at(offset)?.body);
+        }
+        hash.update(b"]");
+        let mut batch = Batch::new(&self.log, Some(turn.tip));
+        batch.push(&Delta::SystemHead {
+            digest: format!("{:x}", hash.finalize()),
+            requests: prior.requests,
+            invalidated: prior.array_len,
+        })?;
+        batch.push(head)?;
+        self.commit_turn(turn.clone(), batch, 0, true)
     }
 }

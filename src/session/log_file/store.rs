@@ -50,6 +50,24 @@ pub struct Request {
     pub(super) file_salt: [u8; 16],
 }
 
+impl Request {
+    pub(crate) fn draft(prompt: &str) -> Self {
+        Self {
+            branch_id: "b1".into(),
+            turn: 1,
+            attempt: 1,
+            replay: false,
+            retry: false,
+            round_count: 0,
+            summary: String::new(),
+            prompt: prompt.to_string(),
+            start: Offset::FIRST,
+            end: None,
+            file_salt: [0; 16],
+        }
+    }
+}
+
 pub struct Store {
     pub(super) log: LogFile,
     pub(super) pinned: std::cell::RefCell<super::history::PinnedFrames>,

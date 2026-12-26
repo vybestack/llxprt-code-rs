@@ -12,6 +12,23 @@ const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_mi
 /// A replay never constructs this state. Dropping a timed-out request cancels its
 /// transport before the caller persists failure. Teardown also cancels any reader
 /// tasks spawned by the transport on this executor; shutdown is bounded, so
+/// live previews never extend a lease.
+///
+/// Provisional preview plumbing for one turn. Only incremental routes
+/// install a sink.
+pub(super) struct PreviewState {
+    sink: std::sync::Arc<std::sync::Mutex<crate::preview::PreviewSink>>,
+}
+
+impl PreviewState {
+    fn new(secrets: Vec<String>) -> Self {
+        Self {
+            sink: std::sync::Arc::new(std::sync::Mutex::new(crate::preview::PreviewSink::new(
+                secrets,
+            ))),
+        }
+    }
+}
 /// blocking-pool work that cannot be cancelled (an OS DNS lookup) finishes
 /// detached instead of delaying the terminal envelope.
 pub(super) struct Turn<'a> {
@@ -35,6 +52,7 @@ pub(super) struct Turn<'a> {
     pub(super) deadline: Option<Instant>,
     pub(super) retry_attempts: std::cell::Cell<u64>,
     pub(super) runtime: Option<tokio::runtime::Runtime>,
+    pub(super) preview: std::cell::RefCell<Option<PreviewState>>,
 }
 
 impl std::ops::Deref for Turn<'_> {
@@ -83,7 +101,7 @@ impl<'a> Turn<'a> {
                             "--turn-time ({}s) is too large to represent as a turn deadline",
                             budget.as_secs()
                         ),
-                    ))
+                    ));
                 }
             },
             None => None,
@@ -104,6 +122,7 @@ impl<'a> Turn<'a> {
             deadline,
             runtime: Some(runtime),
             retry_attempts: std::cell::Cell::new(0),
+            preview: std::cell::RefCell::new(None),
         })
     }
 
@@ -174,6 +193,51 @@ impl<'a> Turn<'a> {
             profile.provider_wait(before, store.io());
         }
         result
+    }
+
+    /// Install a preview sink only for incremental routes. Each releasable fragment
+    /// is written once, from inside the stream fold.
+    pub(super) fn install_preview_sink(&self, turn: u32, round: usize) {
+        if matches!(
+            self.backend.streaming_capability(),
+            crate::preview::Capability::Incremental
+        ) {
+            // A fresh sink per round: a retry must not inherit a
+            // previous try's buffered text.
+            let state = PreviewState::new(self.secrets.clone());
+            self.backend.set_preview_sink(state.sink.clone());
+            *self.preview.borrow_mut() = Some(state);
+            let secrets = self.secrets.clone();
+            let emitter = self.emitter.clone();
+            let live: std::sync::Arc<dyn Fn(&crate::preview::PreviewEvent) + Send + Sync> =
+                std::sync::Arc::new(move |event: &crate::preview::PreviewEvent| {
+                    let emitter = emitter.lock().expect("transcript mutex poisoned");
+                    let _ = emitter.preview(turn, round, event, &secrets);
+                });
+            self.backend.set_live_preview(live);
+        }
+    }
+
+    pub(super) fn reset_preview_sink(&self, turn: u32, round: usize) {
+        if let Some(state) = self.preview.borrow().as_ref() {
+            state.sink.lock().expect("preview mutex poisoned").reset();
+            let _ = self
+                .emitter
+                .lock()
+                .expect("transcript mutex poisoned")
+                .preview_reset(turn, round);
+        }
+    }
+
+    pub(super) fn commit_preview_sink(&self, turn: u32, round: usize) {
+        if let Some(state) = self.preview.borrow().as_ref() {
+            state.sink.lock().expect("preview mutex poisoned").reset();
+            let _ = self
+                .emitter
+                .lock()
+                .expect("transcript mutex poisoned")
+                .preview_commit(turn, round);
+        }
     }
 
     pub(super) fn round_once_inner(

@@ -18,9 +18,9 @@ use std::io::IsTerminal;
 
 mod args;
 mod namespace;
-mod run;
 pub use args::Args;
-pub use run::{run_guarded, run_profiled};
+pub(crate) mod run;
+pub use run::{run_discussion, run_guarded, run_profiled};
 
 /// Read-only capability document. This build loads only the current store format.
 pub fn session_state_versions() -> serde_json::Value {
@@ -126,7 +126,10 @@ pub(crate) fn resolve_settings(args: &Args) -> Result<Settings, AppError> {
     resolve_settings_in(args, &root)
 }
 
-fn resolve_settings_in(args: &Args, root: &std::path::Path) -> Result<Settings, AppError> {
+pub(crate) fn resolve_settings_in(
+    args: &Args,
+    root: &std::path::Path,
+) -> Result<Settings, AppError> {
     use crate::settings::{self, SettingsBudgets, SettingsLayer, SettingsLayers, SettingsProvider};
     let profile = resolve_profile(args, root)?;
     let profile_max = match profile.ephemeral.max_tool_calls_per_prompt {

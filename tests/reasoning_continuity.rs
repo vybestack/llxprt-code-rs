@@ -27,8 +27,13 @@ fn reply(provider: &str, index: usize) -> Value {
             ]})
         }
         _ => {
+            let field = if provider == "OpenRouter" {
+                "reasoning"
+            } else {
+                "reasoning_content"
+            };
             json!({"id":"response","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,"finish_reason":if tool {"tool_calls"} else {"stop"},"message":{
-                "role":"assistant","content":if tool {""} else {"done"},"reasoning_content":format!("readable-{index}"),
+                "role":"assistant","content":if tool {""} else {"done"},(field):format!("readable-{index}"),
                 "tool_calls":if tool {json!([{"id":id,"type":"function","function":{"name":"read_file","arguments":"{\"path\":\"input.txt\"}"}}])} else {json!(null)}
             }}]})
         }
@@ -89,7 +94,7 @@ fn files(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, u32, std::time::Syste
 
 #[test]
 fn provider_state_survives_forced_summary_restart_multiple_rounds_and_retained_history() {
-    for provider in ["openai-responses", "anthropic", "openai"] {
+    for provider in ["openai-responses", "anthropic", "openai", "OpenRouter"] {
         run(provider);
     }
 }

@@ -623,8 +623,8 @@ export function buildClassificationTable() {
   add('reasoning.maxTokens', rej, common, 'rejected');
   add('reasoning.budgetTokens', rej, common, 'rejected');
   add('reasoning.adaptiveThinking', meta, codex, 'codex requires true');
-  add('reasoning.effortWireFormat', rej, common, 'chat-only: openai sends reasoning.effort as reasoning_effort; inert elsewhere');
-  add('reasoning.enabledWireFormat', rej, common, 'rejected');
+  add('reasoning.effortWireFormat', rej, common, 'chat-only: openai sends reasoning.effort as reasoning_effort; openrouter sends it in the reasoning object; inert elsewhere');
+  add('reasoning.enabledWireFormat', rej, common, 'chat-only: openrouter sends reasoning.enabled in the reasoning object; inert elsewhere');
   add('reasoning.format', rej, common, 'rejected');
   add('reasoning.fieldName', rej, common, 'rejected');
   add('reasoning.update', rej, common, 'rejected');
@@ -656,7 +656,7 @@ export function buildClassificationTable() {
   add('text.verbosity', wire, codex, 'codex requires medium; responses optional');
   add('type', rej, common, 'exact standard accepted; loadbalancer rejects');
   add('version', meta, common, 'exact integer 1; omission accepted');
-  add('provider', host, common, 'provider resolution; unsupported providers reject');
+  add('provider', host, common, 'exact provider spelling; OpenAI-compatible providers resolve to Chat Completions');
   add('name', meta, common, 'bounded inert profile metadata');
   add('_note', meta, common, 'bounded inert profile metadata');
   add('policy', rej, common, 'load-balancer container key rejects');
@@ -1313,6 +1313,7 @@ function generate({ siblingRoot, profilesDir }) {
   const loadBalancer = [];
   const codex = [];
   const unsupported = new Map();
+  const supportedChatProviders = new Set(['Fireworks', 'LM Studio', 'OpenRouter']);
   for (const f of profileFiles) {
     const parsed = readJson(path.join(profilesDir, f));
     const provider = typeof parsed.provider === 'string' ? parsed.provider : '';
@@ -1340,6 +1341,7 @@ function generate({ siblingRoot, profilesDir }) {
       anthropic.push({ file: f, provider, topLevel: topLevelKeysOf(parsed), structure: shapeOf(parsed) });
       continue;
     }
+    if (supportedChatProviders.has(provider)) continue;
     if (!unsupported.has(provider)) unsupported.set(provider, { provider, files: [], structures: [], reason: 'exact provider-resolution rejection' });
     unsupported.get(provider).files.push(f);
     unsupported.get(provider).structures.push(shapeOf(parsed));
@@ -1456,6 +1458,12 @@ function generate({ siblingRoot, profilesDir }) {
     };
     fs.writeFileSync(path.join(FIXTURES_ROOT, target), stableJson(anthropicProfile));
     synthetic.push({ file: target, kind: 'anthropic-messages-shape', expectedOutcome: 'Anthropic Messages target resolves offline' });
+  }
+  for (const [file, provider] of [
+    ['supported.fireworks.synthetic.json', 'Fireworks'],
+    ['supported.lm-studio.synthetic.json', 'LM Studio'],
+  ]) {
+    synthetic.push({ file, kind: 'supported-chat-provider-shape', expectedOutcome: `${provider} Chat Completions target resolves offline` });
   }
   for (const u of unsupportedProviders) {
     const f = u.files[0];

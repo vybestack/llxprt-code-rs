@@ -153,11 +153,19 @@ fn guest_errors_report_only_an_opened_journals_version() {
     let (status, attached) = scratch.run("hello", &selector);
     assert_eq!(status, Some(3));
     assert_eq!(attached["error"]["code"], "container-attach");
-    assert_eq!(attached["session_state_version"], 17, "{attached}");
+    assert_eq!(
+        attached["session_state_version"],
+        llxprt_code_rs::session::STORE_VERSION,
+        "{attached}"
+    );
     std::fs::remove_dir_all(scratch.registry()).unwrap();
     let (status, reopened) = scratch.run("next", &selector);
     assert_eq!(status, Some(3));
-    assert_eq!(reopened["session_state_version"], 17, "{reopened}");
+    assert_eq!(
+        reopened["session_state_version"],
+        llxprt_code_rs::session::STORE_VERSION,
+        "{reopened}"
+    );
 }
 
 #[test]

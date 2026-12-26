@@ -61,6 +61,7 @@ pub use request_budget::{
     PER_PART_OVERHEAD_BYTES, PER_REQUEST_OVERHEAD_BYTES,
 };
 
+pub(crate) mod context_projection;
 pub(crate) mod malformed_tool_call;
 mod memory;
 mod one_command;
@@ -145,6 +146,8 @@ pub struct CodingAgent {
     max_rounds: usize,
     unattended: bool,
     allow_shell: bool,
+    /// Discussion policy: `true` advertises no tools and refuses every call.
+    tools_disabled: bool,
     secrets: Vec<String>,
     /// Profile prompt-notes passed to the system prompt (reasoning effort wording).
     pub prompt_notes: Option<String>,
@@ -153,7 +156,7 @@ pub struct CodingAgent {
     checkpoint_requested: bool,
     compression: compression::Compression,
     pub shell_timeouts: crate::tools::ShellTimeoutPolicy,
-    emitter: std::sync::Mutex<crate::transcript::Emitter>,
+    emitter: std::sync::Arc<std::sync::Mutex<crate::transcript::Emitter>>,
     profiler: Option<crate::memory_profile::Profiler>,
     cache_output: Option<crate::cache_output::Output>,
     /// Container selection for this agent, if any. `None` is the local
@@ -186,6 +189,9 @@ impl CodingAgent {
     /// Tool specs for advertisement: host policy intersected with
     /// container grants when a container is selected.
     pub(crate) fn advertised_tools(&self) -> Vec<crate::tools::ToolSpec> {
+        if self.tools_disabled {
+            return Vec::new();
+        }
         match &self.container {
             Some(selection) => {
                 container::effective_specs(self.allow_shell, &selection.record.grants)
@@ -217,6 +223,7 @@ use helpers::{
     tool_call_record,
 };
 mod config;
+pub(crate) use config::agent_prompt;
 pub use config::{coding_system_prompt, round_limit_message};
 
 struct TurnUsage {
@@ -269,6 +276,7 @@ impl CodingAgent {
             max_rounds: MAX_TURN_ROUNDS,
             unattended: false,
             allow_shell,
+            tools_disabled: false,
             secrets: config.secret_values(),
             prompt_notes: None,
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
@@ -307,6 +315,7 @@ impl CodingAgent {
             max_rounds: MAX_TURN_ROUNDS,
             unattended: false,
             allow_shell,
+            tools_disabled: false,
             secrets: Vec::new(),
             prompt_notes: None,
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
@@ -341,6 +350,7 @@ impl CodingAgent {
             max_rounds: MAX_TURN_ROUNDS,
             unattended: false,
             allow_shell,
+            tools_disabled: false,
             secrets: Vec::new(),
             prompt_notes: None,
             shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
@@ -389,13 +399,21 @@ impl CodingAgent {
         self.backend.request_calls()
     }
 
-    pub(crate) fn system_message(&self) -> ModelRequest {
-        system_request(&coding_system_prompt(
+    fn system_prompt(&self) -> config::AgentPrompt {
+        agent_prompt(
             self.prompt_cwd(),
             self.prompt_notes.as_deref().unwrap_or(""),
             self.allow_shell,
-            self.max_tool_calls,
-        ))
+            if self.tools_disabled {
+                Some(0)
+            } else {
+                self.max_tool_calls
+            },
+        )
+    }
+
+    pub(crate) fn system_message(&self) -> ModelRequest {
+        system_request(&self.system_prompt().text)
     }
 
     #[cfg(test)]
@@ -774,14 +792,8 @@ impl Turn<'_> {
             &raw_text,
             tool_started.elapsed(),
         );
-        let scrubbed = crate::redact::scrub_secrets(&raw_text, &self.secrets);
         attempt.usage.total_calls += 1;
-        let text = crate::redact::truncate_utf8(scrubbed, body_budget);
-        let text = if notice.is_empty() {
-            text
-        } else {
-            format!("{text}\n\n{notice}")
-        };
+        let text = bounded_tool_output(&raw_text, &self.secrets, body_budget, &notice);
         // Pre-entry compaction (#39): a bulk tool result is admitted before it joins
         // the request list and the round, so neither the next provider request nor
         // the checkpointed transcript ever carries raw bulk bytes. The same ingress
@@ -934,6 +946,21 @@ impl RoundFailure {
             }
             _ => None,
         }
+    }
+}
+
+fn bounded_tool_output(
+    raw_text: &str,
+    secrets: &[String],
+    body_budget: usize,
+    notice: &str,
+) -> String {
+    let scrubbed = crate::redact::scrub_secrets(raw_text, secrets);
+    let text = crate::redact::truncate_utf8(scrubbed, body_budget);
+    if notice.is_empty() {
+        text
+    } else {
+        format!("{text}\n\n{notice}")
     }
 }
 

@@ -167,7 +167,7 @@ fn bound(response: &ModelResponse) -> Option<&str> {
 }
 
 /// The host tags of one recorded reply that decide whether its private parts may replay.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct ReplyTag {
     binding: Option<String>,
     contract: Option<String>,
@@ -391,7 +391,7 @@ pub(super) fn public_only(response: &mut ModelResponse) -> Result<(), StoreError
             _ => {
                 return Err(StoreError::Corrupt(
                     "unsupported portable assistant part".into(),
-                ))
+                ));
             }
         }
     }

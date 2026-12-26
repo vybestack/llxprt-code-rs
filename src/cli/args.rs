@@ -146,4 +146,10 @@ pub struct Args {
     /// Print the resolved layered settings JSON and exit without constructing a backend.
     #[arg(long)]
     pub print_config: bool,
+
+    /// UI turn resolution: an in-memory profile resolved from a
+    /// saved connection/profile target and validated overrides.
+    /// Set only by `ui::run_turn`; never a CLI flag.
+    #[arg(skip)]
+    pub ui_pinned_profile: Option<crate::profile::Profile>,
 }

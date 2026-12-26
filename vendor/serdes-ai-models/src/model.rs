@@ -98,6 +98,10 @@ pub enum ToolChoice {
     Specific(String),
 }
 
+/// Minimal stream trait re-exported so host code can consume a
+/// [`StreamedResponse`] without depending on `futures` directly.
+pub use futures::Stream as StreamLike;
+
 /// Type alias for streaming response.
 pub type StreamedResponse =
     Pin<Box<dyn Stream<Item = Result<ModelResponseStreamEvent, ModelError>> + Send>>;
@@ -172,6 +176,19 @@ pub trait Model: Send + Sync {
         _params: &ModelRequestParameters,
     ) -> Result<ModelResponse, ModelError> {
         Err(ModelError::not_supported("request records"))
+    }
+
+    /// Streaming counterpart of [`Model::request_records`]: the body is written
+    /// one record at a time from `feed` while response events arrive incrementally.
+    /// Models without a feed-based streaming path refuse it; the host then uses
+    /// the non-streaming `request_records` (round-only) instead of guessing.
+    async fn request_stream_records(
+        &self,
+        _feed: Arc<dyn RecordFeed>,
+        _settings: &ModelSettings,
+        _params: &ModelRequestParameters,
+    ) -> Result<StreamedResponse, ModelError> {
+        Err(ModelError::not_supported("request stream records"))
     }
 
     /// Get the model profile (capabilities, schema transforms).

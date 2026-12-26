@@ -11,7 +11,7 @@
     "inScopeAnthropic": 7,
     "installedInScope": 46,
     "loadBalancer": 3,
-    "unsupportedProviders": 5,
+    "unsupportedProviders": 3,
     "inventoryTotalEntries": 124,
     "inventoryDistinctKeys": 123,
     "duplicateGroups": 1,
@@ -3440,120 +3440,6 @@
     ],
     "unsupportedProviders": [
       {
-        "provider": "Fireworks",
-        "files": [
-          "fireworkskimi.json",
-          "fireworkskimioai.json"
-        ],
-        "structures": [
-          {
-            "version": "number",
-            "provider": "string",
-            "model": "string",
-            "modelParams": {},
-            "ephemeralSettings": {
-              "auth-key-name": "string",
-              "base-url": "string",
-              "reasoning.enabled": "boolean",
-              "reasoning.effort": "string",
-              "reasoning.adaptiveThinking": "boolean",
-              "reasoning.includeInResponse": "boolean",
-              "reasoning.includeInContext": "boolean",
-              "reasoning.stripFromContext": "string",
-              "reasoning.summary": "string",
-              "streaming": "string",
-              "context-limit": "number",
-              "emojifilter": "string",
-              "maxOutputTokens": "number"
-            }
-          },
-          {
-            "version": "number",
-            "provider": "string",
-            "model": "string",
-            "modelParams": {},
-            "ephemeralSettings": {
-              "auth-key-name": "string",
-              "base-url": "string",
-              "reasoning.enabled": "boolean",
-              "reasoning.effort": "string",
-              "reasoning.adaptiveThinking": "boolean",
-              "reasoning.includeInResponse": "boolean",
-              "reasoning.includeInContext": "boolean",
-              "reasoning.stripFromContext": "string",
-              "reasoning.summary": "string",
-              "streaming": "string",
-              "context-limit": "number",
-              "emojifilter": "string",
-              "maxOutputTokens": "number"
-            }
-          }
-        ],
-        "reason": "exact provider-resolution rejection"
-      },
-      {
-        "provider": "LM Studio",
-        "files": [
-          "ollamanorth.json",
-          "ornith-lmstudio.json",
-          "smol3-mlx-lmstudio.json",
-          "smol3.json"
-        ],
-        "structures": [
-          {
-            "version": "number",
-            "provider": "string",
-            "model": "string",
-            "modelParams": {},
-            "ephemeralSettings": {
-              "base-url": "string",
-              "reasoning.enabled": "boolean",
-              "reasoning.includeInResponse": "boolean",
-              "reasoning.includeInContext": "boolean",
-              "reasoning.stripFromContext": "string",
-              "reasoning.fieldName": "string"
-            }
-          },
-          {
-            "version": "number",
-            "provider": "string",
-            "model": "string",
-            "modelParams": {
-              "temperature": "number",
-              "top_p": "number"
-            },
-            "ephemeralSettings": {
-              "base-url": "string",
-              "context-limit": "number",
-              "maxOutputTokens": "number"
-            }
-          },
-          {
-            "version": "number",
-            "provider": "string",
-            "model": "string",
-            "modelParams": {},
-            "ephemeralSettings": {
-              "base-url": "string",
-              "context-limit": "number",
-              "maxOutputTokens": "number"
-            }
-          },
-          {
-            "version": "number",
-            "provider": "string",
-            "model": "string",
-            "modelParams": {},
-            "ephemeralSettings": {
-              "base-url": "string",
-              "context-limit": "number",
-              "maxOutputTokens": "number"
-            }
-          }
-        ],
-        "reason": "exact provider-resolution rejection"
-      },
-      {
         "provider": "claudecode",
         "files": [
           "opus5.json",
@@ -3810,6 +3696,16 @@
         "expectedOutcome": "named plan disposition per profile-compatibility.md"
       },
       {
+        "file": "supported.fireworks.synthetic.json",
+        "kind": "supported-chat-provider-shape",
+        "expectedOutcome": "Fireworks Chat Completions target resolves offline"
+      },
+      {
+        "file": "supported.lm-studio.synthetic.json",
+        "kind": "supported-chat-provider-shape",
+        "expectedOutcome": "LM Studio Chat Completions target resolves offline"
+      },
+      {
         "file": "unsupported.bedrock.synthetic.json",
         "kind": "unsupported-provider-shape",
         "expectedOutcome": "exact provider-resolution rejection"
@@ -3820,22 +3716,12 @@
         "expectedOutcome": "exact provider-resolution rejection"
       },
       {
-        "file": "unsupported.fireworks.synthetic.json",
-        "kind": "unsupported-provider-shape",
-        "expectedOutcome": "exact provider-resolution rejection"
-      },
-      {
         "file": "unsupported.gemini.synthetic.json",
         "kind": "unsupported-provider-shape",
         "expectedOutcome": "exact provider-resolution rejection"
       },
       {
         "file": "unsupported.google.synthetic.json",
-        "kind": "unsupported-provider-shape",
-        "expectedOutcome": "exact provider-resolution rejection"
-      },
-      {
-        "file": "unsupported.lm-studio.synthetic.json",
         "kind": "unsupported-provider-shape",
         "expectedOutcome": "exact provider-resolution rejection"
       },
@@ -4643,13 +4529,13 @@
       "key": "reasoning.effortWireFormat",
       "classification": "rejected",
       "owner": "common",
-      "note": "chat-only: openai sends reasoning.effort as reasoning_effort; inert elsewhere"
+      "note": "chat-only: openai sends reasoning.effort as reasoning_effort; openrouter sends it in the reasoning object; inert elsewhere"
     },
     {
       "key": "reasoning.enabledWireFormat",
       "classification": "rejected",
       "owner": "common",
-      "note": "rejected"
+      "note": "chat-only: openrouter sends reasoning.enabled in the reasoning object; inert elsewhere"
     },
     {
       "key": "reasoning.format",
@@ -4793,7 +4679,7 @@
       "key": "provider",
       "classification": "host-applied",
       "owner": "common",
-      "note": "provider resolution; unsupported providers reject"
+      "note": "exact provider spelling; OpenAI-compatible providers resolve to Chat Completions"
     },
     {
       "key": "name",

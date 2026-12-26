@@ -95,10 +95,10 @@ impl Store {
     /// with a known start instead of resolving the label for every ordinal.
     pub fn read_round(&self, branch: &str, ordinal: usize) -> Result<RoundRecord> {
         let (start, _) = self.branch_bounds(branch)?;
-        self.project(start, false)?
+        self.project_mode(start, false, Some(ordinal))?
             .rounds
             .into_iter()
-            .nth(ordinal)
+            .next()
             .ok_or(StoreError::Invalid("unknown round"))
     }
 
@@ -148,7 +148,7 @@ impl Store {
         Ok(turns)
     }
 
-    fn latest_start(&self) -> Result<Option<Offset>> {
+    pub(super) fn latest_start(&self) -> Result<Option<Offset>> {
         if let Some(turn) = self.active.as_ref().or(self.admitted.as_ref()) {
             return Ok(Some(turn.request.start));
         }
@@ -181,22 +181,33 @@ impl Store {
     }
 
     pub(super) fn project(&self, start: Offset, recover: bool) -> Result<Projection> {
+        self.project_mode(start, recover, None)
+    }
+
+    pub(super) fn project_mode(
+        &self,
+        start: Offset,
+        recover: bool,
+        ordinal: Option<usize>,
+    ) -> Result<Projection> {
         let frame = self.log.read_at(start)?;
         let seed = frame.kind == RecordKind::Seed;
         let mut view = if seed {
             let carry = super::rollover::Seed::decode(&frame)?;
             let older = self
                 .ancestor(self.log.generation - 1, &carry)?
-                .project(carry.origin, false)?;
+                .project_mode(carry.origin, false, ordinal)?;
             if older.start.branch != carry.start.branch {
                 return Err(StoreError::Corrupt);
             }
-            let mut view = Projection::new(self.validate_start(&frame, carry.start)?);
+            let mut view = Projection::new(self.validate_start(&frame, carry.start)?, ordinal);
             view.rounds = older.rounds;
+            view.round_count = older.round_count;
+            view.tool_entries = older.tool_entries;
             view.retries = older.retries;
             view
         } else {
-            Projection::new(self.read_start(&frame)?)
+            Projection::new(self.read_start(&frame)?, ordinal)
         };
         let mut tip = start;
         let mut next = start.get() + (OVERHEAD + frame.body.len()) as u64;
@@ -249,10 +260,14 @@ pub(super) struct Projection {
     pending: VecDeque<ExecutionIntent>,
     result: Option<ToolResult>,
     after_tool: bool,
+    selected_round: Option<usize>,
+    pub(super) round_count: usize,
+    pub(super) round_tool_entries: usize,
+    tool_entries: usize,
 }
 
 impl Projection {
-    fn new(start: TurnStart) -> Self {
+    pub(super) fn new(start: TurnStart, selected_round: Option<usize>) -> Self {
         Self {
             start,
             rounds: vec![],
@@ -266,6 +281,10 @@ impl Projection {
             pending: VecDeque::new(),
             result: None,
             after_tool: false,
+            selected_round,
+            round_count: 0,
+            round_tool_entries: 0,
+            tool_entries: 0,
         }
     }
     fn event(&mut self, frame: &Record, recover: bool) -> Result<()> {
@@ -287,6 +306,10 @@ impl Projection {
                     || !self.pending.is_empty()
                 {
                     return Err(StoreError::Corrupt);
+                }
+                if self.selected_round.is_some() {
+                    self.providers.clear();
+                    self.retries.clear();
                 }
                 self.providers.push(ProviderTurn {
                     #[cfg(test)]
@@ -316,7 +339,7 @@ impl Projection {
                     else {
                         return Err(StoreError::Corrupt);
                     };
-                    self.rounds.push(RoundRecord {
+                    self.push_round(RoundRecord {
                         thinking: String::new(),
                         assistant: text.content.clone(),
                         continuation: None,
@@ -326,24 +349,27 @@ impl Projection {
                 }
             }
             RecordKind::Telemetry => {
-                let mut telemetry = Telemetry::decode(frame)?;
-                if let Some(value) = telemetry.0.get("rejected_send") {
-                    let send = self.intent()?;
-                    if value.as_str() != Some(&send.identity) {
-                        return Err(StoreError::Corrupt);
-                    }
-                    send.status = Status::Rejected;
-                } else if let Some(value) = telemetry.0.get_mut("stream_retry") {
-                    self.intent()?.status = Status::Rejected;
-                    self.retries.push(
-                        serde_json::from_value(value.take()).map_err(|_| StoreError::Corrupt)?,
-                    );
-                } else {
-                    self.telemetry = Some(telemetry);
-                }
+                self.observe_telemetry(frame)?;
             }
             RecordKind::Message | RecordKind::Policy => (),
             _ => return Err(StoreError::Corrupt),
+        }
+        Ok(())
+    }
+    fn observe_telemetry(&mut self, frame: &Record) -> Result<()> {
+        let mut telemetry = Telemetry::decode(frame)?;
+        if let Some(value) = telemetry.0.get("rejected_send") {
+            let send = self.intent()?;
+            if value.as_str() != Some(&send.identity) {
+                return Err(StoreError::Corrupt);
+            }
+            send.status = Status::Rejected;
+        } else if let Some(value) = telemetry.0.get_mut("stream_retry") {
+            self.intent()?.status = Status::Rejected;
+            self.retries
+                .push(serde_json::from_value(value.take()).map_err(|_| StoreError::Corrupt)?);
+        } else {
+            self.telemetry = Some(telemetry);
         }
         Ok(())
     }
@@ -370,7 +396,7 @@ impl Projection {
                 .push((self.rounds.len(), reply.response.into_bytes()));
         }
         self.planned = reply.executions.into();
-        self.rounds.push(RoundRecord {
+        self.push_round(RoundRecord {
             thinking: result.thinking,
             continuation: result.continuation,
             assistant: result.text,
@@ -378,16 +404,27 @@ impl Projection {
         });
         Ok(())
     }
+    fn push_round(&mut self, round: RoundRecord) {
+        let ordinal = self.round_count;
+        self.round_count += 1;
+        self.round_tool_entries = 0;
+        if self.selected_round.is_none() || self.selected_round == Some(ordinal) {
+            self.rounds.push(round);
+        }
+    }
     fn complete(&mut self, result: ToolResult, live: String) -> Result<()> {
         let call = self.pending.pop_front().ok_or(StoreError::Corrupt)?;
         if call.id != result.id || !self.planned.is_empty() || result.ok && result.refused {
             return Err(StoreError::Corrupt);
         }
-        self.rounds
-            .last_mut()
-            .ok_or(StoreError::Corrupt)?
-            .calls
-            .push(ToolCallRecord {
+        self.tool_entries += 1;
+        self.round_tool_entries += 1;
+        if self
+            .selected_round
+            .is_none_or(|i| Some(i) == self.round_count.checked_sub(1))
+        {
+            let round = self.rounds.last_mut().ok_or(StoreError::Corrupt)?;
+            round.calls.push(ToolCallRecord {
                 id: call.id,
                 name: call.tool,
                 args: call.args,
@@ -396,12 +433,13 @@ impl Projection {
                 result: result.compact.unwrap_or(live),
                 result_live: String::new(),
             });
+        }
         Ok(())
     }
     fn finish(&mut self, start: Offset, end: TurnEnd) -> Result<()> {
         if end.start != start
-            || end.totals.rounds != self.rounds.len()
-            || end.totals.tool_entries != self.rounds.iter().map(|r| r.calls.len()).sum::<usize>()
+            || end.totals.rounds != self.round_count
+            || end.totals.tool_entries != self.tool_entries
         {
             return Err(StoreError::Corrupt);
         }
@@ -428,7 +466,7 @@ impl Projection {
             _ if self.pending.is_empty() && send.is_none() => return None,
             _ => None,
         };
-        let completed = self.rounds.last().map_or(0, |r| r.calls.len());
+        let completed = self.round_tool_entries;
         let tools = self
             .pending
             .iter()
@@ -437,7 +475,7 @@ impl Projection {
                 tool: c.tool.clone(),
                 id: c.id.clone(),
                 turn: self.start.turn,
-                round: self.rounds.len(),
+                round: self.round_count,
                 position: completed + index,
                 args: crate::redact::truncate_utf8(
                     crate::redact::scrub_secrets(&c.args, secrets),

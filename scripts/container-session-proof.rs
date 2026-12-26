@@ -1,4 +1,4 @@
-//! Copy into the format-17 checkout's tests/ directory before running. See docs/session-storage.md.
+//! Copy into either checkout's tests/ directory before running. See docs/session-storage.md.
 #[path = "log_fixture/mod.rs"]
 mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore, STORE_VERSION};
@@ -39,7 +39,7 @@ fn run(binary: &Path, config: &Path, args: &[&str], status: i32) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-fn seed_format_17(config: &Path) {
+fn seed(config: &Path) {
     let id = SessionId::parse("local").unwrap();
     let store = SessionStore::load_at(&id, config).unwrap();
     let reserved = store.start_request(Some(1), None, "hello", config).unwrap();
@@ -59,7 +59,6 @@ fn seed_format_17(config: &Path) {
 
 #[test]
 fn old_local_replays_and_guest_is_not_a_local_session() {
-    assert_eq!(STORE_VERSION, 17);
     let old = Path::new(env!("CARGO_BIN_EXE_llxprt-code-rs"));
     let candidate = PathBuf::from(std::env::var_os("LLXPRT_CANDIDATE_BIN").unwrap());
     assert!(candidate.is_absolute());
@@ -79,29 +78,52 @@ fn old_local_replays_and_guest_is_not_a_local_session() {
         .to_string(),
     )
     .unwrap();
-    seed_format_17(&root);
+    seed(&root);
     let before = tree(&root);
-    for bin in [old, candidate.as_path()] {
-        let versions = run(bin, &root, &["--session-state-versions"], 0);
-        assert_eq!(versions, json!({"session_state_versions":[17]}));
-        let out = run(
-            bin,
-            &root,
-            &[
-                "--profile",
-                "offline",
-                "--session",
-                "local",
-                "--turn",
-                "1",
-                "-p",
-                "hello",
-            ],
-            0,
-        );
-        assert_eq!(out["replayed"], true);
-        assert_eq!(out["summary"], "saved");
-        assert_eq!(out["session_state_version"], 17);
+    let versions = ["--session-state-versions"];
+    assert_eq!(
+        run(old, &root, &versions, 0),
+        json!({"session_state_versions": [STORE_VERSION]})
+    );
+    assert_eq!(
+        run(&candidate, &root, &versions, 0),
+        json!({"session_state_versions": [18]})
+    );
+    assert!(matches!(STORE_VERSION, 17 | 18));
+    let same_format = STORE_VERSION == 18;
+
+    let replay_args = [
+        "--profile",
+        "offline",
+        "--session",
+        "local",
+        "--turn",
+        "1",
+        "-p",
+        "hello",
+    ];
+    let replay = run(old, &root, &replay_args, 0);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["summary"], "saved");
+    assert_eq!(replay["session_state_version"], STORE_VERSION);
+
+    if same_format {
+        let replay = run(&candidate, &root, &replay_args, 0);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["summary"], "saved");
+        assert_eq!(replay["session_state_version"], STORE_VERSION);
+    } else {
+        let declined = run(&candidate, &root, &replay_args, 4);
+        assert_eq!(declined["status"], "error");
+        assert_eq!(declined["session_state_version"], STORE_VERSION);
+        assert!(declined["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("No files were changed"));
+        assert_eq!(tree(&root), before);
+        let replay = run(old, &root, &replay_args, 0);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["summary"], "saved");
     }
     assert_eq!(tree(&root), before);
 
@@ -126,12 +148,16 @@ fn old_local_replays_and_guest_is_not_a_local_session() {
         "container-attach"
     );
     let before = tree(&root);
-    // The old executable must reject the *public name*, without any new flags.
+    // The peer executable must reject the public name without any new flags.
     assert_eq!(run(old, &root, &args, 4)["status"], "error");
     assert_eq!(
         run(&candidate, &root, &args, 4)["error"]["code"],
         "container-mismatch"
     );
+    if !same_format {
+        assert_eq!(tree(&root), before);
+        return;
+    }
     for name in ["local", "guest"] {
         let transcript = run(
             &candidate,

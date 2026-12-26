@@ -87,8 +87,8 @@ def live_turn(agent, env, engine, output, name, fixture, grants, label, prompt,
         argv += ["--max-tool-calls", str(budget)]
         raw = invoke(argv + ["-p", prompt], output, f"{label}-turn", expected=6 if label in DENIALS else 0)
         result = json.loads(raw)
-        if result.get("session_state_version") != 17:
-            raise MissionError("opened guest journal not identified as format 17")
+        if result.get("session_state_version") != 18:
+            raise MissionError("opened guest journal not identified as format 18")
         transcript = invoke([str(agent), "transcript", "--session", name,
                              "--turn", "1", "--json"], output, f"{label}-transcript")
         turn = json.loads(transcript)["turns"][0]

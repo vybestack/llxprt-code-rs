@@ -51,7 +51,8 @@ tar -xzf "$responses_archive" -C "$stage/tree/vendor"
   git add vendor
   git commit -qm baseline
   rm -rf vendor
-  cp -R "$root/vendor" vendor
+  # Running the vendored crates' own tests can leave build output in vendor/*/target.
+  rsync -a --exclude=target/ "$root/vendor/" vendor/
   git add -N vendor
   git diff HEAD --binary -- vendor >"$stage/SERDES-AI-0.2.6.patch"
 )

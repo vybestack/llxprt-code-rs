@@ -104,7 +104,7 @@ impl super::Turn<'_> {
                 &format!("calibrated request exceeds context limit {limit}; no request sent"), rounds),
             RoundFailure::StreamInterrupted(events) => self.dead(
                 store, reserved, "model",
-                &format!("responses SSE transport interrupted before terminal event; accumulated {events} stream events (partial response is not completion); 3 retries exhausted"),
+                &format!("model SSE transport interrupted before terminal event; accumulated {events} stream events (partial response is not completion); 3 retries exhausted"),
                 rounds,
             ),
             RoundFailure::RetryStore(error) => self.dead_coded(

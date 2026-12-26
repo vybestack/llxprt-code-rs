@@ -74,6 +74,42 @@ impl Emitter {
         })
     }
 
+    /// Provisional preview: emitted only while a round streams, never
+    /// persisted. Text requires `Emit::Text` (or `All`); thinking is
+    /// always enabled, matching the authoritative response path. The
+    /// frame is bounded so a long delta cannot overflow the wire cap.
+    pub(crate) fn preview(
+        &self,
+        turn: u32,
+        round: usize,
+        event: &crate::preview::PreviewEvent,
+        secrets: &[String],
+    ) -> std::io::Result<()> {
+        let (enabled, kind) = match event.field {
+            crate::preview::PreviewField::Text => (self.enabled(Emit::Text), "preview_text"),
+            crate::preview::PreviewField::Thinking => (true, "preview_thinking"),
+        };
+        if !enabled {
+            return Ok(());
+        }
+        let text = crate::redact::scrub_secrets(&event.text, secrets);
+        Self::write(json!({"type":kind,"turn":turn,"round":round,"text":text,
+            "start_byte":event.start_byte,"end_byte":event.end_byte,"provisional":true}))?;
+        Ok(())
+    }
+
+    /// Retract all provisional previews for a failed/interrupted try.
+    pub(crate) fn preview_reset(&self, turn: u32, round: usize) -> std::io::Result<()> {
+        Self::write(json!({"type":"preview_reset","turn":turn,"round":round}))?;
+        Ok(())
+    }
+
+    /// The authoritative response replaces provisional previews exactly once.
+    pub(crate) fn preview_commit(&self, turn: u32, round: usize) -> std::io::Result<()> {
+        Self::write(json!({"type":"preview_commit","turn":turn,"round":round}))?;
+        Ok(())
+    }
+
     pub(crate) fn response(
         &mut self,
         turn: u32,

@@ -2,7 +2,7 @@ use super::{CodingAgent, OutputCaps};
 
 /// Build the coding-agent system prompt.
 ///
-/// Cache invariant: this head depends only on immutable session configuration.
+/// The head stays byte-stable within a configuration. A policy change needs a checkpoint.
 /// Never include timestamps, request IDs, remaining budgets, or per-round data.
 /// The compiled HTTP prefix tests guard this together with tool serialization.
 pub fn coding_system_prompt(
@@ -11,7 +11,33 @@ pub fn coding_system_prompt(
     shell_on: bool,
     tool_budget: Option<usize>,
 ) -> String {
-    let shell_note = if shell_on {
+    agent_prompt(cwd, reasoning, shell_on, tool_budget).text
+}
+
+pub(super) const AGENT_INTRO: &str = "You are a coding agent working in ";
+
+pub(crate) struct AgentPrompt {
+    pub text: String,
+    policy_end: usize,
+}
+
+impl AgentPrompt {
+    /// Retain the exact cached head across restarts with the same permissions,
+    /// even if a later turn uses a different nonzero call limit.
+    pub(super) fn same_policy(&self, saved: &str) -> bool {
+        saved.starts_with(&self.text[..self.policy_end])
+    }
+}
+
+pub(crate) fn agent_prompt(
+    cwd: &std::path::Path,
+    reasoning: &str,
+    shell_on: bool,
+    tool_budget: Option<usize>,
+) -> AgentPrompt {
+    let shell_note = if tool_budget == Some(0) {
+        "Tools are disabled for this discussion; answer from the conversation only and do not call any tool."
+    } else if shell_on {
         "You may run shells and install nothing outside the workspace. Shell commands run with the general user's privileges and can execute arbitrary code, so keep every command confined to this project and never exfiltrate data.
 
 Explicit one-command missions: when the user says to run exactly one named shell command and stop without exploration, call only run_shell_command with that command unchanged. Do not read or inspect scripts first, including ignored tmp/ scripts or CTXDIGEST handles, and do not call any other tool. If you cannot comply within the existing permissions and safety rules, refuse without exploratory tool calls. The runtime enforces the single-command boundary and stops after its result.
@@ -31,10 +57,11 @@ Git worktree safety: worktree creation requires confirmed terminal success; a ti
         ),
         None => "\nTool budget: no fixed tool-call limit this task (round and size caps still apply).".to_string(),
     };
-    format!(
-        "You are a coding agent working in {}.\n{shell_note}{reasoning_note}{budget_note}",
-        cwd.display()
-    )
+    let mut text = format!("{AGENT_INTRO}{}.\n{shell_note}", cwd.display());
+    let policy_end = text.len();
+    text.push_str(&reasoning_note);
+    text.push_str(&budget_note);
+    AgentPrompt { text, policy_end }
 }
 
 /// The per-turn round-limit diagnostic. The loop enforces its **effective** round cap
@@ -45,6 +72,12 @@ pub fn round_limit_message(max_rounds: usize) -> String {
 }
 
 impl super::CodingAgent {
+    /// Discussion turns: advertise no tools and refuse every call at execution.
+    pub fn with_tools_disabled(mut self, disabled: bool) -> Self {
+        self.tools_disabled = disabled;
+        self
+    }
+
     pub fn with_unattended(mut self, unattended: bool) -> Self {
         self.unattended = unattended;
         self

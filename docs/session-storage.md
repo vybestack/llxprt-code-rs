@@ -1,4 +1,4 @@
-# Session storage format 17
+# Session storage format 18
 
 A session has one encrypted, append-only log per generation. Every generation
 stays on disk, unchanged, after a compression. For example, after one
@@ -17,11 +17,21 @@ read the session. When a log already exists, a missing key is an error. The
 writer does not silently generate a replacement.
 
 Use `llxprt-code-rs --session-state-versions` to check support without opening
-a session. This build reads and writes only format 17. It refuses an existing
+a session. This build reads and writes only format 18. It refuses an existing
 session directory before creating a key or repairing a log. Use a matching
 build to read older sessions, or start a fresh session under another name.
 There is no conversion on open. The envelope's `session_dir` remains the
 logical path `<config>/code-rs-sessions/demo`; the CLI does not create it.
+
+## Tool permissions on resume
+
+When the user changes tool permissions, the worker records a `SystemHead`
+policy change and the replacement system message before the first send.
+The selected branch inherits the latest such message on its parent chain.
+It keeps the other messages, including compression summaries and tool results,
+and starts a new cache epoch. A change to the nonzero call limit alone keeps
+the existing instructions. Reading a history page or estimating a draft never
+publishes a change.
 
 ## Discovery and ownership
 
@@ -54,7 +64,7 @@ integers. Each file begins with this 64-byte header:
 | Byte offsets, inclusive | Contents |
 | --- | --- |
 | 0..7 | ASCII `LLXSLOG` and a zero byte |
-| 8..9 | Version 17 (`u16`) |
+| 8..9 | Version 18 (`u16`) |
 | 10..15 | Zero |
 | 16..31 | Random 16-byte file salt |
 | 32..39 | File generation (`u64`, nonzero) |
@@ -74,7 +84,7 @@ length. There is no padding between frames.
 | 16..27 | Random 12-byte nonce |
 | Next `N` | Encrypted JSON body |
 | Next 16 | AES-256-GCM authentication tag |
-| Last 8 | `N` again (`u32`), then ASCII `SL17` |
+| Last 8 | `N` again (`u32`), then ASCII `SL18` |
 
 The repeated length and magic allow a backward walk from the end. A nonzero
 back link points to an earlier record in the same file. For example, a
@@ -82,7 +92,7 @@ back link points to an earlier record in the same file. For example, a
 The physical authentication chain always follows append order, across branches.
 
 [Key derivation](../src/session/log_file/key.rs) uses HKDF-SHA256 with the
-32-byte user key, the file salt and the info bytes `llxprt/session-log/v17`
+32-byte user key, the file salt and the info bytes `llxprt/session-log/v18`
 followed by a zero byte and the session name. Each record gets a new OS-random
 nonce. [The codec](../src/session/log_file/frame.rs) authenticates the file
 header, record header, absolute record offset (`u64`) and preceding physical
@@ -128,7 +138,7 @@ sanitized evidence in the admission because the message contains only a stub.
 The host reserves the first generation path as a private directory for a
 container session. For session `review`, `review.0001.log/binding.json` names
 the environment and generation. The directory contains its own
-`code-rs-sessions` store. Both execution modes use the format 17 journal.
+`code-rs-sessions` store. Both execution modes use the format 18 journal.
 Local sessions keep their original paths and keys. A client without container
 support cannot open a directory as a writable generation file.
 
@@ -136,25 +146,29 @@ Keep the whole directory when backing up a container session. An incomplete
 claim or an unreadable binding stops the turn. Transcript and verify resolve
 the private journal without consulting the container runtime.
 
-### Check compatibility with the pre-container client
+### Check compatibility with the pre-container clients
 
-Run these commands from the repository root with the locked dependencies for
-both revisions cached. Put the old source outside the current Cargo workspace.
+Run from the repository root. Set `PROOF_DIR` to a fresh absolute directory
+outside the workspace with room for both archived sources and their builds.
 
 ```sh
-cargo build --offline --locked --bin llxprt-code-rs
-export LLXPRT_CANDIDATE_BIN="$PWD/target/debug/llxprt-code-rs"
-old=$(mktemp -d)
-git archive d53396ca3722ff1eda3b4d65ab1ebce3e2558caa | tar -x -C "$old"
-cp scripts/container-session-proof.rs "$old/tests/container_session_proof.rs"
-(cd "$old" && cargo test --offline --locked --test container_session_proof -- --nocapture)
+set -eu
+mkdir -p "${PROOF_DIR:?set PROOF_DIR}"
+cargo build --offline --locked --bin llxprt-code-rs --target-dir "$PROOF_DIR/candidate"
+export LLXPRT_CANDIDATE_BIN="$PROOF_DIR/candidate/debug/llxprt-code-rs"
+for rev in f186f6cfa91126370898fc49b0264e37add6c00c d53396ca3722ff1eda3b4d65ab1ebce3e2558caa; do
+  old="$PROOF_DIR/$rev"
+  mkdir "$old"
+  git archive "$rev" | tar -x -C "$old"
+  cp scripts/container-session-proof.rs "$old/tests/container_session_proof.rs"
+  (cd "$old" && cargo test --offline --locked --target-dir "$old/target" --test container_session_proof)
+done
 ```
 
-The archived store writes a completed local turn from fixed input. Both clients
-must replay it without changing the files. The candidate then reserves a guest
-session and fails to attach to an absent target. Both clients must refuse a
-local turn on that name without changing the journal. The candidate must also
-render and verify both sessions without a runtime or model.
+The format 18 client and the candidate must replay the same local turn. Neither
+may append a local turn to a container session. The format 17 client writes a
+separate journal. The candidate must refuse it without changing any files,
+and the format 17 client must still be able to replay it.
 
 ## When a turn becomes durable
 

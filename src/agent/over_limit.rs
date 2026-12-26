@@ -99,7 +99,22 @@ impl super::Turn<'_> {
                 collect_bounded(&pin, COLLECT_BUDGET).map_err(AgentError::from_store)?,
             )
         };
+        let policy_changed = !reserved.history.is_empty()
+            && history
+                .refresh_system(&self.system_prompt())
+                .map_err(AgentError::from_store)?;
         let tools = crate::tools::tool_specs(self.allow_shell);
+        if policy_changed {
+            let requests = history.requests().map_err(AgentError::from_store)?;
+            store
+                .checkpoint_system(reserved, &requests[0])
+                .map_err(AgentError::from_store)?;
+            self.baseline.borrow_mut().take();
+            self.baseline_restored.set(true);
+            self.checkpoint_pending.set(Some(
+                crate::context_policy::cache::CutTrigger::ExplicitRequest,
+            ));
+        }
         if self.checkpoint_requested && !self.needs_compression(&history, &tools) {
             self.cut(
                 store,

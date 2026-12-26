@@ -29,7 +29,7 @@ fn inventory(home: &Path, generation: u64) {
             continue;
         }
         let bytes = fs::read(entry.path()).unwrap();
-        assert_eq!(&bytes[..10], b"LLXSLOG\0\x11\0");
+        assert_eq!(&bytes[..10], b"LLXSLOG\0\x12\0");
         let n = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
         assert_eq!(
             entry.file_name().to_str().unwrap(),
@@ -43,7 +43,7 @@ fn inventory(home: &Path, generation: u64) {
             let end = pos + 52 + len;
             assert!(end <= bytes.len());
             assert_eq!(bytes[pos..pos + 4], bytes[end - 8..end - 4]);
-            assert_eq!(&bytes[end - 4..end], b"SL17");
+            assert_eq!(&bytes[end - 4..end], b"SL18");
             records += 1;
             payload += len;
             pos = end;

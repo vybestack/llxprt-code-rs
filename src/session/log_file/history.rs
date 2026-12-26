@@ -84,6 +84,7 @@ impl Store {
         let tip = self.history_tip(request)?;
         let known = self.pinned.borrow().chain.clone();
         let mut base = None;
+        let mut replacement = None;
         let mut offsets = Vec::new();
         let mut encoded_bytes = 0usize;
         let mut next = Some(tip);
@@ -118,6 +119,19 @@ impl Store {
                     encoded_bytes = encoded_bytes.saturating_add(frame.body.len());
                     offsets.push(pos)
                 }
+                RecordKind::Policy
+                    if matches!(
+                        super::policy::Delta::decode(&frame)?,
+                        super::policy::Delta::SystemHead { .. }
+                    ) =>
+                {
+                    // Walking backwards, the replacement message follows its marker.
+                    // Only the newest marker in this lineage supplies the system head.
+                    let head = offsets.pop().ok_or(StoreError::Corrupt)?;
+                    replacement.get_or_insert(head);
+                    encoded_bytes =
+                        encoded_bytes.saturating_sub(self.history_record(head)?.body.len());
+                }
                 RecordKind::Head => return Err(StoreError::Corrupt),
                 _ => (),
             }
@@ -132,9 +146,7 @@ impl Store {
             offsets.splice(0..0, chain.offsets.iter().copied());
             encoded_bytes = encoded_bytes.saturating_add(chain.encoded_bytes);
         }
-        if checked < 2 {
-            self.project_late_system(&mut offsets)?;
-        }
+        encoded_bytes = self.project_head(&mut offsets, checked, replacement, encoded_bytes)?;
         if base.is_none_or(|chain| chain.tip != tip) {
             self.pinned.borrow_mut().chain = Some(Arc::new(Chain {
                 start: request.start,
@@ -148,6 +160,25 @@ impl Store {
             offsets,
             encoded_bytes,
         })
+    }
+    fn project_head(
+        &self,
+        offsets: &mut [Offset],
+        checked: usize,
+        replacement: Option<Offset>,
+        mut encoded_bytes: usize,
+    ) -> Result<usize> {
+        if checked < 2 {
+            self.project_late_system(offsets)?;
+        }
+        if let Some(head) = replacement {
+            let first = offsets.first_mut().ok_or(StoreError::Corrupt)?;
+            encoded_bytes = encoded_bytes
+                .saturating_sub(self.history_record(*first)?.body.len())
+                .saturating_add(self.history_record(head)?.body.len());
+            *first = head;
+        }
+        Ok(encoded_bytes)
     }
     // A late-bound system message physically follows the root prompt.
     // Project it first for all consumers, including inherited prefixes.

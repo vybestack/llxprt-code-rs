@@ -1,0 +1,190 @@
+//! Composes one frame from state. The real terminal and the memory
+//! driver both paint through here.
+
+mod panels;
+mod status;
+mod worktrees;
+
+use crate::chat::queue_render::QueueDrawerView;
+use crate::chat::state::AppState;
+use crate::host::registry::Registry;
+use crate::terminal::Collecting;
+use crate::ui::grid::{Grid, Rect, Style};
+use crate::ui::layout::shell_split;
+use crate::ui::view::View;
+
+const COMPOSER_ROWS: u16 = 3;
+const PROMPT_COLUMNS: u16 = 2;
+
+/// Paint a frame and record the body size and click targets the reader
+/// navigates against.
+pub fn render(
+    state: &mut AppState,
+    registry: &Registry,
+    width: u16,
+    height: u16,
+    frame_no: u64,
+) -> Grid {
+    let mut grid = Grid::new(width, height, frame_no);
+    let area = Rect::full(width, height);
+    grid.fill(area, state.theme.background());
+    let bar = status::bar(state, width, height);
+    let (_, composer, status) = shell_split(area, COMPOSER_ROWS, bar.len() as u16);
+    grid.draw_text(0, 0, title(state), state.theme.accent(), width);
+
+    let notices = notices(state);
+    let queue_rows = queue_rows(state);
+    let footer = queue_rows + notices.len() as u16;
+    let bottom = composer.y.saturating_sub(footer);
+    let body = Rect::new(0, 1, width, bottom.saturating_sub(1));
+    let reader = &mut state.chat.reader;
+    reader.formatter = registry.formatters.get(reader.view.format).cloned();
+    reader.width = body.width;
+    reader.height = body.height;
+    reader.hits.clear();
+    if state.chat.panel_stack.is_empty() {
+        let hits = crate::reader::paint::paint(reader, body, &state.theme, &mut grid);
+        state.chat.reader.hits = hits;
+    }
+    if queue_rows > 0 {
+        let queue = Rect::new(0, bottom, width, queue_rows);
+        QueueDrawerView
+            .render(&state.chat, queue, &state.theme)
+            .paint(&mut grid, &state.theme);
+    }
+    for (i, (text, style)) in notices.iter().enumerate() {
+        let y = bottom + queue_rows + i as u16;
+        grid.draw_text(0, y, text, *style, width);
+    }
+    paint_composer(&mut grid, state, composer);
+    for (i, row) in bar.iter().take(usize::from(status.height)).enumerate() {
+        grid.draw_text(0, status.y + i as u16, row, state.theme.dim(), width);
+    }
+    if !state.chat.panel_stack.is_empty() {
+        panels::paint(&mut grid, state, registry);
+        // The panel may cover the row the notice was painted on.
+        if let (None, Some(notice)) = (&grid.flow, &state.chat.notice) {
+            let row = Rect::new(0, composer.y.saturating_sub(1), width, 1);
+            grid.fill(row, state.theme.background());
+            grid.draw_text(0, row.y, notice, state.theme.selection_text(), width);
+        }
+    }
+    grid
+}
+
+fn title(state: &AppState) -> String {
+    let mut title = "llxprt".to_owned();
+    if let Some(turn) = &state.chat.running {
+        if turn.tools != state.chat.tools {
+            title.push_str(&format!(
+                " · running {} · next {}",
+                turn.tools.status(),
+                state.chat.tools.status()
+            ));
+        } else {
+            title.push_str(&format!(" · {}", turn.tools.status()));
+        }
+    } else if state.chat.tools != crate::bridge::ToolsPolicy::None {
+        title.push_str(&format!(" · {}", state.chat.tools.status()));
+    }
+    title.push_str(&format!("  {} · {}", state.profile, state.theme.id));
+    if let Some(session) = &state.chat.session_id {
+        title.push_str(&format!(" · {session}"));
+    }
+    if state.chat.mouse_capture {
+        title.push_str(" · mouse captured");
+    }
+    if state.chat.running.is_some() {
+        title.push_str(" · running · Ctrl+C cancel");
+    } else {
+        let palette = state.bindings.keys("palette").unwrap_or_default();
+        title.push_str(&format!(" · {palette} · Ctrl+C quit"));
+    }
+    title
+}
+
+fn paste_progress(paste: Collecting) -> String {
+    // The instruction comes first: a narrow screen cuts the count.
+    let lead = match (paste.safe, paste.discarding) {
+        (true, false) => "Safe paste: paste, then Ctrl+D twice",
+        (true, true) => "Oversized paste: Ctrl+D twice discards",
+        (false, false) => "Receiving paste: Ctrl+D twice if stuck",
+        (false, true) => "Oversized paste: it will be discarded",
+    };
+    format!("{lead} ({} B)", paste.bytes)
+}
+
+fn notices(state: &AppState) -> Vec<(String, Style)> {
+    let mut notices = Vec::new();
+    let view = &state.chat.reader.view;
+    if view.new_output && view.anchor.is_some() {
+        notices.push((
+            "New output [Ctrl+End]".to_owned(),
+            state.theme.selection_text(),
+        ));
+    }
+    let waiting = state.chat.running.is_some()
+        && state
+            .chat
+            .reader
+            .doc
+            .live
+            .as_ref()
+            .is_some_and(|live| live.rounds.is_empty());
+    if waiting {
+        notices.push(("waiting…".to_string(), state.theme.dim()));
+    }
+    if let Some(warning) = state.chat.live_warnings.last() {
+        notices.push((format!("warning: {warning}"), state.theme.error()));
+    }
+    if let Some(error) = &state.chat.error {
+        notices.push((format!("Error: {error}"), state.theme.error()));
+    }
+    if let Some(notice) = &state.chat.notice {
+        notices.push((notice.clone(), state.theme.accent()));
+    }
+    if let Some(paste) = state.chat.collecting {
+        notices.push((paste_progress(paste), state.theme.selection_text()));
+    }
+    notices
+}
+
+/// A paused queue stays indicated even when folded.
+fn queue_rows(state: &AppState) -> u16 {
+    let chat = &state.chat;
+    if chat.queue.is_empty() && !chat.queue_paused {
+        0
+    } else if chat.queue_open {
+        (chat.queue.len() + 1).min(4) as u16
+    } else {
+        1
+    }
+}
+
+fn paint_composer(grid: &mut Grid, state: &AppState, composer: Rect) {
+    let editor = &state.chat.editor;
+    let width = composer.width.saturating_sub(PROMPT_COLUMNS);
+    let (col, row) = editor.caret_position(width);
+    let first = row.saturating_sub(composer.height.saturating_sub(1));
+    let lines = editor.wrapped_lines(width);
+    let text = if editor.selection.is_some() {
+        state.theme.selection_text()
+    } else {
+        state.theme.text()
+    };
+    for (i, (line, _)) in lines.iter().skip(usize::from(first)).enumerate() {
+        let y = composer.y + i as u16;
+        if y >= composer.bottom() {
+            break;
+        }
+        grid.draw_text(PROMPT_COLUMNS, y, line, text, width);
+    }
+    let marker = if state.chat.reader.view.focused {
+        state.theme.dim()
+    } else {
+        state.theme.accent()
+    };
+    grid.draw_text(0, composer.y, ">", marker, 1);
+    grid.cursor = (PROMPT_COLUMNS + col, composer.y + row - first);
+    grid.cursor_visible = !state.chat.reader.view.focused;
+}

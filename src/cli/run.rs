@@ -1,6 +1,7 @@
 mod telemetry_output;
 use super::*;
 use crate::agent::container;
+use crate::session::ReservedRequest;
 use std::path::{Path, PathBuf};
 
 /// Maps a digest-size-floor failure to its CLI boundary error (issue 125): a tightening
@@ -34,6 +35,21 @@ pub fn run_guarded(
     profiler: Option<crate::memory_profile::Profiler>,
     guard: &mut RunGuard,
 ) -> Result<RunOutcome, AppError> {
+    run_inner(args, profiler, guard, false)
+}
+
+/// Discussion turn via the `ui` protocol: same path as a normal run,
+/// with the no-tools policy applied at agent construction.
+pub fn run_discussion(args: Args) -> Result<RunOutcome, AppError> {
+    run_inner(args, None, &mut RunGuard::default(), true)
+}
+
+fn run_inner(
+    args: Args,
+    profiler: Option<crate::memory_profile::Profiler>,
+    guard: &mut RunGuard,
+    force_no_tools: bool,
+) -> Result<RunOutcome, AppError> {
     *guard = RunGuard::default();
     let config_home = crate::config::ConfigHomeRoot::discover()
         .map_err(|error| AppError::new(Code::Config, "config-home", error))?;
@@ -61,12 +77,11 @@ pub fn run_guarded(
     // Resolve every settings layer before production dependencies can read credentials.
     let settings = resolve_settings_in(&args, config_home.as_path())?;
     let dependencies = RuntimeDependencies::production(config_home, args.localoauth, true);
-    let mut profile = resolve_run_profile(&args, settings.paths.config_root.value.as_path())?;
-    apply_runtime_settings(&mut profile, &settings)?;
+    let profile = turn_profile(&args, &settings)?;
     profile_event(&profiler, "profile_parsed", Default::default())?;
     let (constructed, summarizer) =
         construct_backends(&args, &profile, &session_id, &dependencies, &settings)?;
-    let agent = build_agent(
+    let mut agent = build_agent(
         &args,
         &profile,
         &settings,
@@ -76,6 +91,9 @@ pub fn run_guarded(
     )?
     .with_compression(profile.ephemeral.compression.threshold, summarizer)
     .with_cache_output(cache_output);
+    if force_no_tools {
+        agent = agent.with_tools_disabled(true).with_max_tool_calls(Some(0));
+    }
     let target = SessionTarget {
         config: dependencies.config_home().as_path(),
         id: &session_id,
@@ -169,33 +187,12 @@ fn run_request(request: RunRequest<'_>) -> Result<RunOutcome, AppError> {
     store
         .set_digest_size_floor(resolved_digest_size_floor(settings)?)
         .map_err(digest_floor_error)?;
-    let _ = store.take_profile_metrics();
-    let reserved = store
-        .start_request_with_workspace(
-            args.turn,
-            args.branch.as_deref(),
-            &prompt,
-            &cwd,
-            agent.workspace_cap(),
-        )
-        .map_err(|error| reservation_error(store, error))?;
+    let reserved = reserve(store, &args, &prompt, &cwd, &agent, &profiler)?;
     if args.container.is_some() && !attached && !reserved.replay {
         return Err(namespace::error(container::ContainerError::Mismatch(
             "journal selection changed".into(),
         )));
     }
-    let metrics = store.take_profile_metrics();
-    profile_event(
-        &profiler,
-        "reservation_complete",
-        crate::memory_profile::EventData {
-            branch_count: store.profile_branch_count(),
-            round_count: Some(0),
-            session_slot_input_bytes: Some(metrics.input_bytes),
-            session_slot_output_bytes: Some(metrics.output_bytes),
-            ..Default::default()
-        },
-    )?;
     let output_caps = agent.output_caps();
     let result = agent.run(store, &reserved).map_err(agent_error);
     let run = publish_telemetry(telemetry_output, result)?;
@@ -205,6 +202,54 @@ fn run_request(request: RunRequest<'_>) -> Result<RunOutcome, AppError> {
         run,
         output_caps,
     })
+}
+
+fn reserve(
+    store: &SessionStore,
+    args: &Args,
+    prompt: &str,
+    cwd: &std::path::Path,
+    agent: &CodingAgent,
+    profiler: &Option<crate::memory_profile::Profiler>,
+) -> Result<ReservedRequest, AppError> {
+    let _ = store.take_profile_metrics();
+    let reserved = store
+        .start_request_with_workspace(
+            args.turn,
+            args.branch.as_deref(),
+            prompt,
+            cwd,
+            agent.workspace_cap(),
+        )
+        .map_err(|error| reservation_error(store, error))?;
+    let metrics = store.take_profile_metrics();
+    profile_event(
+        profiler,
+        "reservation_complete",
+        crate::memory_profile::EventData {
+            branch_count: store.profile_branch_count(),
+            round_count: Some(0),
+            session_slot_input_bytes: Some(metrics.input_bytes),
+            session_slot_output_bytes: Some(metrics.output_bytes),
+            ..Default::default()
+        },
+    )?;
+    Ok(reserved)
+}
+
+/// The profile a turn runs under, after every settings layer.
+pub(crate) fn turn_profile(args: &Args, settings: &Settings) -> Result<Profile, AppError> {
+    let mut profile = resolve_run_profile(args, settings.paths.config_root.value.as_path())?;
+    apply_runtime_settings(&mut profile, settings)?;
+    // A UI turn carries a resolved snapshot: apply it after the
+    // runtime-settings pass so env/user-file layers cannot redirect
+    // it, preserving only the resolved request timeout.
+    if let Some(pinned) = &args.ui_pinned_profile {
+        let timeout = profile.ephemeral.timeout_ms;
+        profile = pinned.clone();
+        profile.ephemeral.timeout_ms = timeout;
+    }
+    Ok(profile)
 }
 
 fn resolve_session_id(args: &Args) -> Result<SessionId, AppError> {

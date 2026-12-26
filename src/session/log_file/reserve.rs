@@ -227,6 +227,49 @@ impl Store {
         }
         Ok(end)
     }
+    pub(crate) fn project_request(
+        &self,
+        branch: Option<&str>,
+        prompt: &str,
+    ) -> Result<(Request, Vec<HistoryTurn>)> {
+        let parent = match branch {
+            Some(label) => Some(self.branch_end(label)?),
+            None => self.head.latest_completed,
+        };
+        let salt = self.file_salt()?;
+        let mut request = match parent {
+            Some(pos) => {
+                let c = self.completed(pos)?;
+                Request {
+                    branch_id: format!("b{}", self.head.next_branch_seq),
+                    turn: c.start.turn.checked_add(1).ok_or(StoreError::Limit)?,
+                    attempt: 1,
+                    replay: false,
+                    retry: false,
+                    round_count: 0,
+                    summary: String::new(),
+                    prompt: prompt.into(),
+                    start: c.end.start,
+                    end: Some(c.offset),
+                    file_salt: salt,
+                }
+            }
+            None => {
+                let mut request = Request::draft(prompt);
+                request.file_salt = salt;
+                request
+            }
+        };
+        if let Some(latest) = self.head.latest_completed {
+            let child = self.completed(latest)?;
+            if child.start.parent == parent && child.start.prompt == prompt {
+                request.replay = true;
+            }
+        }
+        let history = self.prior_turns_from(parent, salt)?;
+        Ok((request, history))
+    }
+
     // Only explicit selection scans physical headers. Authenticate candidate starts
     // and the selected end, never decode unrelated reply or message bodies.
     pub(super) fn branch_bounds(&self, label: &str) -> Result<(Offset, Option<Offset>)> {
@@ -263,7 +306,14 @@ impl Store {
         if r.replay {
             return Ok(Vec::new());
         }
-        let mut parent = self.current(r)?.parent;
+        self.prior_turns_from(self.current(r)?.parent, r.file_salt)
+    }
+
+    fn prior_turns_from(
+        &self,
+        mut parent: Option<Offset>,
+        file_salt: [u8; 16],
+    ) -> Result<Vec<HistoryTurn>> {
         let mut turns = Vec::new();
         while let Some(pos) = parent {
             let c = self.completed(pos)?;
@@ -282,7 +332,7 @@ impl Store {
                 assistant_bytes: t.assistant_bytes,
                 argument_bytes: t.argument_bytes,
                 result_bytes: t.result_bytes,
-                file_salt: r.file_salt,
+                file_salt,
                 start: c.end.start,
                 end: pos,
             });

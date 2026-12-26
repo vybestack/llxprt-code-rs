@@ -71,6 +71,22 @@ impl LockedStore {
         Ok(Some(bytes))
     }
 
+    pub(super) fn remove(&self) -> Result<bool, CredentialError> {
+        match open_file(&self.dir, TOKEN, libc::O_RDONLY, 0) {
+            Ok(file) => validate_file(&file)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(failure("cannot inspect token file; symlinks are refused")),
+        }
+        self.dir
+            .remove_file(TOKEN)
+            .map_err(|_| failure("cannot remove token file"))?;
+        self.dir
+            .open_file(".")
+            .and_then(|file| file.sync_all())
+            .map_err(|_| failure("cannot sync OAuth directory after logout"))?;
+        Ok(true)
+    }
+
     pub(super) fn write(&self, bytes: &[u8]) -> Result<(), CredentialError> {
         if bytes.len() > MAX_BYTES {
             return Err(failure("token file exceeds the byte limit"));
@@ -107,6 +123,47 @@ impl LockedStore {
     }
 }
 
+pub(super) fn presence(root: &Path) -> Result<bool, CredentialError> {
+    let root = open_existing_root(root)?;
+    let dir = match root.sub_dir("oauth") {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(failure("OAuth directory must not be a symlink")),
+    };
+    validate_directory(&dir, true)?;
+    match open_file(&dir, TOKEN, libc::O_RDONLY, 0) {
+        Ok(file) => {
+            validate_file(&file)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(failure("cannot inspect token file; symlinks are refused")),
+    }
+}
+
+fn open_existing_root(path: &Path) -> Result<openat::Dir, CredentialError> {
+    if !path.is_absolute() {
+        return Err(failure("configuration root must be absolute"));
+    }
+    let mut dir = openat::Dir::open("/").map_err(|_| failure("cannot open filesystem root"))?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                dir = dir.sub_dir(name).map_err(|_| {
+                    failure("configuration path must exist and contain no symlinks")
+                })?;
+            }
+            _ => {
+                return Err(failure(
+                    "configuration path must not contain parent components",
+                ));
+            }
+        }
+    }
+    Ok(dir)
+}
+
 fn open_root(path: &Path) -> Result<openat::Dir, CredentialError> {
     if !path.is_absolute() {
         return Err(failure("configuration root must be absolute"));
@@ -128,7 +185,7 @@ fn open_root(path: &Path) -> Result<openat::Dir, CredentialError> {
             _ => {
                 return Err(failure(
                     "configuration path must not contain parent components",
-                ))
+                ));
             }
         }
     }
@@ -161,7 +218,9 @@ fn validate_file(file: &File) -> Result<(), CredentialError> {
         || metadata.mode() & 0o7777 != 0o600
         || metadata.nlink() != 1
     {
-        return Err(failure("OAuth files must be single-link regular files owned by the current user with mode 0600"));
+        return Err(failure(
+            "OAuth files must be single-link regular files owned by the current user with mode 0600",
+        ));
     }
     Ok(())
 }
