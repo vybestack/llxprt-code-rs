@@ -421,3 +421,43 @@ fn format_v11_with_a_sent_prefix_is_refused_without_changing_anything() {
         );
     }
 }
+
+/// A local session written by the stock format-15 binary, before the execution
+/// binding was part of the format.
+#[test]
+fn format_v15_is_refused_without_changing_anything() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let sessions = root.path().join("code-rs-sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (name, bytes) in [
+        (
+            ".key",
+            &include_bytes!("fixtures/session-v15/key.fixture")[..],
+        ),
+        (
+            "pre.0001.log",
+            &include_bytes!("fixtures/session-v15/pre.0001.log.fixture")[..],
+        ),
+    ] {
+        let target = sessions.join(name);
+        std::fs::write(&target, bytes).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let before = exact_tree(root.path());
+    let refusal = "Session uses storage format 15, but this build supports only format 18. Start a new session or use a format-15 build to open this session. No files were changed.";
+    let id = SessionId::parse("pre").unwrap();
+    for error in [
+        SessionStore::load_at(&id, root.path()).err(),
+        SessionStore::read_transcript_at(&id, root.path()).err(),
+    ] {
+        assert_eq!(error.expect("format 15 accepted").to_string(), refusal);
+    }
+    let output = bin(root.path())
+        .args(["verify", "--session", "pre"])
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(exact_tree(root.path()), before);
+}

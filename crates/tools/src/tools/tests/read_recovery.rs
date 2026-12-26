@@ -21,6 +21,8 @@ fn cfg_floor(root: &std::path::Path, floor: usize) -> ToolConfig {
                 maximum: Some(Duration::from_secs(60)),
             },
             allow_shell: false,
+
+            guest_env: Vec::new(),
         },
     }
 }
@@ -338,7 +340,7 @@ fn read_file_total_is_bounded_including_frame() {
     let c = ToolConfig {
         ws,
         max_output_bytes: 8192,
-        digest_size_floor: crate::context_ingress::filter::DEFAULT_DIGEST_SIZE_FLOOR,
+        digest_size_floor: crate::limits::DEFAULT_DIGEST_SIZE_FLOOR,
         shell: ShellConfig {
             max_shell_output: 64 * 1024,
             timeouts: crate::tools::ShellTimeoutPolicy {
@@ -346,6 +348,8 @@ fn read_file_total_is_bounded_including_frame() {
                 maximum: Some(Duration::from_secs(30)),
             },
             allow_shell: false,
+
+            guest_env: Vec::new(),
         },
     };
     let (ok, body) = execute_tool(d.path(), "read_file", json!({"path": "big.txt"}), &c);

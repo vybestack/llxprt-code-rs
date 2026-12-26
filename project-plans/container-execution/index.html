@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Design manual for persistent container execution in llxprt-code-rs: architecture, v1 specification, and user guide. A designed feature, not shipped.">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<title>Persistent container execution: design manual</title>
+<style>
+:root{
+  --paper:#242628; --paper2:#2e3033; --card:#2b2d30; --ink:#e8e9ea; --ink2:#b8bdbf;
+  --line:#424549; --line2:#5a5e62;
+  --teal:#4cc2b3; --teal-d:#5fd0c0; --teal-t:#1d3431;
+  --amber:#e8b95c; --amber-t:#38321f;
+  --rose:#f0889a; --rose-t:#3d252c;
+  --violet:#b9a6e8; --violet-t:#2e2a40;
+  --code-bg:#1e2022; --code-line:#45484c;
+  --serif:"Iowan Old Style","Charter",Georgia,"Times New Roman",serif;
+  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --top:60px; --side:288px; --measure:72ch;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.65 var(--serif);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+::selection{background:#3f4b4a}
+a{color:var(--teal-d);text-decoration-thickness:1px;text-underline-offset:3px}
+a:hover{color:var(--rose)}
+a.ext::after{content:" \2197";font-size:.82em}
+h1,h2,h3{font-family:var(--serif);line-height:1.15;letter-spacing:-.01em;color:var(--ink)}
+p{margin:0 0 1em}
+code{font:0.86em/1.5 var(--mono);background:var(--code-bg);border:1px solid var(--code-line);border-radius:5px;padding:.08em .32em;overflow-wrap:anywhere}
+strong{font-weight:700}
+/* top bar */
+.topbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;gap:16px;padding:0 20px;height:var(--top);background:rgba(43,45,48,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.topbar .brand{font:700 15px/1 var(--sans);letter-spacing:.02em;white-space:nowrap}
+.topbar .brand span{color:var(--teal)}
+.topbar nav{display:flex;gap:4px;margin-left:auto}
+.topbar nav a{font:600 13px/1 var(--sans);padding:8px 10px;border-radius:999px;text-decoration:none;color:var(--ink2)}
+.topbar nav a:hover{background:var(--paper2);color:var(--ink)}
+.pill{font:700 11px/1 var(--sans);letter-spacing:.08em;text-transform:uppercase;padding:6px 10px;border-radius:999px;background:var(--amber-t);color:var(--amber);border:1px solid #6b5d37;white-space:nowrap}
+.printbtn{font:600 13px/1 var(--sans);border:1px solid var(--line2);background:var(--card);border-radius:999px;padding:8px 12px;cursor:pointer}
+.printbtn:hover{border-color:var(--teal);color:var(--teal-d)}
+/* layout */
+.layout{display:grid;grid-template-columns:var(--side) minmax(0,1fr);max-width:1280px;margin:0 auto;align-items:start}
+.sidebar{position:sticky;top:var(--top);height:calc(100vh - var(--top));overflow:auto;padding:22px 18px 32px 22px;border-right:1px solid var(--line)}
+.sidebar h2{font:700 11px/1 var(--sans);letter-spacing:.14em;text-transform:uppercase;color:var(--ink2);margin:20px 0 8px}
+.sidebar h2:first-child{margin-top:0}
+.sidebar ul{list-style:none;margin:0;padding:0}
+.sidebar li{margin:2px 0}
+.sidebar a{display:block;padding:6px 10px;border-radius:8px;font:500 14px/1.35 var(--sans);color:var(--ink2);text-decoration:none;border-left:3px solid transparent}
+.sidebar a:hover{background:var(--paper2);color:var(--ink)}
+.sidebar a.sub{padding-left:22px;font-size:13.5px}
+.sidebar a.active{background:var(--teal-t);color:var(--teal-d);border-left-color:var(--teal);font-weight:700}
+.sidebar .srcnote{margin-top:22px;padding:12px;border:1px dashed var(--line2);border-radius:10px;font:13px/1.5 var(--sans);color:var(--ink2)}
+.sidebar .srcnote a{padding:0;border:0;display:inline;font-size:13px}
+main{padding:0 40px 80px;min-width:0}
+/* cover */
+.cover{padding:52px 0 34px;border-bottom:3px double var(--line2)}
+.kicker{font:700 12px/1 var(--sans);letter-spacing:.16em;text-transform:uppercase;color:var(--teal);margin:0 0 12px}
+.cover h1{font-size:clamp(36px,5.2vw,58px);margin:0 0 16px;max-width:16ch}
+.lede{font-size:20px;line-height:1.55;color:var(--ink2);max-width:58ch;margin:0 0 22px}
+.cover-meta{display:flex;flex-wrap:wrap;gap:8px;font:600 12.5px/1 var(--sans);color:var(--ink2)}
+.cover-meta span{border:1px solid var(--line);border-radius:999px;padding:7px 11px;background:var(--card)}
+.cover-meta b{color:var(--ink)}
+.status{display:flex;gap:12px;align-items:flex-start;margin-top:22px;padding:14px 16px;border:1px solid #6b5d37;background:var(--amber-t);border-radius:12px;font:15px/1.5 var(--sans)}
+.status b{color:var(--amber)}
+/* overview */
+.overview{padding:30px 0 10px}
+.overview h2{font-size:28px;margin:0 0 8px}
+.overview>p{max-width:var(--measure)}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:22px 0 26px}
+.card{background:var(--card);border:1px solid var(--line);border-top:4px solid var(--teal);border-radius:12px;padding:16px}
+.card:nth-child(2){border-top-color:var(--amber)} .card:nth-child(3){border-top-color:var(--violet)} .card:nth-child(4){border-top-color:var(--rose)}
+.card h3{font:700 15px/1.3 var(--sans);margin:0 0 6px}
+.card p{font:14.5px/1.55 var(--sans);color:var(--ink2);margin:0}
+.howto{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:0 0 8px}
+.howto div{border-left:3px solid var(--line2);padding-left:12px}
+.howto h3{font:700 14px/1.3 var(--sans);margin:0 0 4px}
+.howto p{font:14px/1.55 var(--sans);color:var(--ink2);margin:0}
+/* parts and headings */
+.doc{padding-top:18px}
+.part-head{padding:38px 0 18px;border-bottom:1px solid var(--line);margin-bottom:8px}
+.part-title{font-size:clamp(30px,4vw,42px);margin:0 0 10px}
+.part-intro{font-size:19px;color:var(--ink2);max-width:60ch;margin:0}
+h2{font-size:29px;margin:42px 0 12px;scroll-margin-top:calc(var(--top) + 14px)}
+h3{font-size:21px;margin:32px 0 10px;scroll-margin-top:calc(var(--top) + 14px)}
+h2:first-of-type{margin-top:30px}
+.doc p,.doc li{max-width:var(--measure)}
+.doc p+p{margin-top:0}
+.doc ul,.doc ol{margin:0 0 1em;padding-left:1.4em}
+.doc li{margin:.35em 0}
+/* figures */
+figure.diagram{margin:24px 0 30px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 18px 12px;overflow:hidden}
+figure.diagram svg{display:block;width:100%;height:auto}
+figure.diagram figcaption{font:13.5px/1.55 var(--sans);color:var(--ink2);border-top:1px solid var(--line);padding-top:10px;margin-top:12px}
+figure.diagram figcaption b{color:var(--ink)}
+figure.diagram figcaption ul{margin:6px 0 0;padding-left:1.2em}
+figure.diagram figcaption li{margin:.2em 0}
+.figtitle{font:700 12px/1 var(--sans);letter-spacing:.12em;text-transform:uppercase;color:var(--teal-d);margin:0 0 12px}
+/* code */
+.codewrap{margin:16px 0 22px;border:1px solid var(--code-line);border-radius:12px;background:var(--code-bg);overflow:hidden;max-width:calc(var(--measure) + 60px)}
+.codebar{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--code-line);background:var(--paper2)}
+.codebar .lang{font:700 11px/1 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2)}
+.codebar .copybtn{margin-left:auto;font:600 12px/1 var(--sans);padding:6px 11px;border:1px solid var(--line2);border-radius:999px;background:var(--card);cursor:pointer}
+.codebar .copybtn:hover{border-color:var(--teal);color:var(--teal-d)}
+pre.code{margin:0;padding:16px 18px;overflow-x:auto;font:13.5px/1.6 var(--mono);color:#dfe2e3}
+pre.code code{background:none;border:0;padding:0;font:inherit;white-space:pre}
+/* tables */
+.tablescroll{overflow-x:auto;margin:16px 0 24px;border:1px solid var(--line);border-radius:12px;background:var(--card);max-width:calc(var(--measure) + 120px)}
+table{border-collapse:collapse;width:100%;font:14.5px/1.55 var(--sans)}
+th{background:#3a3d40;color:#e8e9ea;text-align:left;padding:11px 14px;font:700 13px/1.35 var(--sans);letter-spacing:.02em}
+td{padding:11px 14px;border-top:1px solid var(--line);vertical-align:top}
+tbody tr:nth-child(even) td{background:#27292c}
+td code{white-space:normal}
+footer{margin-top:48px;padding-top:18px;border-top:1px solid var(--line);font:13.5px/1.6 var(--sans);color:var(--ink2)}
+footer a{font-weight:600}
+/* responsive */
+@media (max-width:980px){
+  .layout{grid-template-columns:1fr}
+  .sidebar{position:sticky;top:var(--top);z-index:40;height:auto;max-height:44vh;overflow:auto;background:var(--paper);border-right:0;border-bottom:1px solid var(--line);padding:14px 16px}
+  .sidebar .srcnote{display:none}
+  .cards{grid-template-columns:1fr 1fr}
+  .howto{grid-template-columns:1fr}
+  main{padding:0 22px 60px}
+  .topbar nav a{padding:8px 6px}
+}
+@media (max-width:560px){
+  .cards{grid-template-columns:1fr}
+  .topbar{gap:8px;padding:0 12px}
+  .topbar nav{display:none}
+  .pill{display:none}
+  .printbtn{margin-left:auto}
+  body{font-size:16px}
+  main{padding:0 16px 48px}
+  figure.diagram{padding:12px 10px 8px}
+}
+/* print */
+@media print{
+  :root{--top:0px;--paper:#fff;--paper2:#f3eee2;--card:#fffdf8;--ink:#1b1e22;--ink2:#4b5158;--line:#ddd3bf;--line2:#c9bfa4;--teal:#0e6e63;--teal-d:#0a4f47;--teal-t:#e2f0ec;--amber:#8f5a06;--amber-t:#f7ecda;--rose:#a62b3e;--rose-t:#f9e6e9;--violet:#5b4a8a;--violet-t:#ece8f6;--code-bg:#f1ebdd;--code-line:#d8cdb2}
+  body{background:#fff;color:#1b1e22;font-size:11.5pt}
+  .topbar{background:#fff}
+  pre.code{color:#23272c}
+  th{background:#1b1e22;color:#fdfaf2}
+  tbody tr:nth-child(even) td{background:#faf5e9}
+  .codewrap{background:#fbf7ec}
+  svg text{fill:#1b1e22}
+  svg rect{fill:#fff}
+  .topbar,.sidebar,.codebar .copybtn,.printbtn{display:none!important}
+  .layout{display:block;max-width:none}
+  main{padding:0}
+  .cover{padding:10px 0}
+  .part-head{page-break-before:always}
+  figure.diagram,table,.codewrap{page-break-inside:avoid}
+  a{color:#000;text-decoration:none}
+  pre.code{font-size:9pt}
+  td,th{padding:6px 8px}
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">llxprt-code-rs <span>/</span> container execution</div>
+  <span class="pill">Designed, not shipped</span>
+  <nav aria-label="Parts">
+    <a href="#overview">Overview</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#specification">Specification</a>
+    <a href="#user-guide">User guide</a>
+    <a href="#architecture">architecture.md</a>
+    <a href="#specification">specification.md</a>
+    <a href="#user-guide">user-guide.md</a>
+  </nav>
+  <button class="printbtn" type="button" onclick="window.print()">Print</button>
+</header>
+<div class="layout">
+<aside class="sidebar" aria-label="Contents">
+  <h2>Manual</h2>
+  <ul>
+    <li><a href="#overview">At a glance</a></li>
+    <li><a href="#fig-boundary">Figure: trust boundary</a></li>
+  </ul>
+  <h2>Architecture</h2>
+  <ul>
+    <li><a href="#architecture">Part one</a></li>
+    <li><a class="sub" href="#two-execution-paths">Two execution paths</a></li>
+    <li><a class="sub" href="#extract-the-execution-code">Extract the execution code</a></li>
+    <li><a class="sub" href="#resolve-replay-before-attach">Resolve replay before attach</a></li>
+    <li><a class="sub" href="#one-turn-with-five-calls">One turn with five calls</a></li>
+    <li><a class="sub" href="#registry-and-runtime-boundary">Registry and runtime boundary</a></li>
+    <li><a class="sub" href="#attach-and-framing">Attach and framing</a></li>
+    <li><a class="sub" href="#lease-and-interruption">Lease and interruption</a></li>
+    <li><a class="sub" href="#tests-before-integration">Tests before integration</a></li>
+    <li><a class="sub" href="#measuring-the-cost">Measuring the cost</a></li>
+  </ul>
+  <h2>Specification</h2>
+  <ul>
+    <li><a href="#specification">Part two</a></li>
+    <li><a class="sub" href="#turn-contract">Turn contract</a></li>
+    <li><a class="sub" href="#environment-interface">Environment interface</a></li>
+    <li><a class="sub" href="#admission-transport-and-termination">Admission, transport, termination</a></li>
+    <li><a class="sub" href="#acceptance-matrix">Acceptance matrix</a></li>
+    <li><a class="sub" href="#scope">Scope</a></li>
+  </ul>
+  <h2>User guide</h2>
+  <ul>
+    <li><a href="#user-guide">Part three</a></li>
+    <li><a class="sub" href="#read-a-checkout-without-granting-write-access">Read a checkout, read-only</a></li>
+    <li><a class="sub" href="#read-the-result-and-follow-progress">Read the result</a></li>
+    <li><a class="sub" href="#build-and-test-rust-code">Build and test Rust code</a></li>
+    <li><a class="sub" href="#choose-what-persists">Choose what persists</a></li>
+    <li><a class="sub" href="#diagnose-a-failed-turn">Diagnose a failed turn</a></li>
+    <li><a class="sub" href="#stop-or-remove-an-environment">Stop or remove</a></li>
+  </ul>
+  <p class="srcnote">This page is generated from the three sibling Markdown files in this folder. Source links that point outside the folder are kept exactly as written, so they still resolve from this file. Links between the three documents resolve to sections on this page.</p>
+</aside>
+<main>
+<section class="cover" id="overview">
+  <p class="kicker">Design manual &middot; revision 8148cb6a</p>
+  <h1>Persistent container execution</h1>
+  <p class="lede">Move the call to the tool implementation across the container boundary. Keep the code that decides whether to call it, and what to do with its result, on the host. The environment stays running between turns. The model conversation and the session journal never leave the host.</p>
+  <div class="cover-meta">
+    <span><b>One flag:</b> <code>--container NAME</code></span>
+    <span><b>Runtimes:</b> Docker, Podman (Linux)</span>
+    <span><b>Tools:</b> six, shared crate</span>
+    <span><b>Protocol:</b> framed pipes, v1</span>
+    <span><b>Sources:</b> 3 Markdown files</span>
+  </div>
+  <div class="status"><p><b>Status.</b> This manual describes a designed feature. The three source documents are the proposal. They do not describe behavior in the current binary, and the runtime checks and costs in them are acceptance criteria, not measurements.</p></div>
+</section>
+<section class="overview" aria-label="Overview">
+  <h2>At a glance</h2>
+  <p>One host process per turn. One fresh worker per container turn. The container itself outlives every turn. Four decisions carry the whole design: where the boundary sits, what the host never delegates, what persists, and what happens when evidence is lost.</p>
+  <div class="cards">
+    <div class="card"><h3>Host decides</h3><p>Model rounds, admission, budgets, deadlines, journaling, redaction, and the terminal envelope. No provider bytes cross the worker channel.</p></div>
+    <div class="card"><h3>Worker executes</h3><p>Six tools from one shared Rust crate, under a guest <code>WorkspaceCap</code>. Nothing else: no profile, no model backend, no registry, no session writer.</p></div>
+    <div class="card"><h3>Container persists</h3><p><code>/workspace</code>, <code>/deps</code> and <code>/build</code> survive stop and start. A session binding pins the environment name and generation.</p></div>
+    <div class="card"><h3>Loss is visible</h3><p>Unconfirmed termination quarantines the generation. No automatic retry, no local fallback, no manufactured result.</p></div>
+  </div>
+  <div class="howto">
+    <div><h3>Reading the architecture</h3><p>Start with the trust boundary, then the five-call turn. The rest is the machinery that keeps those two honest.</p></div>
+    <div><h3>Checking the specification</h3><p>Requirements are numbered T, E, and A. The acceptance matrix is the list of things that must be observed, not assumed.</p></div>
+    <div><h3>Using the guide</h3><p>Examples use a profile named <code>work</code>. The guide works through a read-only checkout, then a writable Rust build, then cleanup.</p></div>
+  </div>
+
+  <figure class="diagram" id="fig-boundary">
+    <p class="figtitle">Figure 1 &middot; Trust boundary and the two execution paths</p>
+    <svg viewBox="0 0 880 470" role="img" aria-labelledby="fb-t fb-d" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif">
+      <title id="fb-t">Trust boundary: local and container execution</title>
+      <desc id="fb-d">Host process at top, trusted helper and runtime in the middle, untrusted guest worker at the bottom. Local path calls the shared tools crate directly. Container path goes through framed pipes and a fresh worker.</desc>
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4cc2b3"/></marker>
+        <marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f0889a"/></marker>
+        <marker id="arrA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#e8b95c"/></marker>
+      </defs>
+      <rect x="20" y="16" width="840" height="438" rx="14" fill="#242628" stroke="#5a5e62" stroke-width="1.5"/>
+      <rect x="20" y="16" width="840" height="150" rx="14" fill="#1d3431" stroke="#4cc2b3" stroke-width="1.5"/>
+      <text x="40" y="46" font-size="13" font-weight="700" letter-spacing="2" fill="#5fd0c0">TRUSTED &middot; HOST</text>
+      <rect x="40" y="60" width="300" height="92" rx="10" fill="#2b2d30" stroke="#4cc2b3"/>
+      <text x="58" y="86" font-size="15" font-weight="700" fill="#e8e9ea">llxprt-code-rs</text>
+      <text x="58" y="108" font-size="13" fill="#b8bdbf">one process per turn</text>
+      <text x="58" y="128" font-size="13" fill="#b8bdbf">profile + credentials</text>
+      <text x="58" y="146" font-size="13" fill="#b8bdbf">session lock + journal</text>
+      <rect x="540" y="60" width="300" height="92" rx="10" fill="#2b2d30" stroke="#4cc2b3"/>
+      <text x="558" y="86" font-size="15" font-weight="700" fill="#e8e9ea">model provider</text>
+      <text x="558" y="108" font-size="13" fill="#b8bdbf">model rounds stay here</text>
+      <text x="558" y="128" font-size="13" fill="#b8bdbf">stdout: one JSON object</text>
+      <text x="558" y="146" font-size="13" fill="#b8bdbf">stderr: selected JSONL</text>
+      <path d="M340 106 L540 106" stroke="#4cc2b3" stroke-width="1.8" marker-end="url(#arr)"/>
+      <text x="390" y="96" font-size="12" fill="#5fd0c0">validate and admit</text>
+      <text x="40" y="186" font-size="12" font-style="italic" fill="#b8bdbf">The host never delegates the conversation, the lock, or the budget.</text>
+      <rect x="20" y="210" width="840" height="150" rx="14" fill="#38321f" stroke="#e8b95c" stroke-width="1.5"/>
+      <text x="40" y="240" font-size="13" font-weight="700" letter-spacing="2" fill="#e8b95c">TRUSTED &middot; HELPER + RUNTIME</text>
+      <rect x="40" y="254" width="190" height="88" rx="10" fill="#2b2d30" stroke="#e8b95c"/>
+      <text x="56" y="280" font-size="14" font-weight="700" fill="#e8e9ea">shared tools crate</text>
+      <text x="56" y="300" font-size="13" fill="#b8bdbf">host WorkspaceCap</text>
+      <text x="56" y="320" font-size="13" fill="#b8bdbf">direct call, no IPC</text>
+      <rect x="345" y="254" width="190" height="88" rx="10" fill="#2b2d30" stroke="#e8b95c"/>
+      <text x="361" y="280" font-size="14" font-weight="700" fill="#e8e9ea">llxprt-env attach</text>
+      <text x="361" y="300" font-size="13" fill="#b8bdbf">owner registry + lease</text>
+      <text x="361" y="320" font-size="13" fill="#b8bdbf">local runtime client</text>
+      <rect x="650" y="254" width="190" height="88" rx="10" fill="#2b2d30" stroke="#e8b95c"/>
+      <text x="666" y="280" font-size="14" font-weight="700" fill="#e8e9ea">exec -i</text>
+      <text x="666" y="300" font-size="13" fill="#b8bdbf">no TTY</text>
+      <text x="666" y="320" font-size="13" fill="#b8bdbf">private framed pipes</text>
+      <path d="M135 166 L135 254" stroke="#4cc2b3" stroke-width="1.8" marker-end="url(#arr)"/>
+      <text x="145" y="212" font-size="12" font-weight="700" fill="#5fd0c0">local path</text>
+      <path d="M440 166 L440 254" stroke="#e8b95c" stroke-width="1.8" marker-end="url(#arrA)"/>
+      <text x="450" y="212" font-size="12" font-weight="700" fill="#e8b95c">--container NAME</text>
+      <path d="M535 298 L650 298" stroke="#e8b95c" stroke-width="1.8" marker-end="url(#arrA)"/>
+      <rect x="20" y="392" width="840" height="62" rx="14" fill="#3d252c" stroke="#f0889a" stroke-width="1.5"/>
+      <text x="40" y="418" font-size="13" font-weight="700" letter-spacing="2" fill="#f0889a">UNTRUSTED &middot; GUEST</text>
+      <text x="40" y="440" font-size="13" fill="#b8bdbf">init / reaper &nbsp;&middot;&nbsp; llxprt-code-rs-tools &nbsp;&middot;&nbsp; shared tools crate &nbsp;&middot;&nbsp; guest WorkspaceCap &nbsp;&middot;&nbsp; /workspace /deps /build</text>
+      <path d="M745 342 L745 392" stroke="#f0889a" stroke-width="1.8" marker-end="url(#arrR)"/>
+      <text x="40" y="370" font-size="12" font-weight="700" fill="#f0889a">worker, fresh per turn</text>
+      <line x1="20" y1="382" x2="860" y2="382" stroke="#f0889a" stroke-width="2" stroke-dasharray="8 6"/>
+      <text x="470" y="376" font-size="12" fill="#f0889a">boundary: guest bytes are never trusted</text>
+    </svg>
+    <figcaption><b>Read it top to bottom.</b> The host validates and admits every call. Local execution calls the shared crate directly, with no runtime probe. Container execution goes through the trusted helper and a private <code>exec -i</code> into a fresh worker. The worker returns bounded results only. The host checks ID, type, status, encoding and length before trusting any of them. Projects, guest processes and worker output are untrusted. A hostile host account, runtime administrator or compromised kernel is outside the design.</figcaption>
+  </figure>
+
+  <figure class="diagram" id="fig-lifecycle">
+    <p class="figtitle">Figure 2 &middot; Environment lifecycle and lease states</p>
+    <svg viewBox="0 0 880 300" role="img" aria-labelledby="fl-t fl-d" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif">
+      <title id="fl-t">Lifecycle state diagram</title>
+      <desc id="fl-d">Create makes a stopped environment. Start makes it running and idle. A lease moves it to attaching, then to a live turn, then verified close returns it to running idle. Stop confirms termination. Quarantine blocks reuse until stop verifies termination.</desc>
+      <defs>
+        <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4cc2b3"/></marker>
+        <marker id="arr2r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f0889a"/></marker>
+      </defs>
+      <g font-size="14">
+        <rect x="24" y="46" width="150" height="56" rx="10" fill="#2e2a40" stroke="#b9a6e8" stroke-width="1.5"/>
+        <text x="99" y="80" text-anchor="middle" font-weight="700" fill="#e8e9ea">create</text>
+        <rect x="240" y="46" width="170" height="56" rx="10" fill="#2e2a40" stroke="#b9a6e8" stroke-width="1.5"/>
+        <text x="325" y="80" text-anchor="middle" font-weight="700" fill="#e8e9ea">stopped</text>
+        <rect x="476" y="46" width="170" height="56" rx="10" fill="#1d3431" stroke="#4cc2b3" stroke-width="1.5"/>
+        <text x="561" y="80" text-anchor="middle" font-weight="700" fill="#e8e9ea">running, idle</text>
+        <rect x="712" y="46" width="144" height="56" rx="10" fill="#38321f" stroke="#e8b95c" stroke-width="1.5"/>
+        <text x="784" y="80" text-anchor="middle" font-weight="700" fill="#e8e9ea">attaching</text>
+        <path d="M174 74 L240 74" stroke="#4cc2b3" stroke-width="1.8" marker-end="url(#arr2)"/>
+        <path d="M410 74 L476 74" stroke="#4cc2b3" stroke-width="1.8" marker-end="url(#arr2)"/>
+        <text x="428" y="62" font-size="12" fill="#5fd0c0">start</text>
+        <path d="M646 74 L712 74" stroke="#e8b95c" stroke-width="1.8" marker-end="url(#arr2)"/>
+        <text x="656" y="62" font-size="12" fill="#e8b95c">lease</text>
+        <rect x="712" y="160" width="144" height="56" rx="10" fill="#1d3431" stroke="#4cc2b3" stroke-width="1.5"/>
+        <text x="784" y="194" text-anchor="middle" font-weight="700" fill="#e8e9ea">live turn</text>
+        <path d="M784 102 L784 160" stroke="#4cc2b3" stroke-width="1.8" marker-end="url(#arr2)"/>
+        <text x="794" y="134" font-size="12" fill="#5fd0c0">marker synced</text>
+        <path d="M712 188 L646 188 L646 102" fill="none" stroke="#4cc2b3" stroke-width="1.8" marker-end="url(#arr2)"/>
+        <text x="492" y="172" font-size="12" fill="#5fd0c0">verified close</text>
+        <rect x="476" y="160" width="170" height="56" rx="10" fill="#3d252c" stroke="#f0889a" stroke-width="1.5"/>
+        <text x="561" y="194" text-anchor="middle" font-weight="700" fill="#e8e9ea">quarantine</text>
+        <path d="M712 188 L646 188" stroke="#f0889a" stroke-width="1.8" marker-end="url(#arr2r)"/>
+        <text x="610" y="160" font-size="12" fill="#f0889a">loss of evidence</text>
+        <path d="M561 216 L561 252 L325 252 L325 102" fill="none" stroke="#f0889a" stroke-width="1.8" marker-end="url(#arr2r)"/>
+        <text x="356" y="260" font-size="12" fill="#f0889a">stop confirms termination, then back to stopped</text>
+        <path d="M240 74 L174 74" stroke="#b9a6e8" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arr2)"/>
+        <text x="180" y="36" font-size="12" fill="#b9a6e8">clean --yes</text>
+      </g>
+      <text x="24" y="276" font-size="12" font-style="italic" fill="#b8bdbf">A busy lease returns container-busy. A stale marker returns container-quarantined.</text>
+      <text x="24" y="292" font-size="12" font-style="italic" fill="#b8bdbf">A stopped target returns container-attach, with no creation, start, fallback or retry.</text>
+    </svg>
+    <figcaption><b>State changes that matter.</b> <code>create</code> leaves the environment stopped. <code>start</code> verifies the running state. The lease is taken before attach and held through journal finalization and terminal output. <code>clean --yes</code> removes only that generation, its owned volumes and its registry entry. Shared images stay.</figcaption>
+  </figure>
+</section>
+<section class="doc" data-part="arch" aria-label="Architecture">
+<div class="part-head" id="architecture"><p class="kicker">Part one</p><h2 class="part-title">Architecture</h2><p class="part-intro">How the boundary works, and what each side owns. The host keeps the conversation, the lock and the budget. The worker runs tools and nothing else.</p></div>
+<p>Move the call to the tool implementation across the container boundary. Keep the code that decides whether to call it, and what to do with its result, in <code>llxprt-code-rs</code>. The host already has the model conversation, session lock and remaining output budget. A second agent inside the container would need copies of all three.</p>
+<p>This design targets the <a href="#turn-contract">v1 specification</a> against revision <code>8148cb6a</code>. The <a href="#read-a-checkout-without-granting-write-access">user guide</a> covers provisioning and recovery. The runtime checks and costs below are acceptance criteria, not measurements of an existing implementation.</p>
+<h2 id="two-execution-paths">Two execution paths</h2>
+<p>The only agent option is <code>--container NAME</code>. Select the executor once per live turn. A local invocation has no dependency on the presence of Docker, Podman or <code>llxprt-env</code>.</p>
+<div class="codewrap" data-lang="Text"><div class="codebar"><span class="lang">Text</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code text"><code>Host: llxprt-code-rs (one process per turn)
+  profile + credentials &lt;--&gt; model provider
+  session lock + journal &lt;--&gt; turn loop --&gt; stdout: one terminal JSON object
+                                  |     --&gt; stderr: selected JSONL events
+                         validate and admit
+                                  |
+       local                      |               --container NAME
+  +-------------------------------+-------------------------------+
+  |                                                               |
+  v                                                               v
+  shared Rust tools crate                            private framed pipes
+  host WorkspaceCap                                               |
+  direct call, no tool IPC                           llxprt-env attach NAME
+                                                      |           |
+                               owner registry + lease |           | exec -i
+                               local runtime client &lt;-+           | no TTY
+  ================================================================|====
+  Existing Linux container                                        v
+  init/reaper                                         llxprt-code-rs-tools
+                                                                  |
+                                                       shared Rust tools crate
+                                                       guest WorkspaceCap
+                                                     /workspace /deps /build</code></pre></div>
+<p>Trust the installed agent, helper, selected local runtime and owner-controlled registry. Treat the project, every guest process and everything a worker returns as untrusted. A configured mount or network grant can expose data even if transport validation works. The design does not protect against a hostile host account, runtime administrator or compromised kernel. A container lease cannot lock a checkout against another environment.</p>
+<h3 id="extract-the-execution-code">Extract the execution code</h3>
+<p>At <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/agent/in_flight.rs">dispatch_recorded</a>, <code>known_tool</code> currently gates a call to <code>execute_tool_with_limit</code>. Keep that gate on the host and replace the call with a choice between a direct function call and a request on an attached channel. Preserve the error path for unknown names. Split infrastructure failure from a tool reporting <code>ok: false</code>.</p>
+<p>The proposed Rust boundary has these contracts. Names describe ownership, not new CLI flags.</p>
+<div class="tablescroll"><table>
+<thead><tr><th>Interface</th><th>Obligation</th></tr></thead>
+<tbody><tr><td><code>Executor::execute(&amp;self, call: AdmittedCall&lt;&#x27;_&gt;) -&gt; Result&lt;ToolOutcome, ExecutionLost&gt;</code></td><td>Only the host can construct an admitted call. A returned failure outcome is still a result. Loss of execution evidence ends dispatch.</td></tr><tr><td><code>AdmittedCall</code></td><td>Borrow a registered tool name and validated argument object. Include the derived result byte allowance, optional shell byte allowance and timeout, and read-window hint where needed.</td></tr><tr><td><code>ToolOutcome</code></td><td>Return a success bit and bounded UTF-8 text. The host associates these with its own pending call.</td></tr><tr><td><code>Attachment::cancel(&amp;self, id: RequestId)</code></td><td>Signal an outstanding operation independently of the result reader. No automatic resend.</td></tr><tr><td><code>Attachment::close(self) -&gt; Result&lt;Terminated, Unconfirmed&gt;</code></td><td>Require trusted runtime evidence for the worker and its descendants. Keep the host lease outside this object through terminal publication.</td></tr></tbody></table></div>
+<p>Extract <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/tools.rs">the catalogue, schemas and implementations</a> into one Rust library shared by the host and worker. Include <code>WorkspaceCap</code>, descriptor-relative reads, search bounds, advisory write locking, replacement conflict checks and the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/tools/shell.rs">shell runner</a>. The six entries are <code>list_directory</code>, <code>read_file</code>, <code>search_file_content</code>, <code>write_file</code>, <code>replace</code> and <code>run_shell_command</code>. Keep the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/process.rs">existing process runner</a> usable by local callers without importing the harness into the worker. Supply the guest shell&#x27;s environment explicitly rather than changing local inheritance.</p>
+<p>The library takes execution arguments, a retained root and per-call bounds. It has no profile loader, model backend, registry client or session writer. Both binaries link it. Keep the local path free of encoding, pipes and runtime probes. Only the helper knows Docker and Podman command syntax. A runtime SDK in the agent would tie every local installation to runtime changes. A resident worker would retain state across prompts and need a listener and a separate lifecycle. A fresh worker costs one runtime exec per invocation while keeping dependencies on disk.</p>
+<h3 id="resolve-replay-before-attach">Resolve replay before attach</h3>
+<p><a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/cli/run.rs">CLI setup</a> opens the session against a host cwd. <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/agent.rs">CodingAgent::run</a> verifies the workspace identity and handles replay before live work. Keep the host directory descriptor for those checks even in container mode. Do not hand it to the container executor. Construct the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/agent/config.rs">system prompt and tool configuration</a> with guest cwd <code>/workspace</code> and effective grants on the live path. Do not tell the model to install into host paths. File tools operate relative to the guest descriptor, and the shell starts from that same descriptor. Shell access extends beyond the file tools&#x27; root within the guest.</p>
+<p>Add a session binding of <code>Local</code> or <code>Container { name, generation }</code> to host reservation metadata. Preserve it across branch selection, rollover and recovery. Check the selector first under the session lock. A matching completed turn returns from the journal without reading the registry, acquiring a lease or constructing a worker. For live work, look up the generation under the environment lease before committing a new binding. A changed name, omitted container selector or replaced generation cannot redirect a live session. Prevent an attach failure from silently creating a local binding.</p>
+<p>A durable binding is a storage decision. Cover it in <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/tests/session_format_guard.rs">the format guard</a> and <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/tests/session_state_versions.rs">session version tests</a>. Require a reviewed compatible representation for existing local records, interpreted as <code>Local</code> when the binding is absent. If the codec cannot support that, resolve versioning and compatibility before enabling the feature. Do not infer a binding from prompt text or change the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/envelope.schema.json">stdout schema</a>.</p>
+<h2 id="one-turn-with-five-calls">One turn with five calls</h2>
+<figure class="diagram" id="fig-five-calls">
+<p class="figtitle">Figure 3 &middot; One turn, five calls, one worker</p>
+<svg viewBox="0 0 880 428" role="img" aria-labelledby="f5-t f5-d" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif">
+<title id="f5-t">Five-call turn sequence</title>
+<desc id="f5-d">Caller prompts host. Host reserves, leases, attaches, receives ready. Round one lists, reads and searches. Round two replaces and runs cat. Round three streams final text. Host closes, verifies termination, finalizes journal and publishes one JSON object.</desc>
+<defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4cc2b3"/></marker></defs>
+<g font-size="13" fill="#e8e9ea">
+<rect x="24" y="22" width="150" height="34" rx="8" fill="#2b2d30" stroke="#e8e9ea"/><text x="99" y="44" text-anchor="middle" font-weight="700">Caller</text>
+<rect x="234" y="22" width="160" height="34" rx="8" fill="#1d3431" stroke="#4cc2b3"/><text x="314" y="44" text-anchor="middle" font-weight="700">Host + journal</text>
+<rect x="454" y="22" width="160" height="34" rx="8" fill="#2e2a40" stroke="#b9a6e8"/><text x="534" y="44" text-anchor="middle" font-weight="700">Provider</text>
+<rect x="674" y="22" width="86" height="34" rx="8" fill="#38321f" stroke="#e8b95c"/><text x="717" y="44" text-anchor="middle" font-weight="700">Helper</text>
+<rect x="786" y="22" width="70" height="34" rx="8" fill="#3d252c" stroke="#f0889a"/><text x="821" y="44" text-anchor="middle" font-weight="700">Worker</text>
+<g stroke="#4cc2b3" stroke-width="1.6" fill="none">
+<path d="M99 72 L314 72" marker-end="url(#a3)"/><path d="M314 102 L821 102" marker-end="url(#a3)"/><path d="M821 132 L314 132" marker-end="url(#a3)"/>
+<path d="M314 162 L534 162" marker-end="url(#a3)"/><path d="M534 192 L314 192" marker-end="url(#a3)"/>
+<path d="M314 222 L821 222" marker-end="url(#a3)"/><path d="M821 252 L314 252" marker-end="url(#a3)"/>
+<path d="M314 282 L534 282" marker-end="url(#a3)"/><path d="M534 312 L99 312" marker-end="url(#a3)"/>
+<path d="M314 342 L821 342" marker-end="url(#a3)"/><path d="M821 372 L314 372" marker-end="url(#a3)"/>
+<path d="M314 402 L99 402" marker-end="url(#a3)"/>
+</g>
+<g fill="#b8bdbf">
+<text x="140" y="66">prompt</text><text x="360" y="96">reserve live turn, take lease, attach</text>
+<text x="360" y="126">ready after hello</text><text x="360" y="156">request 1</text>
+<text x="360" y="186">list, read, search</text><text x="120" y="216">sync starts 1..3, persist x3</text>
+<text x="360" y="246">replace, shell</text><text x="120" y="276">sync starts 4..5, persist x2</text>
+<text x="360" y="306">request 3 with results</text><text x="120" y="336">streamed final: blue</text>
+<text x="360" y="366">close, reap and verify</text><text x="360" y="396">terminated, finalize journal</text>
+</g>
+<text x="24" y="418" font-size="12" fill="#f0889a" font-weight="700">One attach. One worker. tool_calls: 5. No provider bytes cross the worker channel.</text>
+</g>
+</svg>
+<figcaption><b>Round one</b> lists the directory, reads <code>note</code> and searches for <code>red</code>. <b>Round two</b> replaces <code>red</code> with <code>blue</code> and runs <code>cat note</code>. <b>Round three</b> streams the final answer. The host syncs each admitted start before execution and pairs each result with the original provider ID. A sixth call with room in the host budget is ordinary work. The worker has no count limit.</figcaption>
+</figure>
+<p>Use a scripted provider to make the timing and ordering observable. Start with a writable <code>note</code> containing <code>red</code>. Grant all six tools and pass <code>--allow-shell</code>. The host schedules the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/agent/tool_round.rs">current sequential batches</a>. Each arrow labelled with a batch below represents separate requests in order.</p>
+<div class="codewrap" data-lang="Text"><div class="codebar"><span class="lang">Text</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code text"><code>Caller       Host + journal          Provider       Helper            Worker
+  | prompt        |                     |              |                 |
+  |--------------&gt;| reserve live turn   |              |                 |
+  |               | take lease, attach ----------------&gt;| check, exec -i  |
+  |               |&lt;------------ ready after hello ---------------------&gt;|
+  |               | request 1 ---------&gt;|              |                 |
+  |               |&lt;-- list, read, search              |                 |
+  |               | sync starts 1..3    |              |                 |
+  |               | call, admit result, persist x3 &lt;-------------------&gt;|
+  |               | request 2 + results&gt;|              |                 |
+  |               |&lt;-- replace, shell   |              |                 |
+  |               | sync starts 4..5    |              |                 |
+  |               | call, admit result, persist x2 &lt;-------------------&gt;|
+  |               | request 3 + results&gt;|              |                 |
+  |               |&lt;-- streamed final: blue            |                 |
+  |&lt;-- JSONL text |                     |              |                 |
+  |               | close ----------------------------&gt;| reap and verify |
+  |               |&lt;------------------------ terminated|                 |
+  |               | finalize journal, publish envelope, release lease    |
+  |&lt;-- stdout JSON|                     |              |                 |</code></pre></div>
+<p>Round one lists <code>.</code>, reads <code>note</code> and searches for <code>red</code>. Round two replaces <code>red</code> with <code>blue</code> and runs <code>cat note</code>. Round three streams the final answer to the host. The host assembles and validates the provider reply, then <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/agent/emission.rs">emits accepted text</a> on stderr with <code>--emit all</code>. The terminal envelope reports <code>tool_calls: 5</code>. No provider bytes cross the worker channel. In particular, the worker never receives the whole conversation.</p>
+<p>Host policy intersects the environment grants at schema construction and again before dispatch. Empty grants mean no tools. <code>run_shell_command</code> requires its grant and <code>--allow-shell</code>, including <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/agent/one_command.rs">one-command missions</a>. Such missions preserve the existing single-dispatch path without the ordinary follow-up round. A shell grant permits guest commands to access any data available to their user, even when <code>read_file</code> is absent.</p>
+<p>The host validates the model batch, handles the over-budget suffix and syncs admitted starts before execution. <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/agent.rs">execute_one_call</a> computes remaining output and reserves notice bytes. Supply only derived per-call values to the executor, never a copy of settings or a counter. Keep the host deadline active across model waits and worker I/O. A sixth call with room in the host budget is ordinary work. The worker has no count limit.</p>
+<p>On return, verify ID, type, status, encoding and length before trusting the shape of a result. Use host-measured sizes and elapsed time. Scrub configured secrets, enforce the host byte limits and UTF-8 boundaries, append any budget notice and compact the result. Charge the live projection, persist the durable projection and pair the model return with the original provider ID. Never accept worker-supplied journal entries, file handles, retry hints, budget updates or tool requests. No raw result goes straight to a log, transcript or provider.</p>
+<h2 id="registry-and-runtime-boundary">Registry and runtime boundary</h2>
+<p>The helper resolves an account-relative <code>~/.config/llxprt-env/</code> independent of the project and profile search path. Validate the name against <code>^[a-z][a-z0-9-]{0,47}$</code>. Open owner-only directories and files without following links. Resolve the installed helper and runtime client by trusted absolute paths, never from a project-supplied search path. Use argument vectors, not host shell strings. The agent reads only the validated binding and grant metadata it needs. <code>llxprt-env</code> alone publishes registry changes.</p>
+<p>A record identifies a fresh generation, immutable runtime container ID, local runtime endpoint, resolved image digest, worker build and protocol. It records mounts with source identities, owned volume IDs, effective resource limits, grants, toolchain variables and network and GPU selections. Disallow aliases for a runtime identity. A runtime name or label alone cannot select a container. Verify the record against runtime inspection under lease, including mount source identity and actual restrictions. Recheck at start and attach. Refuse incompatible or unverifiable state rather than updating it in place.</p>
+<h3 id="provisioning-and-storage">Provisioning and storage</h3>
+<p><code>llxprt-env create NAME</code> composes a managed base with a non-root init that reaps children and a fixed worker executable. It creates the container stopped. <code>start NAME</code> starts it and verifies the resulting state. <code>inspect NAME</code> reports configuration and observed identity without variable values. <code>usage NAME</code> separates owned volume bytes from external mounts and reports CPU, memory and PID use. <code>stop NAME</code> verifies the stopped state. <code>clean NAME</code> previews removal on a stopped generation; <code>clean NAME --yes</code> removes only that container, its owned volumes and registry entry. Keep shared images. Track partial removal until the remaining resources are accounted for.</p>
+<p>Both forms below describe the same creation request. <code>--config FILE</code> replaces the inline options and accepts only owner-controlled JSON outside the workspace. The <a href="#environment-interface">provisioning contract</a> defines the complete field set.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-env create review --layer rust --mount /srv/demo:/workspace \
+  --grant list_directory --grant read_file --env CARGO_BUILD_JOBS=2</code></pre></div>
+<div class="codewrap" data-lang="JSON"><div class="codebar"><span class="lang">JSON</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code json"><code>{
+  &quot;version&quot;: 1,
+  &quot;runtime&quot;: &quot;docker&quot;,
+  &quot;layers&quot;: [&quot;rust&quot;],
+  &quot;mounts&quot;: [&quot;/srv/demo:/workspace&quot;],
+  &quot;grants&quot;: [&quot;list_directory&quot;, &quot;read_file&quot;],
+  &quot;env&quot;: {&quot;CARGO_BUILD_JOBS&quot;: &quot;2&quot;},
+  &quot;network&quot;: &quot;off&quot;
+}</code></pre></div>
+<p>Default to <code>--runtime docker</code>; <code>--runtime podman</code> selects the other local adapter. There are no implicit layers, grants, host variables or binds. Compose ordered <code>--layer rust</code>, <code>--layer python</code> and <code>--layer node</code> from managed recipes. Reject duplicates and conflicting paths. Build language layers inside isolated build containers without a project build context or host hooks. Select managed artifacts outside the guest; respect network policy during package installation. Record resolved image and worker identities for compatibility without requiring a locked dependency snapshot.</p>
+<p>Use private writable volumes for <code>/workspace</code>, <code>/deps</code> and <code>/build</code>. The Rust reference layer places Cargo data under <code>CARGO_HOME=/deps/cargo</code> and outputs under <code>CARGO_TARGET_DIR=/build/target</code>. Keep compilers in the read-only image. Namespace other language caches by layer. <code>--env VAR=VALUE</code> admits only positive decimal <code>CARGO_BUILD_JOBS</code> and <code>RUST_BACKTRACE</code> values <code>0</code>, <code>1</code> or <code>full</code> with Rust. Image paths and writable scratch are fixed by the selected recipes. Missing dependencies offline produce an error. Do not run project commands, install dependencies or inspect project scripts on the host.</p>
+<p>Repeat <code>--mount SRC:DST[:ro|rw]</code> for existing absolute directories. Replace a private volume at its root or add <code>/inputs/NAME</code>. Default to <code>ro</code>; overrides for <code>/deps</code> and <code>/build</code> require <code>rw</code>. Retain checked directory identities, reject traversal, links, overlaps, protected trees and unsafe nested mounts. Require runtime support for enforcing the selected mode across the exposed tree. Do not expose host control sockets or devices through binds. A preflight directory scan cannot prevent a writer from adding a socket later. Use dedicated sources under trusted control and reject configurations where the runtime cannot keep host control paths isolated. Writable <code>.git</code>, source, dependency and build trees can affect later host execution. Even read-only data can travel in model requests.</p>
+<h3 id="runtime-checks">Runtime checks</h3>
+<p>Start from a cleared runtime client environment with only trusted local connection and client paths. Disable client defaults that inject host proxy settings, credentials, mounts or environment entries. Reject remote contexts. Reconstruct the guest environment from the managed image and validated recipe; never forward the client environment. Include mixed-case proxy variables in negative tests. The existing host model connection is independent of guest networking.</p>
+<p>Require a read-only image, non-root identity, dropped capabilities, no privilege gain, private namespaces and no host sockets or devices. Apply and verify 2 CPUs, 4 GiB memory, 256 PIDs and a 256 MiB <code>/tmp</code> tmpfs. Check actual enforcement, including the backing runtime&#x27;s resource controls, rather than trusting accepted CLI options. Restrict other temporary writes to bounded scratch. These limits do not bound persistent disk usage.</p>
+<p><code>--network off</code> is the default. <code>--network on</code> permits guest network access at provisioning without host networking or published ports. An explicit <code>--gpu ID</code> maps one supported Linux GPU through the runtime&#x27;s device interface. Reject wildcards, arbitrary device paths and requests requiring privileged mode or unrelated devices. Verify the effective mapping. Device access expands the trusted driver surface. No Apple GPU or platform graphics path is implied.</p>
+<h2 id="attach-and-framing">Attach and framing</h2>
+<figure class="diagram" id="fig-framing">
+<p class="figtitle">Figure 4 &middot; Framing: one length prefix, one object, one ID</p>
+<svg viewBox="0 0 880 340" role="img" aria-labelledby="ff-t ff-d" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif">
+<title id="ff-t">Wire framing diagram</title>
+<desc id="ff-d">Four byte network order length prefix, 1 to 65536 bytes, then exactly one UTF-8 JSON object with v 1, a kind and a host issued unsigned 64 bit id. Zero is reserved for handshake and close. Calls stream header, args and end, and reply with result, data and end.</desc>
+<g font-size="13" fill="#e8e9ea">
+<rect x="24" y="28" width="176" height="56" rx="10" fill="#1d3431" stroke="#4cc2b3" stroke-width="1.5"/><text x="112" y="52" text-anchor="middle" font-weight="700">4-byte prefix</text><text x="112" y="72" text-anchor="middle" fill="#b8bdbf">network byte order</text>
+<rect x="216" y="28" width="176" height="56" rx="10" fill="#2e2a40" stroke="#b9a6e8" stroke-width="1.5"/><text x="304" y="52" text-anchor="middle" font-weight="700">1 to 65,536 bytes</text><text x="304" y="72" text-anchor="middle" fill="#b8bdbf">checked before allocating</text>
+<rect x="408" y="28" width="176" height="56" rx="10" fill="#38321f" stroke="#e8b95c" stroke-width="1.5"/><text x="496" y="52" text-anchor="middle" font-weight="700">one JSON object</text><text x="496" y="72" text-anchor="middle" fill="#b8bdbf">UTF-8, known fields</text>
+<rect x="600" y="28" width="256" height="56" rx="10" fill="#3d252c" stroke="#f0889a" stroke-width="1.5"/><text x="728" y="52" text-anchor="middle" font-weight="700">v: 1 &middot; kind &middot; id (u64)</text><text x="728" y="72" text-anchor="middle" fill="#b8bdbf">id 0 reserved: hello, close</text>
+<text x="24" y="112" font-size="12" fill="#b8bdbf">Reject empty chunks, gaps, overflow, extra fields, unknown kinds and truncated frames.</text>
+<text x="24" y="128" font-size="12" fill="#b8bdbf">Number UTF-8 chunks from zero per direction and ID. Interleave complete frames by ID.</text>
+<rect x="24" y="140" width="176" height="70" rx="10" fill="#2b2d30" stroke="#4cc2b3"/><text x="112" y="168" text-anchor="middle" font-weight="700">hello</text><text x="112" y="188" text-anchor="middle" fill="#b8bdbf">host to worker</text>
+<rect x="216" y="140" width="176" height="70" rx="10" fill="#2b2d30" stroke="#4cc2b3"/><text x="304" y="168" text-anchor="middle" font-weight="700">ready</text><text x="304" y="188" text-anchor="middle" fill="#b8bdbf">worker to host</text>
+<rect x="408" y="140" width="176" height="70" rx="10" fill="#2b2d30" stroke="#4cc2b3"/><text x="496" y="168" text-anchor="middle" font-weight="700">call, args, end</text><text x="496" y="188" text-anchor="middle" fill="#b8bdbf">host to worker</text>
+<rect x="600" y="140" width="256" height="70" rx="10" fill="#2b2d30" stroke="#4cc2b3"/><text x="728" y="168" text-anchor="middle" font-weight="700">result, data, end</text><text x="728" y="188" text-anchor="middle" fill="#b8bdbf">worker to host, bounded</text>
+<rect x="24" y="236" width="176" height="56" rx="10" fill="#2b2d30" stroke="#e8b95c"/><text x="112" y="260" text-anchor="middle" font-weight="700">cancel</text><text x="112" y="280" text-anchor="middle" fill="#b8bdbf">independent of reader</text>
+<rect x="216" y="236" width="176" height="56" rx="10" fill="#2b2d30" stroke="#e8b95c"/><text x="304" y="260" text-anchor="middle" font-weight="700">cancelled</text><text x="304" y="280" text-anchor="middle" fill="#b8bdbf">or racing terminal result</text>
+<rect x="408" y="236" width="176" height="56" rx="10" fill="#2b2d30" stroke="#e8b95c"/><text x="496" y="260" text-anchor="middle" font-weight="700">close</text><text x="496" y="280" text-anchor="middle" fill="#b8bdbf">only after all IDs retire</text>
+<rect x="600" y="236" width="256" height="56" rx="10" fill="#2b2d30" stroke="#e8b95c"/><text x="728" y="260" text-anchor="middle" font-weight="700">closed, then EOF + exit</text><text x="728" y="280" text-anchor="middle" fill="#b8bdbf">runtime confirmation separately</text>
+<text x="24" y="324" font-size="12" font-style="italic" fill="#b8bdbf">One pending entry per host-dispatched call. A writer protects frame boundaries only. No lock is held over a round trip.</text>
+</g>
+</svg>
+<figcaption><b>The length excludes the prefix.</b> The host allocates increasing positive IDs per attachment, separate from provider IDs, and closes before wraparound. A mismatch on protocol or expected worker build aborts before model dispatch. Cancel stops publication once it wins. The reply cannot prove termination.</figcaption>
+</figure>
+<p><code>llxprt-env attach NAME</code> is a private mode of the installed helper. It accepts a verified lease descriptor and private control pipe from the host. It checks an existing running generation, launches the local runtime client once and owns its lifecycle. The runtime argument shape is <code>exec -i CONTAINER_ID /usr/local/bin/llxprt-code-rs-tools</code> with fixed guest identity and cwd. No TTY, public socket, port forwarding or agent daemon. The container&#x27;s init only keeps the environment running and reaps orphans.</p>
+<p>Keep helper lifecycle control separate from the untrusted worker data pipes. Only the helper can report runtime inspection and termination on the control pipe. Close all unrelated descriptors before exec, including session, lease and host stdio descriptors in the runtime child. Neither worker nor tool inherits the control pipe. Capture tool stdout and stderr inside the worker. Drain runtime diagnostics separately with a bounded buffer and return fixed, scrubbed failure classes. Never merge those streams into public output.</p>
+<p>The v1 wire format prefixes each UTF-8 JSON object with a four-byte unsigned length in network byte order. Reject lengths outside 1 to 65,536 bytes before allocating. The length excludes the prefix. Require exactly one object with known fields, <code>v: 1</code>, a kind and a host-issued unsigned 64-bit <code>id</code>. Reserve zero for the handshake and close, distinguished by phase. Allocate increasing positive IDs per attachment, separate from provider IDs. Close before wraparound.</p>
+<div class="tablescroll"><table>
+<thead><tr><th>Host request</th><th>Allowed reply</th><th>Bounds and meaning</th></tr></thead>
+<tbody><tr><td><code>hello</code></td><td><code>ready</code></td><td>Match protocol and expected worker build against trusted image metadata. Mismatch aborts before model dispatch.</td></tr><tr><td><code>call</code>, <code>args</code>, <code>end</code></td><td><code>result</code>, <code>data</code>, <code>end</code></td><td>Header identifies operation and derived bounds. Number UTF-8 chunks from zero per direction and ID. Reassemble one argument object or result text only within the host-authorized byte allowance.</td></tr><tr><td><code>cancel</code></td><td><code>cancelled</code> or racing terminal result</td><td>Only for an open ID. Stop accepting results for publication once cancellation wins. The reply cannot prove termination.</td></tr><tr><td><code>close</code></td><td><code>closed</code></td><td>Only after all IDs retire. Require EOF, worker exit and runtime confirmation separately.</td></tr></tbody></table></div>
+<p>Bound total argument bytes by the existing admitted argument length and result bytes by the derived call allowance. Reject empty data chunks, gaps, overflow, extra fields, unknown kinds and truncated frames. Use bounded queues and backpressure. Maintain one pending entry per host-dispatched call. Interleave complete frames by ID; a writer protects frame boundaries only. Do not hold a lock over a round trip. A reader can observe cancellation while work runs. Current scheduling allows one call in flight, but neither the framing nor worker introduces a new serialization rule. Test two outstanding IDs with a synthetic driver. Preserve existing per-workspace write locks.</p>
+<h2 id="lease-and-interruption">Lease and interruption</h2>
+<p>Use one stable host lock file per environment outside the guest. Order locks as session then environment. The host takes a nonblocking exclusive lease and shares its open lock description only with the trusted helper. Mutating management commands use the same lease and never take a session lock. Keep the lock inode stable across deletion and recreation. <code>inspect</code> and <code>usage</code> read published state without taking a mutation lease.</p>
+<div class="codewrap" data-lang="Text"><div class="codebar"><span class="lang">Text</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code text"><code>create -&gt; stopped --start--&gt; running, idle --lease--&gt; attaching
+              ^                    ^                     |
+              |                    |                active marker synced
+              |                    |                     v
+              |                    +-- verified close -- live turn
+              |                                          |
+              +-- stop confirms termination &lt;-- quarantine
+              |                               ^          |
+              +-- clean --yes -&gt; removed      +-- loss of evidence</code></pre></div>
+<p>Before issuing runtime exec the helper syncs an active marker with generation and invocation identity. If the host dies, the helper sees control EOF, stops work and retains the lease through cleanup. If both die the durable marker outlives the lock. Treat a marker without a live owner as quarantine. A busy lock returns <code>container-busy</code> without waiting. A stale marker returns <code>container-quarantined</code>. A stopped or incompatible target returns <code>container-attach</code> without creation, start, local fallback or automatic retry.</p>
+<p>On normal close the worker waits for children and exits. Require runtime evidence that only the expected init remains and no exec is pending, tied to the same generation. The helper clears the marker after verification. The host still owns the lease during journal finalization and terminal output. An error before exec can release the lease when no execution was issued. If it is unclear whether exec started, retain the marker.</p>
+<p>On cancellation stop dispatch, signal active IDs, terminate shell process groups and reap children. A detached descendant can outlive a group, as the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/README.md#shell-risk">local shell notes</a> explain. Check the runtime&#x27;s process inventory for the generation independently of worker replies. A normal shell timeout is a failed result only when its processes are gone. Bound shutdown waits; if cancellation stalls, the client disappears, or the inventory is inconclusive, fail the turn and quarantine. A dropped pipe or a successful client exit does not establish that a command stopped.</p>
+<p><code>llxprt-env stop NAME</code> under an available lease must stop the whole generation and confirm no running or pending execution before clearing quarantine. If the runtime cannot establish that fact, leave the environment blocked. Never infer safety from elapsed time. Record successful pairs already admitted; unmatched starts remain evidence of unknown effects. Do not manufacture a result, rerun a tool or reconnect and resend. Separate <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/request-retries.md">provider request retry policy</a> cannot authorize a second dispatch.</p>
+<h2 id="tests-before-integration">Tests before integration</h2>
+<p>First pin the direct path with <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/tests/phase2.rs">multi-call and replay tests</a>, <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/tests/transcript_cli.rs">event assertions</a> and <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/tools/tests/cancellation.rs">shell cancellation tests</a>. Extract the tools crate with only the direct executor enabled. Then exercise the shared library through both paths against identical temporary trees. Compare schemas, errors, hashes, atomic publication, output caps, shell exit behavior and admitted messages. Include a sixth call for <code>write_file</code> outside the five-call fixture.</p>
+<p>Before connecting a runtime, use a fake helper to force malformed frames, cancellation races, stale generations and death at each marker transition. Property-test frame chunking and ID pairing. Check that session storage and stdout never receive raw diagnostics. Run <a href="#acceptance-matrix">the acceptance matrix</a> against each runtime separately, including detached descendants, unsupported controls, network policy and restart persistence. Treat inability to observe process termination or enforce isolation as an unsupported runtime configuration.</p>
+<h3 id="measuring-the-cost">Measuring the cost</h3>
+<p>Use the same release build settings, host, filesystem, project seed and scripted provider for the current direct baseline, extracted direct path and each warm runtime. Alternate modes, reset inputs between samples and record 30 completed samples per mode after one warm-up. Report failures separately. Measure a no-tool turn and the five-call fixture. Record cold image preparation and start separately so they do not enter the warm-turn numbers.</p>
+<p>Report median and p95 wall time for setup, lease plus inspection, exec plus handshake, each dispatch, provider waits, teardown and full turn. Record bytes framed, helper and worker launches, host peak RSS and guest peak memory. Subtract paired direct timings to isolate warm attach and per-call overhead. Investigate any new local subprocess or tool frame as a contract failure. Publish the runtime versions, hardware and raw samples before setting latency targets.</p>
+<p><a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/harness.rs">Harness</a> and <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/grade.rs">grade</a> subprocesses stay outside this boundary. Do not use host grading to run untrusted guest artifacts. Remote execution, proxy integration, GitHub and WASM are deferred. Hubnot is a separate project.</p></section>
+<section class="doc" data-part="spec" aria-label="Specification">
+<div class="part-head" id="specification"><p class="kicker">Part two</p><h2 class="part-title">Specification</h2><p class="part-intro">The v1 contract in numbered requirements. T covers turns. E covers environments. A covers admission, transport and termination.</p></div>
+<p>A developer wants to run a project&#x27;s build without giving it the host account&#x27;s files or credentials. The build needs the same dependency cache on the next turn. Keep the environment between invocations and move only tool execution into it. Leave the model conversation and the session journal on the host.</p>
+<p>This proposal extends the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/README.md">headless CLI</a> at revision <code>8148cb6a</code>. The <a href="#two-execution-paths">architecture</a> describes the trust boundary and failure handling. The <a href="#read-a-checkout-without-granting-write-access">user guide</a> shows the proposed interface in use. Requirements below apply to v1; the examples do not establish runtime support in the current binary.</p>
+<h2 id="turn-contract">Turn contract</h2>
+<p><strong>T1. Local execution.</strong> Without <code>--container</code>, local sessions retain their CLI, tool behavior, output and startup dependencies. Call the shared Rust tools crate directly. There must be no tool IPC, registry lookup, helper process, runtime probe or requirement to install a container runtime. A session already bound to a container refuses a missing selector before dispatch.</p>
+<p><strong>T2. One invocation.</strong> Add only <code>--container NAME</code> to agent turns. For a live container turn, one <code>llxprt-code-rs</code> process attaches once before the first model request. It owns every model round, including follow-up requests after tool results, final text and terminal persistence. One <code>llxprt-code-rs-tools</code> worker serves all admitted calls in that invocation, then exits. The existing container stays running on normal close. A second turn uses a fresh worker. Five calls in a turn require one worker, not five invocations or a limit of five.</p>
+<p><strong>T3. Identity.</strong> Keep <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/cli/run.rs">host cwd resolution and session locking</a>. <code>--cwd</code> names an existing host directory and defaults to the caller&#x27;s directory. Preserve its path and directory identity checks. A container session additionally pins the environment name and immutable registry generation at first live reservation. Existing local sessions stay local. Refuse a live change of mode, name or generation, including on a branch. Reusing a deleted name requires a new session. The model sees <code>/workspace</code>; file paths resolve under the retained guest directory and the shell starts there. Never translate an absolute host path into a mount.</p>
+<p><strong>T4. Replay.</strong> Resolve session, cwd, selector and <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/agent.rs">completed replay</a> before accessing the runtime. Match the recorded name for replay without looking up the generation in the registry. With the same prompt on the selected completed turn, return the stored result with <code>replayed: true</code>, even after removal. No lease, helper, worker, model request or new live event is allowed. A changed prompt for an earlier turn branches and requires live checks. A branch does not restore old files. Read-only transcript and verification commands take no container selector.</p>
+<p><strong>T5. Output.</strong> Preserve the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/envelope.schema.json">turn envelope</a> and <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/transcripts.md">transcript contract</a>. On normal success or handled error print exactly one JSON object on stdout. Emit available readable thinking as JSONL on stderr by default. <code>--emit all</code> includes assistant text, calls and results. Stream the accepted final assistant text through the existing event path, subject to its viewing cap. Do not promise a token stream or relay helper diagnostics. An abrupt signal exit can leave no envelope. Use <code>-p</code>, <code>--prompt</code> or all of stdin, never a positional prompt.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-code-rs --profile work --session review1 --cwd &quot;$PWD&quot; --container review \
+  --emit all -p &#x27;List the files and summarize README.md.&#x27;
+llxprt-code-rs transcript --session review1 --turn 1 --json</code></pre></div>
+<p>Here <code>work</code> names a configured HTTPS profile. <code>review</code> must already be running with the corresponding grants. <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/cli.rs">CLI arguments</a> and <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/tests/phase2.rs">session tests</a> define the remaining flags and turn numbering.</p>
+<h2 id="environment-interface">Environment interface</h2>
+<p><strong>E1. Registry.</strong> <code>NAME</code> matches <code>^[a-z][a-z0-9-]{0,47}$</code>. Resolve it only in the account owner&#x27;s <code>~/.config/llxprt-env/</code> registry outside the workspace. Use an owner-only directory (0700) and files (0600). Reject unsafe ownership, writable ancestors controlled by other users, symlinks, workspace overlap and duplicated runtime identities. No project discovery, arbitrary runtime arguments, image selectors, paths or socket addresses in <code>--container</code>. <code>llxprt-env</code> is the sole registry writer.</p>
+<p><strong>E2. Commands.</strong> <code>llxprt-env</code> manages local Docker or Podman Linux containers. The following grammar defines the public surface. Brackets denote optional arguments and ellipses mark repeatable options.</p>
+<div class="codewrap" data-lang="Text"><div class="codebar"><span class="lang">Text</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code text"><code>llxprt-env create NAME [--runtime docker|podman] [--layer LAYER]...
+    [--mount SRC:DST[:ro|rw]]... [--grant TOOL]... [--env VAR=VALUE]...
+    [--network off|on] [--gpu ID]
+llxprt-env create NAME --config FILE
+llxprt-env start NAME
+llxprt-env stop NAME
+llxprt-env inspect NAME
+llxprt-env usage NAME
+llxprt-env clean NAME [--yes]</code></pre></div>
+<p><code>create</code> refuses an existing name. It composes a managed image, provisions storage and registers a <strong>stopped</strong> container. <code>start</code> checks and starts that generation. <code>stop</code> confirms termination and retains storage. Both accept an already satisfied state after verification. <code>inspect</code> reports state, generation, runtime and container identity, image digest, worker build, protocol, layers, mounts and modes, grants, variable names, network, GPU and effective limits. <code>usage</code> reports private bytes by volume, current CPU, memory and PID use, and identifies external binds without scanning them. Mark unavailable readings as unavailable. Both are read-only during a turn.</p>
+<p><code>clean</code> requires a confirmed stopped, idle environment. It previews the container, registry entry and owned volumes to remove. Only <code>--yes</code> removes them. Preserve images, bind sources, host sessions and unrelated resources. Keep the record of remaining resources on partial failure. Management commands report to stdout, diagnostics to stderr, and exit 0 on success, 2 for usage and 1 for operational failure. <code>llxprt-env attach NAME</code> is a private helper entry point requiring the agent&#x27;s lease and control channel. It accepts no user command.</p>
+<p><strong>E3. Provisioning inputs.</strong> Use either inline options or an explicit owner-controlled JSON file outside the workspace, never both. The file is read only at creation. Require <code>version: 1</code>; all other fields below are optional. <code>runtime</code>, <code>network</code> and <code>gpu</code> take strings. Repeatable flags map to arrays of strings in order, except <code>--env</code> which maps variable names to literal strings in an object. Reject unknown fields, duplicate entries, conflicting destinations, invalid values and variable expansion. There is no implicit config file.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-env create review --layer rust --mount /srv/demo:/workspace \
+  --grant list_directory --grant read_file --env CARGO_BUILD_JOBS=2</code></pre></div>
+<p>The equivalent recipe for <code>llxprt-env create review --config /home/alex/review.json</code> is:</p>
+<div class="codewrap" data-lang="JSON"><div class="codebar"><span class="lang">JSON</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code json"><code>{
+  &quot;version&quot;: 1,
+  &quot;runtime&quot;: &quot;docker&quot;,
+  &quot;layers&quot;: [&quot;rust&quot;],
+  &quot;mounts&quot;: [&quot;/srv/demo:/workspace&quot;],
+  &quot;grants&quot;: [&quot;list_directory&quot;, &quot;read_file&quot;],
+  &quot;env&quot;: {&quot;CARGO_BUILD_JOBS&quot;: &quot;2&quot;},
+  &quot;network&quot;: &quot;off&quot;
+}</code></pre></div>
+<p>The following defaults are design choices. <code>inspect</code> must distinguish private storage from a host bind even when their guest paths match.</p>
+<div class="tablescroll"><table>
+<thead><tr><th>Input</th><th>Default</th><th>Allowed changes at creation</th></tr></thead>
+<tbody><tr><td><code>runtime</code></td><td><code>docker</code></td><td><code>podman</code> uses the same checks; no automatic selection</td></tr><tr><td><code>layers</code></td><td><code>[]</code> over the managed base with shell and worker</td><td>Ordered, distinct <code>rust</code>, <code>python</code>, <code>node</code>; Rust is the first reference build</td></tr><tr><td><code>mounts</code></td><td><code>[]</code>; private writable <code>/workspace</code>, <code>/deps</code>, <code>/build</code></td><td>Explicit directory binds only, read-only (<code>ro</code>) unless <code>rw</code> is specified</td></tr><tr><td><code>grants</code></td><td><code>[]</code></td><td>Exact tool names, no wildcard or implied grant</td></tr><tr><td><code>env</code></td><td><code>{}</code></td><td><code>CARGO_BUILD_JOBS</code> as a positive decimal string or <code>RUST_BACKTRACE</code> as <code>0</code>, <code>1</code> or <code>full</code>, with <code>rust</code></td></tr><tr><td><code>network</code></td><td><code>off</code></td><td><code>--network on</code> enables isolated runtime networking without published ports or host networking</td></tr><tr><td><code>gpu</code></td><td>Absent</td><td>One runtime GPU identifier on Linux, no device path or wildcard</td></tr><tr><td>Resource limits</td><td>2 CPUs, 4 GiB memory, 256 PIDs, 256 MiB <code>/tmp</code></td><td>Fixed in v1; refuse runtimes that cannot enforce or verify them</td></tr></tbody></table></div>
+<p><strong>E4. Files.</strong> Require existing absolute source directories, absolute guest destinations and no <code>:</code>, traversal, symlink components, overlapping binds or special files that expose host sockets or devices. Allow destinations <code>/workspace</code>, <code>/deps</code>, <code>/build</code> and <code>/inputs/NAME</code>. A bind replaces the private volume at that destination. <code>/deps</code> and <code>/build</code> overrides require explicit <code>rw</code>. Extra inputs are outside the file tools&#x27; root and available to guest commands. Never bind the registry, agent configuration, session storage or runtime control paths, including through parent directories. Reject unsafe submounts. Do not mount the host cwd by default or copy project files during attach.</p>
+<p>An <code>rw</code> checkout exposes real files, including <code>.git</code>, build scripts and code the user might later run on the host. Even an <code>ro</code> checkout can disclose secrets to a tool, the model or a network peer. The lease protects one environment, not a host path shared with another writer. Treat writable caches and artifacts as project data across turns.</p>
+<p><strong>E5. Execution policy.</strong> Use a non-root user, read-only image, no added privileges, all capabilities dropped, private namespaces and bounded temporary scratch. No host sockets, host devices or privileged mode. The only device exception is an explicit, verified GPU allocation. Check effective runtime settings at creation, start and attach. Reject drift, unsupported controls and incompatible image digest, worker build or protocol (v1 requires an exact match). Never repair, pull, create, restart, update or fall back to local execution during attach.</p>
+<p>Start guest tools with fixed image paths and an empty host inheritance set. Strip runtime-injected proxies and host variables, including lowercase variants, from builds and execution. Separate the runtime client&#x27;s local connection settings from the guest environment. Only the listed toolchain variables are configurable. Set <code>CARGO_HOME=/deps/cargo</code> and <code>CARGO_TARGET_DIR=/build/target</code> for Rust. Layers own their cache paths under <code>/deps</code> and outputs under <code>/build</code> where supported. Keep the toolchains in the image. Install packages and run project commands only inside the build container or guest. Never invoke host package managers or project hooks. The host may obtain managed image artifacts separately from guest networking. Network-off builds and commands report missing dependencies instead of downloading, enabling network access or using a host cache. No dependency snapshot or lockfile is required by the sandbox.</p>
+<h2 id="admission-transport-and-termination">Admission, transport and termination</h2>
+<p><strong>A1. Authority.</strong> Compute the intersection of host policy and environment grants for both advertisement and dispatch. The <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/tools.rs">six tool names</a> are <code>list_directory</code>, <code>read_file</code>, <code>search_file_content</code>, <code>write_file</code>, <code>replace</code> and <code>run_shell_command</code>. Shell also requires <code>--allow-shell</code>. A grant cannot make <code>ro</code> writable. Shell can use any accessible guest file regardless of file tool grants. Keep <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/one-command-missions.md">one-command missions</a> subject to both gates.</p>
+<p><strong>A2. Accounting.</strong> The host validates model calls and IDs, reserves the permitted prefix, journals starts before dispatch, and preserves <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/agent/tool_round.rs">sequential batch scheduling</a>. It owns deadlines, shell authorization, limits, refusals, notices, redaction, output admission and completion records. Count the admitted live projection toward aggregate output. Send only the operation, arguments and derived per-call bounds needed by the shared implementation. The worker has no call-count cap, host settings file, session access or independent turn budget. Even <code>--max-tool-calls -1</code> leaves the other host limits intact.</p>
+<p><strong>A3. Channel.</strong> Use one trusted helper and one private, non-TTY runtime <code>exec -i</code> per live turn. No resident agent service, listening port, shared control socket or runtime SDK in the agent. Use bounded versioned frames and host-generated correlation IDs. Allow multiple outstanding IDs in the protocol without adding a tool mutex or changing scheduling. Accept only expected replies. Guest bytes cannot select host operations, credentials, paths, grants, usage charges, journal transitions or retry decisions. Reject malformed, oversized, unsolicited, duplicate, stale and mismatched responses before publication.</p>
+<p><strong>A4. Lease.</strong> Take an exclusive nonblocking host lease per environment before attach. Hold it through model waits, worker teardown and turn close, including failure persistence. Reject another live invocation or mutation immediately. Independent environments can run together. Record a durable active marker before execution can start. After an unclean exit, quarantine the generation even if the OS releases the lease.</p>
+<p><strong>A5. Interruption.</strong> On cancellation, timeout or lost transport, stop admission, cancel active work and reap the worker and descendants. If termination is uncertain, forbid reuse and deletion until <code>stop</code> verifies that the entire generation has stopped. An acknowledgement, closed pipe, released lock or dead runtime client alone is insufficient. Never retry an attach or tool automatically. Keep completed results and unmatched starts. Report effects as unknown, including for a queued call that may never have run. Preserve the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/interrupted-workers.md">existing interruption evidence</a>. Runtime failure does not undo edits or external effects.</p>
+<p>Handled agent failures use the existing <code>error.code</code> and <code>error.message</code> fields. Do not append runtime output or new envelope fields.</p>
+<div class="tablescroll"><table>
+<thead><tr><th>Condition</th><th>Code</th><th>Exit</th></tr></thead>
+<tbody><tr><td>Malformed or misplaced selector</td><td><code>usage</code></td><td>2</td></tr><tr><td>Missing, unsafe, stopped, incompatible or unreachable environment before dispatch</td><td><code>container-attach</code></td><td>3</td></tr><tr><td>Environment lease occupied</td><td><code>container-busy</code></td><td>3</td></tr><tr><td>Prior execution unconfirmed</td><td><code>container-quarantined</code></td><td>3</td></tr><tr><td>Session selector or generation changed</td><td><code>container-mismatch</code></td><td>4</td></tr><tr><td>Lost or invalid live channel, unconfirmed close</td><td><code>container-interrupted</code></td><td>6</td></tr></tbody></table></div>
+<p>Keep existing model, session, deadline and ordinary tool failures in their current classes. A shell nonzero exit is a failed tool result in the normal loop. Distinguish a failed operation from loss of evidence about its completion.</p>
+<h2 id="acceptance-matrix">Acceptance matrix</h2>
+<p>Define these tests before changing dispatch. Run the scripted cases without a runtime first. Use separate opt-in runtime suites for each supported Docker and Podman configuration. Passing a fake transport test alone cannot establish containment.</p>
+<div class="tablescroll"><table>
+<thead><tr><th>Case</th><th>Setup or fault</th><th>Required observation</th></tr></thead>
+<tbody><tr><td>T1 local</td><td>Remove helper and runtime from the test path; run <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/tests/cli_contract.rs">CLI contracts</a> and tool tests</td><td>Same envelopes, effects and events; zero tool frames, helper launches or registry reads</td></tr><tr><td>T2, T5 five calls</td><td>Script round 1: list <code>.</code>, read <code>note</code>, search <code>red</code>; round 2: replace <code>red</code> with <code>blue</code> in <code>note</code>, run <code>cat note</code>; round 3: stream final <code>blue</code></td><td>Start with <code>note</code> containing <code>red</code>; three model requests, five paired IDs, one attach, one worker, one terminal JSON with <code>tool_calls: 5</code>; final <code>assistant_text</code> on <code>--emit all</code></td></tr><tr><td>A1 parity</td><td>Run the same fixtures locally and via worker, adding <code>write_file</code>, bad paths, conflicts, timeouts and bounded UTF-8</td><td>Compare tool schemas, results, edits, call order, live and persisted projections after normalizing paths and timing</td></tr><tr><td>T3, T4 identity</td><td>Stop or remove after success; replay, branch, change cwd, omit selector, recreate name</td><td>Matching replay needs no runtime; live drift rejected; allowed branch sees current files</td></tr><tr><td>E1, E2 lifecycle</td><td>Unsafe registry, duplicate alias, stopped target, stale digest, wrong build, bad protocol, busy clean</td><td>Fail before model or tool; no implicit mutation or fallback; preview and confirmed cleanup preserve binds</td></tr><tr><td>E3, E4 storage</td><td>Exercise defaults, repeated mounts, conflicting roots, socket input and writable caches across restart</td><td>No ambient checkout; <code>ro</code> write fails; <code>rw</code> changes persist; unsafe mounts refused; usage attributes private bytes</td></tr><tr><td>E5 isolation</td><td>Seed host credentials and proxies, remove a CPU limit, request unsupported GPU, build with missing offline dependency</td><td>No inherited values; reject missing controls; offline error with no host install; verify explicit online and supported GPU cases separately</td></tr><tr><td>A1, A2 gates</td><td>Empty grants, each shell gate alone, both gates, one-command mission, budget 4 then unlimited, tiny aggregate cap</td><td>No unauthorized dispatch; refused suffix and forced summary match local policy; sixth allowed call succeeds without a worker count limit</td></tr><tr><td>A3 framing</td><td>Split frames, interleave two synthetic IDs, send duplicate, stale, oversized or operation-shaped replies</td><td>Bounded memory, correct pairing, no host action, no publication of invalid bytes; invalid channel closes</td></tr><tr><td>A4 contention</td><td>Race two sessions; pause during final model reply and terminal append</td><td>Same environment refuses immediately through close; independent environment proceeds</td></tr><tr><td>A5 recovery</td><td>Cancel, disconnect or kill either side during write and detached child execution</td><td>No repeat dispatch; preserve <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/tests/tool_interruption.rs">interrupted starts</a>; refuse reuse until runtime confirms termination</td></tr><tr><td>T1, T2 cost</td><td>Compare direct baseline, extracted local path and warm container with the <a href="#measuring-the-cost">measurement plan</a></td><td>Report sample counts, median and p95 by phase, peak memory and launch counts; separate cold provisioning from turn overhead</td></tr></tbody></table></div>
+<h2 id="scope">Scope</h2>
+<p>The selector covers agent tools only. <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/harness.rs">Harness subprocesses</a> and <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/src/grade.rs">grading commands</a> still run on the host and must not be used to validate untrusted output there. No interactive UI is required. Defer remote machines, Apple GPU and platform graphics, proxy support, GitHub integration and WASM. Hubnot remains a separate project.</p></section>
+<section class="doc" data-part="guide" aria-label="User guide">
+<div class="part-head" id="user-guide"><p class="kicker">Part three</p><h2 class="part-title">User guide</h2><p class="part-intro">The proposed interface in use. These examples describe the designed feature. They do not describe the current binary.</p></div>
+<p>Use <code>llxprt-env</code> to prepare a local environment, then pass its name to <code>llxprt-code-rs --container NAME</code> on each turn. Project files, installed dependencies and build output can stay in the environment between turns. Your model connection, credentials and session journal stay on the host.</p>
+<p>For a local session, omit <code>--container</code>. Local tools run directly on the host without <code>llxprt-env</code>, Docker or Podman. Start a new session when you switch between local and container execution.</p>
+<h2 id="read-a-checkout-without-granting-write-access">Read a checkout without granting write access</h2>
+<p>You need <code>llxprt-code-rs</code>, its matching <code>llxprt-env</code> installation and a local Docker or Podman runtime that runs Linux containers. These examples use a <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/README.md">configured HTTPS profile</a> named <code>work</code>. Substitute your profile name. Run the commands from the same checkout, with a <code>README.md</code> at its root.</p>
+<p>Check what the checkout contains before you share it. A read-only mount still exposes file contents, including ignored files and <code>.git</code>. Tool results can reach the model provider. Use a separate directory with only the files you intend to share if the checkout contains credentials or private data.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-env create review --mount &quot;$PWD:/workspace&quot; \
+  --grant list_directory --grant read_file
+llxprt-env start review
+llxprt-env inspect review</code></pre></div>
+<p><code>create</code> leaves the environment stopped. <code>start</code> brings it up. Check that <code>inspect</code> shows a running environment, <code>/workspace</code> mounted <code>ro</code>, networking off and only the two requested tools. Docker is the default. To use Podman, add <code>--runtime podman</code> to <code>create</code> instead of creating <code>review</code> twice.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-code-rs --profile work --session review1 --cwd &quot;$PWD&quot; --container review \
+  --emit all -p &#x27;List the files and summarize README.md.&#x27;</code></pre></div>
+<p>The host sends the prompt to the model. If the model asks to list files or read the README, the worker runs those tools in <code>/workspace</code>. The same worker handles all tool calls until the host finishes the turn. The worker exits and the environment stays up.</p>
+<p>Continue with the same session and environment. When you omit <code>-p</code> or <code>--prompt</code>, the agent reads the entire prompt from stdin.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>printf &#x27;%s&#x27; &#x27;Which instructions in the README concern testing?&#x27; | \
+  llxprt-code-rs --profile work --session review1 --cwd &quot;$PWD&quot; --container review</code></pre></div>
+<p><code>--cwd</code> pins the host directory for the session. Only <code>--mount</code> makes the checkout visible to the guest. In this example the guest sees your current directory at <code>/workspace</code>. If you omit the mount, <code>/workspace</code> is a private writable volume that starts empty.</p>
+<h2 id="read-the-result-and-follow-progress">Read the result and follow progress</h2>
+<p>A turn prints one <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/envelope.schema.json">JSON object</a> on stdout, including on a handled error. On success, read <code>status</code>, <code>session_id</code>, <code>turn</code>, <code>summary</code> and <code>tool_calls</code>. On failure, check the nonzero exit status and <code>error.code</code>. An abrupt process exit can leave no object.</p>
+<p>Readable thinking, when the provider supplies it, appears as JSON Lines on stderr by default. <code>--emit all</code> adds assistant text, tool calls and results. To select only the additional text category, use <code>--emit text</code>. The final answer appears as an <code>assistant_text</code> event when the host accepts the final round, subject to the transcript size limit. These are round events, not individual tokens. Use the terminal object to decide whether the turn succeeded.</p>
+<p>To save both streams, choose unused paths in a private directory outside the checkout. Shell redirection overwrites existing files. Keep the captures private because they can contain project data.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-code-rs --profile work --session review1 --cwd &quot;$PWD&quot; --container review \
+  --emit all --prompt &#x27;What prerequisites does README.md list?&#x27; \
+  &gt;&quot;$HOME/review1-result.json&quot; 2&gt;&quot;$HOME/review1-events.jsonl&quot;</code></pre></div>
+<p>For example, if the assistant answers after one round of tools on the third turn, a line in <code>review1-events.jsonl</code> can look like this:</p>
+<div class="codewrap" data-lang="JSON"><div class="codebar"><span class="lang">JSON</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code json"><code>{&quot;type&quot;:&quot;assistant_text&quot;,&quot;turn&quot;:3,&quot;round&quot;:2,&quot;text&quot;:&quot;The README lists Rust and Cargo.&quot;}</code></pre></div>
+<p>Use <code>--json</code> on the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/transcripts.md">transcript command</a> to read recorded history. Normal agent turns already produce JSON.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-code-rs transcript --session review1 --turn 1 --json
+llxprt-code-rs verify --session review1</code></pre></div>
+<h3 id="continue-replay-or-branch">Continue, replay or branch</h3>
+<p><code>--session review1</code> names a conversation. Without <code>--session</code> the agent generates a fresh ID. Save <code>session_id</code> from stdout to continue it. Without <code>--turn</code> the next turn runs, starting at 1. Use the same host directory and environment on every live turn. A different session can use the same environment later and see the same files.</p>
+<p>To replay the completed first turn, supply its number and the identical prompt:</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-code-rs --profile work --session review1 --cwd &quot;$PWD&quot; --container review \
+  --turn 1 -p &#x27;List the files and summarize README.md.&#x27;</code></pre></div>
+<p>Look for <code>replayed: true</code> in the result. Replay reads the host journal without a model request, live events or container attachment. It works with a stopped or removed environment. Changing the prompt for an earlier turn starts a live branch against the <strong>current files</strong>. Branching does not reverse edits. Recreating <code>review</code> under the same name gives it a new identity and requires a new session for live work.</p>
+<h2 id="build-and-test-rust-code">Build and test Rust code</h2>
+<p>For a project you trust to edit a dedicated checkout, run the following commands from that checkout. An <code>rw</code> mount lets tools change host files immediately. This includes <code>.git</code> metadata, hooks, tests and build scripts. Review changes before running anything on the host. Removing the container does not reverse those writes.</p>
+<p>This example permits network access for dependency downloads. An online command can also send mounted data off the machine. Omit <code>--network on</code> when all dependencies are available offline.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-env create rust-test --layer rust --network on \
+  --mount &quot;$PWD:/workspace:rw&quot; --env CARGO_BUILD_JOBS=2 \
+  --grant list_directory --grant read_file --grant search_file_content \
+  --grant write_file --grant replace --grant run_shell_command
+llxprt-env start rust-test
+llxprt-env inspect rust-test</code></pre></div>
+<p>The Rust layer supplies Cargo and the compiler. Cargo uses <code>CARGO_HOME=/deps/cargo</code> and <code>CARGO_TARGET_DIR=/build/target</code>. Those private volumes survive <code>stop</code> and <code>start</code>. No host Rust installation or dependency snapshot is required.</p>
+<p>Shell execution needs the environment&#x27;s <code>run_shell_command</code> grant <strong>and</strong> <code>--allow-shell</code> on the current invocation. A shell can run arbitrary guest commands and read or write anything its guest account can access. Omitting a file tool grant does not restrict what a shell can do.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-code-rs --profile work --session rust1 --cwd &quot;$PWD&quot; --container rust-test \
+  --allow-shell --emit all -p &#x27;Run cargo test. Explain any failures without editing files.&#x27;</code></pre></div>
+<p>The request to avoid edits is an instruction to the model. Use a read-only mount when the checkout must stay unchanged. Some builds write to the source tree and fail on a read-only mount.</p>
+<p>For a <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/one-command-missions.md">single-command mission</a>, use the exact prefix and backticks below. The outer single quotes keep your host shell from interpreting the backticks. The model must request that exact command. The agent either refuses or dispatches it once and stops without a follow-up model request.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-code-rs --profile work --session rust1 --cwd &quot;$PWD&quot; --container rust-test \
+  --allow-shell -p &#x27;Run exactly one shell command: `cargo test --offline`.&#x27;</code></pre></div>
+<p><code>--offline</code> here applies to Cargo. It does not disable the environment&#x27;s network. To deny guest network access, create an environment with <code>--network off</code>, the default. Installs and project commands run inside the environment. A missing offline dependency produces an error. The agent does not fetch it on the host or change the network setting.</p>
+<h2 id="choose-what-persists">Choose what persists</h2>
+<figure class="diagram" id="fig-storage">
+<p class="figtitle">Figure 5 &middot; Storage: private volumes, explicit binds, one registry</p>
+<svg viewBox="0 0 880 330" role="img" aria-labelledby="fs-t fs-d" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif">
+<title id="fs-t">Guest storage layout</title>
+<desc id="fs-d">Guest paths workspace, deps and build default to private writable volumes. A bind replaces a private volume at its root, or adds inputs. The registry lives in the account owner config outside the workspace. Tmp is a bounded 256 megabyte tmpfs.</desc>
+<g font-size="13" fill="#e8e9ea">
+<rect x="24" y="24" width="300" height="86" rx="10" fill="#1d3431" stroke="#4cc2b3" stroke-width="1.5"/><text x="44" y="50" font-weight="700" font-size="15">/workspace</text><text x="44" y="72" fill="#b8bdbf">private writable volume</text><text x="44" y="92" fill="#b8bdbf">file tools root. Bind replaces it.</text>
+<rect x="340" y="24" width="260" height="86" rx="10" fill="#1d3431" stroke="#4cc2b3" stroke-width="1.5"/><text x="360" y="50" font-weight="700" font-size="15">/deps</text><text x="360" y="72" fill="#b8bdbf">CARGO_HOME=/deps/cargo</text><text x="360" y="92" fill="#b8bdbf">bind override requires rw</text>
+<rect x="616" y="24" width="240" height="86" rx="10" fill="#1d3431" stroke="#4cc2b3" stroke-width="1.5"/><text x="636" y="50" font-weight="700" font-size="15">/build</text><text x="636" y="72" fill="#b8bdbf">CARGO_TARGET_DIR=/build/target</text><text x="636" y="92" fill="#b8bdbf">bind override requires rw</text>
+<rect x="24" y="132" width="300" height="86" rx="10" fill="#38321f" stroke="#e8b95c" stroke-width="1.5"/><text x="44" y="158" font-weight="700" font-size="15">/inputs/NAME</text><text x="44" y="180" fill="#b8bdbf">extra input directories</text><text x="44" y="200" fill="#b8bdbf">outside the file tools root</text>
+<rect x="340" y="132" width="260" height="86" rx="10" fill="#38321f" stroke="#e8b95c" stroke-width="1.5"/><text x="360" y="158" font-weight="700" font-size="15">/tmp</text><text x="360" y="180" fill="#b8bdbf">256 MiB tmpfs</text><text x="360" y="200" fill="#b8bdbf">bounded scratch only</text>
+<rect x="616" y="132" width="240" height="86" rx="10" fill="#2e2a40" stroke="#b9a6e8" stroke-width="1.5"/><text x="636" y="158" font-weight="700" font-size="15">~/.config/llxprt-env/</text><text x="636" y="180" fill="#b8bdbf">owner-only registry (0700 / 0600)</text><text x="636" y="200" fill="#b8bdbf">llxprt-env alone writes it</text>
+<text x="24" y="252" font-size="13" fill="#b8bdbf">Defaults: ro binds, no implicit layers, grants, variables or binds. Binds replace the private volume at the destination.</text>
+<text x="24" y="276" font-size="13" fill="#b8bdbf">Reject symlinks, traversal, overlaps, protected trees and host control paths. The host cwd is never mounted by default.</text>
+<text x="24" y="300" font-size="13" fill="#b8bdbf">Resource limits: 2 CPUs, 4 GiB memory, 256 PIDs. They do not bound persistent disk usage.</text>
+<text x="24" y="324" font-size="12" font-style="italic" fill="#b8bdbf">usage reports private bytes separately from external binds, and identifies binds without scanning them.</text>
+</g>
+</svg>
+<figcaption><b>What persists is a choice, made at creation.</b> Private volumes survive <code>stop</code> and <code>start</code>. A bind keeps data on the host, including <code>.git</code> metadata and build scripts. Even a read-only bind can disclose file contents to a tool, the model, or a network peer. The registry never enters a mount.</figcaption>
+</figure>
+<p><code>llxprt-env create NAME</code> starts with a base image, a shell and no granted tools. Names start with a lowercase letter and contain up to 48 lowercase letters, digits or hyphens. The name selects your private registry entry in <code>~/.config/llxprt-env/</code>, outside the workspace. An image name, a runtime ID or a project configuration file cannot substitute for the entry.</p>
+<div class="tablescroll"><table>
+<thead><tr><th>Guest path</th><th>Default</th><th>When to change it</th></tr></thead>
+<tbody><tr><td><code>/workspace</code></td><td>Private writable project volume</td><td>Bind a checkout for existing files. File tools work under this root.</td></tr><tr><td><code>/deps</code></td><td>Private writable dependency volume</td><td>Bind a dedicated writable directory to keep dependencies after cleanup.</td></tr><tr><td><code>/build</code></td><td>Private writable build volume</td><td>Bind a dedicated writable directory to retain artifacts outside the environment.</td></tr><tr><td><code>/inputs/NAME</code></td><td>Absent</td><td>Add a directory for guest commands outside the file tools&#x27; root.</td></tr><tr><td><code>/tmp</code></td><td>256 MiB of temporary scratch</td><td>Use a persistent volume for larger outputs.</td></tr></tbody></table></div>
+<p>Repeat <code>--mount SRC:DST[:ro|rw]</code> for each directory. The source must exist. Use absolute paths without colons, symlinks or overlapping roots. The default is <code>ro</code>; <code>/deps</code> and <code>/build</code> overrides require <code>rw</code>. Keep the registry, agent settings, session files, host sockets and devices out of every source. Do not share writable caches between projects with different trust requirements.</p>
+<p>For example, this environment uses an existing project and two dedicated host directories. Substitute paths you own. It has no shell permission until you also pass <code>--allow-shell</code> on a turn.</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-env create mixed --runtime podman --layer rust --layer python --layer node \
+  --mount /srv/demo:/workspace:ro --mount /srv/demo-deps:/deps:rw \
+  --mount /srv/demo-build:/build:rw --grant run_shell_command</code></pre></div>
+<p>The environment runs as a non-root user with a read-only image, dropped capabilities and limits of 2 CPUs, 4 GiB of memory and 256 PIDs. These limits do not cap persistent disk usage. <code>llxprt-env usage mixed</code> reports private volume sizes and identifies external binds. Monitor space on the host for those directories.</p>
+<h3 id="save-a-creation-recipe">Save a creation recipe</h3>
+<p>Use <code>--config FILE</code> instead of inline creation options. Save this JSON in a file you own outside the workspace, for example <code>$HOME/review.json</code>. The recipe assumes <code>/srv/demo</code> exists. Use a fresh name so the earlier <code>review</code> environment remains available.</p>
+<div class="codewrap" data-lang="JSON"><div class="codebar"><span class="lang">JSON</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code json"><code>{
+  &quot;version&quot;: 1,
+  &quot;runtime&quot;: &quot;docker&quot;,
+  &quot;layers&quot;: [&quot;rust&quot;],
+  &quot;mounts&quot;: [&quot;/srv/demo:/workspace&quot;],
+  &quot;grants&quot;: [&quot;list_directory&quot;, &quot;read_file&quot;],
+  &quot;env&quot;: {&quot;CARGO_BUILD_JOBS&quot;: &quot;2&quot;},
+  &quot;network&quot;: &quot;off&quot;
+}</code></pre></div>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-env create review-copy --config &quot;$HOME/review.json&quot;
+llxprt-env start review-copy
+llxprt-env inspect review-copy</code></pre></div>
+<p>The equivalent inline command is an alternative to the <code>create</code> command above:</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-env create review-copy --layer rust --mount /srv/demo:/workspace \
+  --grant list_directory --grant read_file --env CARGO_BUILD_JOBS=2</code></pre></div>
+<p>The recipe applies only at creation. Editing the file does not alter an existing environment. <code>--layer</code> combines the <code>rust</code>, <code>python</code> and <code>node</code> toolchains in the order you specify. With Rust, <code>--env</code> accepts a positive decimal <code>CARGO_BUILD_JOBS</code> or <code>RUST_BACKTRACE</code> set to <code>0</code>, <code>1</code> or <code>full</code>. Values are literal strings. The guest does not inherit host environment variables, including proxies, model credentials or runtime client settings. Keep secrets out of recipes.</p>
+<p>No GPU is available by default. On Linux, <code>--gpu ID</code> or the <code>gpu</code> string in a recipe requests one GPU by its runtime identifier. Device paths and wildcards are refused. A GPU exposes additional driver interfaces to guest code. Omit it unless the workload needs it.</p>
+<p>See the <a href="#environment-interface">v1 options and defaults</a> for the complete list. Only local Docker and Podman environments are supported. The <a href="#two-execution-paths">execution boundary</a> covers agent tools. The parity harness and grading commands run on the host. Do not use them to execute untrusted output.</p>
+<h2 id="diagnose-a-failed-turn">Diagnose a failed turn</h2>
+<p>Check <code>llxprt-env inspect NAME</code> first. It shows the registered runtime, mounted paths, grants and network state along with the image and worker versions. An attachment failure never creates or starts an environment and never reruns the prompt locally.</p>
+<p>For example, a new session that selects a stopped environment can return this object on stdout and exit 3:</p>
+<div class="codewrap" data-lang="JSON"><div class="codebar"><span class="lang">JSON</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code json"><code>{&quot;session_id&quot;:&quot;review2&quot;,&quot;status&quot;:&quot;error&quot;,&quot;error&quot;:{&quot;code&quot;:&quot;container-attach&quot;,&quot;message&quot;:&quot;Environment review is stopped.&quot;}}</code></pre></div>
+<div class="tablescroll"><table>
+<thead><tr><th>Symptom</th><th>What to check</th></tr></thead>
+<tbody><tr><td><code>container-attach</code></td><td>Check the exact name and local runtime. For a stopped environment, run <code>llxprt-env start review</code>. For a version mismatch, preserve needed files and create a new environment with matching tools.</td></tr><tr><td><code>container-busy</code></td><td>One invocation owns the environment through turn close, even while waiting for the model. Let it finish or use a different environment and session.</td></tr><tr><td><code>container-mismatch</code></td><td>Use the original name and generation. Choose a new session if you replaced the environment or switched execution modes.</td></tr><tr><td>Host cwd mismatch</td><td>Return to the original host directory. Changing <code>--mount</code> cannot repair a host session binding.</td></tr><tr><td>Empty project or missing tools</td><td>Check for an explicit <code>/workspace</code> bind and each required grant. The defaults are an empty private workspace and no grants.</td></tr><tr><td>Shell unavailable or write refused</td><td>Check both shell permissions, the mount mode and the guest user&#x27;s directory permissions. <code>--allow-shell</code> cannot make <code>ro</code> writable.</td></tr><tr><td>Offline dependency missing</td><td>Supply a prepared dependency directory or use a separate environment with network access after reviewing what it can read.</td></tr><tr><td><code>container-interrupted</code> or <code>container-quarantined</code></td><td>Inspect the session and confirm termination before another attempt. Do not assume a failed turn left the files untouched.</td></tr></tbody></table></div>
+<h3 id="after-cancellation-or-a-lost-connection">After cancellation or a lost connection</h3>
+<p>Interrupt the agent with Ctrl-C to cancel the turn. If a worker or descendant may still be running, the environment stays quarantined. A disconnected client does not prove the command stopped. After the active invocation releases its lease, check the host journal and stop the affected environment:</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-code-rs transcript --session rust1 --json
+llxprt-code-rs verify --session rust1
+llxprt-env inspect rust-test
+llxprt-env stop rust-test</code></pre></div>
+<p>Look for <code>turns[].lifecycle</code> equal to <code>interrupted</code> and inspect <code>cancellation.tools</code> in the <a class="ext" href="https://github.com/vybestack/llxprt-code-rs/blob/8148cb6acd076b0dd0a9b49b136ab98ec79fd46f/docs/interrupted-workers.md">interruption record</a>. An unfinished call may have changed files or contacted a service. It may also have never started. Check the actual effects before issuing another prompt. The agent does not retry a tool automatically.</p>
+<p><code>stop</code> clears quarantine only when the runtime confirms termination, including descendants. If that check fails, restore access to the local runtime and confirm the stop before reuse. Do not delete lock files or registry entries to force a restart.</p>
+<h2 id="stop-or-remove-an-environment">Stop or remove an environment</h2>
+<p>Stop an environment to free running resources while keeping its files. Use <code>llxprt-env start review</code> when you need it again. To remove it instead, check disk use and preview what cleanup removes:</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-env usage review
+llxprt-env stop review
+llxprt-env clean review</code></pre></div>
+<p>Save any private files you need before confirming. <code>clean</code> requires a stopped, idle environment. The following command removes the container, its private volumes and registry entry:</p>
+<div class="codewrap" data-lang="Shell"><div class="codebar"><span class="lang">Shell</span><button type="button" class="copybtn" data-copy>Copy</button></div><pre class="code sh"><code>llxprt-env clean review --yes</code></pre></div>
+<p>Host bind directories, including any changes to a writable checkout, remain in place. Shared images, host sessions and transcript captures also remain. Repeat the preview and confirmation for any other environments you no longer need.</p></section>
+<footer>
+<p><b>Sources.</b> <a href="#architecture">architecture.md</a>, <a href="#specification">specification.md</a>, and <a href="#user-guide">user-guide.md</a> in this folder, against revision <code>8148cb6a</code>. All three documents appear in full on this page. Figures are editorial summaries drawn from the text; the text governs where they differ.</p>
+<p>This manual is a designed feature, not a shipped one. Do not run the commands in the user guide against the current binary and expect them to work.</p>
+</footer>
+</main>
+</div>
+<script>
+(function(){
+  document.querySelectorAll("[data-copy]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      var pre = btn.closest(".codewrap").querySelector("pre code");
+      var done = function(){ var t = btn.textContent; btn.textContent = "Copied"; setTimeout(function(){ btn.textContent = t; }, 1600); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(pre.innerText).then(done, function(){ fallback(); });
+      } else { fallback(); }
+      function fallback(){
+        var r = document.createRange(); r.selectNodeContents(pre);
+        var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+        try { document.execCommand("copy"); } catch (e) {}
+        s.removeAllRanges(); done();
+      }
+    });
+  });
+  var links = Array.prototype.slice.call(document.querySelectorAll(".sidebar a[href^='#']"));
+  var byId = {}; links.forEach(function(a){ byId[a.getAttribute("href").slice(1)] = a; });
+  var obs = new IntersectionObserver(function(entries){
+    entries.forEach(function(en){
+      if (en.isIntersecting) {
+        links.forEach(function(a){ a.classList.remove("active"); });
+        var a = byId[en.target.id]; if (a) a.classList.add("active");
+      }
+    });
+  }, {rootMargin: "-20% 0px -65% 0px"});
+  document.querySelectorAll("h2[id], h3[id], .part-head[id], #overview").forEach(function(el){ obs.observe(el); });
+})();
+</script>
+</body>
+</html>

@@ -48,9 +48,9 @@ private representation and readable projection both count toward existing assist
 request and session limits. This deliberately conservative accounting can refuse a turn
 sooner than text-only accounting.
 
-Store format **10** is the only accepted format. Completed rounds are stored in the indexed
+The only accepted format is the one in [session storage](session-storage.md). Completed rounds are stored in the indexed
 round archive and read on demand for look-back; provider transitions are read from their own
-ledger. There is no reader or migration for format 9 or older. Private reasoning state and
+ledger. There is no reader or migration for older formats. Private reasoning state and
 other session data remain subject to the storage protections described in
 [session storage](session-storage.md).
 A completed-request replay produces no new live events; use look-back for stored rounds.
@@ -98,7 +98,7 @@ set under a short shared read lock. It reads requested rounds from the round arc
 its branch index and ordinal locations, within the archive's frame and record bounds. An
 incomplete active session-log frame is ignored without repair. Look-back never creates a
 missing session, changes permissions, truncates a segment, repairs a manifest, publishes
-context, or holds the lock during rendering. It accepts only format 10. Missing or corrupt
+context, or holds the lock during rendering. It accepts only the current store format. Missing or corrupt
 sessions return the standard JSON error envelope with exit 4. Human transcript output is an explicit exception to the
 normal JSON stdout contract, like help/version.
 

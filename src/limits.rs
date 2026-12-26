@@ -8,7 +8,8 @@ pub const MAX_TURN_ASSISTANT_BYTES: usize = 1024 * 1024;
 /// Cap on the combined raw tool-call argument bytes in one turn.
 pub const MAX_TURN_ARGS_BYTES: usize = 1024 * 1024;
 /// Cap on the combined tool-result bytes materialized in one turn.
-pub const MAX_TURN_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Owned by the shared tools crate (issue #461); re-exported here.
+pub use llxprt_tools::limits::MAX_TURN_OUTPUT_BYTES;
 /// Default cap on the number of assistant/tool rounds in one turn: none. Rounds are
 /// uncapped unless the profile (`maxTurnsPerPrompt`) or an explicit value caps them;
 /// byte/output caps and the declared tool-call and turn-time budgets still bound the
@@ -28,12 +29,8 @@ pub const MAX_TOOL_NAME_BYTES: usize = 64;
 pub const LEGAL_IDS_MAX: usize = 65_536;
 
 /// Names are nonempty ASCII protocol identifiers, not commands, paths, or invocation frames.
-pub(crate) fn is_safe_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-}
+/// Owned by the shared tools crate (issue #461); re-exported here.
+pub(crate) use llxprt_tools::limits::is_safe_tool_name;
 
 /// Exclusive request timeout limit. A session holds its lock for the whole run,
 /// so the only bound is a sanity cap on obviously wrong values.

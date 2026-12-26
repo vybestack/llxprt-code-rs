@@ -13,8 +13,8 @@ All direct dependencies resolve through the vendored serdes-ai 0.2.6 crates, the
 full registry transitive dependency graph (serde, serde_json, tokio, clap, reqwest,
 and their transitive crates are locked crates.io packages), and `--locked` builds rely on
 it; `publish = false` only means this crate itself is never uploaded, it does not remove
-the registry dependencies. This inventory covers the crate's and xtask's **direct** dependencies plus the
-**vendored workspace only** — for everything below that, the lockfiles are the
+the registry dependencies. This inventory covers the crate's and xtask's **direct** dependencies, including
+first-party path dependencies, plus the **vendored workspace only** — for everything below that, the lockfiles are the
 authoritative list. The crate's own license is `Apache-2.0` (see `LICENSE`).
 
 ## Direct dependencies (from both first-party manifests, locked in their lockfiles)
@@ -23,6 +23,8 @@ authoritative list. The crate's own license is `Apache-2.0` (see `LICENSE`).
 | ------------------------------ | -------- | ------------- | --------- | ----------------------------------- |
 | serdes-ai                      | 0.2.6    | runtime       | MIT       | vendored `vendor/serdes-ai`         |
 | serdes-ai-responses            | 0.3.0    | runtime       | MIT       | vendored `vendor/serdes-ai-responses` |
+| llxprt-tools                   | 0.1.0    | runtime       | Apache-2.0 | path `crates/tools` |
+| llxprt-tool-wire               | 0.1.0    | runtime       | Apache-2.0 | path `crates/tool-wire` |
 | serde                          | 1.0.229  | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | serde_json                     | 1.0.157  | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | schemars                       | 1.2.1    | runtime       | MIT       | registry (locked in `Cargo.lock`) |

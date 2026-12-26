@@ -208,6 +208,15 @@ impl super::Turn<'_> {
                 ),
                 rounds,
             ),
+            ToolCallFailure::TurnTime => self.time_exhausted(store, reserved, rounds),
+            ToolCallFailure::Interrupted(message) => self.dead_coded(
+                store,
+                reserved,
+                crate::envelope::Code::Turn,
+                "container-interrupted",
+                &message,
+                rounds,
+            ),
         }
     }
 }

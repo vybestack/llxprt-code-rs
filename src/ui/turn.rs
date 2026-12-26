@@ -125,6 +125,7 @@ fn turn_args(
 ) -> cli::Args {
     cli::Args {
         ui_pinned_profile: Some(pinned),
+        container: None,
         session_state_versions: false,
         unattended: false,
         command: None,

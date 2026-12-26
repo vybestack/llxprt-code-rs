@@ -647,6 +647,7 @@ fn normalized_empty_object_cannot_execute() {
                 maximum: Some(std::time::Duration::from_secs(5)),
             },
             allow_shell: false,
+            guest_env: Vec::new(),
         },
     };
     // SerdesAI normalizes malformed args to {}; {} must fail every tool because
@@ -1441,8 +1442,16 @@ fn admitted_live_bytes_are_digest_only_after_authenticated_reopen() {
     // (NOT the context/ artifacts, which legitimately retain the admitted bytes) must never
     // carry the result_live key nor the raw fixture bytes.
     let mut durable = Vec::new();
+    let session_name = st2.session_dir().file_name().unwrap();
     for entry in std::fs::read_dir(st2.session_dir().parent().unwrap()).unwrap() {
         let entry = entry.unwrap();
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(session_name.to_string_lossy().as_ref())
+        {
+            continue;
+        }
         let path = entry.path();
         if !entry.file_type().unwrap().is_file() {
             continue;

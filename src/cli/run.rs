@@ -1,6 +1,8 @@
 mod telemetry_output;
 use super::*;
-use crate::session::{ReservedRequest, SessionStore};
+use crate::agent::container;
+use crate::session::ReservedRequest;
+use std::path::{Path, PathBuf};
 
 /// Maps a digest-size-floor failure to its CLI boundary error (issue 125): a tightening
 /// refusal is a digest-size-floor configuration error carrying the actionable message;
@@ -48,15 +50,20 @@ fn run_inner(
     guard: &mut RunGuard,
     force_no_tools: bool,
 ) -> Result<RunOutcome, AppError> {
+    *guard = RunGuard::default();
     let config_home = crate::config::ConfigHomeRoot::discover()
         .map_err(|error| AppError::new(Code::Config, "config-home", error))?;
-    let session_id =
-        SessionId::parse(&args.session).map_err(|m| AppError::new(Code::Usage, "session", m))?;
+    let session_id = resolve_session_id(&args)?;
     let cwd = resolve_cwd(&args)?;
     // Lock an existing generation before stdin or provider setup. New sessions
     // still wait for successful configuration before creating any files.
-    guard.0 = SessionStore::open_existing(&session_id, config_home.as_path(), &cwd)
-        .map_err(session_error)?;
+    let (existing, bound) = namespace::existing(
+        config_home.as_path(),
+        &session_id,
+        &cwd,
+        args.container.as_deref(),
+    )?;
+    guard.session = existing;
     let cache_output = open_cache_output(&args, &config_home)?;
     let telemetry_output = open_telemetry_output(&args, &config_home)?;
     // Issue 88: install the cancellation handlers before anything else so a `kill -TERM` on this
@@ -87,15 +94,105 @@ fn run_inner(
     if force_no_tools {
         agent = agent.with_tools_disabled(true).with_max_tool_calls(Some(0));
     }
-    let store = open_session(guard, &session_id, &dependencies, &cwd, &settings, &agent)?;
+    let target = SessionTarget {
+        config: dependencies.config_home().as_path(),
+        id: &session_id,
+        cwd: &cwd,
+    };
+    let agent = setup_guest(&target, &args, &prompt, bound.as_ref(), guard, agent)?;
+    let store = open_session(&target, &mut guard.session, &settings, &agent)?;
     profile_event(&profiler, "session_store_opened", Default::default())?;
+    run_request(RunRequest {
+        args,
+        profiler,
+        attached: guard.lease.is_some(),
+        session_id,
+        cwd,
+        settings: &settings,
+        prompt,
+        store,
+        agent,
+        telemetry_output,
+    })
+}
+
+struct RunRequest<'a> {
+    args: Args,
+    profiler: Option<crate::memory_profile::Profiler>,
+    attached: bool,
+    session_id: SessionId,
+    cwd: PathBuf,
+    settings: &'a Settings,
+    prompt: String,
+    store: &'a SessionStore,
+    agent: CodingAgent,
+    telemetry_output: Option<telemetry_output::Output>,
+}
+
+struct SessionTarget<'a> {
+    config: &'a Path,
+    id: &'a SessionId,
+    cwd: &'a Path,
+}
+
+fn setup_guest(
+    target: &SessionTarget<'_>,
+    args: &Args,
+    prompt: &str,
+    bound: Option<&namespace::Binding>,
+    guard: &mut RunGuard,
+    agent: CodingAgent,
+) -> Result<CodingAgent, AppError> {
+    let Some(name) = args.container.as_deref() else {
+        return Ok(agent);
+    };
+    let replay = match guard.session.as_ref() {
+        Some(store) => {
+            namespace::replay_candidate(store, args.turn, args.branch.as_deref(), prompt)?
+        }
+        None => false,
+    };
+    if replay {
+        return Ok(agent);
+    }
+    let (record, lease) = namespace::live(name, bound)?;
+    if guard.session.is_none() {
+        guard.session = Some(namespace::claim(
+            target.config,
+            target.id,
+            target.cwd,
+            &record,
+        )?);
+    }
+    guard.lease = Some(lease.clone());
+    Ok(agent.with_container(record, lease))
+}
+
+fn run_request(request: RunRequest<'_>) -> Result<RunOutcome, AppError> {
+    let RunRequest {
+        args,
+        profiler,
+        attached,
+        session_id,
+        cwd,
+        settings,
+        prompt,
+        store,
+        agent,
+        telemetry_output,
+    } = request;
     // Issue 125: the resolved digest admission floor rides onto the session store so
     // the filter registry and every CTXDIGEST record agree on what a re-fetch window
     // must stay under.
     store
-        .set_digest_size_floor(resolved_digest_size_floor(&settings)?)
+        .set_digest_size_floor(resolved_digest_size_floor(settings)?)
         .map_err(digest_floor_error)?;
     let reserved = reserve(store, &args, &prompt, &cwd, &agent, &profiler)?;
+    if args.container.is_some() && !attached && !reserved.replay {
+        return Err(namespace::error(container::ContainerError::Mismatch(
+            "journal selection changed".into(),
+        )));
+    }
     let output_caps = agent.output_caps();
     let result = agent.run(store, &reserved).map_err(agent_error);
     let run = publish_telemetry(telemetry_output, result)?;
@@ -155,31 +252,29 @@ pub(crate) fn turn_profile(args: &Args, settings: &Settings) -> Result<Profile, 
     Ok(profile)
 }
 
-fn session_error(e: crate::session::StoreError) -> AppError {
+fn resolve_session_id(args: &Args) -> Result<SessionId, AppError> {
+    SessionId::parse(&args.session)
+        .map_err(|message| AppError::new(Code::Usage, "session", message))
+}
+
+pub(super) fn session_error(e: crate::session::StoreError) -> AppError {
     AppError::new(Code::Session, "session-store", e.to_string())
 }
 
 fn open_session<'a>(
-    guard: &'a mut RunGuard,
-    session_id: &SessionId,
-    dependencies: &RuntimeDependencies,
-    cwd: &std::path::Path,
+    target: &SessionTarget<'_>,
+    session: &'a mut Option<SessionStore>,
     settings: &Settings,
     agent: &CodingAgent,
 ) -> Result<&'a SessionStore, AppError> {
     use sha2::{Digest, Sha256};
-    if guard.0.is_none() {
-        guard.0 = Some(
-            SessionStore::open_in(
-                session_id,
-                dependencies.config_home().as_path(),
-                Some(cwd),
-                false,
-            )
-            .map_err(session_error)?,
+    if session.is_none() {
+        *session = Some(
+            SessionStore::open_in(target.id, target.config, Some(target.cwd), false)
+                .map_err(session_error)?,
         );
     }
-    let store = guard.0.as_ref().expect("session opened");
+    let store = session.as_ref().expect("session opened");
     let settings_bytes = serde_json::to_vec(settings)
         .map_err(|e| AppError::new(Code::Config, "settings-json", e.to_string()))?;
     store

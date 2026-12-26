@@ -29,5 +29,5 @@ pub const CYCLOMATIC_LIMIT: usize = 25;
 pub const COGNITIVE_LIMIT: usize = 30;
 
 // Use the existing retained scope leader; release commands are not runtime launches.
-#[path = "../../src/process/ownership.rs"]
+#[path = "../../crates/tools/src/process/ownership.rs"]
 mod release_scope;

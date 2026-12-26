@@ -133,6 +133,43 @@ Evidence reads follow the admission chain to each return `Message`, then its
 authenticated `back` link to the admission metadata. A drop verdict keeps the
 sanitized evidence in the admission because the message contains only a stub.
 
+## Container sessions
+
+The host reserves the first generation path as a private directory for a
+container session. For session `review`, `review.0001.log/binding.json` names
+the environment and generation. The directory contains its own
+`code-rs-sessions` store. Both execution modes use the format 18 journal.
+Local sessions keep their original paths and keys. A client without container
+support cannot open a directory as a writable generation file.
+
+Keep the whole directory when backing up a container session. An incomplete
+claim or an unreadable binding stops the turn. Transcript and verify resolve
+the private journal without consulting the container runtime.
+
+### Check compatibility with the pre-container clients
+
+Run from the repository root. Set `PROOF_DIR` to a fresh absolute directory
+outside the workspace with room for both archived sources and their builds.
+
+```sh
+set -eu
+mkdir -p "${PROOF_DIR:?set PROOF_DIR}"
+cargo build --offline --locked --bin llxprt-code-rs --target-dir "$PROOF_DIR/candidate"
+export LLXPRT_CANDIDATE_BIN="$PROOF_DIR/candidate/debug/llxprt-code-rs"
+for rev in f186f6cfa91126370898fc49b0264e37add6c00c d53396ca3722ff1eda3b4d65ab1ebce3e2558caa; do
+  old="$PROOF_DIR/$rev"
+  mkdir "$old"
+  git archive "$rev" | tar -x -C "$old"
+  cp scripts/container-session-proof.rs "$old/tests/container_session_proof.rs"
+  (cd "$old" && cargo test --offline --locked --target-dir "$old/target" --test container_session_proof)
+done
+```
+
+The format 18 client and the candidate must replay the same local turn. Neither
+may append a local turn to a container session. The format 17 client writes a
+separate journal. The candidate must refuse it without changing any files,
+and the format 17 client must still be able to replay it.
+
 ## When a turn becomes durable
 
 The [turn writer](../src/session/log_file/turn.rs) checks transitions before

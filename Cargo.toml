@@ -1,3 +1,23 @@
+[workspace]
+members = ["crates/tools", "crates/tool-wire", "crates/worker", "crates/env"]
+# xtask keeps its own lockfile and is driven through `--manifest-path`.
+exclude = [
+    "xtask",
+    "vendor/serdes-ai",
+    "vendor/serdes-ai-agent",
+    "vendor/serdes-ai-core",
+    "vendor/serdes-ai-macros",
+    "vendor/serdes-ai-models",
+    "vendor/serdes-ai-output",
+    "vendor/serdes-ai-providers",
+    "vendor/serdes-ai-retries",
+    "vendor/serdes-ai-responses",
+    "vendor/serdes-ai-streaming",
+    "vendor/serdes-ai-tools",
+    "vendor/serdes-ai-toolsets",
+]
+resolver = "2"
+
 [package]
 name = "llxprt-code-rs"
 version = "0.1.0"
@@ -41,6 +61,8 @@ name = "llxprt-context-eval"
 path = "src/bin/llxprt-context-eval.rs"
 
 [dependencies]
+llxprt-tools = { path = "crates/tools" }
+llxprt-tool-wire = { path = "crates/tool-wire" }
 # Phase 2 encrypted vault (issue #39): already in the locked tree; promoting the dev entry
 # adds no new package, only root membership in Cargo.lock.
 aes-gcm = "0.10"

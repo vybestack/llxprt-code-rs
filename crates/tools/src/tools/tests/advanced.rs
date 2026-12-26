@@ -273,7 +273,7 @@ fn file_tools_execute_through_retained_capability() {
     let c = ToolConfig {
         ws,
         max_output_bytes: 16 * 1024,
-        digest_size_floor: crate::context_ingress::filter::DEFAULT_DIGEST_SIZE_FLOOR,
+        digest_size_floor: crate::limits::DEFAULT_DIGEST_SIZE_FLOOR,
         shell: ShellConfig {
             max_shell_output: 64 * 1024,
             timeouts: crate::tools::ShellTimeoutPolicy {
@@ -281,6 +281,8 @@ fn file_tools_execute_through_retained_capability() {
                 maximum: Some(Duration::from_secs(60)),
             },
             allow_shell: false,
+
+            guest_env: Vec::new(),
         },
     };
     let (ok, msg) = execute_tool(
@@ -316,7 +318,7 @@ fn renamed_workspace_keeps_file_and_shell_tools_on_retained_directory() {
     let c = ToolConfig {
         ws,
         max_output_bytes: 16 * 1024,
-        digest_size_floor: crate::context_ingress::filter::DEFAULT_DIGEST_SIZE_FLOOR,
+        digest_size_floor: crate::limits::DEFAULT_DIGEST_SIZE_FLOOR,
         shell: ShellConfig {
             max_shell_output: 64 * 1024,
             timeouts: crate::tools::ShellTimeoutPolicy {
@@ -324,6 +326,8 @@ fn renamed_workspace_keeps_file_and_shell_tools_on_retained_directory() {
                 maximum: Some(Duration::from_secs(60)),
             },
             allow_shell: true,
+
+            guest_env: Vec::new(),
         },
     };
 

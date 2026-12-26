@@ -98,12 +98,30 @@ Design constraints kept on purpose, and why:
   a different cwd are rejected (`cwd-mismatch`) so a replayed/branched turn can
   never drift into another directory. A brand-new session is pinned before any tool runs.
 
+## Container execution
+
+`--container NAME` runs the agent's tools in a persistent local Docker or Podman
+environment managed by `llxprt-env`. Model access, credentials and the session journal
+stay on the host. To build and install the agent, `llxprt-env` and the Linux worker into
+one prefix:
+
+```sh
+scripts/container-install.sh --prefix "$HOME/opt/llxprt-container" --engine docker
+scripts/container-acceptance.py --prefix "$HOME/opt/llxprt-container" --engine docker
+```
+
+The second command checks the installation against the engine without calling a model.
+See [container execution](docs/container-execution.md) for requirements, network use,
+operation, failure diagnosis and upgrades.
+
 ## Shell risk
 
 The `run_shell_command` tool is **disabled by default**. When enabled with
 `--allow-shell`, the model may run arbitrary shell commands with your user privileges in the
 project `--cwd` (bounded output and timeout, nonzero exit returned to the model). This is
-real code execution. Enable it only when you trust both the prompt and the model. The runner
+real code execution. With `--container`, the command runs in the guest instead; see
+[container execution](docs/container-execution.md). Enable it only when you trust both the
+prompt and the model. The runner
 terminates the process group it creates, but a child that deliberately calls `setsid` can detach
 and outlive that group. This is not descendant containment or a sandbox. Use a container or VM
 when the command or generated build is untrusted. The parity `dsflash` scenarios opt in

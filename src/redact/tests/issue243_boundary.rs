@@ -153,6 +153,8 @@ fn registered_tool_cut_inside_the_digest_omits_it_whole_every_time() {
                 maximum: Some(std::time::Duration::from_secs(60)),
             },
             allow_shell: false,
+
+            guest_env: Vec::new(),
         },
     };
     let current = digest_of(b"registered tool body\n");
