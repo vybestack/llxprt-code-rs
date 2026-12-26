@@ -47,7 +47,9 @@ fn required(req: &Request) -> Result<Turn, Refusal> {
             "prompt exceeds the 512 KiB byte limit",
         ));
     }
-    let session = req.session.clone().unwrap_or_else(|| "default".to_string());
+    let Some(session) = req.session.clone() else {
+        return Err(refuse(req, "missing_session", "turn.run requires session"));
+    };
     if let Err(message) = crate::session::SessionId::parse(&session) {
         return Err(refuse(req, "session", &message));
     }
@@ -170,11 +172,18 @@ pub(super) fn run_turn(req: Request) -> (UiReply, i32) {
     let session_id = turn.session.clone();
     let tools = turn.tools;
     let args = turn_args(turn, pinned, localoauth, req.branch.clone());
-    let outcome = if matches!(tools, ToolsPolicy::Native | ToolsPolicy::Yolo) {
+    let mut outcome = if matches!(tools, ToolsPolicy::Native | ToolsPolicy::Yolo) {
         cli::run_profiled(args, None)
     } else {
         cli::run_discussion(args)
     };
+    if let Err(error) = &mut outcome {
+        if error.key == "session-store" {
+            if let Some(reason) = workspace::mismatch(&req) {
+                error.message = reason;
+            }
+        }
+    }
     reply(req.id, &session_id, &outcome)
 }
 

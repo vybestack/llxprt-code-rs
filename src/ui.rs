@@ -18,6 +18,7 @@ mod catalog;
 mod context;
 mod stored;
 mod turn;
+mod workspace;
 use catalog::*;
 use stored::*;
 use turn::run_turn;

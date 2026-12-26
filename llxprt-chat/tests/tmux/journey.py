@@ -36,7 +36,7 @@ open(os.path.join(base, "requests.jsonl"), "a").write(json.dumps(r) + "\n")
 if r["op"] == "capabilities":
     d = {"ops": ["capabilities", "turn.run"]}
 elif r["op"] == "turn.run":
-    d = {"status": "ok", "session_id": "s1", "branch_id": "b1", "turn": 1,
+    d = {"status": "ok", "session_id": r["session"], "branch_id": "b1", "turn": 1,
          "summary": open(os.path.join(base, "reply.txt"), encoding="utf-8").read()}
 else:
     print(json.dumps({"v": 1, "id": r["id"], "ok": False, "error": {

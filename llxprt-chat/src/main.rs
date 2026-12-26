@@ -61,8 +61,8 @@ fn run(argv: &[String]) -> Result<u8, Failure> {
     };
     let hyperlinks = launch.hyperlinks;
     let mut app = App::new(launch, registry, state, Probes::new(monitor, workspace));
+    app.open_launch_session()?;
     let mut term = RealTerminal::open(hyperlinks)?;
-    app.open_launch_session();
     app.open_status();
     let result = event_loop(&mut term, &mut app);
     app.shutdown();
