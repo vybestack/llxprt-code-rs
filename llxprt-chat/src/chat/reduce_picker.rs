@@ -117,7 +117,7 @@ fn connections(chat: &mut ChatState, result: Result<Vec<super::providers::Connec
                 })
                 .collect();
             chat.authentication_connections = rows;
-            if chat.localoauth {
+            if device::available(chat.localoauth) {
                 choices.push(device::choice(""));
             }
             chat.picker.refresh(choices);

@@ -146,11 +146,18 @@ fn empty_and_error_connection_reads_are_visible_without_losing_the_draft() {
             result: Ok(Vec::new()),
         },
     );
-    assert_eq!(
-        state.chat.picker.error.as_deref(),
-        Some("No saved connections")
-    );
-    assert!(state.chat.picker.rows.is_empty());
+    assert!(state.chat.authentication_connections.is_empty());
+    if cfg!(target_os = "macos") {
+        assert!(state.chat.picker.error.is_none());
+        assert_eq!(state.chat.picker.rows.len(), 1);
+        assert_eq!(state.chat.picker.rows[0].label, "Sign in to Codex");
+    } else {
+        assert_eq!(
+            state.chat.picker.error.as_deref(),
+            Some("No saved connections")
+        );
+        assert!(state.chat.picker.rows.is_empty());
+    }
     assert_eq!(state.chat.editor.text, "draft survives");
 
     let _ = reduce(&mut state, &registry, Action::OpenAuthenticationPicker);

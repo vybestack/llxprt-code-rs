@@ -1,4 +1,4 @@
-//! A local sign-in lives only as long as its Authentication picker.
+//! A Codex sign-in lives only as long as its Authentication picker.
 use super::controls::{LoadState, Row};
 use super::reducer::pop_panel;
 use super::state::{ChatState, Effect, PanelKind};
@@ -36,6 +36,10 @@ fn row(id: &str, label: &str, enabled: bool) -> Row {
     }
 }
 
+pub(super) fn available(localoauth: bool) -> bool {
+    localoauth || cfg!(target_os = "macos")
+}
+
 pub fn choice(id: &str) -> Row {
     row(&format!("device:start:{id}"), "Sign in to Codex", true)
 }
@@ -48,12 +52,14 @@ fn show(chat: &mut ChatState, rows: Vec<Row>) {
 }
 
 pub fn confirm(chat: &mut ChatState, id: &str) -> Vec<Effect> {
-    if !chat.localoauth || !matches!(chat.device, Phase::Idle | Phase::Confirm(_)) {
+    if !available(chat.localoauth) || !matches!(chat.device, Phase::Idle | Phase::Confirm(_)) {
         return vec![];
     }
     if let Some(name) = id.strip_prefix("device:start:") {
         let target = if name.is_empty() {
             None
+        } else if !chat.localoauth {
+            return vec![];
         } else {
             let Some(conn) = chat
                 .authentication_connections
@@ -65,14 +71,15 @@ pub fn confirm(chat: &mut ChatState, id: &str) -> Vec<Effect> {
             Some((conn.id.clone(), conn.revision))
         };
         chat.device = Phase::Confirm(target);
+        let warning = if chat.localoauth {
+            "Replace shared Codex login on disk?"
+        } else {
+            "Replace shared Codex login in Keychain (default bucket)?"
+        };
         show(
             chat,
             vec![
-                row(
-                    "scope",
-                    "Sign in and replace any shared local Codex login in this store?",
-                    false,
-                ),
+                row("scope", warning, false),
                 row("device:cancel", "Cancel", true),
                 row("device:continue", "Continue", true),
             ],
@@ -145,7 +152,11 @@ pub fn finish(
     match result {
         Ok(()) => {
             pop_panel(chat);
-            chat.notice = Some("Signed in to Codex locally.".into());
+            chat.notice = Some(if chat.localoauth {
+                "Signed in to Codex (disk).".into()
+            } else {
+                "Signed in to Codex (Keychain).".into()
+            });
             vec![Effect::RestoreFocus]
         }
         Err(message) => {

@@ -64,12 +64,16 @@ import json, os, subprocess, sys, time
 real, fx = os.environ["I452_REAL_WORKER"], os.environ["I452_FIXTURE"]
 args = sys.argv[1:]
 if "--oauth-login" in args:
-    if args.count("--oauth-login") != 1 or "--localoauth" not in args or "--session" not in args:
+    local = os.environ["I452_MODE"] == "local"
+    if args.count("--oauth-login") != 1 or ("--localoauth" in args) != local or "--session" not in args:
         raise SystemExit(90)
     i = args.index("--session")
     if i + 1 >= len(args) or not args[i + 1].startswith("login-"):
         raise SystemExit(91)
     generation = args[i + 1][len("login-"):]
+    expected = (["--localoauth"] if local else []) + ["--oauth-login", "--session", args[i + 1]]
+    if args != expected:
+        raise SystemExit(95)
     code = os.environ["I452_SYNTHETIC"]
     with open(os.path.join(fx, "active-" + generation), "w") as marker:
         marker.write(str(os.getpid()))
@@ -80,7 +84,11 @@ if "--oauth-login" in args:
         time.sleep(.025)
     if not os.path.exists(os.path.join(fx, "release-" + generation)):
         raise SystemExit(92)
-    print(json.dumps({"session_id": "login-" + generation, "status": "ok", "oauth_storage": "local"}), flush=True)
+    storage = "local" if local else "keychain"
+    result = {"session_id": "login-" + generation, "status": "ok", "oauth_storage": storage}
+    with open(os.path.join(fx, "result-" + generation + ".json"), "w") as out:
+        json.dump(result, out)
+    print(json.dumps(result), flush=True)
     try: os.unlink(os.path.join(fx, "active-" + generation))
     except FileNotFoundError: pass
     raise SystemExit(0)
@@ -104,10 +112,6 @@ sys.exit(result.returncode)
     env['TMUX_TMPDIR'] = '/tmp'
     sock = 'auth452-' + str(os.getpid())
     launch = fx / "launch.sh"
-    launch.write_text("#!/bin/sh\nexec " + " ".join(shlex.quote(v) for v in
-        (CHAT, "--worker", str(shim), "--profile", "luna", "--cwd", str(workspace),
-         "--session", "issue452-device", "--localoauth")) + "\n", encoding="utf-8")
-    launch.chmod(0o700)
 
     def tmux(*args, check=True):
         p = subprocess.run(["tmux", "-L", sock, "-f", "/dev/null", *args],
@@ -166,8 +170,18 @@ sys.exit(result.returncode)
 
     stage = "starting"
     try:
-        for cols, rows in ((40, 12), (80, 24), (120, 40)):
-            stage = "%dx%d startup" % (cols, rows)
+        modes = ("keychain", "local") if sys.platform == "darwin" else ("local",)
+        sizes = ((40, 12), (80, 24), (120, 40))
+        for mode, cols, rows in ((m, w, h) for m in modes for w, h in sizes):
+            env["I452_MODE"] = mode
+            launch_args = [CHAT, "--worker", str(shim), "--profile", "luna", "--cwd", str(workspace),
+                           "--session", "issue452-device"]
+            if mode == "local":
+                launch_args.append("--localoauth")
+            launch.write_text("#!/bin/sh\nexec " + " ".join(shlex.quote(v) for v in launch_args) + "\n",
+                              encoding="utf-8")
+            launch.chmod(0o700)
+            stage = "%s %dx%d startup" % (mode, cols, rows)
             for marker in fx.glob("release-*"):
                 marker.unlink()
             tmux("start-server", ";", "set", "-g", "status", "off", ";",
@@ -199,8 +213,24 @@ sys.exit(result.returncode)
             key("Enter")
             warning = wait_for(lambda s: "shared" in s.lower() and "Cancel" in s,
                                "shared-store warning")
-            record("shared-store warning precedes login", not list(fx.glob("active-*")) and "Continue" in warning)
-            capture("%dx%d-warning" % (cols, rows))
+            store_name = "disk" if mode == "local" else "Keychain"
+            record("%s %dx%d warning names store and precedes login" % (mode, cols, rows),
+                   store_name.lower() in warning.lower() and not list(fx.glob("active-*")))
+            record("%s %dx%d warning exposes Cancel before Continue" % (mode, cols, rows),
+                   warning.find("Cancel") >= 0 and warning.find("Continue") > warning.find("Cancel"))
+            capture("%s-%dx%d-warning" % (mode, cols, rows))
+            key("Enter")
+            after_cancel = wait_for(lambda s: DRAFT in s and URL not in s,
+                                    "Cancel closes warning without starting login")
+            record("%s %dx%d warning defaults to Cancel" % (mode, cols, rows),
+                   not list(fx.glob("active-*")) and DRAFT in after_cancel)
+            key("C-k")
+            wait_for(lambda s: "Find an action" in s, "action palette after Cancel")
+            type_text("Authentication")
+            key("Enter")
+            wait_for(lambda s: "Sign in to Codex" in s, "sign-in choice after Cancel")
+            key("Enter")
+            wait_for(lambda s: "shared" in s.lower() and "Continue" in s, "warning reopened")
             key("Down", "Enter")
             wait_for(lambda s: URL in s and "<SYNTHETIC-CODE>" in s,
                      "device panel", timeout=10)
@@ -229,7 +259,9 @@ sys.exit(result.returncode)
             type_text("Authentication")
             key("Enter")
             wait_for(lambda s: "Sign in to Codex" in s, "second sign-in choice")
-            key("Enter", "Down", "Enter")
+            key("Enter")
+            wait_for(lambda s: "shared" in s.lower() and "Continue" in s, "success warning")
+            key("Down", "Enter")
             wait_for(lambda s: URL in s, "second device panel")
             marker = wait_active()
             if marker is None:
@@ -239,9 +271,14 @@ sys.exit(result.returncode)
                               "success closes device panel", timeout=10)
             type_text("safe-edit-sentinel")
             edited = wait_for(lambda s: "safe-edit-sentinel" in s, "composer usable after success")
-            record("successful device login closes panel and leaves editing available",
+            result_path = fx / ("result-" + marker.name[len("active-"):] + ".json")
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            expected_storage = "local" if mode == "local" else "keychain"
+            record("%s %dx%d success reports oauth_storage=%s" % (mode, cols, rows, expected_storage),
+                   result.get("oauth_storage") == expected_storage)
+            record("%s %dx%d successful login leaves editing available" % (mode, cols, rows),
                    "safe-edit-sentinel" in edited and URL not in closed)
-            capture("%dx%d-success-editable" % (cols, rows))
+            capture("%s-%dx%d-success-editable" % (mode, cols, rows))
             tmux("kill-server", check=False)
 
         config_files = sorted(str(p.relative_to(config)) for p in config.rglob("*") if p.is_file())

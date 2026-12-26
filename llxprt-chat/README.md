@@ -105,10 +105,16 @@ show the auth reference as `ref_`, but requests must spell it `ref`.
 
 ### Sign in to Codex
 
-Start the chat with `--localoauth`. Press **Ctrl+K → Authentication → Sign in
-to Codex**, even if you have no saved connections. **Cancel** has focus first.
-Choose **Continue** to authorize a new login. It replaces any existing login
-shared by all local Codex connections in this configuration directory.
+Press **Ctrl+K → Authentication → Sign in to Codex**, even if you have no
+saved connections. On macOS the worker uses the default Keychain bucket.
+To use a token file instead, launch the chat with `--localoauth`. This flag
+is required on platforms without macOS Keychain and for connections that
+specify `local-oauth`.
+
+Check the store shown in the confirmation. **Cancel** has focus first.
+Choose **Continue** to replace the shared Codex login in that store. The
+worker never falls back to the other store. For a named Keychain bucket,
+use `llxprt-code-rs --oauth-login --oauth-bucket NAME` in a terminal instead.
 
 Visit the URL shown in the panel and enter the code in your browser. Keep it
 private. Esc cancels the waiting worker. On success you return to your draft.

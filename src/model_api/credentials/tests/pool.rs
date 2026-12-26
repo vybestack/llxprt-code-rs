@@ -112,17 +112,25 @@ fn absent_policy_uses_only_default_without_listing() {
 }
 
 #[test]
-fn local_oauth_requires_exactly_default_before_opening_the_store() {
+fn local_oauth_all_resolves_the_file_store_default_without_opening_it() {
     let dir = tempfile::tempdir().unwrap();
     let home = ConfigHomeRoot::for_test(dir.path().canonicalize().unwrap()).unwrap();
     let source = LocalCredentialSource::new(&home);
     let default = OAuthPolicy::Buckets(strings(&["default"]));
-    for policy in [None, Some(&default)] {
-        let pool = CredentialPool::resolve(&source, policy).unwrap();
-        assert_eq!(pool.buckets, ["default"]);
-    }
+    assert_eq!(
+        CredentialPool::resolve(&source, None).unwrap().buckets,
+        ["default"]
+    );
+    assert_eq!(
+        CredentialPool::resolve(&source, Some(&default))
+            .unwrap()
+            .buckets,
+        ["default"]
+    );
+    let all = CredentialPool::resolve(&source, Some(&OAuthPolicy::All)).unwrap();
+    assert_eq!(all.buckets, ["default"]);
+
     for policy in [
-        OAuthPolicy::All,
         OAuthPolicy::Buckets(strings(&["a"])),
         OAuthPolicy::Buckets(strings(&["default", "a"])),
     ] {
@@ -134,6 +142,37 @@ fn local_oauth_requires_exactly_default_before_opening_the_store() {
         assert!(error.contains("default"));
     }
     assert!(!home.as_path().join("oauth").exists());
+}
+
+#[test]
+fn worker_constructs_local_all_profile_with_only_default_bucket() {
+    use crate::model_api::{dependencies::RuntimeDependencies, registry::construct_backend};
+    use std::sync::Arc;
+
+    let mut value: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/profiles/gpt56solhigh.json"
+    ))
+    .unwrap();
+    value["auth"] = serde_json::json!({"type":"oauth", "bucketSelector":"all"});
+    let profile = crate::profile::parse_profile_value(&value, "test").unwrap();
+    assert_eq!(profile.auth, Some(OAuthPolicy::All));
+    let dir = tempfile::tempdir().unwrap();
+    let home = ConfigHomeRoot::for_test(dir.path().canonicalize().unwrap()).unwrap();
+    let deps = RuntimeDependencies::new(
+        Arc::new(LocalCredentialSource::new(&home)),
+        Arc::new(FixedClock(1_000)),
+        home,
+    );
+    let constructed = construct_backend(
+        &profile,
+        &crate::session::SessionId::parse("local-all-binding").unwrap(),
+        &deps,
+        true,
+        false,
+        crate::settings::ModelParamsMode::default(),
+    )
+    .unwrap();
+    assert!(constructed.backend.buckets().is_some());
 }
 
 #[test]

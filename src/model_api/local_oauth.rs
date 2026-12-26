@@ -20,13 +20,17 @@ impl LocalCredentialSource {
 
 impl CredentialSource for LocalCredentialSource {
     fn validate_policy(&self, policy: &crate::profile::OAuthPolicy) -> Result<(), CredentialError> {
-        // Resolving "all" would require querying the keychain, which local mode never does.
         match policy {
+            crate::profile::OAuthPolicy::All => Ok(()),
             crate::profile::OAuthPolicy::Buckets(names) if names == &["default"] => Ok(()),
             _ => Err(CredentialError::oauth(
-                "--localoauth supports only the single 'default' bucket; omit auth or set auth.buckets to [\"default\"]",
+                "--localoauth supports only the single 'default' bucket; omit auth, use auth.bucketSelector 'all', or set auth.buckets to [\"default\"]",
             )),
         }
+    }
+
+    fn list_accounts(&self) -> Result<Vec<String>, CredentialError> {
+        Ok(vec!["codex:default".to_owned()])
     }
 
     fn recover_rejected(
