@@ -75,7 +75,13 @@ pub(super) fn sessions_get(req: Request) -> (UiReply, i32) {
         );
     };
     match crate::session::sessions_list::get_session(&session, &root) {
-        Ok(Some(summary)) => ok(req.id, serde_json::to_value(summary).unwrap_or_default()),
+        Ok(Some(mut summary)) => match workspace::activity(&root, &summary.id) {
+            Ok(activity) => {
+                summary.last_activity = activity;
+                ok(req.id, serde_json::to_value(summary).unwrap_or_default())
+            }
+            Err(e) => err(req.id, "session", e.to_string(), false, 2),
+        },
         Ok(None) => err(
             req.id,
             "session_not_found",
