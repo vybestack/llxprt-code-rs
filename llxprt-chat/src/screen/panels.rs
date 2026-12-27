@@ -204,7 +204,13 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
             .flat_map(|line| wrap_picker_row(line, area.width))
             .collect(),
             _ if title == "Sessions" => {
-                crate::ui::text::wrap(&format!("{} {}", row.label, row.hint), area.width)
+                if picker.selected_id.as_ref() == Some(&row.id)
+                    && row.hint.starts_with("Unavailable:")
+                {
+                    crate::ui::text::wrap(&format!("{} {}", row.label, row.hint), area.width)
+                } else {
+                    vec![row.label.clone()]
+                }
             }
             _ if title == "Tools" && picker.selected_id.as_ref() == Some(&row.id) => {
                 wrap_picker_row(&format!("> {} {}", row.label, row.hint), area.width)
@@ -512,6 +518,7 @@ mod tests {
     fn sessions_picker_wraps_workspace_path_and_keeps_recovery_visible_at_80x24() {
         let theme = crate::ui::theme::greenscreen();
         let mut state = AppState::new(vec![theme], "test");
+        state.chat.picker.show_other_sessions = true;
         let pinned = format!("/workspace/{}", "nested/".repeat(12));
         state.chat.picker.refresh(vec![Row {
             id: "foreign-session".into(),
@@ -530,5 +537,34 @@ mod tests {
         assert!(text
             .lines()
             .all(|line| crate::ui::grid::text_width(line) <= 80));
+    }
+
+    #[test]
+    fn sessions_hide_foreign_rows_and_branch_encoding_on_narrow_screen() {
+        let mut state = AppState::new(vec![crate::ui::theme::greenscreen()], "demo");
+        state.chat.picker.title = "Sessions".into();
+        let mut rows: Vec<_> = (0..60)
+            .map(|i| Row {
+                id: i.to_string(),
+                label: "Foreign".into(),
+                hint: "Unavailable: pinned elsewhere".into(),
+                enabled: true,
+            })
+            .collect();
+        rows.push(Row {
+            id: "here".into(),
+            label: "* now · Mine".into(),
+            hint: "b1|Mine".into(),
+            enabled: true,
+        });
+        state.chat.picker.refresh(rows);
+        assert_eq!(state.chat.picker.filtered().len(), 1);
+        let mut grid = Grid::new(32, 10, 0);
+        let rect = area(&grid, &PanelKind::Picker("Sessions".into()));
+        picker(&mut grid, rect, &state, "Sessions");
+        let text = grid.text();
+        assert!(text.contains("Mine") && !text.contains("b1|") && !text.contains("Foreign"));
+        state.chat.picker.show_other_sessions = true;
+        assert_eq!(state.chat.picker.filtered().len(), 60);
     }
 }

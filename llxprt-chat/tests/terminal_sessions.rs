@@ -38,6 +38,9 @@ fn continue_selects_local_and_foreign_picker_choice_does_not_switch() {
         ..Launch::default()
     });
     t.send(b"\x0bsessions\r");
+    t.shows("Show other sessions");
+    assert!(!t.screen().text().contains("/elsewhere"));
+    t.send(b"show other\r");
     t.shows("/elsewhere");
     t.send(b"other\r");
     t.shows("Cannot open this session here");

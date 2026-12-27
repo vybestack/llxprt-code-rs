@@ -27,6 +27,7 @@ pub struct PickerData {
     pub title: String,
     pub rows: Vec<Row>,
     pub selected_id: Option<String>,
+    pub show_other_sessions: bool,
     pub query: String,
     pub load: LoadState,
     pub error: Option<String>,
@@ -38,6 +39,7 @@ impl PickerData {
             title: title.into(),
             rows: Vec::new(),
             selected_id: None,
+            show_other_sessions: false,
             query: String::new(),
             load: LoadState::Ready,
             error: None,
@@ -47,6 +49,11 @@ impl PickerData {
         let q = self.query.to_lowercase();
         self.rows
             .iter()
+            .filter(|r| {
+                self.title != "Sessions"
+                    || r.id == ":others"
+                    || self.show_other_sessions == r.hint.starts_with("Unavailable:")
+            })
             .filter(|r| q.is_empty() || r.label.to_lowercase().contains(&q))
             .collect()
     }
