@@ -26,7 +26,7 @@ pub struct LaunchArgs {
 pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
     let mut args = LaunchArgs {
         profile: String::new(),
-        cwd: PathBuf::new(),
+        cwd: PathBuf::from("."),
         session: None,
         resume: false,
         localoauth: false,
@@ -60,7 +60,7 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
                 .ok_or_else(|| format!("missing value for {key}"))
         };
         match key.as_str() {
-            "--profile" => args.profile = next(&mut i)?,
+            "--profile" => {let name=next(&mut i)?; if name.trim().is_empty() || name.starts_with("--") {return Err("missing value for --profile".into());} args.profile=name;},
             "--cwd" => args.cwd = PathBuf::from(next(&mut i)?),
             "--continue" if inline.is_none() => args.resume = true,
             "--continue" => return Err("--continue takes no value".into()),
@@ -76,7 +76,7 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
             "--bind" => overrides.push(next(&mut i)?),
             "--help" | "-h" => {
                 return Err(
-                    "usage: llxprt-chat --profile NAME --cwd PATH [--session ID | --continue] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]..."
+                    "usage: llxprt-chat [--profile NAME] [--cwd PATH] [--session ID | --continue] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]..."
                         .to_string(),
                 )
             }
@@ -85,9 +85,6 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
         i += 1;
     }
     args.bindings.remap(&overrides).map_err(|e| e.to_string())?;
-    if args.profile.is_empty() {
-        return Err("--profile is required".to_string());
-    }
     if args.cwd.as_os_str().is_empty() || !args.cwd.is_dir() {
         return Err("--cwd must be an existing directory".to_string());
     }
@@ -103,4 +100,22 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
         args.worker = bridge::resolve_worker();
     }
     Ok(args)
+}
+
+#[test]
+fn optional_profile_is_not_a_missing_option_value() {
+    assert!(parse_args(&[]).unwrap().profile.is_empty());
+    assert_eq!(
+        parse_args(&["--profile".into(), "demo".into()])
+            .unwrap()
+            .profile,
+        "demo"
+    );
+    for args in [
+        vec!["--profile"],
+        vec!["--profile="],
+        vec!["--profile", "--mouse"],
+    ] {
+        assert!(parse_args(&args.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
+    }
 }

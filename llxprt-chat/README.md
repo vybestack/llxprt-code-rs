@@ -30,6 +30,8 @@ The mode applies across chats until you change it or quit. A running turn keeps
 its permissions. Queued prompts can lose permissions but cannot gain them.
 Starting the chat again without `--yolo` resets the mode to Off.
 
+Run `llxprt-chat` in the current directory or specify `--cwd PATH`. Without `--profile NAME`, compose a draft and choose **Ctrl+K → Profiles** before sending. If the list is empty, use **Configure model** to set up a profile.
+
 ## Build
 
 You need Rust 1.88 or later. Run these from the repository root:

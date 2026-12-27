@@ -196,6 +196,9 @@ pub fn plain_paste(state: &mut AppState, text: String) -> Vec<Effect> {
 /// Submit one draft. The text is expanded once here; an oversized
 /// expansion keeps the draft editable instead of dropping it.
 pub fn submit(state: &mut AppState) -> Vec<Effect> {
+    if state.chat.binding.profile.is_empty() {
+        return vec![];
+    }
     let Ok(text) = state.chat.editor.expand() else {
         let err = "expanded prompt exceeds 512 KiB; draft kept".to_string();
         state.chat.error = Some(err.clone());
