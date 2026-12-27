@@ -32,7 +32,7 @@ pub fn render(
     let (_, composer, status) = shell_split(area, COMPOSER_ROWS, bar.len() as u16);
     grid.draw_text(0, 0, title(state), state.theme.accent(), width);
 
-    let notices = notices(state);
+    let notices = notices(state, width, composer.y);
     let queue_rows = queue_rows(state);
     let footer = queue_rows + notices.len() as u16;
     let bottom = composer.y.saturating_sub(footer);
@@ -114,7 +114,7 @@ fn paste_progress(paste: Collecting) -> String {
     format!("{lead} ({} B)", paste.bytes)
 }
 
-fn notices(state: &AppState) -> Vec<(String, Style)> {
+fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
     let mut notices = Vec::new();
     let view = &state.chat.reader.view;
     if view.new_output && view.anchor.is_some() {
@@ -138,7 +138,13 @@ fn notices(state: &AppState) -> Vec<(String, Style)> {
         notices.push((format!("warning: {warning}"), state.theme.error()));
     }
     if let Some(error) = &state.chat.error {
-        notices.push((format!("Error: {error}"), state.theme.error()));
+        let lines = crate::ui::text::wrap(&format!("Error: {error}"), width.max(1));
+        notices.extend(
+            lines
+                .into_iter()
+                .take(usize::from((rows / 2).max(1)))
+                .map(|line| (line, state.theme.error())),
+        );
     }
     if let Some(notice) = &state.chat.notice {
         notices.push((notice.clone(), state.theme.accent()));

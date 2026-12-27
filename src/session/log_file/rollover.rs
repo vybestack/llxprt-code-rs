@@ -58,6 +58,10 @@ impl Seed {
     }
 }
 impl Store {
+    pub fn modified(&self) -> Result<std::time::SystemTime> {
+        self.log.modified().map_err(StoreError::from)
+    }
+
     pub fn generation(&self) -> u64 {
         self.head.generation
     }

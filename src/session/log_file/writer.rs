@@ -32,6 +32,10 @@ pub(super) fn log_name(name: &str, generation: u64) -> Result<String, LogError> 
 }
 
 impl LogFile {
+    pub fn modified(&self) -> Result<std::time::SystemTime, LogError> {
+        Ok(self.file.metadata()?.modified()?)
+    }
+
     pub fn create(root: &Path, name: &str, generation: u64) -> Result<Self, LogError> {
         log_name(name, generation)?;
         fs::DirBuilder::new()

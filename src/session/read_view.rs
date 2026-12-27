@@ -90,6 +90,15 @@ impl ReadView {
         self.generation
     }
 
+    pub(crate) fn last_activity(&self) -> Result<u64, StoreError> {
+        let modified = self.store.log()?.modified()?;
+        let nanos = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| StoreError::Io(error.to_string()))?
+            .as_nanos();
+        Ok(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
+
     pub(crate) fn state(&self) -> &SessionState {
         &self.state
     }

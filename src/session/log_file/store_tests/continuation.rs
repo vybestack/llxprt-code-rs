@@ -22,6 +22,16 @@ fn three_cuts_keep_every_file_and_the_completed_frontier() {
         let old = r;
         r = s.promote(&old, candidate, SeedCarry::default()).unwrap();
         assert_eq!(s.generation(), n);
+        assert_eq!(
+            s.modified().unwrap(),
+            fs::metadata(root.join(format!(
+                "chat.{:04}.log",
+                *discover(root, "chat").unwrap().last().unwrap()
+            )))
+            .unwrap()
+            .modified()
+            .unwrap()
+        );
         assert_eq!(s.seed_progress(&r), Some((n as usize, 1)));
         assert_eq!(
             fs::read_dir(root).unwrap().count(),

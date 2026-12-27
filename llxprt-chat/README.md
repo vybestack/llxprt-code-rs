@@ -186,8 +186,10 @@ profiles and unknown top-level settings are refused too. See
 Omit both session flags for a **fresh session**. Chat generates an ID once per
 launch and keeps using it until you switch chats.
 
-Use `--continue` to reopen the most recently written session in `--cwd`. If
-none matches, chat tells you and starts fresh. Don't combine it with `--session`.
+Use `--continue` to reopen the most recently active session in `--cwd`. If
+none matches, chat tells you and starts fresh. If any stored session is busy or
+unavailable, chat refuses to guess which conversation is newest. Don't combine
+it with `--session`.
 
 Use `--session ID` to create or reopen a named session, including `default`.
 IDs allow letters, digits, `_` and `-`, up to 64 characters. The ID may be sent

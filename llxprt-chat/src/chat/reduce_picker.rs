@@ -286,8 +286,8 @@ fn confirm(state: &mut AppState) -> Vec<Effect> {
     if title == "Authentication" {
         return confirm_authentication(chat, row);
     } else if title == "Sessions" {
-        if let Some(reason) = row.hint.strip_prefix("Unavailable: ") {
-            chat.error = Some(reason.to_string());
+        if row.hint.starts_with("Unavailable: ") {
+            chat.picker.error = Some("Cannot open this session here. See the selected row.".into());
             return vec![];
         }
         chat.pending_switch = Some(row.id.clone());

@@ -40,6 +40,7 @@ fn continue_selects_local_and_foreign_picker_choice_does_not_switch() {
     t.send(b"\x0bsessions\r");
     t.shows("/elsewhere");
     t.send(b"other\r");
+    t.shows("Cannot open this session here");
     t.settle();
     assert!(!t.screen().text().contains("Switch to other"));
     t.send(b"\x1b\x1b");
@@ -58,4 +59,33 @@ fn conflicting_launch_flags_fail_before_opening_terminal() {
     });
     assert!(!t.exit().success());
     assert!(t.stderr().contains("cannot be combined"));
+}
+
+#[test]
+fn named_session_error_wraps_long_workspace_and_recovery_at_80_columns() {
+    let message = format!(
+        "Session is pinned to /{}project. Choose New chat or relaunch with --cwd /project.",
+        "nested/".repeat(17)
+    );
+    let mut t = Pty::start(Launch {
+        args: vec!["--session".into(), "default".into()],
+        env: vec![("TEST_TURN_ERROR".into(), message)],
+        ..Launch::default()
+    });
+    t.send(b"one\r");
+    t.shows("--cwd");
+    assert!(t.screen().text().contains("/project"));
+    t.quit();
+}
+
+#[test]
+fn continue_reports_a_busy_session_instead_of_starting_fresh() {
+    let states = serde_json::json!([{"id":"default","status":"busy","reason":"session is in use"}]);
+    let mut t = Pty::spawn(Launch {
+        args: vec!["--continue".into()],
+        env: vec![("TEST_SESSION_STATES".into(), states.to_string())],
+        ..Launch::default()
+    });
+    assert!(!t.exit().success());
+    assert!(t.stderr().contains("default is busy"));
 }
