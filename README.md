@@ -291,7 +291,9 @@ Root directory representations are not file paths for `read_file`, `write_file`,
 fields all fail). `read_file` honors an exact bounded `limit` (at most the requested
 bytes, with an explicit truncation marker) and an exact `offset`. `read_file` and
 `search_file_content` accept `max_output_bytes` to clamp both successful and error results
-below the session's remaining output budget. `replace` requires `old_string` to match exactly
+below the session's remaining output budget. Without `max_output_bytes` (or `limit`, for
+`read_file`) either one returns at most 100 KiB, and a truncated read names the offset of
+the next page. `replace` requires `old_string` to match exactly
 once (or an `expected` count that matches exactly)
 and a replace on a file above the supported size cap is rejected **without any
 mutation**. `search_file_content` walks descriptor-relative (no symlink follow) and is
@@ -303,7 +305,10 @@ and `search_file_content` never follow symlinks and cap their items/bytes. Mater
 history, single model responses (both the agent's round and the transport's 64 MiB
 provider body cap), prompts, stdin, session files, tool output, and the inventory are all
 bounded. Shell commands run via `/bin/sh -c` in `cwd` with a bounded timeout and
-bounded combined stdout+stderr (a signal or timeout is surfaced to the model); they run
+bounded combined stdout+stderr (a signal or timeout is surfaced to the model). Output past
+the 32 KiB default cap is saved, up to 64 MiB, to a `llxprt-shell-*.log` file in the
+temporary directory that only your user can read, and the result names that file. The file
+is unredacted and is not deleted when the run ends. Shell commands run
 with your user privileges and are **not** sandboxed, so they are not confined by the
 tool layer. Nonzero exits are reported to the model so it can repair the code.
 
