@@ -56,6 +56,19 @@ fn check_copies(line: &str, save_copies: usize) {
 }
 
 #[test]
+fn uploading_a_reply_copies_its_text_once() {
+    let response = ModelResponse::with_parts(vec![ModelResponsePart::Text(TextPart::new(
+        "t".repeat(TEXT),
+    ))]);
+    let model = serdes_ai::models::openai::OpenAIChatModel::new("model", "key");
+    let peak = test_peak(|| drop(model.convert_response_to_message(&response)));
+    assert!(
+        peak <= TEXT + TEXT / 4,
+        "{peak} bytes for {TEXT} bytes of text"
+    );
+}
+
+#[test]
 fn a_message_that_changes_while_it_is_saved_is_never_written() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

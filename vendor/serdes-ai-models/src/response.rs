@@ -35,7 +35,9 @@ pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_STREAM_BUFFER_BYTES: usize = 1024 * 1024;
 
 async fn read_bounded(mut response: reqwest::Response, limit: usize) -> ModelResult<Vec<u8>> {
-    let mut bytes = Vec::new();
+    // An announced length avoids doubling the buffer past the body; it is only a hint.
+    let announced = response.content_length().unwrap_or(0);
+    let mut bytes = Vec::with_capacity(usize::try_from(announced).unwrap_or(limit).min(limit));
     while let Some(chunk) = response.chunk().await.map_err(ModelError::from)? {
         if !chunk.is_empty() {
             crate::telemetry::first_body();
@@ -446,6 +448,17 @@ mod tests {
             read_bounded(response, 4).await,
             Err(ModelError::ResponseTooLarge { limit: 4 })
         ));
+    }
+
+    #[tokio::test]
+    async fn bounded_reader_sizes_its_buffer_from_the_announced_length() {
+        let body = vec![b'a'; 300_001];
+        let response = fixed_response(body.clone()).await;
+        let read = read_bounded(response, MAX_SUCCESS_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(read, body);
+        assert_eq!(read.capacity(), body.len());
     }
 
     #[tokio::test]

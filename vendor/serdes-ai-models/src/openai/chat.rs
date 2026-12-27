@@ -264,14 +264,17 @@ impl OpenAIChatModel {
     /// Convert a ModelResponse to an assistant ChatMessage.
     pub fn convert_response_to_message(&self, resp: &ModelResponse) -> ChatMessage {
         let mut reasoning_content = None;
-        let mut content_parts = Vec::new();
+        // Sized up front: a large reply is copied once, without growth.
+        let text_len = resp.parts.iter().map(|part| match part {
+            ModelResponsePart::Text(text) => text.content.len(),
+            _ => 0,
+        });
+        let mut content = String::with_capacity(text_len.sum());
         let mut tool_calls = Vec::new();
 
         for part in &resp.parts {
             match part {
-                ModelResponsePart::Text(text) => {
-                    content_parts.push(text.content.clone());
-                }
+                ModelResponsePart::Text(text) => content.push_str(&text.content),
                 ModelResponsePart::ToolCall(tc) => {
                     tool_calls.push(ToolCall {
                         id: tc.tool_call_id.clone().unwrap_or_default(),
@@ -298,7 +301,7 @@ impl OpenAIChatModel {
 
         // Always provide content as a string (empty if no text parts).
         // Some providers (e.g., Cerebras) break when content is null with tool_calls.
-        let content = Some(MessageContent::Text(content_parts.join("")));
+        let content = Some(MessageContent::Text(content));
 
         ChatMessage {
             reasoning_content,
