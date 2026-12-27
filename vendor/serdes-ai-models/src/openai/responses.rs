@@ -609,47 +609,10 @@ pub enum ResponseOutputItem {
         arguments: String,
         status: Option<String>,
     },
-    /// Function tool call output.
-    #[serde(rename = "function_call_output")]
-    FunctionCallOutput { call_id: String, output: String },
-    /// Web search tool call.
-    #[serde(rename = "web_search_call")]
-    WebSearchCall { id: String, status: Option<String> },
-    /// Code interpreter tool call.
-    #[serde(rename = "code_interpreter_call")]
-    CodeInterpreterCall {
-        id: String,
-        code: Option<String>,
-        #[serde(default)]
-        results: Vec<CodeInterpreterResult>,
-        status: Option<String>,
-    },
-    /// File search tool call.
-    #[serde(rename = "file_search_call")]
-    FileSearchCall {
-        id: String,
-        #[serde(default)]
-        results: Vec<FileSearchResult>,
-        status: Option<String>,
-    },
-    /// Image generation tool call.
-    #[serde(rename = "image_generation_call")]
-    ImageGenerationCall {
-        id: String,
-        result: Option<ImageGenerationResult>,
-        status: Option<String>,
-    },
-    /// MCP tool call.
-    #[serde(rename = "mcp_call")]
-    McpCall {
-        id: String,
-        server_label: String,
-        tool_name: String,
-        arguments: String,
-        output: Option<String>,
-        error: Option<String>,
-        status: Option<String>,
-    },
+    /// Any other item, such as a hosted tool call. The client rejects these, so their
+    /// fields are not parsed.
+    #[serde(other)]
+    Unsupported,
 }
 
 /// Reasoning summary item.
@@ -678,37 +641,6 @@ pub enum MessageContentItem {
     },
     #[serde(rename = "refusal")]
     Refusal { refusal: String },
-}
-
-/// Code interpreter result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-#[allow(missing_docs)]
-pub enum CodeInterpreterResult {
-    #[serde(rename = "logs")]
-    Logs { logs: String },
-    #[serde(rename = "image")]
-    Image { image_url: String },
-    #[serde(rename = "file")]
-    File { file_id: String, filename: String },
-}
-
-/// File search result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs)]
-pub struct FileSearchResult {
-    pub file_id: String,
-    pub filename: String,
-    pub score: Option<f64>,
-    pub text: Option<String>,
-}
-
-/// Image generation result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs)]
-pub struct ImageGenerationResult {
-    pub image: Option<String>, // base64 or URL
-    pub revised_prompt: Option<String>,
 }
 
 /// Token usage for Responses API.
@@ -1175,12 +1107,7 @@ impl OpenAIResponsesModel {
                             .with_tool_call_id(call_id),
                     ));
                 }
-                ResponseOutputItem::WebSearchCall { .. }
-                | ResponseOutputItem::CodeInterpreterCall { .. }
-                | ResponseOutputItem::FileSearchCall { .. }
-                | ResponseOutputItem::ImageGenerationCall { .. }
-                | ResponseOutputItem::McpCall { .. }
-                | ResponseOutputItem::FunctionCallOutput { .. } => {
+                ResponseOutputItem::Unsupported => {
                     return Err(ModelError::api(
                         "provider returned an unsupported output item",
                     ));
@@ -1699,6 +1626,45 @@ mod tests {
                 if call.args == ToolCallArgs::String("<not-json>".to_string())
         ));
         assert_eq!(result.finish_reason, Some(FinishReason::ToolCall));
+    }
+
+    #[test]
+    fn unsupported_output_items_are_rejected() {
+        for item in [
+            serde_json::json!({"type": "function_call_output", "call_id": "c", "output": "o"}),
+            serde_json::json!({"type": "web_search_call", "id": "i", "status": "completed"}),
+            serde_json::json!({"type": "code_interpreter_call", "id": "i", "code": "1",
+                "results": [{"type": "logs", "logs": "1"}], "status": "completed"}),
+            serde_json::json!({"type": "file_search_call", "id": "i", "results": [],
+                "status": "completed"}),
+            serde_json::json!({"type": "image_generation_call", "id": "i",
+                "result": {"image": "x"}, "status": "completed"}),
+            serde_json::json!({"type": "mcp_call", "id": "i", "server_label": "s",
+                "tool_name": "t", "arguments": "{}", "status": "completed"}),
+        ] {
+            let response: ResponsesApiResponse = serde_json::from_value(serde_json::json!({
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1,
+                "model": "o3-mini",
+                "output": [
+                    {"type": "message", "id": "msg_1", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "done"}],
+                        "status": "completed"},
+                    item
+                ],
+                "status": "completed"
+            }))
+            .unwrap();
+            let error = OpenAIResponsesModel::new("o3-mini", "key")
+                .process_response(response)
+                .unwrap_err();
+            assert!(
+                matches!(&error, ModelError::Api { message, .. }
+                    if message == "provider returned an unsupported output item"),
+                "{item}: {error:?}"
+            );
+        }
     }
 
     #[test]
