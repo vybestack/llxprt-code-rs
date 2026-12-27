@@ -1,7 +1,8 @@
 [workspace]
 members = ["crates/tools", "crates/tool-wire", "crates/worker", "crates/env"]
-# xtask keeps its own lockfile and is driven through `--manifest-path`.
+# llxprt-chat and xtask keep their own lockfiles and are driven through `--manifest-path`.
 exclude = [
+    "llxprt-chat",
     "xtask",
     "vendor/serdes-ai",
     "vendor/serdes-ai-agent",
