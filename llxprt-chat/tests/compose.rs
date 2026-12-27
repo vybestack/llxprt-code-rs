@@ -381,3 +381,73 @@ fn queue_full_keeps_the_draft() {
     assert_eq!(s.chat.queue.len(), 8, "ninth item refused");
     assert_eq!(s.chat.editor.text, "ninth", "draft kept when queue is full");
 }
+
+#[test]
+fn queued_followups_advance_on_success_even_across_pause() {
+    for count in [1, 2] {
+        let (mut s, registry) = state();
+        bind(&mut s, "original");
+        s.chat.session_id = Some("chat".into());
+        s.chat.branch_id = Some("b1".into());
+        let mut id = String::from("active");
+        for index in 0..count {
+            reduce(
+                &mut s,
+                &registry,
+                Action::TurnStarted {
+                    request_id: id.clone(),
+                    prompt: "busy".into(),
+                },
+            );
+            if index == 0 {
+                for i in 0..count {
+                    s.chat.editor.insert(&format!("follow{i}"));
+                    reduce(&mut s, &registry, Action::Submit);
+                }
+                bind(&mut s, "changed");
+            }
+            if count == 2 {
+                reduce(&mut s, &registry, Action::QueuePauseToggle);
+            }
+            let tip = format!("b{}", index + 2);
+            let mut effects = reduce(
+                &mut s,
+                &registry,
+                Action::TurnCompleted {
+                    request_id: id.clone(),
+                    summary: "answer".into(),
+                    session_id: Some("chat".into()),
+                    branch_id: Some(tip.clone()),
+                    turn: Some(index + 2),
+                    attempt: Some(1),
+                    replayed: false,
+                },
+            );
+            if count == 2 {
+                assert!(!effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::DispatchTurn { .. })));
+                effects = reduce(&mut s, &registry, Action::QueuePauseToggle);
+            }
+            let Some(Effect::DispatchTurn {
+                branch,
+                session,
+                request_id,
+                prompt,
+                binding,
+                ..
+            }) = effects
+                .iter()
+                .find(|e| matches!(e, Effect::DispatchTurn { .. }))
+            else {
+                panic!("no dispatch")
+            };
+            assert_eq!(branch.as_ref(), Some(&tip));
+            assert_eq!(session.as_deref(), Some("chat"));
+            assert_eq!(prompt, &format!("follow{index}"));
+            assert_eq!(binding.model.as_deref(), Some("original"));
+            id = request_id.clone();
+        }
+        assert!(s.chat.queue.is_empty());
+    }
+}

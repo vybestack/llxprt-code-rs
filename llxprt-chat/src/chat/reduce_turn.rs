@@ -112,6 +112,19 @@ fn completed(state: &mut AppState, action: Action) -> Vec<Effect> {
     if !current(chat, &request_id) {
         return vec![];
     }
+    // Move the pending chain only when its own predecessor succeeds.
+    // A journal rollover can retire the old tip before the queue drains.
+    if let (Some(session), Some(branch)) = (&session_id, &branch_id) {
+        for item in &mut chat.queue {
+            if item.session == chat.running_session
+                && item.branch == chat.branch_id
+                && chat.running_session.as_ref().is_none_or(|id| id == session)
+            {
+                item.session = Some(session.clone());
+                item.branch = Some(branch.clone());
+            }
+        }
+    }
     chat.running = None;
     if let Some(id) = session_id {
         chat.session_id = Some(id);

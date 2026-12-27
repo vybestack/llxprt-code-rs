@@ -281,8 +281,9 @@ pub fn drain_after_completion(state: &mut AppState) -> Vec<Effect> {
     else {
         return vec![];
     };
-    if item.session.is_some() && item.session != state.chat.session_id {
-        // Head belongs to another session: keep it in place.
+    if item.session != state.chat.session_id || item.branch != state.chat.branch_id {
+        // Never silently switch a pending chain to a different branch.
+        state.chat.queue_paused = true;
         state.chat.queue.insert(0, item);
         return vec![];
     }
