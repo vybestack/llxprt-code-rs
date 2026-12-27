@@ -20,7 +20,6 @@ fn use_stored_results(
                 .iter()
                 .filter(move |call| index + 1 < rounds.len() || call.name == "read_file")
         })
-        .filter(|call| call.result.len() < call.result_live.len())
         .map(|call| (call.id.as_str(), call))
         .collect();
     for part in requests.iter_mut().flat_map(|request| &mut request.parts) {
@@ -30,6 +29,9 @@ fn use_stored_results(
         let Some(call) = result.tool_call_id.as_deref().and_then(|id| calls.get(id)) else {
             continue;
         };
+        if text_len(&result.content).is_none_or(|sent| call.result.len() >= sent) {
+            continue;
+        }
         let replacement = if call.ok {
             serdes_ai::core::ToolReturnPart::success(&call.name, &call.result).content
         } else {
@@ -41,6 +43,15 @@ fn use_stored_results(
         }
     }
     changed
+}
+
+fn text_len(content: &serdes_ai::core::messages::ToolReturnContent) -> Option<usize> {
+    use serdes_ai::core::messages::ToolReturnContent;
+    match content {
+        ToolReturnContent::Text { content } => Some(content.len()),
+        ToolReturnContent::Error { error } => Some(error.message.len()),
+        _ => None,
+    }
 }
 
 /// Locate this turn's prompt in the actual resumed request projection.

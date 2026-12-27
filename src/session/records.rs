@@ -43,8 +43,8 @@ pub struct ToolCallRecord {
     ///
     /// Transient by design: it is exactly the payload the durable representation
     /// exists to keep OUT of the transcript, so it is never serialized. The
-    /// agent-owned rounds keep it until the provider request and forced-summary
-    /// usage reconstruction have consumed it. Store-side transcript clones
+    /// agent-owned rounds release it once the round's messages are saved, except in a
+    /// one-command mission, which answers with it. Store-side transcript clones
     /// release it before checkpoint/finalize/fail publication; a reloaded
     /// record reads it back as the empty string (the compact `result` stays the
     /// only representation in this record).

@@ -170,12 +170,9 @@ pub(super) fn through_history<T>(
 
 pub(super) struct History {
     target: Arc<OnceLock<send_projection::Origin>>,
-    /// The prefix the attempt started from. A send reads it from disk and verifies it.
+    /// The requests saved by the last seal. A send reads them from disk and verifies them.
     origin: Option<PinnedPrefix>,
-    /// Requests sealed since `origin`, kept as built. A saved record cannot say whether a
-    /// raw-text tool argument was text or a JSON string, so a send reads this attempt's own
-    /// requests from here, as the in-memory path did.
-    kept: Arc<Vec<ModelRequest>>,
+    /// Requests added since then.
     pending: Vec<ModelRequest>,
     shape: Shape,
 }
@@ -186,7 +183,6 @@ impl History {
         Self {
             origin: None,
             target: Arc::default(),
-            kept: Arc::default(),
             pending: requests,
             shape,
         }
@@ -206,7 +202,6 @@ impl History {
         Ok(Self {
             origin: Some(base),
             target: Arc::default(),
-            kept: Arc::default(),
             pending: tail,
             shape,
         })
@@ -293,12 +288,8 @@ impl History {
     /// All requests as one vector, collected under the bounded adapter limit. The saved
     /// prefix is released: the history is resident from here on.
     pub(super) fn requests(&mut self) -> Result<&mut Vec<ModelRequest>, StoreError> {
-        if self.origin.is_some() || !self.kept.is_empty() {
-            let mut all = match self.origin.take() {
-                Some(origin) => collect_bounded(&origin, COLLECT_BUDGET)?,
-                None => Vec::new(),
-            };
-            all.extend(std::mem::take(&mut self.kept).iter().cloned());
+        if let Some(origin) = self.origin.take() {
+            let mut all = collect_bounded(&origin, COLLECT_BUDGET)?;
             all.append(&mut self.pending);
             self.pending = all;
         }
@@ -311,15 +302,16 @@ impl History {
         self.shape = Shape::of(&self.pending);
     }
 
-    /// Reply and result boundaries have already recorded every message. Keep the
-    /// live suffix for raw argument variants; retries borrow this same feed.
+    /// Reply and result boundaries have already recorded every message, so the pending
+    /// ones are released here and a send, or its retry, reads them back.
     pub(super) fn seal(
         &mut self,
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<u64, StoreError> {
         let epoch = store.seal_messages(reserved, self.shape.len())?;
-        Arc::make_mut(&mut self.kept).append(&mut self.pending);
+        self.origin = Some(store.pin_messages(reserved)?);
+        self.pending = Vec::new();
         Ok(epoch)
     }
 
@@ -341,7 +333,7 @@ impl History {
             target: Arc::clone(&self.target),
             plan: None,
             origin: self.origin.clone(),
-            live: Arc::clone(&self.kept),
+            live: Arc::default(),
             shape: self.shape.clone(),
         })
     }
@@ -726,9 +718,8 @@ mod tests {
             .offsets()
             .to_vec();
         assert_eq!(offsets.len(), 3);
-        let mut history = History::saved(base, prompts(2)).unwrap();
-        Arc::make_mut(&mut history.kept).append(&mut history.pending);
-        let feed = history.feed();
+        let history = History::saved(base, prompts(2)).unwrap();
+        let feed = history.unsealed_feed();
 
         let first = texts(feed.open().unwrap().as_mut()).unwrap();
         let again = texts(feed.open().unwrap().as_mut()).unwrap();

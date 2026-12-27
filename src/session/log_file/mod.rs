@@ -1,4 +1,4 @@
-//! Append-only session logs, format 18.
+//! Append-only session logs, format 19.
 mod evidence;
 pub use evidence::EvidencePlace;
 pub mod format;

@@ -698,7 +698,17 @@ impl Turn<'_> {
         {
             let active = self.active(store, reserved);
             let (store, reserved) = active.pair();
-            if self.execute_tool_round(store, reserved, config, attempt)? {
+            let truncated = self.execute_tool_round(store, reserved, config, attempt)?;
+            // The request history owns the sent text now; the record keeps the stored form.
+            for call in attempt
+                .rounds
+                .last_mut()
+                .into_iter()
+                .flat_map(|r| &mut r.calls)
+            {
+                call.result_live = String::new();
+            }
+            if truncated {
                 // The budget truncated this round; no more exploration. The
                 // loop exit resolves the forced summary from here.
                 break;

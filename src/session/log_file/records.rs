@@ -5,6 +5,7 @@ use crate::{
     session::conversation::LlmUsage,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serdes_ai::core::{messages::ToolCallArgs, ModelRequestPart, ModelResponsePart};
 use std::io::{self, Write};
 
 impl Serialize for Offset {
@@ -53,31 +54,46 @@ pub trait Payload: Serialize + DeserializeOwned {
     }
     fn encode(&self) -> Result<Vec<u8>, PayloadError> {
         self.validate()?;
-        let mut out = Bounded {
-            bytes: Vec::new(),
-            limit: Self::LIMIT,
-        };
-        serde_json::to_writer(&mut out, self).map_err(|err| {
-            if err.is_io() {
-                PayloadError::Limit(Self::KIND)
-            } else {
-                PayloadError::Json(Self::KIND)
-            }
-        })?;
-        Ok(out.bytes)
+        encode_json(self, Self::KIND, Self::LIMIT)
     }
     fn decode(frame: &Record) -> Result<Self, PayloadError> {
-        if frame.kind != Self::KIND {
-            return Err(PayloadError::Kind);
-        }
-        if frame.body.len() > Self::LIMIT {
-            return Err(PayloadError::Limit(Self::KIND));
-        }
-        let payload: Self =
-            serde_json::from_slice(&frame.body).map_err(|_| PayloadError::Json(Self::KIND))?;
+        let payload: Self = decode_json(frame, Self::KIND, Self::LIMIT)?;
         payload.validate()?;
         Ok(payload)
     }
+}
+
+fn encode_json<T: Serialize>(
+    value: &T,
+    kind: RecordKind,
+    limit: usize,
+) -> Result<Vec<u8>, PayloadError> {
+    let mut out = Bounded {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut out, value).map_err(|err| {
+        if err.is_io() {
+            PayloadError::Limit(kind)
+        } else {
+            PayloadError::Json(kind)
+        }
+    })?;
+    Ok(out.bytes)
+}
+
+fn decode_json<T: DeserializeOwned>(
+    frame: &Record,
+    kind: RecordKind,
+    limit: usize,
+) -> Result<T, PayloadError> {
+    if frame.kind != kind {
+        return Err(PayloadError::Kind);
+    }
+    if frame.body.len() > limit {
+        return Err(PayloadError::Limit(kind));
+    }
+    serde_json::from_slice(&frame.body).map_err(|_| PayloadError::Json(kind))
 }
 
 impl Payload for TurnStart {
@@ -87,6 +103,76 @@ impl Payload for TurnStart {
 impl Payload for Message {
     const KIND: RecordKind = RecordKind::Message;
     const LIMIT: usize = MAX_BODY_SIZE;
+    fn encode(&self) -> Result<Vec<u8>, PayloadError> {
+        encode_json(
+            &StoredMessage {
+                parts: &self.parts,
+                kind: &self.kind,
+                raw_arguments: raw_arguments(self),
+            },
+            Self::KIND,
+            Self::LIMIT,
+        )
+    }
+    fn decode(frame: &Record) -> Result<Self, PayloadError> {
+        let stored: LoadedMessage = decode_json(frame, Self::KIND, Self::LIMIT)?;
+        let mut message = Message {
+            parts: stored.parts,
+            kind: stored.kind,
+        };
+        for (part, call) in stored.raw_arguments {
+            restore_raw(&mut message, part, call).ok_or(PayloadError::Json(Self::KIND))?;
+        }
+        Ok(message)
+    }
+}
+
+/// Tool arguments that are raw text and arguments that are a JSON string have the same
+/// JSON form. The record lists the raw ones, so a message reads back as it was written.
+#[derive(Serialize)]
+struct StoredMessage<'a> {
+    parts: &'a [ModelRequestPart],
+    kind: &'a str,
+    /// The request part and the reply part of each raw-text argument.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    raw_arguments: Vec<(usize, usize)>,
+}
+#[derive(Deserialize)]
+struct LoadedMessage {
+    parts: Vec<ModelRequestPart>,
+    kind: String,
+    #[serde(default)]
+    raw_arguments: Vec<(usize, usize)>,
+}
+
+fn raw_arguments(message: &Message) -> Vec<(usize, usize)> {
+    let mut raw = Vec::new();
+    for (index, part) in message.parts.iter().enumerate() {
+        let ModelRequestPart::ModelResponse(reply) = part else {
+            continue;
+        };
+        for (slot, part) in reply.parts.iter().enumerate() {
+            if matches!(part, ModelResponsePart::ToolCall(call) if matches!(call.args, ToolCallArgs::String(_)))
+            {
+                raw.push((index, slot));
+            }
+        }
+    }
+    raw
+}
+
+fn restore_raw(message: &mut Message, part: usize, slot: usize) -> Option<()> {
+    let ModelRequestPart::ModelResponse(reply) = message.parts.get_mut(part)? else {
+        return None;
+    };
+    let ModelResponsePart::ToolCall(call) = reply.parts.get_mut(slot)? else {
+        return None;
+    };
+    let ToolCallArgs::Json(serde_json::Value::String(text)) = &mut call.args else {
+        return None;
+    };
+    call.args = ToolCallArgs::String(std::mem::take(text));
+    Some(())
 }
 impl Payload for SendIntent {
     const KIND: RecordKind = RecordKind::SendIntent;

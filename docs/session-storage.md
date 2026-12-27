@@ -1,4 +1,4 @@
-# Session storage format 18
+# Session storage format 19
 
 A session has one encrypted, append-only log per generation. Every generation
 stays on disk, unchanged, after a compression. For example, after one
@@ -17,7 +17,7 @@ read the session. When a log already exists, a missing key is an error. The
 writer does not silently generate a replacement.
 
 Use `llxprt-code-rs --session-state-versions` to check support without opening
-a session. This build reads and writes only format 18. It refuses an existing
+a session. This build reads and writes only format 19. It refuses an existing
 session directory before creating a key or repairing a log. Use a matching
 build to read older sessions, or start a fresh session under another name.
 There is no conversion on open. The envelope's `session_dir` remains the
@@ -64,7 +64,7 @@ integers. Each file begins with this 64-byte header:
 | Byte offsets, inclusive | Contents |
 | --- | --- |
 | 0..7 | ASCII `LLXSLOG` and a zero byte |
-| 8..9 | Version 18 (`u16`) |
+| 8..9 | Version 19 (`u16`) |
 | 10..15 | Zero |
 | 16..31 | Random 16-byte file salt |
 | 32..39 | File generation (`u64`, nonzero) |
@@ -84,7 +84,7 @@ length. There is no padding between frames.
 | 16..27 | Random 12-byte nonce |
 | Next `N` | Encrypted JSON body |
 | Next 16 | AES-256-GCM authentication tag |
-| Last 8 | `N` again (`u32`), then ASCII `SL18` |
+| Last 8 | `N` again (`u32`), then ASCII `SL19` |
 
 The repeated length and magic allow a backward walk from the end. A nonzero
 back link points to an earlier record in the same file. For example, a
@@ -92,7 +92,7 @@ back link points to an earlier record in the same file. For example, a
 The physical authentication chain always follows append order, across branches.
 
 [Key derivation](../src/session/log_file/key.rs) uses HKDF-SHA256 with the
-32-byte user key, the file salt and the info bytes `llxprt/session-log/v18`
+32-byte user key, the file salt and the info bytes `llxprt/session-log/v19`
 followed by a zero byte and the session name. Each record gets a new OS-random
 nonce. [The codec](../src/session/log_file/frame.rs) authenticates the file
 header, record header, absolute record offset (`u64`) and preceding physical
@@ -110,7 +110,7 @@ limit can still be too large when encoded in a record.
 | --- | ---: | --- |
 | 1 `Seed` | 64 MiB | Predecessor name and final tag, active turn, carried rounds, IDs, counters, policy and context at a cut |
 | 2 `TurnStart` | 4 MiB | Branch, parent, turn, attempt, prompt, settings and workspace identity |
-| 3 `Message` | 64 MiB | System, user, assistant or tool-return message for request history |
+| 3 `Message` | 64 MiB | System, user, assistant or tool-return message for request history, and the positions of tool arguments that were raw text |
 | 4 `SendIntent` | 8 KiB | Request identity, hashes, class, allowance, prefix and retry ordinal |
 | 5 `Reply` | 64 MiB | Admitted response, usage, ordered execution intents, and the serving and failed OAuth bucket names |
 | 6 `ToolStart` | 4 KiB | Call ID, name, argument digest and read-only flag |
@@ -138,7 +138,7 @@ sanitized evidence in the admission because the message contains only a stub.
 The host reserves the first generation path as a private directory for a
 container session. For session `review`, `review.0001.log/binding.json` names
 the environment and generation. The directory contains its own
-`code-rs-sessions` store. Both execution modes use the format 18 journal.
+`code-rs-sessions` store. Both execution modes use the format 19 journal.
 Local sessions keep their original paths and keys. A client without container
 support cannot open a directory as a writable generation file.
 
@@ -165,10 +165,10 @@ for rev in f186f6cfa91126370898fc49b0264e37add6c00c d53396ca3722ff1eda3b4d65ab1e
 done
 ```
 
-The format 18 client and the candidate must replay the same local turn. Neither
-may append a local turn to a container session. The format 17 client writes a
-separate journal. The candidate must refuse it without changing any files,
-and the format 17 client must still be able to replay it.
+The older clients write formats 17 and 18. The candidate must refuse each local
+journal without changing any files, and the client that wrote it must still be
+able to replay it. Neither old client may append a local turn to a container
+session.
 
 ## When a turn becomes durable
 
