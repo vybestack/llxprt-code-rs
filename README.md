@@ -497,6 +497,19 @@ The CI audit uses pinned `cargo-audit` and fetches advisories. The local gate us
 `cargo audit --no-fetch` when installed, which requires an existing advisory cache.
 Set `LLXPRT_SKIP_LOCAL_AUDIT=1` to run the rest of the local gates without that cache.
 
+### CI routing
+
+Use **CI result** as the required PR check. For PRs and pushes to `main`, files under
+`llxprt-chat/` select the standalone Linux chat runner (format, Clippy and tests,
+including PTYs). Other paths select worker jobs. Mixed changes run both in parallel.
+Shared inputs (`.cargo/`, `registry-vendor/`, workflows, root Rust tooling config,
+registry verification, packaging and routing scripts) also select both. The chat
+manifest and lockfile are independent of the worker workspace.
+
+Tags, schedules and unavailable diffs select both components. Existing event limits
+still apply to worker lint, release builds and audits. Run `python3 scripts/test_ci_scope.py`
+to check routing, or `python3 scripts/ci_scope.py BASE_SHA` to compare HEAD with a base.
+
 ### Rust size and complexity limits
 
 `cargo xtask quality` enforces four fixed production limits: 800 effective lines per file,
