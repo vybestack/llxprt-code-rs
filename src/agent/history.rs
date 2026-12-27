@@ -18,7 +18,7 @@ use crate::session::StoreError;
 use serdes_ai::core::ModelRequestPart;
 use serdes_ai::models::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
 use std::borrow::Cow;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// What the budget and admission checks need to know about each request, kept so they do
 /// not read the saved prefix again.
@@ -173,6 +173,7 @@ pub(super) fn through_history<T>(
 
 pub(super) struct History {
     target: Arc<OnceLock<send_projection::Origin>>,
+    checked: Arc<Mutex<Option<Checked>>>,
     /// The requests saved by the last seal. A send reads them from disk and verifies them.
     origin: Option<PinnedPrefix>,
     /// Requests added since then.
@@ -186,6 +187,7 @@ impl History {
         Self {
             origin: None,
             target: Arc::default(),
+            checked: Arc::default(),
             pending: requests,
             shape,
         }
@@ -205,6 +207,7 @@ impl History {
         Ok(Self {
             origin: Some(base),
             target: Arc::default(),
+            checked: Arc::default(),
             pending: tail,
             shape,
         })
@@ -356,6 +359,7 @@ impl History {
     pub(super) fn unsealed_feed(&self) -> Arc<SavedFeed> {
         Arc::new(SavedFeed {
             target: Arc::default(),
+            checked: Arc::default(),
             plan: None,
             origin: self.origin.clone(),
             live: Arc::new(self.pending.clone()),
@@ -368,6 +372,7 @@ impl History {
         debug_assert!(self.pending.is_empty());
         Arc::new(SavedFeed {
             target: Arc::clone(&self.target),
+            checked: Arc::clone(&self.checked),
             plan: None,
             origin: self.origin.clone(),
             live: Arc::default(),
@@ -391,9 +396,10 @@ pub(super) struct QuotedSource {
 type DiskRead = Box<dyn FnMut() -> Result<Option<ModelRequest>, StoreError> + Send>;
 
 impl QuotedSource {
-    fn new(pinned: Option<&PinnedPrefix>, live: Arc<Vec<ModelRequest>>) -> Self {
+    /// Skips the first `from` saved requests.
+    fn new(pinned: Option<&PinnedPrefix>, live: Arc<Vec<ModelRequest>>, from: usize) -> Self {
         let disk = pinned.map(|pinned| {
-            let mut cursor = pinned.records();
+            let mut cursor = pinned.records_from(from);
             Box::new(move || {
                 Ok(if cursor.advance()? {
                     Some(cursor.take_current())
@@ -472,10 +478,22 @@ impl RecordSource for QuotedSource {
     }
 }
 
+/// The state of a send's checks after the last record of `pin`. The next send continues
+/// from here and reads only the records added since. It holds no message content; the
+/// upload still reads and authenticates every record it writes.
+struct Checked {
+    pin: PinnedPrefix,
+    pass: send_projection::Pass,
+    shape: Shape,
+    audit: AuditState,
+}
+
 /// A pinned prefix that opens a fresh quoted pass each time, so a reissue regenerates its
 /// body from the same view.
 pub(super) struct SavedFeed {
     target: Arc<OnceLock<send_projection::Origin>>,
+    /// Where the last send's checks stopped, shared with the history's later feeds.
+    checked: Arc<Mutex<Option<Checked>>>,
     plan: Option<Arc<send_projection::Plan>>,
     origin: Option<PinnedPrefix>,
     live: Arc<Vec<ModelRequest>>,
@@ -484,7 +502,7 @@ pub(super) struct SavedFeed {
 
 impl SavedFeed {
     fn source(&self) -> QuotedSource {
-        let mut source = QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live));
+        let mut source = QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live), 0);
         source.pass = self.plan.as_ref().map(send_projection::Plan::pass);
         source
     }
@@ -509,18 +527,55 @@ impl SavedFeed {
         );
         let mut feed = Self {
             target: Arc::clone(&self.target),
+            checked: Arc::clone(&self.checked),
             plan: Some(plan),
             origin: self.origin.clone(),
             live: Arc::clone(&self.live),
             shape: Shape::default(),
         };
         let mut source = feed.source();
+        if let Some(checked) = self.take_checked(feed.plan.as_deref(), audit) {
+            source = QuotedSource::new(
+                self.origin.as_ref(),
+                Arc::clone(&self.live),
+                checked.pin.len(),
+            );
+            source.pass = Some(checked.pass);
+            feed.shape = checked.shape;
+            audit.resume(checked.audit);
+        }
         while let Some(request) = source.next_request()? {
             feed.shape
                 .push_sized(request, request_budget::estimate_one_request(request));
             audit.push(request);
         }
+        if let (true, Some(pin), Some(pass), Some(state)) = (
+            self.live.is_empty(),
+            &self.origin,
+            source.pass.take(),
+            audit.state(),
+        ) {
+            *self.checked.lock().expect("checked mutex poisoned") = Some(Checked {
+                pin: pin.clone(),
+                pass,
+                shape: feed.shape.clone(),
+                audit: state,
+            });
+        }
         Ok(Arc::new(feed))
+    }
+
+    /// The earlier checks, when this send would repeat them exactly.
+    fn take_checked(&self, plan: Option<&send_projection::Plan>, audit: &Audit) -> Option<Checked> {
+        let checked = self
+            .checked
+            .lock()
+            .expect("checked mutex poisoned")
+            .take()?;
+        let same = self.origin.as_ref()?.extends(&checked.pin)
+            && checked.pass.follows(plan?)
+            && audit.continues(&checked.audit);
+        same.then_some(checked)
     }
 
     /// Projects a feed for callers that already own its journal scope.
@@ -533,6 +588,7 @@ impl SavedFeed {
         let plan = send_projection::Plan::new(self.shape.reply_tags(), target, scope, contract);
         let mut feed = Self {
             target: Arc::clone(&self.target),
+            checked: Arc::clone(&self.checked),
             plan: Some(plan),
             origin: self.origin.clone(),
             live: Arc::clone(&self.live),
@@ -571,8 +627,9 @@ impl RecordFeed for SavedFeed {
 /// The checks and hashes a send needs over its quoted requests, gathered in one pass so a
 /// saved prefix is read once for all of them.
 pub(super) struct Audit {
+    contract: String,
     quotes: Result<(), SecurityError>,
-    calls: Result<CallLedger, GatewayError>,
+    calls: Result<Arc<CallLedger>, GatewayError>,
     hash: Result<RequestHash, GatewayError>,
     len: usize,
     epoch: u64,
@@ -582,15 +639,48 @@ pub(super) struct Audit {
     replayed: Option<(String, ModelRequest)>,
 }
 
+/// An [`Audit`] that has found nothing wrong so far.
+struct AuditState {
+    contract: String,
+    epoch: u64,
+    calls: Arc<CallLedger>,
+    hash: RequestHash,
+    len: usize,
+}
+
 impl Audit {
+    /// Whether `state` was built for the same hash. A resumed branch's reply has to be
+    /// found in the history itself, so that audit reads everything.
+    fn continues(&self, state: &AuditState) -> bool {
+        self.resumed.is_none() && self.epoch == state.epoch && self.contract == state.contract
+    }
+
+    fn resume(&mut self, state: AuditState) {
+        self.calls = Ok(state.calls);
+        self.hash = Ok(state.hash);
+        self.len = state.len;
+    }
+
+    fn state(&self) -> Option<AuditState> {
+        self.quotes.as_ref().ok()?;
+        Some(AuditState {
+            contract: self.contract.clone(),
+            epoch: self.epoch,
+            calls: Arc::clone(self.calls.as_ref().ok()?),
+            hash: self.hash.as_ref().ok()?.clone(),
+            len: self.len,
+        })
+    }
+
     pub(super) fn new(
         contract_hash: &str,
         epoch: u64,
         resumed: Option<(usize, AdmittedCall)>,
     ) -> Self {
         Self {
+            contract: contract_hash.to_owned(),
             quotes: Ok(()),
-            calls: Ok(CallLedger::default()),
+            calls: Ok(Arc::default()),
             hash: RequestHash::new(contract_hash, epoch),
             len: 0,
             epoch,
@@ -609,7 +699,11 @@ impl Audit {
         if self.quotes.is_ok() {
             self.quotes = legal_quotes_in(request);
         }
-        if let Err(error) = self.calls.as_mut().map_or(Ok(()), |c| c.push(request)) {
+        if let Err(error) = self
+            .calls
+            .as_mut()
+            .map_or(Ok(()), |c| Arc::make_mut(c).push(request))
+        {
             self.calls = Err(error);
         }
         if let Err(error) = self.hash.as_mut().map_or(Ok(()), |h| h.push(request)) {
@@ -721,6 +815,91 @@ mod tests {
         assert!(matches(&shape, &["a", "a", "b", "a"]));
         shape.pop();
         assert!(matches(&shape, &["a", "a", "b"]));
+    }
+
+    /// Admits one tool round with a 100 KiB result and adds its messages to `history`.
+    fn large_round(
+        store: &SessionStore,
+        reserved: &ReservedRequest,
+        history: &mut History,
+        id: &str,
+    ) {
+        use crate::log_fixture::Fixture;
+        let reply = LlmResult {
+            thinking: String::new(),
+            continuation: None,
+            text: String::new(),
+            calls: vec![crate::adapter::ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                args_json: "{}".into(),
+            }],
+            usage: Default::default(),
+            finish_reason: None,
+        };
+        store.admit(reserved, &reply).unwrap();
+        history.push(crate::adapter::assistant_request(&reply));
+        let call = crate::session::ToolCallRecord {
+            id: id.into(),
+            name: "read_file".into(),
+            args: "{}".into(),
+            ok: true,
+            refused: false,
+            result: "digest".into(),
+            result_live: "x".repeat(100 * 1024),
+        };
+        let message = store.complete_tool_message(reserved, &call, None).unwrap();
+        history.push(message);
+    }
+
+    #[test]
+    fn a_later_send_checks_only_the_added_records_and_agrees_with_a_full_check() {
+        let (_cwd, store, reserved) = crate::agent::over_limit_tests::recovery_store("checked");
+        store
+            .log()
+            .unwrap()
+            .bind_root_system(&reserved.request, || {
+                crate::adapter::system_request("instructions")
+            })
+            .unwrap();
+        let target = ReplayTarget::new("provider", "api", "endpoint", "model", "codec");
+        let check = |history: &History, contract: &str| {
+            let mut audit = Audit::new(contract, 1, None);
+            let before = store.io().payload_read_bytes;
+            let feed = history
+                .feed()
+                .project(target.clone(), (&store, &reserved), contract, &mut audit)
+                .unwrap();
+            let read = store.io().payload_read_bytes - before;
+            audit.quotes().unwrap();
+            audit.calls().unwrap();
+            let shape = &feed.shape;
+            let sizes = (shape.len(), shape.quoted_estimate(), shape.raw_estimate());
+            (read, (audit.request_hash().unwrap(), sizes))
+        };
+        let mut history =
+            History::saved(store.pin_messages(&reserved).unwrap(), Vec::new()).unwrap();
+        check(&history, "contract");
+        let mut reads = Vec::new();
+        for n in 0..8 {
+            large_round(&store, &reserved, &mut history, &format!("tool{n}"));
+            history.seal(&store, &reserved).unwrap();
+            let (read, continued) = check(&history, "contract");
+            let fresh = History::saved(store.pin_messages(&reserved).unwrap(), Vec::new()).unwrap();
+            assert_eq!(continued, check(&fresh, "contract").1, "round {n}");
+            reads.push(read);
+        }
+        // Early rounds are still in the frame cache. After that each check reads one round.
+        for read in &reads[4..] {
+            assert!((100 * 1024..150 * 1024).contains(read), "{reads:?}");
+        }
+        let (repeated, _) = check(&history, "contract");
+        assert_eq!(repeated, 0, "a retry adds nothing to check");
+        let (changed, _) = check(&history, "another contract");
+        assert!(
+            changed > 300 * 1024,
+            "a new contract checks everything again"
+        );
     }
 
     fn texts(source: &mut dyn RecordSource) -> Result<Vec<String>, SourceError> {

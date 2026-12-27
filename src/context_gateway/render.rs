@@ -182,7 +182,7 @@ pub fn legal_requests_from(
 }
 
 /// Tool calls awaiting results and every identity seen so far.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CallLedger {
     pending: std::collections::BTreeMap<String, String>,
     seen: std::collections::BTreeSet<String>,

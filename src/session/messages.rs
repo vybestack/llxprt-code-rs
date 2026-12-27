@@ -66,11 +66,21 @@ impl PinnedPrefix {
         log.pinned_message(self.generation, self.offsets[at])
     }
     pub(crate) fn records(&self) -> Cursor {
+        self.records_from(0)
+    }
+    /// The records after the first `next`.
+    pub(crate) fn records_from(&self, next: usize) -> Cursor {
         Cursor {
             pin: self.clone(),
-            next: 0,
+            next,
             current: None,
         }
+    }
+    /// Whether this view is `earlier` with zero or more records added after it.
+    pub(crate) fn extends(&self, earlier: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &earlier.store)
+            && self.generation == earlier.generation
+            && self.offsets.starts_with(&earlier.offsets)
     }
 }
 pub(crate) struct Cursor {
