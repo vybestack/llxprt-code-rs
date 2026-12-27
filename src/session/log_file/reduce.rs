@@ -6,7 +6,6 @@ use super::{
 use crate::{
     context_gateway::{hash_valid, ExecutionIntent, ProviderClass},
     limits::*,
-    session::conversation::LlmResult,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};
@@ -374,7 +373,7 @@ impl Turn {
         if reply.identity != sent.identity || reply.response.len() > sent.allowance {
             return Err(StoreError::Invalid("response identity or allowance"));
         }
-        let result: LlmResult =
+        let result: super::reply_facts::ReplyFacts =
             serde_json::from_str(&reply.response).map_err(|_| StoreError::Invalid("response"))?;
         if result.usage != reply.usage || result.calls.len() != reply.executions.len() {
             return Err(StoreError::Invalid("response metadata"));
@@ -413,12 +412,12 @@ impl Turn {
         t.response_tokens += u128::from(reply.usage.response_tokens.unwrap_or_default());
         self.stopped = sent.kind == crate::context_gateway::TurnKind::Conversation
             && result.calls.is_empty()
-            && !result.text.trim().is_empty()
+            && !result.text.blank
             && matches!(
                 result.finish_reason,
                 Some(serdes_ai::core::messages::FinishReason::Stop)
             );
-        self.answer_hash = Sha256::digest(&result.text).into();
+        self.answer_hash = result.text.hash;
         self.phase = Phase::Assistant;
         Ok(())
     }

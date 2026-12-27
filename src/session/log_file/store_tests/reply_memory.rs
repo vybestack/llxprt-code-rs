@@ -7,12 +7,11 @@ const TEXT: usize = 1_000_000;
 
 #[test]
 fn saving_a_reply_holds_few_copies_of_its_text() {
-    check_copies("tttttttttt", 2);
-    // Parsing escaped text back needs a scratch buffer as well.
-    check_copies("a line of\n", 3);
+    check_copies("tttttttttt");
+    check_copies("a line of\n");
 }
 
-fn check_copies(line: &str, save_copies: usize) {
+fn check_copies(line: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut s = open(root);
@@ -45,7 +44,7 @@ fn check_copies(line: &str, save_copies: usize) {
         ("provider response to reply", convert, 1),
         ("reply to history message", build, 1),
         ("encode message", encode, 1),
-        ("save reply and message", save, save_copies),
+        ("save reply and message", save, 2),
     ] {
         // A quarter of the text covers the small allocations around the copies.
         assert!(
