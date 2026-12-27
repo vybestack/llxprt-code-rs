@@ -345,10 +345,8 @@ pub(super) fn auth_status(req: Request) -> (UiReply, i32) {
         if let Some(name) = req.profile.as_deref() {
             let status =
                 crate::model_api::codex_status::inspect(name, req.profile_revision, req.localoauth);
-            return ok(
-                req.id,
-                serde_json::json!({"status":status,"store":if req.localoauth{"local"}else{"system"}}),
-            );
+            let store = if req.localoauth { "local" } else { "system" };
+            return ok(req.id, serde_json::json!({"status":status,"store":store}));
         }
     }
     let target = match auth_target(&req) {
