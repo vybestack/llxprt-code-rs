@@ -16,7 +16,7 @@ use crate::session::log_file::{self, AdmittedCall};
 use crate::session::messages::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
 use crate::session::StoreError;
 use serdes_ai::core::ModelRequestPart;
-use serdes_ai::models::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
+use serdes_ai::models::history::{Notes, RecordFeed, RecordSource, SharedHistory, SourceError};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -360,6 +360,8 @@ impl History {
         Arc::new(SavedFeed {
             target: Arc::default(),
             checked: Arc::default(),
+            notes: Arc::default(),
+            resume: None,
             plan: None,
             origin: self.origin.clone(),
             live: Arc::new(self.pending.clone()),
@@ -373,6 +375,8 @@ impl History {
         Arc::new(SavedFeed {
             target: Arc::clone(&self.target),
             checked: Arc::clone(&self.checked),
+            notes: Arc::default(),
+            resume: None,
             plan: None,
             origin: self.origin.clone(),
             live: Arc::default(),
@@ -486,6 +490,7 @@ struct Checked {
     pass: send_projection::Pass,
     shape: Shape,
     audit: AuditState,
+    notes: Arc<Notes>,
 }
 
 /// A pinned prefix that opens a fresh quoted pass each time, so a reissue regenerates its
@@ -494,6 +499,10 @@ pub(super) struct SavedFeed {
     target: Arc<OnceLock<send_projection::Origin>>,
     /// Where the last send's checks stopped, shared with the history's later feeds.
     checked: Arc<Mutex<Option<Checked>>>,
+    /// Where the provider's own scan stopped, valid while the checks continue.
+    notes: Arc<Notes>,
+    /// The end of the last send's records and the projection state there.
+    resume: Option<(usize, send_projection::Pass)>,
     plan: Option<Arc<send_projection::Plan>>,
     origin: Option<PinnedPrefix>,
     live: Arc<Vec<ModelRequest>>,
@@ -528,6 +537,8 @@ impl SavedFeed {
         let mut feed = Self {
             target: Arc::clone(&self.target),
             checked: Arc::clone(&self.checked),
+            notes: Arc::default(),
+            resume: None,
             plan: Some(plan),
             origin: self.origin.clone(),
             live: Arc::clone(&self.live),
@@ -535,11 +546,10 @@ impl SavedFeed {
         };
         let mut source = feed.source();
         if let Some(checked) = self.take_checked(feed.plan.as_deref(), audit) {
-            source = QuotedSource::new(
-                self.origin.as_ref(),
-                Arc::clone(&self.live),
-                checked.pin.len(),
-            );
+            let from = checked.pin.len();
+            source = QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live), from);
+            feed.resume = Some((from, checked.pass.clone()));
+            feed.notes = checked.notes;
             source.pass = Some(checked.pass);
             feed.shape = checked.shape;
             audit.resume(checked.audit);
@@ -560,6 +570,7 @@ impl SavedFeed {
                 pass,
                 shape: feed.shape.clone(),
                 audit: state,
+                notes: Arc::clone(&feed.notes),
             });
         }
         Ok(Arc::new(feed))
@@ -589,6 +600,8 @@ impl SavedFeed {
         let mut feed = Self {
             target: Arc::clone(&self.target),
             checked: Arc::clone(&self.checked),
+            notes: Arc::default(),
+            resume: None,
             plan: Some(plan),
             origin: self.origin.clone(),
             live: Arc::clone(&self.live),
@@ -621,6 +634,24 @@ impl SavedFeed {
 impl RecordFeed for SavedFeed {
     fn open(&self) -> Result<Box<dyn RecordSource>, SourceError> {
         Ok(Box::new(self.source()))
+    }
+
+    /// The replay projection depends on every earlier record, so a pass can start only
+    /// where its state was kept: after the last send's records, or at the end.
+    fn open_at(&self, at: usize) -> Result<Option<Box<dyn RecordSource>>, SourceError> {
+        if at >= self.shape.len() {
+            return Ok(Some(Box::new(QuotedSource::new(None, Arc::default(), 0))));
+        }
+        let Some((_, pass)) = self.resume.as_ref().filter(|(from, _)| *from == at) else {
+            return Ok(None);
+        };
+        let mut source = QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live), at);
+        source.pass = Some(pass.clone());
+        Ok(Some(Box::new(source)))
+    }
+
+    fn notes(&self) -> Option<&Notes> {
+        Some(&self.notes)
     }
 }
 
@@ -779,6 +810,7 @@ impl SendView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serdes_ai::models::history::scan;
 
     fn prompts(count: usize) -> Vec<ModelRequest> {
         (0..count)
@@ -875,29 +907,41 @@ mod tests {
             audit.calls().unwrap();
             let shape = &feed.shape;
             let sizes = (shape.len(), shape.quoted_estimate(), shape.raw_estimate());
-            (read, (audit.request_hash().unwrap(), sizes))
+            // A provider that scans the history before writing it continues the same way.
+            let before = store.io().payload_read_bytes;
+            let seen = scan(feed.as_ref(), |seen: &mut Vec<String>, request| {
+                seen.push(serde_json::to_string(request).unwrap());
+                Ok::<_, SourceError>(())
+            })
+            .unwrap();
+            let scanned = store.io().payload_read_bytes - before;
+            assert_eq!(*seen, texts(feed.open().unwrap().as_mut()).unwrap());
+            (read, scanned, (audit.request_hash().unwrap(), sizes))
         };
         let mut history =
             History::saved(store.pin_messages(&reserved).unwrap(), Vec::new()).unwrap();
         check(&history, "contract");
         let mut reads = Vec::new();
+        let mut scans = Vec::new();
         for n in 0..8 {
             large_round(&store, &reserved, &mut history, &format!("tool{n}"));
             history.seal(&store, &reserved).unwrap();
-            let (read, continued) = check(&history, "contract");
+            let (read, scanned, continued) = check(&history, "contract");
             let fresh = History::saved(store.pin_messages(&reserved).unwrap(), Vec::new()).unwrap();
-            assert_eq!(continued, check(&fresh, "contract").1, "round {n}");
+            assert_eq!(continued, check(&fresh, "contract").2, "round {n}");
             reads.push(read);
+            scans.push(scanned);
         }
         // Early rounds are still in the frame cache. After that each check reads one round.
         for read in &reads[4..] {
             assert!((100 * 1024..150 * 1024).contains(read), "{reads:?}");
         }
-        let (repeated, _) = check(&history, "contract");
-        assert_eq!(repeated, 0, "a retry adds nothing to check");
-        let (changed, _) = check(&history, "another contract");
+        assert!(scans.iter().all(|read| *read < 150 * 1024), "{scans:?}");
+        let (repeated, scanned, _) = check(&history, "contract");
+        assert_eq!((repeated, scanned), (0, 0), "a retry adds nothing to check");
+        let (changed, scanned, _) = check(&history, "another contract");
         assert!(
-            changed > 300 * 1024,
+            changed > 300 * 1024 && scanned > 300 * 1024,
             "a new contract checks everything again"
         );
     }

@@ -10,7 +10,7 @@
 //! - Different output format with `ResponseOutputItem` variants
 
 use crate::error::ModelError;
-use crate::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
+use crate::history::{scan, RecordFeed, RecordSource, SharedHistory, SourceError};
 use crate::model::{Model, ModelRequestParameters, StreamedResponse};
 use crate::profile::{openai_o1_profile, ModelProfile};
 use crate::upload::{self, Upload};
@@ -778,6 +778,14 @@ impl std::fmt::Debug for OpenAIResponsesModel {
     }
 }
 
+/// What validating the requests of a history has found so far.
+#[derive(Clone, Default)]
+struct Transcript {
+    instructions: Option<String>,
+    calls: BTreeSet<String>,
+    completed: BTreeSet<String>,
+}
+
 impl OpenAIResponsesModel {
     /// Create a new OpenAI Responses model.
     pub fn new(model_name: impl Into<String>, api_key: impl Into<String>) -> Self {
@@ -872,77 +880,75 @@ impl OpenAIResponsesModel {
         }
     }
 
-    fn validate_history(messages: &mut dyn RecordSource) -> Result<Option<String>, ModelError> {
-        let mut instructions = None;
-        let mut calls = BTreeSet::new();
-        let mut completed = BTreeSet::new();
-        while messages.advance()? {
-            for part in &messages.current().parts {
-                match part {
-                    ModelRequestPart::SystemPrompt(system) => {
-                        instructions = Some(system.content.clone())
-                    }
-                    ModelRequestPart::UserPrompt(user) => {
-                        if let UserContent::Parts(parts) = &user.content {
-                            if parts.iter().any(|part| {
-                                !matches!(
-                                    part,
-                                    UserContentPart::Text { .. } | UserContentPart::Image { .. }
-                                )
-                            }) {
-                                return Err(ModelError::api(
-                                    "unsupported user content in Responses request",
-                                ));
-                            }
-                        }
-                    }
-                    ModelRequestPart::ToolReturn(ret) => {
-                        let id = required_call_id(ret.tool_call_id.as_deref())?;
-                        if !calls.contains(id) {
+    fn validate_request(
+        transcript: &mut Transcript,
+        request: &ModelRequest,
+    ) -> Result<(), ModelError> {
+        for part in &request.parts {
+            match part {
+                ModelRequestPart::SystemPrompt(system) => {
+                    transcript.instructions = Some(system.content.clone())
+                }
+                ModelRequestPart::UserPrompt(user) => {
+                    if let UserContent::Parts(parts) = &user.content {
+                        if parts.iter().any(|part| {
+                            !matches!(
+                                part,
+                                UserContentPart::Text { .. } | UserContentPart::Image { .. }
+                            )
+                        }) {
                             return Err(ModelError::api(
-                                "tool output does not match a prior function call",
+                                "unsupported user content in Responses request",
                             ));
                         }
-                        if !completed.insert(id.to_owned()) {
-                            return Err(ModelError::api("duplicate function call output"));
-                        }
                     }
-                    ModelRequestPart::RetryPrompt(_) => {}
-                    ModelRequestPart::BuiltinToolReturn(_) => {
+                }
+                ModelRequestPart::ToolReturn(ret) => {
+                    let id = required_call_id(ret.tool_call_id.as_deref())?;
+                    if !transcript.calls.contains(id) {
                         return Err(ModelError::api(
-                            "built-in tool output is unsupported by this Responses transport",
+                            "tool output does not match a prior function call",
                         ));
                     }
-                    ModelRequestPart::ModelResponse(response) => {
-                        for part in &response.parts {
-                            match part {
-                                ModelResponsePart::Text(_) => {}
-                                ModelResponsePart::ToolCall(call) => {
-                                    let id = required_call_id(call.tool_call_id.as_deref())?;
-                                    if !calls.insert(id.to_owned()) {
-                                        return Err(ModelError::api(
-                                            "duplicate function call identifier",
-                                        ));
-                                    }
-                                }
-                                ModelResponsePart::Thinking(thinking) => {
-                                    reasoning_item(thinking).ok_or_else(|| {
-                                        ModelError::api("missing original Responses reasoning item")
-                                    })?;
-                                }
-                                ModelResponsePart::File(_)
-                                | ModelResponsePart::BuiltinToolCall(_) => {
+                    if !transcript.completed.insert(id.to_owned()) {
+                        return Err(ModelError::api("duplicate function call output"));
+                    }
+                }
+                ModelRequestPart::RetryPrompt(_) => {}
+                ModelRequestPart::BuiltinToolReturn(_) => {
+                    return Err(ModelError::api(
+                        "built-in tool output is unsupported by this Responses transport",
+                    ));
+                }
+                ModelRequestPart::ModelResponse(response) => {
+                    for part in &response.parts {
+                        match part {
+                            ModelResponsePart::Text(_) => {}
+                            ModelResponsePart::ToolCall(call) => {
+                                let id = required_call_id(call.tool_call_id.as_deref())?;
+                                if !transcript.calls.insert(id.to_owned()) {
                                     return Err(ModelError::api(
-                                        "unsupported assistant output in Responses transcript",
+                                        "duplicate function call identifier",
                                     ));
                                 }
+                            }
+                            ModelResponsePart::Thinking(thinking) => {
+                                reasoning_item(thinking).ok_or_else(|| {
+                                    ModelError::api("missing original Responses reasoning item")
+                                })?;
+                            }
+                            ModelResponsePart::File(_)
+                            | ModelResponsePart::BuiltinToolCall(_) => {
+                                return Err(ModelError::api(
+                                    "unsupported assistant output in Responses transcript",
+                                ));
                             }
                         }
                     }
                 }
             }
         }
-        Ok(instructions)
+        Ok(())
     }
 
     fn convert_content_part(part: &UserContentPart) -> ResponseInputPart {
@@ -994,7 +1000,7 @@ impl OpenAIResponsesModel {
         params: &ModelRequestParameters,
         stream: bool,
     ) -> Result<ResponsesApiRequest<ResponsesInputs>, ModelError> {
-        let instructions = Self::validate_history(messages.open()?.as_mut())?;
+        let transcript = scan(messages, Self::validate_request)?;
         let input = ResponsesInputs {
             source: RefCell::new(messages.open()?),
             failure: RefCell::default(),
@@ -1026,7 +1032,7 @@ impl OpenAIResponsesModel {
             include: vec!["reasoning.encrypted_content".into()],
             model: self.model_name.clone(),
             input,
-            instructions,
+            instructions: transcript.instructions.clone(),
             tools,
             reasoning,
             max_output_tokens: settings.max_tokens,

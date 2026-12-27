@@ -318,6 +318,7 @@ impl Plan {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Pass {
     plan: Arc<Plan>,
     ids: Projection,

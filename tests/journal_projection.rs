@@ -267,7 +267,7 @@ fn producer_failure_is_not_a_short_body_or_a_retry() {
         let collector = serdes_ai::models::telemetry::Collector::default();
         let feed = Arc::new(LaterFailure {
             next: Default::default(),
-            output: if anthropic { 2 } else { 1 },
+            output: 1,
             received: std::sync::Mutex::new(Some(rx)),
         });
         let err = rt
