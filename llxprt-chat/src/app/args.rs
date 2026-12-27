@@ -92,8 +92,8 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
         if args.resume {
             return Err("--continue cannot be combined with --session".into());
         }
-        if !bridge::valid_session_id(session) {
-            return Err("--session must match [A-Za-z0-9_-]{1,64}".to_string());
+        if session.trim().is_empty() {
+            return Err("--session requires an ID or name".into());
         }
     }
     if args.worker.as_os_str().is_empty() {

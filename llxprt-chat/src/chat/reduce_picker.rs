@@ -310,7 +310,13 @@ fn confirm(state: &mut AppState) -> Vec<Effect> {
         chat.pending_switch = Some(row.id.clone());
         push_panel(
             chat,
-            PanelKind::Confirmation(format!("Switch to {}?", row.id)),
+            PanelKind::Confirmation(format!(
+                "Switch to {}?",
+                super::state::display_name(
+                    &row.id,
+                    row.hint.split_once('|').map(|(_, label)| label)
+                )
+            )),
         );
     } else if title == "Providers" {
         let revision = row

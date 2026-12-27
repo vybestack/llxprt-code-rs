@@ -346,6 +346,9 @@ impl Default for ChatState {
     }
 }
 
+pub fn display_name<'a>(id: &'a str, label: Option<&'a str>) -> &'a str {
+    label.filter(|s| !s.is_empty()).unwrap_or(id)
+}
 impl AppState {
     pub fn new(themes: Vec<Theme>, profile: impl Into<String>) -> Self {
         let theme = themes
