@@ -314,15 +314,20 @@ pub fn palette_actions<'a>(
     query: &str,
 ) -> Vec<&'a crate::host::registry::ActionDef> {
     let q = query.to_lowercase();
-    registry
-        .actions
-        .iter()
-        .filter(|a| {
-            q.is_empty()
-                || a.label.to_lowercase().contains(&q)
-                || a.group.to_lowercase().contains(&q)
-        })
-        .collect()
+    let mut matches = Vec::new();
+    let mut related = Vec::new();
+    for action in &registry.actions {
+        if q.is_empty() || action.label.to_lowercase().contains(&q) {
+            matches.push(action);
+        } else if action.hint.to_lowercase().contains(&q)
+            || action.group.to_lowercase().contains(&q)
+        {
+            related.push(action);
+        }
+    }
+    // A description like "fresh session" must not outrank the Sessions command.
+    matches.extend(related);
+    matches
 }
 
 /// Capture-and-append helper for callers outside the reducer. The

@@ -97,7 +97,10 @@ impl Renderer {
         let Some(flow) = &grid.flow else {
             return Vec::new();
         };
-        let mut out = b"\x1b[0m\x1b[2J\x1b[H\x1b[?25l".to_vec();
+        // Apply the theme before clearing so the background and soft-wrapped
+        // text agree with the grid without inserting hard line breaks.
+        let mut out = sgr(&flow.style);
+        out.extend_from_slice(b"\x1b[2J\x1b[H\x1b[?25l");
         out.extend_from_slice(flow.text.replace('\n', "\r\n").as_bytes());
         out.extend_from_slice(format!("\x1b[{};1H", grid.height).as_bytes());
         out.extend_from_slice(&self.row(grid, grid.height.saturating_sub(1)));
@@ -132,4 +135,31 @@ fn sgr(style: &Style) -> Vec<u8> {
     parts.push(style.fg.fg_ansi());
     parts.push(style.bg.bg_ansi());
     format!("\x1b[{}m", parts.join(";")).into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::chat_registry;
+    use crate::driver::Driver;
+    use crate::ui::keys::{Key, KeyKind};
+
+    #[test]
+    fn shortcut_help_applies_the_active_theme_in_the_terminal() {
+        for theme in [
+            crate::ui::theme::greenscreen(),
+            crate::ui::theme::monochrome(),
+        ] {
+            let mut driver = Driver::new(chat_registry().unwrap(), 40, 12);
+            driver.state.theme = theme.clone();
+            driver.key(Key::ctrl('k'));
+            for c in "shortcuts".chars() {
+                driver.key(Key::char(c));
+            }
+            driver.key(Key::plain(KeyKind::Enter));
+            let bytes = Renderer::new(false).frame(&driver.last_frame);
+            assert!(bytes.starts_with(&sgr(&theme.text())));
+            assert!(String::from_utf8_lossy(&bytes).contains("Keyboard shortcuts"));
+        }
+    }
 }

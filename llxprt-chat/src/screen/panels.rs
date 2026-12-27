@@ -4,10 +4,10 @@ use crate::chat::reducer::palette_actions;
 use crate::chat::state::{AppState, PanelKind};
 use crate::host::registry::Registry;
 use crate::reader::links::Link;
-use crate::ui::grid::{Flow, Grid, Rect};
+use crate::ui::grid::{text_width, Flow, Grid, Rect};
 use crate::ui::text::terminal_rows;
 
-pub(super) fn paint(grid: &mut Grid, state: &AppState, registry: &Registry) {
+pub(super) fn paint(grid: &mut Grid, state: &mut AppState, registry: &Registry) {
     let Some(kind) = state.chat.panel_stack.last().map(|p| &p.kind) else {
         return;
     };
@@ -34,48 +34,94 @@ pub(super) fn paint(grid: &mut Grid, state: &AppState, registry: &Registry) {
     }
 }
 
-fn palette(grid: &mut Grid, area: Rect, state: &AppState, registry: &Registry) {
+fn palette(grid: &mut Grid, area: Rect, state: &mut AppState, registry: &Registry) {
     let theme = &state.theme;
+    let query = &state.chat.palette_query;
+    let actions = palette_actions(registry, query);
+    let selected = state.chat.palette_selected;
+    let count = actions.len();
+    let pos = format!("{}/{}", (selected + 1).min(count), count);
     grid.draw_text(area.x, area.y, "Find an action", theme.accent(), area.width);
+    if area.width >= 16 + text_width(&pos) {
+        grid.draw_text(
+            area.right() - text_width(&pos),
+            area.y,
+            pos,
+            theme.dim(),
+            area.width,
+        );
+    }
     grid.draw_text(
         area.x,
         area.y + 1,
-        format!("> {}", state.chat.palette_query),
+        format!("> {query}"),
         theme.text(),
         area.width,
     );
-    let actions = palette_actions(registry, &state.chat.palette_query);
+    grid.cursor = (
+        (area.x + 2)
+            .saturating_add(text_width(query))
+            .min(area.right().saturating_sub(1)),
+        area.y + 1,
+    );
+    grid.cursor_visible = true;
+    let capacity = usize::from(area.height.saturating_sub(2));
+    if count == 0 {
+        grid.draw_text(area.x, area.y + 2, "(no matches)", theme.dim(), area.width);
+        return;
+    }
+
+    // Headings consume screen rows but never action indices. Search results stay flat.
+    enum Row<'a> {
+        Heading(&'a str),
+        Command(usize),
+    }
+    let mut rows = Vec::new();
+    let mut focus = 0;
     for (i, a) in actions.iter().enumerate() {
-        let y = area.y + 2 + i as u16;
-        if y >= area.bottom() {
-            break;
+        if query.is_empty() && (i == 0 || actions[i - 1].group != a.group) {
+            rows.push(Row::Heading(&a.group));
         }
-        let style = if i == state.chat.palette_selected {
-            theme.selection_text()
-        } else {
-            theme.text()
+        if i == selected {
+            focus = rows.len();
+        }
+        rows.push(Row::Command(i));
+    }
+    let start = focus
+        .saturating_sub(capacity / 2)
+        .min(rows.len().saturating_sub(capacity));
+    let window = &rows[start..(start + capacity).min(rows.len())];
+    state.chat.palette_page = window
+        .iter()
+        .filter(|row| matches!(row, Row::Command(_)))
+        .count();
+    for (line, row) in window.iter().enumerate() {
+        let y = area.y + 2 + line as u16;
+        let i = match *row {
+            Row::Heading(group) => {
+                grid.draw_text(area.x, y, group.to_uppercase(), theme.accent(), area.width);
+                continue;
+            }
+            Row::Command(i) => i,
         };
-        let suffix = if a.available {
+        let a = actions[i];
+        let (marker, style) = if i == selected {
+            ("> ", theme.selection_text())
+        } else {
+            ("  ", theme.text())
+        };
+        let label = format!("{marker}{}", a.label);
+        let detail = if a.available {
             state.bindings.keys(&a.id).unwrap_or_else(|| a.hint.clone())
         } else {
             a.unavailable_reason.clone().unwrap_or_default()
         };
-        grid.draw_text(
-            area.x,
-            y,
-            format!("{} {}", a.label, suffix),
-            style,
-            area.width,
-        );
+        let col = (text_width(&label) + 1).max(if area.width >= 60 { 33 } else { 0 });
+        grid.draw_text(area.x, y, label, style, area.width);
+        if col < area.width {
+            grid.draw_text(area.x + col, y, detail, style, area.width - col);
+        }
     }
-    if actions.is_empty() {
-        grid.draw_text(area.x, area.y + 2, "(no matches)", theme.dim(), area.width);
-    }
-    grid.cursor = (
-        area.x + 2 + state.chat.palette_query.len() as u16,
-        area.y + 1,
-    );
-    grid.cursor_visible = true;
 }
 
 fn wrap_picker_row(text: &str, width: u16) -> Vec<String> {
@@ -202,8 +248,21 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
             break;
         }
     }
-    if visible.is_empty() && !picker.query.is_empty() {
-        grid.draw_text(area.x, body_y, "(no matches)", theme.dim(), area.width);
+    if visible.is_empty()
+        && picker.load == crate::chat::controls::LoadState::Ready
+        && picker.error.is_none()
+    {
+        let message = if !picker.query.is_empty() {
+            "(no matches)"
+        } else {
+            match title {
+                "Providers" => "No saved connections. Use New connection.",
+                "Sessions" => "No saved sessions. Start a new chat.",
+                "Profiles" => "No saved profiles. Use Configure model.",
+                _ => "(no entries)",
+            }
+        };
+        grid.draw_text(area.x, body_y, message, theme.dim(), area.width);
     }
     if let Some(err) = &picker.error {
         grid.draw_text(
@@ -285,6 +344,7 @@ fn select_view(grid: &mut Grid, state: &AppState, text: &str, note: &str, offset
     grid.draw_text(0, grid.height - 1, hint, theme.dim(), grid.width);
     grid.flow = shown.first().zip(shown.last()).map(|(start, end)| Flow {
         text: text[start.start..end.end].to_string(),
+        style: theme.text(),
     });
     grid.cursor_visible = false;
 }
@@ -384,11 +444,14 @@ fn area(grid: &Grid, kind: &PanelKind) -> Rect {
     if matches!(kind, PanelKind::SelectView { .. }) {
         return Rect::full(grid.width, grid.height);
     }
-    // These carry paths and their own bar preview, so they replace
-    // everything below the title.
+    // Lists and workspace views use everything below the title.
     if matches!(
         kind,
-        PanelKind::Worktrees | PanelKind::RemovalDryRun | PanelKind::StatusEditor
+        PanelKind::Palette
+            | PanelKind::Picker(_)
+            | PanelKind::Worktrees
+            | PanelKind::RemovalDryRun
+            | PanelKind::StatusEditor
     ) {
         return Rect::new(0, 1, grid.width, grid.height.saturating_sub(1));
     }
