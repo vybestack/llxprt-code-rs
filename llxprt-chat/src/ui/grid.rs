@@ -134,6 +134,7 @@ pub struct Grid {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flow {
     pub text: String,
+    pub style: Style,
 }
 
 impl Grid {

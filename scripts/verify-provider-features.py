@@ -45,7 +45,7 @@ def main() -> None:
     result = subprocess.run(
         [
             "cargo",
-            "+1.88.0",
+            "+stable",
             "metadata",
             "--offline",
             "--locked",

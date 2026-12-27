@@ -4,4 +4,4 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
-exec cargo +1.88.0 xtask release-gates "$@"
+exec cargo +stable xtask release-gates "$@"

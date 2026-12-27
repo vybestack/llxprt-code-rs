@@ -13,7 +13,7 @@ fn registry_registers_only_implemented_actions() {
     let registry = chat_registry().expect("registry validates");
     for id in [
         "sessions",
-        "inspect-last-prompt",
+        "inspect-recall",
         "cancel-turn",
         "shortcuts",
         "jump-top",
@@ -30,7 +30,6 @@ fn registry_registers_only_implemented_actions() {
         assert!(action.available, "{id} should be available");
     }
     for id in [
-        "providers",
         "authentication",
         "profiles",
         "configure-model",

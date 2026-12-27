@@ -20,13 +20,6 @@ pub fn handle_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Ef
             return effects;
         }
     }
-    if key.is_ctrl('c') {
-        // With no turn running, main quits on this key.
-        return match state.chat.running {
-            Some(_) => reduce(state, registry, Action::CancelTurn),
-            None => vec![],
-        };
-    }
     match state.bindings.action(key) {
         Some(action) => reduce(state, registry, action),
         None => composer_key(state, registry, key),
@@ -191,15 +184,30 @@ fn palette_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effec
         let idx = state.chat.palette_selected;
         return reduce(state, registry, Action::ActivatePalette(idx));
     }
-    if key.is_plain(KeyKind::Down) {
-        let count = palette_actions(registry, &state.chat.palette_query).len();
-        if count > 0 {
-            state.chat.palette_selected = (state.chat.palette_selected + 1).min(count - 1);
-        }
-        return vec![];
-    }
-    if key.is_plain(KeyKind::Up) {
-        state.chat.palette_selected = state.chat.palette_selected.saturating_sub(1);
+    if key.mods == Mod::NONE
+        && matches!(
+            key.kind,
+            KeyKind::Down
+                | KeyKind::Up
+                | KeyKind::Home
+                | KeyKind::End
+                | KeyKind::PageUp
+                | KeyKind::PageDown
+        )
+    {
+        let last = palette_actions(registry, &state.chat.palette_query)
+            .len()
+            .saturating_sub(1);
+        let page = state.chat.palette_page.max(1);
+        let selected = state.chat.palette_selected;
+        state.chat.palette_selected = match key.kind {
+            KeyKind::Home => 0,
+            KeyKind::End => last,
+            KeyKind::PageUp => selected.saturating_sub(page),
+            KeyKind::PageDown => (selected + page).min(last),
+            KeyKind::Up => selected.saturating_sub(1),
+            _ => (selected + 1).min(last),
+        };
         return vec![];
     }
     if key.is_plain(KeyKind::Backspace) {

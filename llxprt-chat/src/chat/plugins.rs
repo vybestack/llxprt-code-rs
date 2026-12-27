@@ -73,88 +73,94 @@ fn register_slots(registry: &mut Registry) {
 }
 
 fn register_actions(registry: &mut Registry) {
-    register_primary_actions(registry);
-    register_navigation_actions(registry);
-    register_queue_actions(registry);
-}
-
-fn register_primary_actions(registry: &mut Registry) {
-    for (id, label, hint) in [
-        ("providers", "Providers", "saved connections"),
-        ("profiles", "Profiles", "saved profiles"),
-        ("configure-model", "Configure model", "edit profile"),
-        ("new-connection", "New connection", "add provider"),
-        ("list-models", "List models by provider", "discover models"),
-        (
-            "authentication",
-            "Authentication",
-            "saved connection status",
-        ),
-        ("tools", "Tools", "file and shell access"),
-        ("sessions", "Sessions", "switch chat"),
-        ("new-chat", "New chat", "fresh session"),
-        ("rename-chat", "Rename chat", "display label"),
-        ("inspect-last-prompt", "Inspect last prompt", "Ctrl+Up"),
-    ] {
-        registry.add_action(action(id, label, "Actions", hint, None));
-    }
-    add_inspection_actions(registry);
-    registry.add_action(action(
-        "cancel-turn",
-        "Cancel turn",
-        "Actions",
-        "Ctrl+C",
-        None,
-    ));
-    registry.add_action(action(
-        "shortcuts",
-        "Keyboard shortcuts",
-        "Actions",
-        "",
-        None,
-    ));
-}
-
-fn register_navigation_actions(registry: &mut Registry) {
-    registry.add_action(action("jump-top", "Jump to top", "History", "Home", None));
-    registry.add_action(action(
-        "jump-latest",
-        "Jump to latest",
-        "History",
-        "End",
-        None,
-    ));
-    registry.add_action(action(
-        "thinking",
-        "Thinking display",
+    let mut group = |name: &str, entries: &[(&str, &str, &str)]| {
+        for &(id, label, hint) in entries {
+            registry.add_action(action(id, label, name, hint, None));
+        }
+    };
+    group(
+        "Chat",
+        &[
+            ("new-chat", "New chat", "fresh session"),
+            ("sessions", "Sessions", "switch chat"),
+            ("rename-chat", "Rename chat", "display label"),
+            ("cancel-turn", "Cancel turn", ""),
+        ],
+    );
+    group(
+        "Models & providers",
+        &[
+            ("profiles", "Profiles", "switch profile"),
+            ("configure-model", "Configure model", "edit profile"),
+            (
+                "list-models",
+                "List models by provider",
+                "saved connections",
+            ),
+            ("new-connection", "New connection", "add provider"),
+            (
+                "authentication",
+                "Authentication",
+                "saved connection status",
+            ),
+        ],
+    );
+    group(
+        "Workspace",
+        &[
+            ("tools", "Tools", "file and shell access"),
+            ("worktrees", "Worktrees", "inspect, removal dry run"),
+        ],
+    );
+    group(
         "View",
-        "Ctrl+T",
-        None,
-    ));
-    register_reader_actions(registry);
-    register_terminal_actions(registry);
-}
-
-fn register_queue_actions(registry: &mut Registry) {
-    for (id, label, hint) in [
-        ("queue-show", "Show queue", "Ctrl+Q"),
-        ("queue-pause", "Pause queue", "Ctrl+Alt+Q"),
-        ("queue-move-up", "Move queue item up", ""),
-        ("queue-move-down", "Move queue item down", ""),
-        ("queue-remove", "Remove queue item", ""),
-        ("queue-clear", "Clear queue", ""),
-        ("inspect-pastes", "Inspect pastes", "Ctrl+P"),
-        ("inspect-recall", "Inspect last prompt", "Ctrl+Up"),
-        ("recall-last-prompt", "Recall last prompt", "Up on empty"),
-        ("recover-failed-prompt", "Recover failed prompt", ""),
-    ] {
-        let category = if id == "inspect-recall" || id == "recall-last-prompt" {
-            "History"
-        } else {
-            "Queue"
-        };
-        registry.add_action(action(id, label, category, hint, None));
-    }
+        &[
+            ("thinking", "Thinking display", ""),
+            ("expand-all", "Expand all details", "e"),
+            ("collapse-all", "Collapse all details", "c"),
+            ("format-toggle", "Markdown or plain text", "m"),
+            (
+                "configure-status",
+                "Configure status bar",
+                "fields and order",
+            ),
+        ],
+    );
+    group(
+        "History & navigation",
+        &[
+            ("jump-top", "Jump to top", ""),
+            ("jump-latest", "Jump to latest", ""),
+            ("inspect-recall", "Inspect last prompt", ""),
+            ("recall-last-prompt", "Recall last prompt", "Up on empty"),
+            ("recover-failed-prompt", "Recover failed prompt", ""),
+        ],
+    );
+    group(
+        "Queue",
+        &[
+            ("queue-show", "Show queue", ""),
+            ("queue-pause", "Pause queue", ""),
+            ("queue-move-up", "Move queue item up", ""),
+            ("queue-move-down", "Move queue item down", ""),
+            ("queue-remove", "Remove queue item", ""),
+            ("queue-clear", "Clear queue", ""),
+        ],
+    );
+    group(
+        "Clipboard & terminal",
+        &[
+            ("copy-reply", "Copy reply or selected source", ""),
+            ("copy-visible", "Copy visible text", "no gutters"),
+            ("select-view", "Plain text view", "for native selection"),
+            ("select-draft", "Select whole draft", ""),
+            ("inspect-pastes", "Inspect pastes", ""),
+            ("safe-paste", "Safe paste", "unframed text"),
+            ("mouse", "Mouse capture on or off", ""),
+            ("suspend", "Suspend", "fg returns"),
+        ],
+    );
+    group("Help", &[("shortcuts", "Keyboard shortcuts", "")]);
 }
 
 fn validate_registry(registry: Registry) -> Result<Registry, String> {
@@ -179,55 +185,4 @@ fn validate_registry(registry: Registry) -> Result<Registry, String> {
 
 pub fn build_app_state(registry: &Registry, profile: impl Into<String>) -> AppState {
     AppState::new(registry.themes.clone(), profile)
-}
-
-fn register_reader_actions(registry: &mut Registry) {
-    registry.add_action(action(
-        "expand-all",
-        "Expand all details",
-        "View",
-        "e",
-        None,
-    ));
-    registry.add_action(action(
-        "collapse-all",
-        "Collapse all details",
-        "View",
-        "c",
-        None,
-    ));
-    registry.add_action(action(
-        "format-toggle",
-        "Markdown or plain text",
-        "View",
-        "m",
-        None,
-    ));
-}
-
-fn register_terminal_actions(registry: &mut Registry) {
-    for (id, label, hint) in [
-        ("copy-reply", "Copy reply or selected source", ""),
-        ("copy-visible", "Copy visible text", "no gutters"),
-        ("select-view", "Plain text view", "for native selection"),
-        ("select-draft", "Select whole draft", ""),
-        ("safe-paste", "Safe paste", "unframed text"),
-        ("mouse", "Mouse capture on or off", ""),
-        ("suspend", "Suspend", "fg returns"),
-    ] {
-        registry.add_action(action(id, label, "Terminal", hint, None));
-    }
-}
-
-fn add_inspection_actions(registry: &mut Registry) {
-    for (id, label, hint) in [
-        (
-            "configure-status",
-            "Configure status bar",
-            "fields and order",
-        ),
-        ("worktrees", "Worktrees", "inspect, removal dry run"),
-    ] {
-        registry.add_action(action(id, label, "Actions", hint, None));
-    }
 }
