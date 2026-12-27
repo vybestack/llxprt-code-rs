@@ -471,15 +471,14 @@ cargo clippy --offline --locked --manifest-path xtask/Cargo.toml --all-targets -
 cargo xtask quality
 cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --offline --locked --workspace --all-targets --all-features   # the full suite
-cargo +1.88.0 clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo +1.88.0 doc --offline --locked --workspace --all-features --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --workspace --all-features --no-deps
 cargo audit --no-fetch               # works only when a local advisory cache exists
 bash scripts/verify-vendor-licenses.sh
 cargo build --offline --release --locked --workspace --all-features
 ```
 
 Maintainers can run `cargo xtask release-gates` (or `bash scripts/release-gates.sh`) to
-run the full local suite. Install stable Rust, Rust 1.88.0, and ShellCheck. The release
+run the full local suite. Install stable Rust and ShellCheck. The release
 build uses the checked-out source and `vendor/` path dependencies. `publish = false`
 keeps the crate off registries; `cargo package` is not a gate. CI does not publish artifacts.
 
@@ -488,8 +487,10 @@ closure. `python3 scripts/verify-registry-vendor.py` checks its locked package i
 checksums, and file digests. `bash scripts/verify-vendor-licenses.sh` also checks SerdesAI
 provenance by reconstructing the patched vendor tree from the upstream archives.
 
-On pull requests, lint and the Linux stable, Linux 1.88, and macOS stable test legs run
-in parallel. Pushes to `main` and `v*` tags add macOS 1.88 and an offline release build.
+CI and release gates use current stable Rust. Cargo `rust-version` remains a declared
+minimum, not a separately tested toolchain or a version to bump on each stable release.
+Worker lint and tests on Linux and Intel macOS run in parallel on PRs and pushes.
+Daily tests cover arm64 macOS. Pushes to `main` and `v*` tags add an offline release build.
 The audit runs on those pushes, daily on `main`, and on pull requests that change a lockfile,
 the root manifest, or `registry-vendor/`.
 

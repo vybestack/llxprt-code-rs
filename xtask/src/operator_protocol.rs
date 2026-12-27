@@ -366,7 +366,7 @@ fn run_test(
         .current_dir(root)
         .args([
             "cargo",
-            "+1.88.0",
+            "+stable",
             "test",
             "--offline",
             "--locked",
