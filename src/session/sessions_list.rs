@@ -18,12 +18,9 @@ pub struct SessionSummary {
     pub id: String,
     pub instance: String,
     pub pinned_cwd: Option<String>,
-    #[serde(skip)]
-    pub(crate) workspace_identity: (u64, u64),
     pub journal: String,
     pub generation: u64,
     pub branch_heads: Vec<BranchHead>,
-    /// Active journal modification time in Unix nanoseconds.
     pub last_activity: u64,
     pub revision: String,
 }
@@ -36,13 +33,22 @@ pub struct SessionStateEntry {
     pub reason: Option<String>,
 }
 
-fn summary_from(
-    id: &str,
-    journal: &str,
-    generation: u64,
-    last_activity: u64,
-    state: &SessionState,
-) -> SessionSummary {
+/// Probe one session without creating or repairing anything.
+pub fn probe_session(
+    session: &SessionId,
+    config_root: &Path,
+) -> Result<Option<(String, u64, SessionState)>, StoreError> {
+    let Some(view) = read_view::ReadView::open(session, config_root)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        view.journal_id().to_owned(),
+        view.generation(),
+        view.state().clone(),
+    )))
+}
+
+fn summary_from(id: &str, journal: &str, generation: u64, state: &SessionState) -> SessionSummary {
     let branch_heads = state
         .branches
         .iter()
@@ -64,11 +70,11 @@ fn summary_from(
         id: id.to_string(),
         instance: format!("{journal}:{generation}"),
         pinned_cwd: state.cwd.clone(),
-        workspace_identity: (state.cwd_dev, state.cwd_ino),
+
         journal: journal.to_string(),
         generation,
         branch_heads,
-        last_activity,
+        last_activity: state.next_branch_seq,
         revision: format!("{}:{}", state.next_branch_seq, state.provider_epoch),
     }
 }
@@ -90,11 +96,9 @@ pub fn list_sessions(
 ) -> Result<ListResult, StoreError> {
     let root = config_root.join("code-rs-sessions");
     let mut ids = Vec::new();
-    let io_error = |err: std::io::Error| StoreError::Io(err.to_string());
-    if root.try_exists().map_err(io_error)? {
-        for entry in std::fs::read_dir(&root).map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
-            if !entry.file_type().map_err(io_error)?.is_file() {
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
             let Some(filename) = entry.file_name().to_str().map(str::to_owned) else {
@@ -114,8 +118,10 @@ pub fn list_sessions(
     let mut states = Vec::new();
     for id in &ids {
         let session = SessionId { id: id.clone() };
-        match get_session(&session, config_root) {
-            Ok(Some(summary)) => summaries.push(summary),
+        match probe_session(&session, config_root) {
+            Ok(Some((journal, generation, state))) => {
+                summaries.push(summary_from(id, &journal, generation, &state))
+            }
             Ok(None) => {}
             Err(StoreError::UnsupportedFormat { .. }) => states.push(SessionStateEntry {
                 id: id.clone(),
@@ -151,14 +157,9 @@ pub fn get_session(
     session: &SessionId,
     config_root: &Path,
 ) -> Result<Option<SessionSummary>, StoreError> {
-    let Some(view) = read_view::ReadView::open(session, config_root)? else {
-        return Ok(None);
-    };
-    Ok(Some(summary_from(
-        &session.id,
-        view.journal_id(),
-        view.generation(),
-        view.last_activity()?,
-        view.state(),
-    )))
+    Ok(
+        probe_session(session, config_root)?.map(|(journal, generation, state)| {
+            summary_from(&session.id, &journal, generation, &state)
+        }),
+    )
 }
