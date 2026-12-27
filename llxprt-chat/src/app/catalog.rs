@@ -20,6 +20,19 @@ struct Head {
     branch_id: String,
 }
 
+#[derive(serde::Deserialize)]
+struct SessionState {
+    id: String,
+    status: String,
+    reason: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SessionPage {
+    items: Vec<Session>,
+    states: Vec<SessionState>,
+}
+
 impl Session {
     fn row(self) -> Row {
         let hint = match self.workspace_error {
@@ -152,27 +165,32 @@ impl App {
         }
     }
 
-    fn sessions(&self, limit: usize) -> Result<Vec<Session>, String> {
+    fn sessions(&self, limit: usize) -> Result<SessionPage, String> {
         let request = serde_json::json!({"v":1, "id":"sessions", "op":"sessions.list",
             "cwd":self.launch.cwd, "limit":limit});
-        let mut data =
-            bridge::request_op(&self.launch.worker, &request).map_err(|e| e.to_string())?;
-        serde_json::from_value(data["items"].take()).map_err(|e| format!("sessions.list: {e}"))
+        let data = bridge::request_op(&self.launch.worker, &request).map_err(|e| e.to_string())?;
+        serde_json::from_value(data).map_err(|e| format!("sessions.list: {e}"))
     }
 
     pub(super) fn latest_session(&self) -> Result<Option<String>, String> {
-        // The worker checks directory identity and ranks before applying the limit.
-        Ok(self
-            .sessions(1)?
-            .into_iter()
-            .find(|s| s.matches_workspace)
-            .map(|s| s.id))
+        latest_session(self.sessions(1)?)
     }
 
     pub(super) fn load_sessions(&mut self, generation: u64) {
         match self.sessions(50) {
-            Ok(items) => {
-                let rows = items.into_iter().map(Session::row).collect();
+            Ok(page) => {
+                let mut rows: Vec<_> = page.items.into_iter().map(Session::row).collect();
+                rows.extend(page.states.into_iter().map(|state| Row {
+                    id: format!("unavailable:{}", state.id),
+                    label: format!("{} ({})", state.id, state.status),
+                    hint: format!(
+                            "Unavailable: {}",
+                            state
+                                .reason
+                                .unwrap_or_else(|| "stored state cannot be read".into())
+                        ),
+                    enabled: true,
+                }));
                 self.reduce(Action::CompletePicker { generation, rows });
             }
             Err(e) => {
@@ -215,6 +233,20 @@ pub(super) fn prefs_store() -> Result<llxprt_chat::history::ChatStore, String> {
     Ok(llxprt_chat::history::ChatStore::new(dir))
 }
 
+fn latest_session(page: SessionPage) -> Result<Option<String>, String> {
+    if let Some(state) = page.states.first() {
+        return Err(format!(
+            "Cannot determine the latest session: {} is {}. Retry or choose --session ID.",
+            state.id, state.status
+        ));
+    }
+    Ok(page
+        .items
+        .into_iter()
+        .find(|session| session.matches_workspace)
+        .map(|session| session.id))
+}
+
 pub(super) fn session_rows(state: &AppState) -> Vec<Row> {
     match (&state.chat.session_id, &state.chat.branch_id) {
         (Some(session), Some(branch)) => vec![Row {
@@ -230,5 +262,57 @@ pub(super) fn session_rows(state: &AppState) -> Vec<Row> {
             enabled: true,
         }],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str) -> Session {
+        Session {
+            id: id.into(),
+            matches_workspace: true,
+            workspace_error: None,
+            branch_heads: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn continue_refuses_to_guess_when_any_session_store_is_unavailable() {
+        let result = latest_session(SessionPage {
+            items: vec![session("older-known-session")],
+            states: vec![SessionState {
+                id: "newer-busy-session".into(),
+                status: "busy".into(),
+                reason: Some("session is in use".into()),
+            }],
+        });
+        assert!(result
+            .unwrap_err()
+            .contains("Cannot determine the latest session"));
+    }
+
+    #[test]
+    fn continue_uses_the_most_recent_available_matching_session() {
+        let selected = latest_session(SessionPage {
+            items: vec![session("latest"), session("older")],
+            states: Vec::new(),
+        });
+        assert_eq!(selected.unwrap().as_deref(), Some("latest"));
+    }
+
+    #[test]
+    fn session_picker_names_foreign_workspace_and_recovery_action() {
+        let mut foreign = session("other-workspace-session");
+        foreign.matches_workspace = false;
+        foreign.workspace_error =
+            Some("Session is pinned to /different/workspace. Choose New chat.".into());
+        let row = foreign.row();
+
+        assert_eq!(row.id, "other-workspace-session");
+        assert!(row.label.contains("other-workspace-session"));
+        assert!(row.hint.contains("Choose New chat"));
+        assert!(row.enabled);
     }
 }

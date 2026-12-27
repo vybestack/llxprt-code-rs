@@ -157,6 +157,9 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
             .iter()
             .flat_map(|line| wrap_picker_row(line, area.width))
             .collect(),
+            _ if title == "Sessions" => {
+                crate::ui::text::wrap(&format!("{} {}", row.label, row.hint), area.width)
+            }
             _ if title == "Tools" && picker.selected_id.as_ref() == Some(&row.id) => {
                 wrap_picker_row(&format!("> {} {}", row.label, row.hint), area.width)
             }
@@ -165,10 +168,12 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
         .collect();
     let selected_index = picker.selected_index().unwrap_or(0);
     let mut start = selected_index;
-    let mut preceding_height = 0u16;
+    let mut preceding_height = wrapped
+        .get(selected_index)
+        .map_or(0, |lines| lines.len().min(u16::MAX as usize) as u16);
     while start > 0 {
         let height = wrapped[start - 1].len().min(u16::MAX as usize) as u16;
-        if preceding_height.saturating_add(height) >= body_height {
+        if preceding_height.saturating_add(height) > body_height {
             break;
         }
         preceding_height = preceding_height.saturating_add(height);
@@ -438,5 +443,29 @@ mod tests {
             grid.cells[3 * grid.width as usize].style,
             theme.selection_text()
         );
+    }
+
+    #[test]
+    fn sessions_picker_wraps_workspace_path_and_keeps_recovery_visible_at_80x24() {
+        let theme = crate::ui::theme::greenscreen();
+        let mut state = AppState::new(vec![theme], "test");
+        let pinned = format!("/workspace/{}", "nested/".repeat(12));
+        state.chat.picker.refresh(vec![Row {
+            id: "foreign-session".into(),
+            label: "foreign-session".into(),
+            hint: format!(
+                "Unavailable: Session is pinned to {pinned:?}. Choose New chat or relaunch with --cwd {pinned:?}."
+            ),
+            enabled: true,
+        }]);
+        let mut grid = Grid::new(80, 24, 0);
+        let area = area(&grid, &PanelKind::Picker("Sessions".into()));
+        picker(&mut grid, area, &state, "Sessions");
+        let text = grid.text();
+        assert!(text.contains("Choose New chat"), "{text}");
+        assert!(text.contains("--cwd"), "{text}");
+        assert!(text
+            .lines()
+            .all(|line| crate::ui::grid::text_width(line) <= 80));
     }
 }

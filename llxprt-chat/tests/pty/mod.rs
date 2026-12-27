@@ -26,9 +26,14 @@ op = request["op"]
 if op == "capabilities":
     data = {"ops": ["capabilities", "turn.run"]}
 elif op == "sessions.list":
-    data = {"items": json.loads(os.environ.get("TEST_SESSIONS", "[]"))}
+    data = {"items": json.loads(os.environ.get("TEST_SESSIONS", "[]")),
+            "states": json.loads(os.environ.get("TEST_SESSION_STATES", "[]"))}
 elif op == "sessions.get":
     data = {"branch_heads": []}
+elif op == "turn.run" and "TEST_TURN_ERROR" in os.environ:
+    error = {"code": "session-store", "message": os.environ["TEST_TURN_ERROR"], "retryable": False, "exit": 4}
+    print(json.dumps({"v": 1, "id": request["id"], "ok": False, "error": error}))
+    sys.exit(4)
 elif op == "turn.run":
     with open(os.path.join(base, "reply.txt"), encoding="utf-8") as f:
         reply = f.read()

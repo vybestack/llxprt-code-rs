@@ -410,9 +410,22 @@ fn a_recreated_workspace_directory_is_refused_like_a_turn() {
 #[test]
 fn workspace_ranking_precedes_paging_and_rejects_replaced_directories() {
     let fx = Fixture::new(Wire::Chat);
-    fx.turn("older", "one");
-    fx.turn("older", "two");
+    fx.turn("a_first", "one");
+    fx.turn("a_first", "two");
+    // Force distinct times even on a filesystem with coarse timestamps.
+    let age = |id: &str, seconds| {
+        std::fs::File::open(
+            fx.dir
+                .path()
+                .join(format!("code-rs-sessions/{id}.0001.log")),
+        )
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        .unwrap();
+    };
+    age("a_first", 100);
     fx.turn("default", "newest here");
+    age("default", 200);
     let other = fx.dir.path().join("other");
     std::fs::create_dir(&other).unwrap();
     let mut turn = json!({"v":1,"id":"t","op":"turn.run","cwd":other,"profile":"ctx","tools":"none","prompt":"other"});
@@ -430,11 +443,25 @@ fn workspace_ranking_precedes_paging_and_rejects_replaced_directories() {
     let items = &page["data"]["items"];
     assert_eq!(items[0]["id"], "default", "{page}");
     assert_eq!(items[0]["matches_workspace"], true);
-    assert_eq!(items[1]["id"], "older");
+    assert_eq!(items[0]["last_activity"], 200_000_000_000u64);
+    let get = fx
+        .ui(json!({"v":1,"id":"g","op":"sessions.get","session":"default"}))
+        .0;
+    assert_eq!(get["data"]["last_activity"], items[0]["last_activity"]);
+    assert_eq!(items[1]["id"], "a_first");
     assert!(items[2]["workspace_error"]
         .as_str()
         .unwrap()
         .contains(other.canonicalize().unwrap().to_str().unwrap()));
+    fx.turn("a_first", "new activity");
+    let updated = list();
+    assert_eq!(updated["data"]["items"][0]["id"], "a_first");
+    assert!(
+        updated["data"]["items"][0]["last_activity"]
+            .as_u64()
+            .unwrap()
+            > 200_000_000_000
+    );
     turn["session"] = json!("default");
     let err = fx.ui(turn.clone()).0;
     let message = err["error"]["message"].as_str().unwrap();
@@ -456,5 +483,5 @@ fn workspace_ranking_precedes_paging_and_rejects_replaced_directories() {
             .contains("replaced"),
         "{err}"
     );
-    assert_eq!(fx.calls.load(Ordering::SeqCst), 54);
+    assert_eq!(fx.calls.load(Ordering::SeqCst), 55);
 }
