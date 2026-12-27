@@ -341,6 +341,16 @@ fn auth_target(req: &Request) -> Result<AuthTarget, Box<(UiReply, i32)>> {
 }
 
 pub(super) fn auth_status(req: Request) -> (UiReply, i32) {
+    if req.data.is_none() {
+        if let Some(name) = req.profile.as_deref() {
+            let status =
+                crate::model_api::codex_status::inspect(name, req.profile_revision, req.localoauth);
+            return ok(
+                req.id,
+                serde_json::json!({"status":status,"store":if req.localoauth{"local"}else{"system"}}),
+            );
+        }
+    }
     let target = match auth_target(&req) {
         Ok(target) => target,
         Err(reply) => return *reply,

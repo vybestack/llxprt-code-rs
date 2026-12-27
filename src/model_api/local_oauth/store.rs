@@ -61,14 +61,7 @@ impl LockedStore {
             Err(_) => return Err(failure("cannot open token file; symlinks are refused")),
         };
         validate_file(&file)?;
-        let mut bytes = Vec::new();
-        file.take((MAX_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| failure("cannot read token file"))?;
-        if bytes.len() > MAX_BYTES {
-            return Err(failure("token file exceeds the byte limit"));
-        }
-        Ok(Some(bytes))
+        read_bytes(file)
     }
 
     pub(super) fn remove(&self) -> Result<bool, CredentialError> {
@@ -123,20 +116,39 @@ impl LockedStore {
     }
 }
 
+fn read_bytes(file: std::fs::File) -> Result<Option<Vec<u8>>, CredentialError> {
+    let mut bytes = Vec::new();
+    file.take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| failure("cannot read token file"))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(failure("token file exceeds the byte limit"));
+    }
+    Ok(Some(bytes))
+}
 pub(super) fn presence(root: &Path) -> Result<bool, CredentialError> {
+    Ok(existing(root)?.is_some())
+}
+pub(in crate::model_api) fn inspect(root: &Path) -> Result<Option<Vec<u8>>, CredentialError> {
+    match existing(root)? {
+        Some(file) => read_bytes(file),
+        None => Ok(None),
+    }
+}
+fn existing(root: &Path) -> Result<Option<std::fs::File>, CredentialError> {
     let root = open_existing_root(root)?;
     let dir = match root.sub_dir("oauth") {
         Ok(dir) => dir,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(failure("OAuth directory must not be a symlink")),
     };
     validate_directory(&dir, true)?;
     match open_file(&dir, TOKEN, libc::O_RDONLY, 0) {
         Ok(file) => {
             validate_file(&file)?;
-            Ok(true)
+            Ok(Some(file))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(failure("cannot inspect token file; symlinks are refused")),
     }
 }

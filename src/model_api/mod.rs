@@ -1,5 +1,6 @@
 mod anthropic_backend;
 mod cache_observation;
+pub(crate) mod codex_status;
 pub(crate) mod credentials;
 pub(crate) mod dependencies;
 pub(crate) mod interpret;

@@ -29,6 +29,9 @@ pub(crate) struct MacOsCredentialSource {
 }
 
 impl MacOsCredentialSource {
+    pub(super) fn inspect(&self, bucket: &str) -> Result<Option<Vec<u8>>, CredentialError> {
+        self.store.read_item(bucket)
+    }
     pub(crate) fn new(root: &crate::config::ConfigHomeRoot, transcript: bool) -> Self {
         Self {
             transcript,
