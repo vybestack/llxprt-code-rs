@@ -323,14 +323,10 @@ fn stock_cli_retries_a_refused_connection_once_only_for_stateless_chat() {
         let path = f.root.path().join("profiles/loopback.json");
         let mut profile: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         profile["modelParams"] = params;
+        // A freed ephemeral port can be taken by a parallel test; nothing listens on port 1.
+        profile["ephemeralSettings"]["base-url"] = json!("http://127.0.0.1:1");
         std::fs::write(path, profile.to_string()).unwrap();
-        let mut command = f.command("0");
-        let Fixture {
-            root: _root,
-            listener,
-        } = f;
-        drop(listener);
-        let output = envelope(command.output().unwrap(), 5);
+        let output = envelope(f.command("0").output().unwrap(), 5);
         assert_eq!(output["error"]["code"], "model-connectivity");
         assert_eq!(output["error"]["retry_attempts"], retries);
         assert!(output["error"]["message"]
