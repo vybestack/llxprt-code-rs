@@ -116,6 +116,10 @@ pub(super) fn shell_tool(
     let note = if note.len() < max_output {
         note
     } else {
+        // A file the model is never told about would only be litter.
+        if let Some(Ok(saved)) = &o.saved {
+            let _ = std::fs::remove_file(&saved.path);
+        }
         String::new()
     };
     let max_output = max_output - note.len();

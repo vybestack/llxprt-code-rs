@@ -43,6 +43,8 @@ pub(crate) struct ReadLimits {
     pub(crate) config_output: usize,
     /// The caller's explicit `max_output_bytes` as a window bound, when one was passed.
     pub(crate) requested_window: Option<usize>,
+    /// The caller named no size, so `max_output` is the default page.
+    pub(crate) default_page: bool,
 }
 
 /// A window guaranteed to stay under the digest admission floor.
@@ -74,8 +76,12 @@ pub fn digest_re_fetch_line(floor: usize) -> String {
 /// One replayable recipe line: the exact `read_file` arguments object for the next window,
 /// rendered by the JSON encoder so every control character in a path is escaped.
 fn re_fetch_recipe(path: &str, offset: usize, limits: &ReadLimits) -> String {
-    let safe = recipe_window(limits.digest_size_floor, limits.config_output);
     let path_json = serde_json::to_string(path).unwrap_or_else(|_| format!("\"{path}\""));
+    if limits.default_page {
+        // The next default page: small verbatim windows would take thousands of calls.
+        return format!("re-fetch: {{\"path\":{path_json},\"offset\":{offset}}}");
+    }
+    let safe = recipe_window(limits.digest_size_floor, limits.config_output);
     format!("re-fetch: {{\"path\":{path_json},\"offset\":{offset},\"max_output_bytes\":{safe}}}")
 }
 
@@ -178,6 +184,10 @@ fn window_header(
         format!(
             "[{offset}..{end} of {fd_len} bytes; window {shown} bytes at requested max_output_bytes **truncated**]"
         )
+    } else if limits.default_page {
+        format!(
+            "[{offset}..{end} of {fd_len} bytes; window {shown} bytes at default max_output_bytes **truncated**]"
+        )
     } else if body_cut {
         // The per-call bound cut the body of this window: the bound is the cause.
         format!(
@@ -277,7 +287,8 @@ pub(crate) fn frame_read(
         body_cut,
     );
     let assemble = |header: &str, recipe: Option<&str>| {
-        let mut out = String::with_capacity(limits.max_output);
+        let framing = CUT_MARKER.len() + 2 + recipe.map_or(0, str::len);
+        let mut out = String::with_capacity(header.len() + body.len() + framing);
         out.push_str(header);
         out.push('\n');
         out.push_str(&body);
@@ -352,6 +363,7 @@ pub(crate) fn read_file_tool(
     max_output: usize,
     digest_size_floor: usize,
     config_output: usize,
+    default_page: bool,
 ) -> Result<String, String> {
     crate::tools::reject_unknown(args, &["path", "offset", "limit", "max_output_bytes"])?;
     let rel = arg_str(args, "path", true)?.ok_or("read_file: path is required")?;
@@ -416,6 +428,7 @@ pub(crate) fn read_file_tool(
             .ok()
             .flatten()
             .and_then(|value| usize::try_from(value).ok()),
+        default_page,
     };
     frame_read(rel, offset, shown, fd_len, limit, &limits, &data)
 }

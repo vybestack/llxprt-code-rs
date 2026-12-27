@@ -9,3 +9,6 @@ pub const MAX_SHELL_OUTPUT_DEFAULT: usize = 32 * 1024;
 /// Default cap on one tool result. The aggregate turn-output budget remains the single
 /// owner of this value; production also limits each call by the bytes left in that budget.
 pub const MAX_TOOL_OUTPUT_DEFAULT: usize = crate::limits::MAX_TURN_OUTPUT_BYTES;
+/// Page size of a `read_file` or `search_file_content` call that names no size of its own
+/// (about 25,000 tokens). An explicit size may still use the whole per-result cap.
+pub const DEFAULT_PAGE_BYTES: usize = 100 * 1024;

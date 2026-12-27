@@ -38,6 +38,16 @@ pub(super) fn run(root: &std::path::Path, name: &str, args: JsonValue) -> (bool,
     (ok, s)
 }
 
+/// Remove the file an overflowing shell result names, so tests leave nothing behind.
+pub(crate) fn remove_saved_output(output: &str) {
+    let path = output
+        .split("saved to ")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .unwrap_or_else(|| panic!("no saved path: {output}"));
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn shell_nonzero_and_signal_return_ok_false() {
     let d = tempfile::tempdir().unwrap();
@@ -294,6 +304,7 @@ fn shell_output_total_is_bounded_for_success_and_error() {
         "shell success total bounded: {}",
         body.len()
     );
+    remove_saved_output(&body);
     let (ok, _) = execute_tool(
         d.path(),
         "run_shell_command",
@@ -313,6 +324,7 @@ fn shell_output_total_is_bounded_for_success_and_error() {
         "shell error total bounded: {}",
         body.len()
     );
+    remove_saved_output(&body);
 }
 
 #[test]

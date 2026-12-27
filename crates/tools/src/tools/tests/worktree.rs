@@ -129,6 +129,7 @@ fn timeout_safety_diagnostic_precedes_large_output_and_respects_tiny_caps() {
             assert!(output.starts_with("command timed out"), "{output}");
             assert!(output.contains("partial filesystem effects"), "{output}");
             assert!(output.contains("verify repository identity"), "{output}");
+            remove_saved_output(&output);
         }
     }
 }
