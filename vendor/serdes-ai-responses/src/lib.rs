@@ -44,6 +44,7 @@ pub mod client;
 pub mod convert;
 pub mod error;
 pub mod types;
+mod unique_json;
 
 pub use client::{OpenResponsesModel, Transport};
 pub use error::ResponsesError;

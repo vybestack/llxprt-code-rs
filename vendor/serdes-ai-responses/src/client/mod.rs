@@ -8,7 +8,6 @@
 mod assembler;
 mod lifecycle;
 mod sse;
-mod sse_json;
 
 use crate::convert::{
     emit_request, tool_choice_to_wire, tool_to_wire, validate_user_part, WireInputs,

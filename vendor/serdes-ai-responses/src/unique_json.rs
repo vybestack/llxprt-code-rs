@@ -1,10 +1,10 @@
-//! JSON at the external SSE boundary must not have duplicate object keys.
+//! JSON at the external Responses boundary must not have duplicate object keys.
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
 use std::fmt;
 
-pub(super) struct Unique(pub Value);
+pub(crate) struct Unique(pub Value);
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct UniqueVisitor;
@@ -29,6 +29,9 @@ impl<'de> Deserialize<'de> for Unique {
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Unique, E> {
                 Ok(Unique(Value::String(v.to_string())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Unique, E> {
+                Ok(Unique(Value::String(v)))
             }
             fn visit_unit<E: de::Error>(self) -> Result<Unique, E> {
                 Ok(Unique(Value::Null))
