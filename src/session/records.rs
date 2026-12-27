@@ -17,6 +17,27 @@ pub struct RoundRecord {
     pub calls: Vec<ToolCallRecord>,
 }
 
+impl RoundRecord {
+    /// A round of the running turn. Its reply is already saved, so only the calls are held.
+    pub(crate) fn saved_reply() -> Self {
+        Self {
+            thinking: String::new(),
+            continuation: None,
+            assistant: String::new(),
+            calls: Vec::new(),
+        }
+    }
+
+    /// Lets go of the reply, which is already saved.
+    pub(crate) fn release_reply(&mut self) {
+        let calls = std::mem::take(&mut self.calls);
+        *self = Self {
+            calls,
+            ..Self::saved_reply()
+        };
+    }
+}
+
 /// A recorded tool call for a persisted tool transcript.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ToolCallRecord {

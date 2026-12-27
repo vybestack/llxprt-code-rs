@@ -35,6 +35,7 @@ impl Turn<'_> {
             .flat_map(|r| r.calls.iter().map(|c| c.id.clone()))
             .collect();
         let mut usage = recovered_usage(&rounds);
+        rounds.iter_mut().for_each(RoundRecord::release_reply);
         if let Some(reply) = &final_reply {
             self.check_finish(store, reserved, reply, &rounds)?;
             usage.assistant_bytes = usage

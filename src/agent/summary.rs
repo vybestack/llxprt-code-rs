@@ -52,12 +52,7 @@ impl Turn<'_> {
                     .unwrap_or_else(|| assistant_request(&current)),
             );
             if counts_as_round {
-                attempt.rounds.push(RoundRecord {
-                    thinking: current.thinking,
-                    continuation: current.continuation,
-                    assistant: current.text,
-                    calls: Vec::new(),
-                });
+                attempt.rounds.push(RoundRecord::saved_reply());
             }
         }
         self.forced_summary(store, reserved, tools, attempt)
