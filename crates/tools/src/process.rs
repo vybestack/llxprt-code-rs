@@ -33,7 +33,10 @@ use std::time::{Duration, Instant};
 mod ownership;
 #[cfg(test)]
 pub(crate) use ownership::Scope as TestScope;
+mod capture;
 mod process_launch;
+pub use capture::SavedOutput;
+use capture::{Capture, STDERR, STDOUT};
 #[cfg(test)]
 use process_launch::cfg_launch_test_barrier;
 use process_launch::{cfg_launch_close_parent_ends, cfg_launch_handoff, LaunchHandoff};
@@ -61,6 +64,8 @@ pub struct CmdSpec {
     pub timeout: Option<Duration>,
     /// Combined cap for stdout + stderr in bytes.
     pub max_output: usize,
+    /// Save the whole output to a private file when it exceeds `max_output`.
+    pub save_overflow: bool,
 }
 
 /// What one bounded run produced. `status` is the exit code, or `None` when the process
@@ -75,6 +80,8 @@ pub struct CmdOutcome {
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub combined_truncated: bool,
+    /// The file holding output that exceeded the cap, or why it could not be saved.
+    pub saved: Option<Result<SavedOutput, String>>,
 }
 
 /// Grace period between SIGTERM and SIGKILL when escalating a timed-out process group.
@@ -229,6 +236,7 @@ pub fn run_sh(
         env_add,
         timeout: Some(timeout),
         max_output,
+        save_overflow: false,
     })
 }
 
@@ -283,7 +291,7 @@ pub fn run_cmd(spec: CmdSpec) -> Result<CmdOutcome, String> {
         scope.pgid,
         deadline,
         escalation_deadline,
-        spec.max_output,
+        Capture::new(spec.max_output, spec.save_overflow),
     ))
 }
 
@@ -293,9 +301,9 @@ fn supervise_and_collect(
     pgid: i32,
     deadline: Option<Instant>,
     escalation_deadline: Option<Instant>,
-    max_output: usize,
+    capture: Capture,
 ) -> CmdOutcome {
-    let budget = Arc::new(ByteBudget::new(max_output));
+    let capture = Arc::new(Mutex::new(capture));
     let abort = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicUsize::new(0));
     let mut pipes = 0usize;
@@ -304,7 +312,8 @@ fn supervise_and_collect(
         pipes += 1;
         handles.push(drain_thread(
             so,
-            budget.clone(),
+            STDOUT,
+            capture.clone(),
             abort.clone(),
             done.clone(),
         ));
@@ -313,7 +322,8 @@ fn supervise_and_collect(
         pipes += 1;
         handles.push(drain_thread(
             se,
-            budget.clone(),
+            STDERR,
+            capture.clone(),
             abort.clone(),
             done.clone(),
         ));
@@ -324,22 +334,12 @@ fn supervise_and_collect(
     // Abort makes every still-running reader exit at its next poll tick; threads that already saw
     // EOF are finished. Either way joining cannot block long.
     abort.store(true, Ordering::SeqCst);
-    let mut stdout: Vec<u8> = Vec::new();
-    let mut stderr: Vec<u8> = Vec::new();
-    let mut stdout_truncated = false;
-    let mut stderr_truncated = false;
-    for (i, h) in handles.into_iter().enumerate() {
-        if let Ok((bytes, truncated)) = h.join() {
-            if i == 0 {
-                stdout = bytes;
-                stdout_truncated = truncated;
-            } else {
-                stderr = bytes;
-                stderr_truncated = truncated;
-            }
-        }
+    for handle in handles {
+        let _ = handle.join();
     }
-    let combined_truncated = stdout_truncated || stderr_truncated;
+    let mut capture = capture.lock().unwrap_or_else(|error| error.into_inner());
+    let [stdout, stderr] = std::mem::take(&mut capture.streams);
+    let [stdout_truncated, stderr_truncated] = capture.truncated;
     CmdOutcome {
         status,
         timed_out,
@@ -347,7 +347,8 @@ fn supervise_and_collect(
         stderr,
         stdout_truncated,
         stderr_truncated,
-        combined_truncated,
+        combined_truncated: stdout_truncated || stderr_truncated,
+        saved: capture.saved.take(),
     }
 }
 
@@ -367,27 +368,6 @@ fn command_deadlines(
     Ok((Some(deadline), Some(escalation_deadline)))
 }
 
-/// A mutex-guarded combined byte budget. `take` never underflows: it returns the smaller of the
-/// requested amount and the remaining budget.
-struct ByteBudget {
-    remaining: Mutex<usize>,
-}
-
-impl ByteBudget {
-    fn new(limit: usize) -> Self {
-        ByteBudget {
-            remaining: Mutex::new(limit),
-        }
-    }
-
-    fn take(&self, want: usize) -> usize {
-        let mut g = self.remaining.lock().unwrap();
-        let n = want.min(*g);
-        *g -= n;
-        n
-    }
-}
-
 /// Set `O_NONBLOCK` on an fd so a read after a spurious `POLLIN` can never block the
 /// reader past the abort tick.
 fn set_nonblocking(fd: i32) {
@@ -398,18 +378,17 @@ fn set_nonblocking(fd: i32) {
     }
 }
 
-/// Drain one pipe to EOF or abort. Bytes past the budget are read and discarded so the writer's
-/// pipe never fills; the reader only stops at EOF or abort. Returns (captured bytes, truncated).
+/// Drain one pipe to EOF or abort. Bytes past the budget are still read so the writer's
+/// pipe never fills; the reader only stops at EOF or abort.
 fn drain_thread<R: Read + AsRawFd + Send + 'static>(
     mut r: R,
-    budget: Arc<ByteBudget>,
+    stream: usize,
+    capture: Arc<Mutex<Capture>>,
     abort: Arc<AtomicBool>,
     done: Arc<AtomicUsize>,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         set_nonblocking(r.as_raw_fd());
-        let mut stored = Vec::new();
-        let mut total = 0usize;
         let mut buf = vec![0u8; 16 * 1024];
         let mut pollfd = libc::pollfd {
             fd: r.as_raw_fd(),
@@ -441,9 +420,10 @@ fn drain_thread<R: Read + AsRawFd + Send + 'static>(
             match r.read(&mut buf) {
                 Ok(0) => break, // EOF: every writer closed
                 Ok(n) => {
-                    total = total.saturating_add(n);
-                    let take = budget.take(n);
-                    stored.extend_from_slice(&buf[..take]);
+                    capture
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(stream, &buf[..n]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -451,8 +431,6 @@ fn drain_thread<R: Read + AsRawFd + Send + 'static>(
             }
         }
         done.fetch_add(1, Ordering::SeqCst);
-        let truncated = stored.len() < total;
-        (stored, truncated)
     })
 }
 

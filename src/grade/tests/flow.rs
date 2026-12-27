@@ -215,6 +215,7 @@ fn removal_probe_classifies_crypto_free_green() {
         stdout_truncated: false,
         stderr_truncated: false,
         combined_truncated: false,
+        saved: None,
     };
     assert_eq!(classify_probe(&o), RemovalProbe::Green);
 }
@@ -229,6 +230,7 @@ fn removal_probe_classifies_expected_missing_crate_failure() {
         stdout_truncated: false,
         stderr_truncated: false,
         combined_truncated: false,
+        saved: None,
     };
     assert_eq!(
         classify_probe(&o),
@@ -246,6 +248,7 @@ fn removal_probe_classifies_unrelated_compile_failure_inconclusive() {
         stdout_truncated: false,
         stderr_truncated: false,
         combined_truncated: false,
+        saved: None,
     };
     assert_eq!(classify_probe(&o), RemovalProbe::Inconclusive);
 }
@@ -260,6 +263,7 @@ fn removal_probe_classifies_timeout_inconclusive() {
         stdout_truncated: false,
         stderr_truncated: false,
         combined_truncated: false,
+        saved: None,
     };
     assert_eq!(classify_probe(&o), RemovalProbe::Inconclusive);
 }
@@ -283,6 +287,7 @@ fn removal_probe_accepts_only_expected_missing_crypto_failure() {
         stdout_truncated: false,
         stderr_truncated: false,
         combined_truncated: false,
+        saved: None,
     };
     let unrelated_probe = classify_probe(&unrelated);
     assert!(!removal_probe_proves_crypto(unrelated_probe));

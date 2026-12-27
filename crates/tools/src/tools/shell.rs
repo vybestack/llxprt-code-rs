@@ -32,6 +32,26 @@ fn shell_timeout_request(
     Ok((effective, label, effective != requested))
 }
 
+/// Tells the model where the whole output is, or that the rest of it is gone.
+fn saved_note(saved: &Result<crate::process::SavedOutput, String>) -> String {
+    match saved {
+        Ok(saved) if saved.bytes == saved.total => format!(
+            "\n[output truncated; all {} bytes saved to {}; read parts of it with tail, grep or sed -n]",
+            saved.total,
+            saved.path.display()
+        ),
+        Ok(saved) => format!(
+            "\n[output truncated; first {} of {} bytes saved to {}; read parts of it with tail, grep or sed -n]",
+            saved.bytes,
+            saved.total,
+            saved.path.display()
+        ),
+        Err(error) => {
+            format!("\n[output truncated; the rest was lost because it could not be saved: {error}]")
+        }
+    }
+}
+
 /// Run a shell command via the shared bounded runner. Nonzero exit, a signal, or a timeout
 /// is an `Err` carrying the captured output (the model sees `ok=false`).
 pub(super) fn shell_tool(
@@ -55,6 +75,7 @@ pub(super) fn shell_tool(
         env_add: guest_env.to_vec(),
         timeout,
         max_output,
+        save_overflow: true,
     })?;
     let combined = format!(
         "{}{}",
@@ -90,6 +111,14 @@ pub(super) fn shell_tool(
             None => format!("command was killed by a signal{clamp_note}; output:\n"),
         }
     };
+    // Reserved like the framing below, so the path is never the part that is cut.
+    let note = o.saved.as_ref().map(saved_note).unwrap_or_default();
+    let note = if note.len() < max_output {
+        note
+    } else {
+        String::new()
+    };
+    let max_output = max_output - note.len();
     let bounded = if clamped || o.timed_out {
         // Reserve the diagnostic before truncating payload; large output must not
         // displace timeout safety guidance or the requested/effective disclosure. Tiny budgets still
@@ -100,6 +129,7 @@ pub(super) fn shell_tool(
     } else {
         truncate(&format!("{framing}{}", combined.trim_end()), max_output)
     };
+    let bounded = bounded + &note;
     if o.timed_out {
         Err(bounded)
     } else {

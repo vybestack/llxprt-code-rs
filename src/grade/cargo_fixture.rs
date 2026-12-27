@@ -53,6 +53,7 @@ pub(super) fn run(program: &str, base: &Path, max_output: usize) -> Option<proce
         env_add: Vec::new(),
         timeout: Some(CONSUMER_TIMEOUT),
         max_output,
+        save_overflow: false,
     }) {
         Ok(outcome) => Some(outcome),
         Err(error) => {

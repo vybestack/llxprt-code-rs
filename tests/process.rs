@@ -38,6 +38,7 @@ fn env_add_is_carried_and_credential_env_scrubbed() {
         )],
         timeout: Some(Duration::from_secs(10)),
         max_output: 64 * 1024,
+        save_overflow: false,
     })
     .expect("spawn");
     unsafe {
@@ -130,6 +131,7 @@ fn concurrent_stdout_stderr_flood_is_capped() {
         env_add: Vec::new(),
         timeout: Some(Duration::from_secs(15)),
         max_output: 16 * 1024,
+        save_overflow: false,
     })
     .expect("spawn");
     let total = out.stdout.len() + out.stderr.len();
@@ -178,6 +180,7 @@ fn raw_bytes_and_truncated_flags_are_structured() {
         env_add: Vec::new(),
         timeout: Some(Duration::from_secs(15)),
         max_output: 1024,
+        save_overflow: false,
     })
     .expect("spawn");
     assert!(!out.timed_out);
@@ -201,6 +204,7 @@ fn drain_continues_past_capture_cap_no_writer_block() {
         env_add: Vec::new(),
         timeout: Some(Duration::from_secs(15)),
         max_output: 64,
+        save_overflow: false,
     })
     .expect("spawn");
     assert_eq!(
@@ -297,6 +301,7 @@ fn invalid_utf8_is_lossy_but_valid() {
         env_add: Vec::new(),
         timeout: Some(Duration::from_secs(5)),
         max_output: 64 * 1024,
+        save_overflow: false,
     })
     .expect("spawn");
     assert!(!out.timed_out);
@@ -316,6 +321,7 @@ fn unrepresentable_timeout_is_rejected_before_spawn_without_panicking() {
             env_add: vec![],
             timeout: Some(Duration::MAX),
             max_output: 1024,
+            save_overflow: false,
         })
     });
     let result = outcome.expect("extreme timeout must not panic");

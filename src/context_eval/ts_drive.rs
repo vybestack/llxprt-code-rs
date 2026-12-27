@@ -72,6 +72,7 @@ pub(super) fn drive_typescript(scen: &Scenario, opts: &Options) -> Result<Drive,
         ],
         timeout: Some(Duration::from_secs(TURN_TIMEOUT_SECS)),
         max_output: 32 * 1024 * 1024,
+        save_overflow: false,
     });
     let obs = server.snapshot();
     server.stop();
