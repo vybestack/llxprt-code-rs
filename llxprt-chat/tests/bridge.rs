@@ -361,10 +361,9 @@ exec sleep 30
 }
 
 #[test]
-fn missing_profile_is_rejected_before_terminal() {
-    // parse_args is private; the binary itself must exit 2 without a
-    // PTY when --profile/--cwd are absent.
+fn missing_profile_value_is_rejected_before_terminal() {
     let output = Command::new(env!("CARGO_BIN_EXE_llxprt-chat"))
+        .arg("--profile")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));

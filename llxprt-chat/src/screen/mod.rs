@@ -87,7 +87,10 @@ fn title(state: &AppState) -> String {
     } else if state.chat.tools != crate::bridge::ToolsPolicy::None {
         title.push_str(&format!(" · {}", state.chat.tools.status()));
     }
-    title.push_str(&format!("  {} · {}", state.profile, state.theme.id));
+    title.push_str(&format!(
+        "  {} · {}",
+        state.chat.binding.profile, state.theme.id
+    ));
     if let Some(session) = &state.chat.session_id {
         title.push_str(&format!(" · {session}"));
     }
@@ -146,6 +149,13 @@ fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
                 .take(usize::from((rows / 2).max(1)))
                 .map(|line| (line, state.theme.error())),
         );
+    }
+    if state.chat.binding.profile.is_empty() {
+        let palette = state.bindings.keys("palette").unwrap_or_default();
+        notices.push((
+            format!("Load a profile: {palette} → Profiles"),
+            state.theme.accent(),
+        ));
     }
     if let Some(notice) = &state.chat.notice {
         notices.push((notice.clone(), state.theme.accent()));
