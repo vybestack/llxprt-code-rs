@@ -95,7 +95,8 @@ fn title(state: &AppState) -> String {
         title.push_str(" · mouse captured");
     }
     if state.chat.running.is_some() {
-        title.push_str(" · running · Ctrl+C cancel");
+        let cancel = state.bindings.keys("cancel-turn").unwrap_or_default();
+        title.push_str(&format!(" · running · {cancel} cancel"));
     } else {
         let palette = state.bindings.keys("palette").unwrap_or_default();
         title.push_str(&format!(" · {palette} · Ctrl+C quit"));

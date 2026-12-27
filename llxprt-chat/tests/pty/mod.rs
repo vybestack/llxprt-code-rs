@@ -405,7 +405,7 @@ impl Pty {
     }
 
     pub fn quit(&mut self) {
-        // While a turn runs, Ctrl+C cancels it instead of quitting.
+        // Ctrl+C quits only when idle.
         self.until("turn end", |s| !s.row(0).contains("running"));
         self.send(b"\x03");
         self.settle();
