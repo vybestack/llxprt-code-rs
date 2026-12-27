@@ -76,7 +76,7 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
             "--bind" => overrides.push(next(&mut i)?),
             "--help" | "-h" => {
                 return Err(
-                    "usage: llxprt-chat --profile NAME --cwd PATH [--session ID_OR_NAME | --continue] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]..."
+                    "usage: llxprt-chat --profile NAME --cwd PATH [--session ID | --continue] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]..."
                         .to_string(),
                 )
             }
