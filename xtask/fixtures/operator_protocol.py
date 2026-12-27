@@ -12,7 +12,7 @@ XTASK = sys.argv[1]
 TESTS = {'interop': 'disposable_keychain_interop', 'preflight': 'fixed_item_attributes_preflight', 'shape': 'fixed_item_credential_shape', 'smoke': 'codex_stateless_two_round_smoke'}
 MARKERS = {'interop': 'INTEROP_OK', 'preflight': 'PREFLIGHT_OK', 'shape': 'SHAPE_OK', 'smoke': 'SMOKE_PROTOCOL_ACCEPTED'}
 CARGO = r'''import os, pathlib, sys
-expected = ['+1.88.0', 'test', '--offline', '--locked', '--lib', os.environ['MOCK_EXPECTED_TEST'], '--', '--ignored', '--exact', '--test-threads=1']
+expected = ['+stable', 'test', '--offline', '--locked', '--lib', os.environ['MOCK_EXPECTED_TEST'], '--', '--ignored', '--exact', '--test-threads=1']
 assert sys.argv[1:] == expected
 scenario = os.environ['MOCK_SCENARIO']
 if scenario == 'cargo-fail': raise SystemExit(124)

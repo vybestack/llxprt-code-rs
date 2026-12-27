@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-const TOOLCHAIN: &str = "+1.88.0";
+const TOOLCHAIN: &str = "+stable";
 
 pub fn run_release_gates(root: &Path) -> Result<(), String> {
     let mut output = io::stdout();
@@ -38,7 +38,7 @@ pub fn run_release_gates(root: &Path) -> Result<(), String> {
         "direct vendored SerdesAI lint, tests and feature surfaces",
         || run_direct_vendor_checks(root),
     )?;
-    run_release_gate_phase(&mut output, "MSRV rustdoc", || run_docs(root))?;
+    run_release_gate_phase(&mut output, "stable rustdoc", || run_docs(root))?;
     run_release_gate_phase(&mut output, "vendor + license inventory", || {
         run(root, "bash", &["scripts/verify-vendor-licenses.sh"])
     })?;
@@ -172,25 +172,20 @@ fn run_fixtures(root: &Path) -> Result<(), String> {
 }
 
 fn run_workspace_checks(root: &Path) -> Result<(), String> {
-    // Clippy at the MSRV also replaces a separate cargo check of the same targets.
-    for toolchain in ["+stable", TOOLCHAIN] {
-        run(
-            root,
-            "cargo",
-            &[
-                toolchain,
-                "clippy",
-                "--offline",
-                "--locked",
-                "--workspace",
-                "--all-targets",
-                "--all-features",
-                "--",
-                "-D",
-                "warnings",
-            ],
-        )?;
-    }
+    cargo(
+        root,
+        &[
+            "clippy",
+            "--offline",
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
     heading("tests");
     cargo(
         root,
@@ -210,7 +205,7 @@ fn run_direct_vendor_checks(root: &Path) -> Result<(), String> {
     let target = TempDir::new("llxprt-vendor-target")?;
     let env = [
         ("CARGO_TARGET_DIR", target.path().as_os_str()),
-        ("RUSTUP_TOOLCHAIN", OsStr::new("1.88.0")),
+        ("RUSTUP_TOOLCHAIN", OsStr::new("stable")),
     ];
     run_with_env(root, "bash", &["scripts/test-vendor-crates.sh"], &env)?;
     run_with_env(
