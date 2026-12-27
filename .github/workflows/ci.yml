@@ -64,7 +64,9 @@ jobs:
         run: |
           cargo fmt --manifest-path llxprt-chat/Cargo.toml --all -- --check
           cargo clippy --offline --locked --manifest-path llxprt-chat/Cargo.toml --all-targets --all-features -- -D warnings
-          cargo test --offline --locked --manifest-path llxprt-chat/Cargo.toml --all-features -- --test-threads=3
+          # Concurrent forks can inherit another test's writable fixture
+          # descriptor, making exec fail with ETXTBSY on Linux.
+          cargo test --offline --locked --manifest-path llxprt-chat/Cargo.toml --all-features -- --test-threads=1
 
   lint:
     needs: changes
