@@ -127,13 +127,13 @@ impl Turn {
             return Err(StoreError::Transition);
         }
         match (&self.phase, frame.kind) {
-            (Phase::Replacement, RecordKind::Message) => self.message(frame)?,
+            (Phase::Replacement, RecordKind::Message) => self.message(&Message::decode(frame)?)?,
             (Phase::Replacement, _) => return Err(StoreError::Transition),
             (Phase::ResultMessage(_), RecordKind::Message) => self.tool_result(frame)?,
             (Phase::ResultMessage(_), _) => return Err(StoreError::Transition),
-            (_, RecordKind::Message) => self.message(frame)?,
+            (_, RecordKind::Message) => self.message(&Message::decode(frame)?)?,
             (Phase::Ready, RecordKind::SendIntent) => self.send(SendIntent::decode(frame)?)?,
-            (Phase::Sent, RecordKind::Reply) => self.reply(Reply::decode(frame)?, frame.offset)?,
+            (Phase::Sent, RecordKind::Reply) => self.reply(&Reply::decode(frame)?, frame.offset)?,
             (Phase::Starting, RecordKind::ToolStart) => {
                 let tool = ToolStart::decode(frame)?;
                 if self.planned.pop_front().as_ref() != Some(&tool) {
@@ -160,6 +160,25 @@ impl Turn {
             _ => return Err(StoreError::Transition),
         }
         self.tip = frame.offset;
+        Ok(())
+    }
+    /// Applies a live reply before its record is encoded. The response JSON is parsed
+    /// back here, so a reply that could not be read again is refused before any append.
+    pub fn admit(&mut self, reply: &Reply, pos: Offset) -> Result<()> {
+        if self.telemetry || !matches!(self.phase, Phase::Sent) {
+            return Err(StoreError::Transition);
+        }
+        self.reply(reply, pos)?;
+        self.tip = pos;
+        Ok(())
+    }
+    /// Applies the message of the reply just admitted, also before it is encoded.
+    pub fn admit_message(&mut self, message: &Message, pos: Offset) -> Result<()> {
+        if !matches!(self.phase, Phase::Assistant) {
+            return Err(StoreError::Transition);
+        }
+        self.message(message)?;
+        self.tip = pos;
         Ok(())
     }
     fn apply_policy(&mut self, frame: &Record) -> Result<()> {
@@ -276,9 +295,8 @@ impl Turn {
         }
         Ok(())
     }
-    fn message(&mut self, frame: &Record) -> Result<()> {
+    fn message(&mut self, message: &Message) -> Result<()> {
         use serdes_ai::core::ModelRequestPart::*;
-        let message = Message::decode(frame)?;
         self.phase = match (&self.phase, message.parts.as_slice()) {
             (Phase::Replacement, [SystemPrompt(_)]) => Phase::Ready,
             (Phase::Prompt, [SystemPrompt(_)])
@@ -351,7 +369,7 @@ impl Turn {
         self.phase = Phase::Sent;
         Ok(())
     }
-    fn reply(&mut self, reply: Reply, pos: Offset) -> Result<()> {
+    fn reply(&mut self, reply: &Reply, pos: Offset) -> Result<()> {
         let sent = self.sent.take().ok_or(StoreError::Transition)?;
         if reply.identity != sent.identity || reply.response.len() > sent.allowance {
             return Err(StoreError::Invalid("response identity or allowance"));
@@ -383,7 +401,7 @@ impl Turn {
         }
         self.calls.admit(
             &sent,
-            &reply,
+            reply,
             pos,
             sent.prefix.clone().ok_or(StoreError::Corrupt)?,
         );

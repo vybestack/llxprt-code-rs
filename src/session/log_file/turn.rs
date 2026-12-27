@@ -103,18 +103,19 @@ impl Store {
                 usage: result.usage.clone(),
                 executions,
             };
+            // Checked before it is encoded, so the parsed copy is gone first. Nothing is
+            // appended until the whole group has passed.
+            turn.admit(&reply, super::Offset::new(batch.next)?)?;
             batch.push(&reply)?;
             reply.executions
         };
-        // Check the reply before encoding its message, so the copies made by the check
-        // are gone first. Nothing is appended until the whole group has passed.
-        turn.apply(&batch.frames[0])?;
+        turn.admit_message(message, super::Offset::new(batch.next)?)?;
         batch.push(message)?;
         for call in &executions {
             batch.push(&ToolStart::from(call))?;
         }
         // No effect can escape a final reply. Share its sync with TurnEnd and Head.
-        self.commit_turn(turn, batch, 1, !executions.is_empty())
+        self.commit_turn(turn, batch, 2, !executions.is_empty())
     }
     /// Supply only the sanitized output admitted by ingress, never raw tool bytes.
     pub fn complete_tool(&mut self, r: &Request, call: &ToolCallRecord) -> Result<()> {
