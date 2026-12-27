@@ -109,9 +109,7 @@ fn recovery_finds_a_trailer_across_a_block_boundary() {
     let root = dir.path();
     let mut log = LogFile::create(root, "a", 1).unwrap();
     let first = log.append(None, RecordKind::Head, b"head").unwrap();
-    let second = log
-        .append(None, RecordKind::Reply, &vec![1; 65536])
-        .unwrap();
+    let second = log.append(None, RecordKind::Reply, vec![1; 65536]).unwrap();
     drop(log);
     let file = fs::OpenOptions::new()
         .write(true)

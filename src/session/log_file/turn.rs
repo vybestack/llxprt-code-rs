@@ -89,24 +89,32 @@ impl Store {
         input_tokens: Option<u64>,
         projection: (&Message, Option<crate::session::buckets::ServingBucket>),
     ) -> Result<()> {
-        let turn = self.current(r)?;
+        let mut turn = self.current(r)?.clone();
         let mut batch = Batch::new(&self.log, Some(turn.tip));
         let (message, codex_bucket) = projection;
-        let reply = Reply {
-            codex_bucket,
-            input_tokens,
-            identity: identity.into(),
-            response: serde_json::to_string(result).map_err(|_| StoreError::Invalid("reply"))?,
-            usage: result.usage.clone(),
-            executions,
+        let response = encode_json(result, Reply::KIND, Reply::LIMIT)?;
+        // Only the executions outlive the encoded record; the reply text is freed here.
+        let executions = {
+            let reply = Reply {
+                codex_bucket,
+                input_tokens,
+                identity: identity.into(),
+                response: String::from_utf8(response).map_err(|_| StoreError::Invalid("reply"))?,
+                usage: result.usage.clone(),
+                executions,
+            };
+            batch.push(&reply)?;
+            reply.executions
         };
-        batch.push(&reply)?;
+        // Check the reply before encoding its message, so the copies made by the check
+        // are gone first. Nothing is appended until the whole group has passed.
+        turn.apply(&batch.frames[0])?;
         batch.push(message)?;
-        for call in &reply.executions {
+        for call in &executions {
             batch.push(&ToolStart::from(call))?;
         }
         // No effect can escape a final reply. Share its sync with TurnEnd and Head.
-        self.commit_turn(turn.clone(), batch, 0, !reply.executions.is_empty())
+        self.commit_turn(turn, batch, 1, !executions.is_empty())
     }
     /// Supply only the sanitized output admitted by ingress, never raw tool bytes.
     pub fn complete_tool(&mut self, r: &Request, call: &ToolCallRecord) -> Result<()> {

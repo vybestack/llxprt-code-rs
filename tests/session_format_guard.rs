@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const PINNED_VERSION: u32 = 19;
-const PINNED_SHA256: &str = "e4eb82c1e58d0621ae9338dbf93fae86de52a260e335cc317f488fbad1557797";
+const PINNED_SHA256: &str = "e85291d8b029687663929bd235ceef2c8912febc23fd36ac405b8ed46268c0cb";
 
 fn storage_sources(path: &Path, files: &mut Vec<PathBuf>) {
     if path.is_dir() {

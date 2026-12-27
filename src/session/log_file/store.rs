@@ -217,7 +217,7 @@ impl Store {
         self.poisoned = true;
         for frame in batch.frames {
             self.log
-                .append(frame.back, frame.kind, &frame.body)
+                .append(frame.back, frame.kind, frame.body)
                 .map_err(StoreError::AppendDurabilityUnknown)?;
         }
         if sync {

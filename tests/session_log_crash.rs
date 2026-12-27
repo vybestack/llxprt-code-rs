@@ -113,7 +113,7 @@ fn writer(limit: u64) -> ! {
     while pos < limit {
         let frame = source.read_at(Offset::new(pos).unwrap()).unwrap();
         let end = pos + 52 + frame.body.len() as u64;
-        let result = log.append(frame.back, frame.kind, &frame.body);
+        let result = log.append(frame.back, frame.kind, frame.body.as_slice());
         if end > limit {
             assert!(
                 matches!(result, Err(log_file::LogError::Io(ref e)) if e.raw_os_error() == Some(libc::EFBIG)),

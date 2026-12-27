@@ -438,6 +438,7 @@ fn invalid_turn_branch_prompt_and_workspace_do_not_append() {
 }
 mod continuation;
 mod policy;
+mod reply_memory;
 mod views;
 
 #[test]

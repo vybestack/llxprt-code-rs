@@ -1,5 +1,5 @@
 //! Bodies are JSON inside the authenticated frame. The kind lives only in the frame.
-use super::{Offset, Record, RecordKind, MAX_BODY_SIZE};
+use super::{format::OVERHEAD, Offset, Record, RecordKind, MAX_BODY_SIZE};
 use crate::{
     context_gateway::{ExecutionIntent, ProviderClass, TurnKind},
     session::conversation::LlmUsage,
@@ -29,16 +29,17 @@ pub enum PayloadError {
     Json(RecordKind),
 }
 
-struct Bounded {
-    bytes: Vec<u8>,
+/// Measures a payload, so its buffer is allocated once with room to seal it in place.
+struct Measure {
+    len: usize,
     limit: usize,
 }
-impl Write for Bounded {
+impl Write for Measure {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > self.limit - self.bytes.len() {
+        if buf.len() > self.limit - self.len {
             return Err(io::ErrorKind::WriteZero.into());
         }
-        self.bytes.extend_from_slice(buf);
+        self.len += buf.len();
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -63,23 +64,22 @@ pub trait Payload: Serialize + DeserializeOwned {
     }
 }
 
-fn encode_json<T: Serialize>(
+pub(super) fn encode_json<T: Serialize>(
     value: &T,
     kind: RecordKind,
     limit: usize,
 ) -> Result<Vec<u8>, PayloadError> {
-    let mut out = Bounded {
-        bytes: Vec::new(),
-        limit,
-    };
-    serde_json::to_writer(&mut out, value).map_err(|err| {
+    let mut size = Measure { len: 0, limit };
+    serde_json::to_writer(&mut size, value).map_err(|err| {
         if err.is_io() {
             PayloadError::Limit(kind)
         } else {
             PayloadError::Json(kind)
         }
     })?;
-    Ok(out.bytes)
+    let mut bytes = Vec::with_capacity(size.len + OVERHEAD);
+    serde_json::to_writer(&mut bytes, value).map_err(|_| PayloadError::Json(kind))?;
+    Ok(bytes)
 }
 
 fn decode_json<T: DeserializeOwned>(

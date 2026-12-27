@@ -190,15 +190,16 @@ impl Store {
             if frame.kind == RecordKind::Head {
                 point(3)?;
             }
-            if next.append(frame.back, frame.kind, &frame.body)? != frame.offset {
+            let (kind, offset) = (frame.kind, frame.offset);
+            if next.append(frame.back, kind, frame.body)? != offset {
                 return Err(StoreError::Corrupt);
             }
-            if frame.kind == RecordKind::Seed {
+            if kind == RecordKind::Seed {
                 point(2)?;
-                let mut back = frame.offset;
+                let mut back = offset;
                 for at in 0..messages.count() {
                     let body = messages.message(self, at)?.encode()?;
-                    back = next.append(Some(back), RecordKind::Message, &body)?;
+                    back = next.append(Some(back), RecordKind::Message, body)?;
                 }
             }
         }
