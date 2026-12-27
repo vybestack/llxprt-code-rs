@@ -193,7 +193,13 @@ none matches, chat tells you and starts fresh. If any stored session is busy or
 unavailable, chat refuses to guess which conversation is newest. Don't combine
 it with `--session`.
 
-Use `--session ID` to create or reopen a named session, including `default`.
+Use `--session ID` to create or reopen a session, including `default`.
+Both chat and the worker also accept an exact saved display name, for example
+`--session "Menu improvements"`. An existing ID wins over a matching name.
+Names only match in the current workspace. If several conversations share a
+name, choose one of the IDs in the error message. Renaming a conversation
+does not change its ID or workspace.
+
 IDs allow letters, digits, `_` and `-`, up to 64 characters. The ID may be sent
 to the provider as a cache key, so keep project names and secrets out of it.
 

@@ -207,7 +207,10 @@ impl App {
                         let age = now.saturating_sub(session.last_activity / 1_000_000_000);
                         let session_time = session.last_activity;
                         let mut row = session.row();
-                        let name = labels.label_for(&row.id).unwrap_or(&row.id);
+                        let name = llxprt_chat::chat::state::display_name(
+                            &row.id,
+                            labels.label_for(&row.id),
+                        );
                         if row.hint.starts_with("Unavailable:") {
                             row.label = format!("Other · {name}");
                         } else {
@@ -224,6 +227,9 @@ impl App {
                                 _ => format!("{}d", age / 86400),
                             };
                             row.label = format!("{marker}{when} · {name}");
+                            if name != row.id {
+                                row.label.push_str(&format!(" ({})", row.id));
+                            }
                             if let Some(label) = labels.label_for(&row.id) {
                                 row.hint.push_str(label);
                             }

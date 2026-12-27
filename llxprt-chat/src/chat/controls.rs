@@ -54,7 +54,11 @@ impl PickerData {
                     || r.id == ":others"
                     || self.show_other_sessions == r.hint.starts_with("Unavailable:")
             })
-            .filter(|r| q.is_empty() || r.label.to_lowercase().contains(&q))
+            .filter(|r| {
+                q.is_empty()
+                    || (self.title == "Sessions" && r.id.to_lowercase().contains(&q))
+                    || r.label.to_lowercase().contains(&q)
+            })
             .collect()
     }
     pub fn selected_index(&self) -> Option<usize> {

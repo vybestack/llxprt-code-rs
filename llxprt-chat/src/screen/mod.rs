@@ -92,7 +92,8 @@ fn title(state: &AppState) -> String {
         state.chat.binding.profile, state.theme.id
     ));
     if let Some(session) = &state.chat.session_id {
-        title.push_str(&format!(" · {session}"));
+        let name = crate::chat::state::display_name(session, state.chat.chat_label.as_deref());
+        title.push_str(&format!(" · {name}"));
     }
     if state.chat.mouse_capture {
         title.push_str(" · mouse captured");

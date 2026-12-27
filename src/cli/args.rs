@@ -26,7 +26,7 @@ pub struct Args {
     /// Returned readable thinking is emitted and persisted by default, including compatible Chat.
     #[arg(long, value_delimiter = ',')]
     pub emit: Vec<crate::transcript::Emit>,
-    /// Session id: a safe identifier of [A-Za-z0-9_-]; no '/', '.', '..'.
+    /// Exact conversation name here, or session ID: a safe identifier of [A-Za-z0-9_-]; no '/', '.', '..'.
     #[arg(long, default_value = "default")]
     pub session: String,
 

@@ -33,6 +33,7 @@ fn ui_at(config: &std::path::Path, input: &str) -> Output {
         .arg("--api-version")
         .arg("1")
         .env("LLXPRT_CONFIG_HOME", config)
+        .env("LLXPRT_CHAT_HOME", config.join("chat"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -148,6 +149,21 @@ fn sessions_list_and_get_reopen_after_turns() {
     let second = run_turn(dir.path(), &cwd, &session, "second prompt");
     assert_eq!(second["data"]["session_id"], session);
     assert_eq!(second["data"]["turn"], 2);
+
+    let chat = dir.path().join("chat");
+    std::fs::create_dir_all(&chat).unwrap();
+    let prefs = serde_json::json!({"version":1,"revision":1,"data":{"labels":{(session.clone()):"Menu improvements"}}});
+    std::fs::write(chat.join("prefs.json"), prefs.to_string()).unwrap();
+    let mut query = serde_json::json!({"v":1,"id":"name","op":"sessions.resolve","session":"Menu improvements","cwd":cwd});
+    assert_eq!(
+        one_line(&ui_at(dir.path(), &query.to_string()))["data"]["id"],
+        session
+    );
+    query["cwd"] = serde_json::json!(dir.path());
+    assert_eq!(
+        one_line(&ui_at(dir.path(), &query.to_string()))["ok"],
+        false
+    );
 
     // list: the new session is present with durable identity.
     let out = ui_at(

@@ -100,6 +100,24 @@ impl App {
             self.launch.session.clone()
         };
         if let Some(session) = selected {
+            let prefs = catalog::prefs_store()?.read().map_err(|e| e.to_string())?.0;
+            let session = if !self.launch.resume
+                && (!llxprt_chat::bridge::valid_session_id(&session)
+                    || prefs.labels.values().any(|label| label == &session))
+            {
+                let request = serde_json::json!({"v":1,"op":"sessions.resolve","id":"resolve","cwd":self.launch.cwd,"session":session});
+                let reply = llxprt_chat::bridge::request_op(&self.launch.worker, &request)
+                    .map_err(|e| e.to_string())?;
+                reply["id"]
+                    .as_str()
+                    .filter(|id| llxprt_chat::bridge::valid_session_id(id))
+                    .ok_or("Invalid resolved session ID")?
+                    .to_owned()
+            } else {
+                session
+            };
+            self.launch.session = Some(session.clone());
+            self.state.chat.chat_label = prefs.label_for(&session).map(str::to_owned);
             self.state.chat.session_id = Some(session.clone());
             self.open_history(&session);
         } else {
