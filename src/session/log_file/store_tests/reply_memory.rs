@@ -1,6 +1,6 @@
 use super::*;
 use crate::allocation_counters::test_peak;
-use crate::session::conversation::assistant_request;
+use crate::session::conversation::{assistant_request, assistant_request_in};
 use serdes_ai::core::messages::{ModelResponse, ModelResponsePart, TextPart};
 
 const TEXT: usize = 1_000_000;
@@ -31,8 +31,12 @@ fn check_copies(line: &str, save_copies: usize) {
     let build = test_peak(|| message = Some(assistant_request(&result)));
     let message = message.unwrap();
     let encode = test_peak(|| drop(message.encode().unwrap()));
+    drop(message);
+    // The save builds the message itself, so its copy counts here.
+    let empty = ModelResponse::new();
+    let project = || assistant_request_in(empty.clone(), &result);
     let save = test_peak(|| {
-        s.admit_projected_reply(&r, &identity, &result, vec![], None, (&message, None))
+        s.admit_projected_reply(&r, &identity, &result, vec![], None, (&project, None))
             .unwrap()
     });
     // Records hold the text as JSON, where a line break takes two bytes.
@@ -49,4 +53,48 @@ fn check_copies(line: &str, save_copies: usize) {
             "{step}: {peak} bytes for {stored} bytes of stored text"
         );
     }
+}
+
+#[test]
+fn a_message_that_changes_while_it_is_saved_is_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let r = start(&mut s, root);
+    let permit = s.send_intent(&r, intent(&r, "changed")).unwrap();
+    let identity = permit.consume().identity;
+    let result = reply(&[]);
+    let empty = ModelResponse::new();
+    let builds = std::cell::Cell::new(0);
+    let project = || {
+        builds.set(builds.get() + 1);
+        let mut message = assistant_request_in(empty.clone(), &result);
+        if builds.get() == 2 {
+            message.kind.push('x');
+        }
+        message
+    };
+    assert!(matches!(
+        s.admit_projected_reply(&r, &identity, &result, vec![], None, (&project, None)),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(builds.get(), 2);
+    // The reply record is already appended, so only a reopen may resolve the turn.
+    assert!(matches!(s.fail(&r, "error", None), Err(StoreError::Stale)));
+    drop(s);
+    let s = open(root);
+    assert!(matches!(
+        s.last_end().unwrap().unwrap().outcome,
+        Outcome::Interrupted { .. }
+    ));
+}
+
+#[test]
+fn every_build_of_a_reply_message_is_the_same() {
+    let result = reply(&["c1"]);
+    let empty = ModelResponse::new();
+    let first = assistant_request_in(empty.clone(), &result);
+    // The clock moves on between the check and the write.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_eq!(first, assistant_request_in(empty, &result));
 }

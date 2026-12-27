@@ -209,12 +209,22 @@ impl Store {
         Ok(turn)
     }
     pub(super) fn write(&mut self, batch: Batch, sync: bool) -> Result<()> {
+        self.write_after(|_| Ok(()), batch, sync)
+    }
+    /// `lead` appends the records the batch reserved room for, ahead of its own.
+    pub(super) fn write_after(
+        &mut self,
+        lead: impl FnOnce(&mut LogFile) -> Result<()>,
+        batch: Batch,
+        sync: bool,
+    ) -> Result<()> {
         self.log.check_writer()?;
         if self.poisoned {
             return Err(StoreError::Stale);
         }
         // A partial group must be resolved on reopen, never retried here.
         self.poisoned = true;
+        lead(&mut self.log)?;
         for frame in batch.frames {
             self.log
                 .append(frame.back, frame.kind, frame.body)

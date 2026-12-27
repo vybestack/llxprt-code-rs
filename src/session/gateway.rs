@@ -57,7 +57,7 @@ impl SessionStore {
         executions: Vec<ExecutionIntent>,
         input: Option<u64>,
         projection: (
-            &log_file::records::Message,
+            &dyn Fn() -> log_file::records::Message,
             Option<crate::session::buckets::ServingBucket>,
         ),
     ) -> Result<(), StoreError> {

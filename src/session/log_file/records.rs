@@ -57,6 +57,11 @@ pub trait Payload: Serialize + DeserializeOwned {
         self.validate()?;
         encode_json(self, Self::KIND, Self::LIMIT)
     }
+    /// The length `encode` would produce, without holding the encoded bytes.
+    fn encoded_len(&self) -> Result<usize, PayloadError> {
+        self.validate()?;
+        json_len(self, Self::KIND, Self::LIMIT)
+    }
     fn decode(frame: &Record) -> Result<Self, PayloadError> {
         let payload: Self = decode_json(frame, Self::KIND, Self::LIMIT)?;
         payload.validate()?;
@@ -64,11 +69,11 @@ pub trait Payload: Serialize + DeserializeOwned {
     }
 }
 
-pub(super) fn encode_json<T: Serialize>(
+fn json_len<T: Serialize>(
     value: &T,
     kind: RecordKind,
     limit: usize,
-) -> Result<Vec<u8>, PayloadError> {
+) -> Result<usize, PayloadError> {
     let mut size = Measure { len: 0, limit };
     serde_json::to_writer(&mut size, value).map_err(|err| {
         if err.is_io() {
@@ -77,7 +82,16 @@ pub(super) fn encode_json<T: Serialize>(
             PayloadError::Json(kind)
         }
     })?;
-    let mut bytes = Vec::with_capacity(size.len + OVERHEAD);
+    Ok(size.len)
+}
+
+pub(super) fn encode_json<T: Serialize>(
+    value: &T,
+    kind: RecordKind,
+    limit: usize,
+) -> Result<Vec<u8>, PayloadError> {
+    let len = json_len(value, kind, limit)?;
+    let mut bytes = Vec::with_capacity(len + OVERHEAD);
     serde_json::to_writer(&mut bytes, value).map_err(|_| PayloadError::Json(kind))?;
     Ok(bytes)
 }
@@ -104,15 +118,10 @@ impl Payload for Message {
     const KIND: RecordKind = RecordKind::Message;
     const LIMIT: usize = MAX_BODY_SIZE;
     fn encode(&self) -> Result<Vec<u8>, PayloadError> {
-        encode_json(
-            &StoredMessage {
-                parts: &self.parts,
-                kind: &self.kind,
-                raw_arguments: raw_arguments(self),
-            },
-            Self::KIND,
-            Self::LIMIT,
-        )
+        encode_json(&StoredMessage::from(self), Self::KIND, Self::LIMIT)
+    }
+    fn encoded_len(&self) -> Result<usize, PayloadError> {
+        json_len(&StoredMessage::from(self), Self::KIND, Self::LIMIT)
     }
     fn decode(frame: &Record) -> Result<Self, PayloadError> {
         let stored: LoadedMessage = decode_json(frame, Self::KIND, Self::LIMIT)?;
@@ -136,6 +145,15 @@ struct StoredMessage<'a> {
     /// The request part and the reply part of each raw-text argument.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     raw_arguments: Vec<(usize, usize)>,
+}
+impl<'a> From<&'a Message> for StoredMessage<'a> {
+    fn from(message: &'a Message) -> Self {
+        Self {
+            parts: &message.parts,
+            kind: &message.kind,
+            raw_arguments: raw_arguments(message),
+        }
+    }
 }
 #[derive(Deserialize)]
 struct LoadedMessage {

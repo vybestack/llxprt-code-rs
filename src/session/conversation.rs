@@ -138,7 +138,12 @@ pub fn tool_return_request(
 /// Wrap the assistant's previous [`LlmResult`] back into a request part so the provider
 /// re-emits it as a real `assistant` message with preserved call ids before tool returns.
 pub fn assistant_request(result: &LlmResult) -> ModelRequest {
-    let mut resp = ModelResponse::new();
+    assistant_request_in(ModelResponse::new(), result)
+}
+
+/// Fills an empty response, whose timestamp the message keeps. A message built more than
+/// once from clones of the same response is identical each time.
+pub(crate) fn assistant_request_in(mut resp: ModelResponse, result: &LlmResult) -> ModelRequest {
     if let Some(state) = &result.continuation {
         resp = state.response();
     }

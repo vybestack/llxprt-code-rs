@@ -229,14 +229,20 @@ impl Turn<'_> {
                 completion: None,
             })
             .collect();
-        let mut message = assistant_request(reply);
-        if self.backend.streams_history() {
-            if reply.calls.is_empty() && !reply.text.trim().is_empty() {
-                send_projection::tag_parent(&mut message, &send.contract_hash);
-            } else if let Some(target) = self.backend.replay_target() {
-                send_projection::Origin::new(target, reserved).tag_batch(&mut message, ordinal);
+        // One timestamp for every build, so the resident message equals the saved one.
+        let empty = serdes_ai::core::messages::ModelResponse::new();
+        let message = || {
+            let mut message =
+                crate::session::conversation::assistant_request_in(empty.clone(), reply);
+            if self.backend.streams_history() {
+                if reply.calls.is_empty() && !reply.text.trim().is_empty() {
+                    send_projection::tag_parent(&mut message, &send.contract_hash);
+                } else if let Some(target) = self.backend.replay_target() {
+                    send_projection::Origin::new(target, reserved).tag_batch(&mut message, ordinal);
+                }
             }
-        }
+            message
+        };
         store
             .admit_provider_response(
                 reserved,
@@ -248,7 +254,7 @@ impl Turn<'_> {
             )
             .map_err(RoundFailure::RetryStore)?;
         if !reply.calls.is_empty() || reply.text.trim().is_empty() {
-            self.admitted_message.replace(Some(message));
+            self.admitted_message.replace(Some(message()));
         }
         Ok(())
     }

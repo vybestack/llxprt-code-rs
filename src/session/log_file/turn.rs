@@ -2,11 +2,11 @@ use super::{
     records::*,
     reduce::Turn,
     store::{Batch, Result},
-    Request, Store, StoreError,
+    LogFile, Request, Store, StoreError,
 };
 use crate::{
     context_gateway::ExecutionIntent,
-    session::conversation::{assistant_request, tool_return_request, LlmResult},
+    session::conversation::{assistant_request_in, tool_return_request, LlmResult},
     session::ToolCallRecord,
 };
 use sha2::{Digest, Sha256};
@@ -26,7 +26,17 @@ impl SendPermit {
 impl Store {
     pub(super) fn commit_turn(
         &mut self,
+        turn: Turn,
+        batch: Batch,
+        skip: usize,
+        sync: bool,
+    ) -> Result<()> {
+        self.commit_after(turn, |_| Ok(()), batch, skip, sync)
+    }
+    fn commit_after(
+        &mut self,
         mut turn: Turn,
+        lead: impl FnOnce(&mut LogFile) -> Result<()>,
         batch: Batch,
         skip: usize,
         sync: bool,
@@ -37,7 +47,7 @@ impl Store {
         }
         // Refuse counter overflow before releasing any effect, not at close.
         turn.advance(&self.head, turn.tip, false)?.encode()?;
-        self.write(batch, sync)?;
+        self.write_after(lead, batch, sync)?;
         self.active = Some(turn);
         Ok(())
     }
@@ -71,15 +81,19 @@ impl Store {
         executions: Vec<ExecutionIntent>,
         input_tokens: Option<u64>,
     ) -> Result<()> {
+        let empty = serdes_ai::core::messages::ModelResponse::new();
         self.admit_projected_reply(
             r,
             identity,
             result,
             executions,
             input_tokens,
-            (&assistant_request(result), None),
+            (&|| assistant_request_in(empty.clone(), result), None),
         )
     }
+    /// Builds the message twice, once to check and measure it and once to write it, so
+    /// neither it nor its record is held while the reply record is. Both builds must be
+    /// identical, timestamp included.
     pub(crate) fn admit_projected_reply(
         &mut self,
         r: &Request,
@@ -87,35 +101,53 @@ impl Store {
         result: &LlmResult,
         executions: Vec<ExecutionIntent>,
         input_tokens: Option<u64>,
-        projection: (&Message, Option<crate::session::buckets::ServingBucket>),
+        projection: (
+            &dyn Fn() -> Message,
+            Option<crate::session::buckets::ServingBucket>,
+        ),
     ) -> Result<()> {
         let mut turn = self.current(r)?.clone();
         let mut batch = Batch::new(&self.log, Some(turn.tip));
         let (message, codex_bucket) = projection;
         let response = encode_json(result, Reply::KIND, Reply::LIMIT)?;
-        // Only the executions outlive the encoded record; the reply text is freed here.
-        let executions = {
-            let reply = Reply {
-                codex_bucket,
-                input_tokens,
-                identity: identity.into(),
-                response: String::from_utf8(response).map_err(|_| StoreError::Invalid("reply"))?,
-                usage: result.usage.clone(),
-                executions,
-            };
-            // Checked before it is encoded, so the parsed copy is gone first. Nothing is
-            // appended until the whole group has passed.
-            turn.admit(&reply, super::Offset::new(batch.next)?)?;
-            batch.push(&reply)?;
-            reply.executions
+        let reply = Reply {
+            codex_bucket,
+            input_tokens,
+            identity: identity.into(),
+            response: String::from_utf8(response).map_err(|_| StoreError::Invalid("reply"))?,
+            usage: result.usage.clone(),
+            executions,
         };
-        turn.admit_message(message, super::Offset::new(batch.next)?)?;
-        batch.push(message)?;
-        for call in &executions {
+        // Nothing is appended until the whole group has passed.
+        let parent = turn.tip;
+        let reply_at = super::Offset::new(batch.next)?;
+        turn.admit(&reply, reply_at)?;
+        batch.reserve(reply.encoded_len()?)?;
+        let message_len = {
+            let message = message();
+            turn.admit_message(&message, super::Offset::new(batch.next)?)?;
+            message.encoded_len()?
+        };
+        batch.reserve(message_len)?;
+        for call in &reply.executions {
             batch.push(&ToolStart::from(call))?;
         }
         // No effect can escape a final reply. Share its sync with TurnEnd and Head.
-        self.commit_turn(turn, batch, 2, !executions.is_empty())
+        let sync = !reply.executions.is_empty();
+        let body = reply.encode()?;
+        drop(reply);
+        let lead = |log: &mut LogFile| {
+            log.append(Some(parent), Reply::KIND, body)
+                .map_err(StoreError::AppendDurabilityUnknown)?;
+            let body = message().encode()?;
+            if body.len() != message_len {
+                return Err(StoreError::Invalid("message changed while it was saved"));
+            }
+            log.append(Some(reply_at), Message::KIND, body)
+                .map_err(StoreError::AppendDurabilityUnknown)?;
+            Ok(())
+        };
+        self.commit_after(turn, lead, batch, 0, sync)
     }
     /// Supply only the sanitized output admitted by ingress, never raw tool bytes.
     pub fn complete_tool(&mut self, r: &Request, call: &ToolCallRecord) -> Result<()> {
