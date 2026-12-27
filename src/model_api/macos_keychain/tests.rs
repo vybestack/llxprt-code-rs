@@ -74,7 +74,7 @@ fn disposable_item_round_trip() {
         assert_eq!(store.read_item("round/trip").unwrap().unwrap(), value);
     }
     let listed = list_accounts(SERVICE);
-    security_framework::passwords::delete_generic_password(SERVICE, "codex:round/trip").unwrap();
+    keychain::delete(SERVICE, "codex:round/trip").unwrap();
     assert_eq!(listed.unwrap(), ["codex:round/trip"]);
     assert_eq!(store.read_item("round/trip").unwrap(), None);
 }

@@ -54,7 +54,11 @@ version = "0.1"
 
 [dependencies.chrono]
 version = "0.4"
-features = ["serde"]
+features = [
+    "now",
+    "serde",
+]
+default-features = false
 
 [dependencies.futures]
 version = "0.3"

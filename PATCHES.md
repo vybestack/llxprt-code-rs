@@ -360,7 +360,7 @@ Each vendored crate archive is SerdesAI 0.2.6 from crates.io. Every shipped
 | `serdes-ai-tools` | `ae4c635d97827560acaa8d3af32a78fc50fece538d1e4638c889c7588f490777` |
 | `serdes-ai-toolsets` | `85e7ab76a1546ce6aa858c7a0fd438dd4235b3927fcf5a907bec26bacb6f2588` |
 
-`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `7b8d8f71411e945b87761efc01cf66ee8ee73b0043f6ac2086db407e6d152287`.
+`SERDES-AI-0.2.6.patch` is the complete diff from those extracted archives and the retained Responses Git snapshot to `vendor/`, including path-dependency rewrites, the bounded client-only Responses selection, and source compatibility changes. Its SHA-256 is `1b57815bd5d9d2321bc97b09a82642bc8a6b972a24e9eb3639826ccb0860bedd`.
 `bash scripts/regenerate-serdes-patch.sh` recreates the patch from all 11 crates.io archives and the pinned Git snapshot in a temporary Git repository. It uses a committed archive baseline plus `git add -N` before the binary diff so
 new files, modifications, and deletions are all represented.
 The 11 exact crates.io archives and the Git archive of the Responses subtree are retained under `vendor-upstream/`. The snapshot identity and SHA-256 are recorded in `provenance/serdes-ai-responses-git.json`. To reproduce the vendored tree:
@@ -852,3 +852,11 @@ The Chat message and stream delta types also accept `reasoning`, and both reader
 `reasoning_content` is used. A `reasoning` value of another type is ignored. Requests still
 carry prior thinking in `reasoning_content`. The aggregate patch and its digest pins are
 regenerated; no upstream identities or dependencies change.
+
+## chrono without the local time zone
+
+The vendored crates use chrono only for UTC timestamps. Its default `clock` feature adds
+the local time zone through `iana-time-zone`, which links CoreFoundation into every macOS
+process. The six manifests that name chrono now set `default-features = false` with `now`
+and `serde`. The lockfiles drop the packages that only `clock` needed and add none. The
+aggregate patch and its digest pins are regenerated; no upstream identities change.
