@@ -286,6 +286,23 @@ fn confirm(state: &mut AppState) -> Vec<Effect> {
     if title == "Authentication" {
         return confirm_authentication(chat, row);
     } else if title == "Sessions" {
+        if row.id == ":others" {
+            let picker = &mut chat.picker;
+            picker.show_other_sessions = !picker.show_other_sessions;
+            if let Some(toggle) = picker.rows.iter_mut().find(|r| r.id == ":others") {
+                toggle.label = if picker.show_other_sessions {
+                    "Back to workspace"
+                } else {
+                    "Show other sessions"
+                }
+                .into();
+            }
+            picker.query.clear();
+            picker.error = None;
+            picker.selected_id = None;
+            picker.sync_selection();
+            return vec![];
+        }
         if row.hint.starts_with("Unavailable: ") {
             chat.picker.error = Some("Cannot open this session here. See the selected row.".into());
             return vec![];
