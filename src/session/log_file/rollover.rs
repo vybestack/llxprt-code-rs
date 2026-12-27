@@ -9,7 +9,7 @@ use super::{
 use crate::context_policy::cache::{CheckpointCut, CutTrigger, EpochCache};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 /// The agent checks provider fit before promotion. The store also checks the
 /// neutral byte budget and derives the completed frontier from admitted events.
@@ -25,6 +25,21 @@ impl Default for SeedCarry {
             max_array_bytes: MAX_BODY_SIZE as u64,
             tokens_invalidated: None,
         }
+    }
+}
+/// The messages that start the next generation. Each one is read twice: to check and hash
+/// the whole seed before anything is written, and to write it. A long seed is therefore
+/// never in memory as a whole.
+pub trait SeedMessages {
+    fn count(&self) -> usize;
+    fn message(&self, store: &Store, at: usize) -> Result<Cow<'_, Message>>;
+}
+impl SeedMessages for Vec<Message> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn message(&self, _: &Store, at: usize) -> Result<Cow<'_, Message>> {
+        Ok(Cow::Borrowed(&self[at]))
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -96,7 +111,7 @@ impl Store {
     pub fn promote(
         &mut self,
         r: &Request,
-        seed: Vec<Message>,
+        seed: impl SeedMessages,
         carry: SeedCarry,
     ) -> Result<Request> {
         self.publish_seed(r, seed, carry, |_| Ok(()))
@@ -104,19 +119,19 @@ impl Store {
     pub(super) fn publish_seed(
         &mut self,
         r: &Request,
-        messages: Vec<Message>,
+        messages: impl SeedMessages,
         carry: SeedCarry,
         point: impl Fn(u8) -> Result<()>,
     ) -> Result<Request> {
         let turn = self.current(r)?.clone();
-        if !turn.can_cut() || messages.is_empty() {
+        if !turn.can_cut() || messages.count() == 0 {
             return Err(StoreError::Transition);
         }
         let prior = self.history(r)?.prefix(0)?;
         if self.seed_progress(r) == Some((turn.totals.rounds, prior.requests)) {
             return Err(StoreError::Transition);
         }
-        let cache = cut(&messages, prior.array_len, carry)?;
+        let (cache, sizes) = cut(self, &messages, prior.array_len, carry)?;
         let mut start = self.read_start(&self.log.read_at(r.start)?)?;
         start.parent = None;
         let policy = turn
@@ -131,7 +146,7 @@ impl Store {
             ids: turn.ids.clone(),
             sends: turn.sends.clone(),
             origin: r.start,
-            requests: messages.len(),
+            requests: messages.count(),
             context: turn.context.clone(),
             policy: policy.clone(),
         };
@@ -146,22 +161,22 @@ impl Store {
         head.context = turn.context.clone();
         head.context.epochs = cache.clone();
         head.policy = policy;
-        head.progress = Some((r.branch_id.clone(), turn.totals.rounds, messages.len()));
+        head.progress = Some((r.branch_id.clone(), turn.totals.rounds, messages.count()));
         let mut batch = Batch::fresh();
         batch.push(&seed)?;
-        for message in messages {
-            batch.push(&message)?;
-            batch.check_budget(Offset::FIRST)?;
+        for size in sizes {
+            batch.reserve(size)?;
         }
         let tip = batch.push(&Delta::Epoch(cache))?;
         head.seed_tip = Some(tip);
         batch.push(&head)?;
         batch.check_budget(Offset::FIRST)?;
-        self.install(batch, head, turn, tip, point)
+        self.install(batch, &messages, head, turn, tip, point)
     }
     fn install(
         &mut self,
         batch: Batch,
+        messages: &impl SeedMessages,
         head: Head,
         mut turn: reduce::Turn,
         tip: Offset,
@@ -175,9 +190,16 @@ impl Store {
             if frame.kind == RecordKind::Head {
                 point(3)?;
             }
-            next.append(frame.back, frame.kind, &frame.body)?;
+            if next.append(frame.back, frame.kind, &frame.body)? != frame.offset {
+                return Err(StoreError::Corrupt);
+            }
             if frame.kind == RecordKind::Seed {
                 point(2)?;
+                let mut back = frame.offset;
+                for at in 0..messages.count() {
+                    let body = messages.message(self, at)?.encode()?;
+                    back = next.append(Some(back), RecordKind::Message, &body)?;
+                }
             }
         }
         next.sync()?;
@@ -205,13 +227,20 @@ impl Store {
         Ok(request)
     }
 }
-fn cut(messages: &[Message], prior: u64, carry: SeedCarry) -> Result<EpochCache> {
+/// Checks and hashes the seed. Returns the encoded size of each message with the epoch.
+fn cut(
+    store: &Store,
+    messages: &impl SeedMessages,
+    prior: u64,
+    carry: SeedCarry,
+) -> Result<(EpochCache, Vec<usize>)> {
+    let mut sizes = Vec::with_capacity(messages.count());
     let mut len = 2;
     let mut hash = Sha256::new();
     hash.update(b"[");
-    for (i, message) in messages.iter().enumerate() {
-        let body = message.encode()?;
-        if i > 0 {
+    for at in 0..messages.count() {
+        let body = messages.message(store, at)?.encode()?;
+        if at > 0 {
             hash.update(b",");
             len += 1;
         }
@@ -219,14 +248,15 @@ fn cut(messages: &[Message], prior: u64, carry: SeedCarry) -> Result<EpochCache>
         if len >= prior || len > carry.max_array_bytes {
             return Err(StoreError::Invalid("ineffective compression"));
         }
-        hash.update(body);
+        hash.update(&body);
+        sizes.push(body.len());
     }
     hash.update(b"]");
     let mut cache = EpochCache::default();
     cache
         .cut(CheckpointCut {
             head_digest: format!("{:x}", hash.finalize()),
-            head_requests: messages.len(),
+            head_requests: messages.count(),
             trigger: carry.trigger,
             armed: carry.trigger == CutTrigger::BudgetPressure,
             bytes_reclaimed: prior - len,
@@ -234,5 +264,5 @@ fn cut(messages: &[Message], prior: u64, carry: SeedCarry) -> Result<EpochCache>
             tokens_invalidated: carry.tokens_invalidated,
         })
         .map_err(|_| StoreError::Limit)?;
-    Ok(cache)
+    Ok((cache, sizes))
 }

@@ -22,7 +22,7 @@ pub(super) fn is_summary(request: &ModelRequest) -> bool {
 }
 
 /// A prompt the user wrote, as opposed to one the turn loop adds.
-pub(super) fn is_user_turn(request: &ModelRequest) -> bool {
+fn is_user_turn(request: &ModelRequest) -> bool {
     match request.parts.as_slice() {
         [ModelRequestPart::UserPrompt(p)] => p
             .content
@@ -50,18 +50,38 @@ fn is_tool_return(request: &ModelRequest) -> bool {
             .all(|part| matches!(part, ModelRequestPart::ToolReturn(_)))
 }
 
+/// What a plan needs to know about a message, so that it does not read the history.
+#[derive(Clone, Copy)]
+pub(in crate::agent) struct Kind {
+    pub(super) user_turn: bool,
+    summary: bool,
+    calls: bool,
+    tool_return: bool,
+}
+
+impl Kind {
+    pub(in crate::agent) fn of(request: &ModelRequest) -> Self {
+        Self {
+            user_turn: is_user_turn(request),
+            summary: is_summary(request),
+            calls: has_calls(request),
+            tool_return: is_tool_return(request),
+        }
+    }
+}
+
 /// Each tool round in `span`: the reply that made the calls and all of its results.
-fn tool_rounds(requests: &[ModelRequest], span: Range<usize>) -> Vec<Range<usize>> {
+fn tool_rounds(kinds: &[Kind], span: Range<usize>) -> Vec<Range<usize>> {
     let mut rounds = Vec::new();
     let mut at = span.start;
     while at < span.end {
-        if !has_calls(&requests[at]) {
+        if !kinds[at].calls {
             at += 1;
             continue;
         }
         let start = at;
         at += 1;
-        while at < span.end && is_tool_return(&requests[at]) {
+        while at < span.end && kinds[at].tool_return {
             at += 1;
         }
         rounds.push(start..at);
@@ -90,29 +110,27 @@ impl Plan {
     /// Completed turns are summarized whole, oldest first, only when the kept messages are
     /// still over `limit`, since the session could not continue otherwise.
     pub(super) fn new(
-        requests: &[ModelRequest],
+        kinds: &[Kind],
         sizes: &[usize],
         target: usize,
         limit: usize,
     ) -> Option<Self> {
-        debug_assert_eq!(requests.len(), sizes.len());
-        let turns: Vec<usize> = (0..requests.len())
-            .filter(|&at| is_user_turn(&requests[at]))
-            .collect();
+        debug_assert_eq!(kinds.len(), sizes.len());
+        let turns: Vec<usize> = (0..kinds.len()).filter(|&at| kinds[at].user_turn).collect();
         let (&first, &current) = (turns.first()?, turns.last()?);
         let recent_turns = &turns[turns.len().saturating_sub(KEEP_TURNS + 1)..];
         let recent = recent_turns[0];
-        let mut keep: Vec<bool> = (0..requests.len())
-            .map(|at| (at <= first || at >= recent) && !is_summary(&requests[at]))
+        let mut keep: Vec<bool> = (0..kinds.len())
+            .map(|at| (at <= first || at >= recent) && !kinds[at].summary)
             .collect();
 
-        let mut live = tool_rounds(requests, current..requests.len());
+        let mut live = tool_rounds(kinds, current..kinds.len());
         live.pop();
         let mut live = live.into_iter();
-        let completed = tool_rounds(requests, recent..current);
+        let completed = tool_rounds(kinds, recent..current);
         let bytes = |range: Range<usize>| sizes[range].iter().sum::<usize>();
-        let mut live_bytes = bytes(current..requests.len());
-        let mut total: usize = (0..requests.len())
+        let mut live_bytes = bytes(current..kinds.len());
+        let mut total: usize = (0..kinds.len())
             .filter(|&at| keep[at])
             .map(|at| sizes[at])
             .sum();
@@ -143,7 +161,7 @@ impl Plan {
             }
         }
         // An earlier summary alone is not worth another model call.
-        let worthwhile = (0..requests.len()).any(|at| !keep[at] && !is_summary(&requests[at]));
+        let worthwhile = (0..kinds.len()).any(|at| !keep[at] && !kinds[at].summary);
         worthwhile.then_some(Self { keep })
     }
 }

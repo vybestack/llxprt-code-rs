@@ -92,7 +92,7 @@ mod turn;
 pub use store::{Request, Store, StoreError};
 pub use turn::SendPermit;
 mod rollover;
-pub use rollover::SeedCarry;
+pub use rollover::{SeedCarry, SeedMessages};
 mod gateway;
 pub use gateway::{AdmittedCall, CalibrationPair, InheritedPrefix};
 mod history;

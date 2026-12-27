@@ -265,6 +265,12 @@ impl Batch {
         self.back = Some(offset);
         Ok(offset)
     }
+    /// Leaves room for a frame the caller writes itself.
+    pub fn reserve(&mut self, body: usize) -> Result<()> {
+        self.back = Some(Offset::new(self.next)?);
+        self.next += (body + OVERHEAD) as u64;
+        Ok(())
+    }
     pub fn check_budget(&self, start: Offset) -> Result<()> {
         // Even a crash during the close must leave the preceding Head in scan range.
         let reserve = (Head::LIMIT + TurnEnd::LIMIT + Telemetry::LIMIT + 3 * OVERHEAD) as u64;

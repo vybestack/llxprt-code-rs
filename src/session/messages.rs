@@ -32,7 +32,7 @@ impl SessionStore {
     pub(crate) fn promote(
         &self,
         r: &ReservedRequest,
-        seed: Vec<Message>,
+        seed: impl log_file::SeedMessages,
         trigger: crate::context_policy::cache::CutTrigger,
     ) -> Result<ReservedRequest, StoreError> {
         let next = self.log()?.promote(
@@ -47,6 +47,24 @@ impl SessionStore {
     }
 }
 impl PinnedPrefix {
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len()
+    }
+    pub(crate) fn message(&self, at: usize) -> Result<Message, StoreError> {
+        let log = self
+            .store
+            .lock()
+            .map_err(|_| StoreError::Lock("store mutex poisoned".into()))?;
+        Ok(self.message_in(&log, at)?)
+    }
+    /// [Self::message] for a caller that already holds the store.
+    pub(crate) fn message_in(
+        &self,
+        log: &Store,
+        at: usize,
+    ) -> Result<Message, log_file::StoreError> {
+        log.pinned_message(self.generation, self.offsets[at])
+    }
     pub(crate) fn records(&self) -> Cursor {
         Cursor {
             pin: self.clone(),
@@ -63,15 +81,10 @@ pub(crate) struct Cursor {
 impl Cursor {
     pub(crate) fn advance(&mut self) -> Result<bool, StoreError> {
         self.current = None;
-        let Some(&offset) = self.pin.offsets.get(self.next) else {
+        if self.next == self.pin.len() {
             return Ok(false);
-        };
-        let log = self
-            .pin
-            .store
-            .lock()
-            .map_err(|_| StoreError::Lock("store mutex poisoned".into()))?;
-        self.current = Some(log.pinned_message(self.pin.generation, offset)?);
+        }
+        self.current = Some(self.pin.message(self.next)?);
         self.next += 1;
         Ok(true)
     }

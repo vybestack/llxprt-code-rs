@@ -1,7 +1,7 @@
 //! The model call that writes the summary. It runs before anything is published, so a
 //! failure leaves the session as it was.
 use super::super::*;
-use super::{plan, render};
+use super::render;
 use crate::adapter::buckets::{Reissue, Rejection};
 use crate::telemetry::{millis, ModelCall};
 use serdes_ai::models::history::SharedHistory;
@@ -19,37 +19,44 @@ pub(in crate::agent) fn is_summary_call(requests: &[ModelRequest]) -> bool {
     }
 }
 
-/// The dropped messages and every user prompt, as JSON lines in pieces of at most `limit`
-/// serialized bytes.
-fn pieces(requests: &[ModelRequest], keep: &[bool], limit: usize) -> Vec<String> {
-    let mut pieces = vec![String::new()];
-    let mut used = 0;
-    for (request, keep) in requests.iter().zip(keep) {
-        if *keep && !plan::is_user_turn(request) {
-            continue;
+/// JSON lines collected up to `limit` serialized bytes.
+struct Piece {
+    text: String,
+    used: usize,
+    limit: usize,
+}
+
+impl Piece {
+    fn new(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            used: 0,
+            limit,
         }
-        render::render(request, LINE_BYTES.min(limit / 4), &mut |line| {
-            let size = request_budget::serialized_len(&line);
-            if used > 0 && used + size > limit {
-                pieces.push(String::new());
-                used = 0;
-            }
-            let piece = pieces.last_mut().expect("at least one piece");
-            piece.push_str(&line);
-            piece.push('\n');
-            used += size;
-        });
     }
-    pieces
+
+    /// Adds `line`. When it does not fit, starts a new piece with it and returns the full one.
+    fn push(&mut self, line: &str) -> Option<String> {
+        let size = request_budget::serialized_len(&line);
+        let full = (self.used > 0 && self.used + size > self.limit).then(|| {
+            self.used = 0;
+            std::mem::take(&mut self.text)
+        });
+        self.text.push_str(line);
+        self.text.push('\n');
+        self.used += size;
+        full
+    }
 }
 
 impl Turn<'_> {
-    /// Summarize what `keep` leaves out. A history larger than the summary model's context
-    /// is read in pieces, each folded into the summary of the ones before it.
+    /// Summarize what `keep` leaves out, together with every user prompt. A history larger
+    /// than the summary model's context is sent in pieces, each folded into the summary of
+    /// the ones before it. Only the piece being filled is in memory.
     pub(super) fn write_summary(
         &self,
         store: &SessionStore,
-        requests: &[ModelRequest],
+        history: &History,
         keep: &[bool],
         round: usize,
     ) -> Result<String, RoundFailure> {
@@ -70,31 +77,58 @@ impl Turn<'_> {
         backend.set_continuation_scope(&crate::context_gateway::digest(
             format!("compression:{}:{}", store.journal_id(), store.generation()).as_bytes(),
         ));
+        let limit = input - carried;
         let mut summary = String::new();
-        for piece in pieces(requests, keep, input - carried) {
-            let mut history = String::new();
-            if !summary.is_empty() {
-                if request_budget::serialized_len(&summary) > carried {
-                    return Err(RoundFailure::Model(
-                        "the summary is too long to continue with the rest of the history".into(),
-                    ));
-                }
-                let earlier = crate::adapter::system_request(&summary);
-                render::render(&super::as_summary(earlier), usize::MAX, &mut |line| {
-                    history.push_str(&line);
-                    history.push('\n');
-                });
+        let mut piece = Piece::new(limit);
+        for (at, keep) in keep.iter().enumerate() {
+            if *keep && !history.shape().kind(at).user_turn {
+                continue;
             }
-            history.push_str(&piece);
-            let request = SharedHistory::new(vec![
-                system_request(PROMPT),
-                user_request(&format!(
-                    "The history, one JSON record per line:\n\n{history}\nEnd of the history. Write the summary now."
-                )),
-            ]);
-            summary = self.summary_text(store, backend, &request, round)?;
+            let mut lines = Vec::new();
+            let request = history.record(at).map_err(RoundFailure::RetryStore)?;
+            render::render(&request, LINE_BYTES.min(limit / 4), &mut |line| {
+                lines.push(line);
+            });
+            drop(request);
+            for line in lines {
+                if let Some(full) = piece.push(&line) {
+                    summary = self.fold_piece(store, backend, (&summary, carried), &full, round)?;
+                }
+            }
         }
-        Ok(summary)
+        self.fold_piece(store, backend, (&summary, carried), &piece.text, round)
+    }
+
+    /// The summary of `piece` and of what `summary` already covers.
+    fn fold_piece(
+        &self,
+        store: &SessionStore,
+        backend: &dyn ChatBackend,
+        (summary, carried): (&str, usize),
+        piece: &str,
+        round: usize,
+    ) -> Result<String, RoundFailure> {
+        let mut history = String::new();
+        if !summary.is_empty() {
+            if request_budget::serialized_len(&summary) > carried {
+                return Err(RoundFailure::Model(
+                    "the summary is too long to continue with the rest of the history".into(),
+                ));
+            }
+            let earlier = crate::adapter::system_request(summary);
+            render::render(&super::as_summary(earlier), usize::MAX, &mut |line| {
+                history.push_str(&line);
+                history.push('\n');
+            });
+        }
+        history.push_str(piece);
+        let request = SharedHistory::new(vec![
+            system_request(PROMPT),
+            user_request(&format!(
+                "The history, one JSON record per line:\n\n{history}\nEnd of the history. Write the summary now."
+            )),
+        ]);
+        self.summary_text(store, backend, &request, round)
     }
 
     fn summary_text(

@@ -4,14 +4,15 @@
 //! Routes that write their body a record at a time never hold the history in memory. After
 //! the pending requests are sealed, the attempt keeps only a pin on the saved prefix, the
 //! per-record sizes the budget and admission checks need, and whatever has been added
-//! since. Everything else that needs the requests as a vector (compaction, routes that
-//! still serialize from memory) collects them under the bounded adapter limit first.
+//! since. Compaction reads the history a record at a time as well. What still needs the
+//! requests as a vector (routes that serialize from memory, a changed system prompt)
+//! collects them under the bounded adapter limit first.
 use super::*;
 use crate::context_gateway::{CallLedger, GatewayError, RequestHash};
 use crate::context_kernel::security::{legal_quotes_in, SecurityError};
 use crate::request_source::ReplayTarget;
 use crate::request_source::RequestSource;
-use crate::session::log_file::AdmittedCall;
+use crate::session::log_file::{self, AdmittedCall};
 use crate::session::messages::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
 use crate::session::StoreError;
 use serdes_ai::core::ModelRequestPart;
@@ -30,6 +31,7 @@ struct Entry {
     /// How many model replies the request carries.
     replies: usize,
     tool_return: bool,
+    kind: compression::Kind,
 }
 
 #[derive(Clone, Default)]
@@ -79,6 +81,7 @@ impl Shape {
                 .parts
                 .iter()
                 .any(|part| matches!(part, ModelRequestPart::ToolReturn(_))),
+            kind: compression::Kind::of(request),
         });
     }
 
@@ -139,6 +142,10 @@ impl Shape {
         self.entries[index].quoted
     }
 
+    pub(super) fn kind(&self, index: usize) -> compression::Kind {
+        self.entries[index].kind
+    }
+
     /// Estimated bytes of the requests after `index`.
     pub(super) fn bytes_after(&self, index: usize) -> usize {
         self.entries[index + 1..]
@@ -160,11 +167,7 @@ pub(super) fn through_history<T>(
 ) -> T {
     let mut history = History::resident(std::mem::take(requests));
     let out = f(&mut history);
-    *requests = std::mem::take(
-        history
-            .requests()
-            .expect("a resident history has no prefix to read"),
-    );
+    *requests = std::mem::take(history.requests().expect("the saved prefix is readable"));
     out
 }
 
@@ -283,6 +286,40 @@ impl History {
             .raw_estimate()
             .saturating_add(crate::adapter::estimate_tool_schema_bytes(tools));
         request_budget::context_exceeded_total(estimate, context_limit)
+    }
+
+    /// The request at `at`, read from disk when it is part of the saved prefix.
+    pub(super) fn record(&self, at: usize) -> Result<Cow<'_, ModelRequest>, StoreError> {
+        self.read(at, |origin| origin.message(at))
+    }
+
+    /// [`Self::record`] for a caller that already holds the store.
+    pub(super) fn record_in(
+        &self,
+        store: &log_file::Store,
+        at: usize,
+    ) -> Result<Cow<'_, ModelRequest>, log_file::StoreError> {
+        self.read(at, |origin| origin.message_in(store, at))
+    }
+
+    fn read<E>(
+        &self,
+        at: usize,
+        saved: impl FnOnce(&PinnedPrefix) -> Result<ModelRequest, E>,
+    ) -> Result<Cow<'_, ModelRequest>, E> {
+        match &self.origin {
+            Some(origin) if at < origin.len() => saved(origin).map(Cow::Owned),
+            Some(origin) => Ok(Cow::Borrowed(&self.pending[at - origin.len()])),
+            None => Ok(Cow::Borrowed(&self.pending[at])),
+        }
+    }
+
+    /// Continues from the messages a compaction published.
+    pub(super) fn restart(&mut self, base: PinnedPrefix) -> Result<(), StoreError> {
+        let target = Arc::clone(&self.target);
+        *self = Self::saved(base, Vec::new())?;
+        self.target = target;
+        Ok(())
     }
 
     /// All requests as one vector, collected under the bounded adapter limit. The saved

@@ -1,4 +1,4 @@
-use super::plan::{Plan, SUMMARY_REF};
+use super::plan::{Kind, Plan, SUMMARY_REF};
 use crate::adapter::{persisted_round_requests, system_request, user_request};
 use crate::session::{RoundRecord, ToolCallRecord};
 use serdes_ai::core::{ModelRequest, ModelRequestPart};
@@ -55,7 +55,8 @@ fn kept(requests: &[ModelRequest], target: usize) -> Option<Vec<usize>> {
 
 fn kept_within(requests: &[ModelRequest], target: usize, limit: usize) -> Option<Vec<usize>> {
     let sizes = vec![10; requests.len()];
-    Plan::new(requests, &sizes, target, limit).map(|plan| {
+    let kinds: Vec<Kind> = requests.iter().map(Kind::of).collect();
+    Plan::new(&kinds, &sizes, target, limit).map(|plan| {
         (0..requests.len())
             .filter(|&at| plan.keep[at])
             .collect::<Vec<_>>()
@@ -179,9 +180,10 @@ fn a_call_and_all_of_its_results_stay_or_go_together() {
     }
     let sizes = vec![10; requests.len()];
     let total = 10 * requests.len();
+    let kinds: Vec<Kind> = requests.iter().map(Kind::of).collect();
     for limit in (0..=total).step_by(10) {
         for target in [limit / 2, limit] {
-            let Some(plan) = Plan::new(&requests, &sizes, target, limit) else {
+            let Some(plan) = Plan::new(&kinds, &sizes, target, limit) else {
                 continue;
             };
             for round in &rounds {

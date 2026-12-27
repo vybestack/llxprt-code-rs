@@ -242,3 +242,98 @@ fn cached_walks_match_uncached_ones_across_late_system_and_cut() {
     round(&mut s, &r, "two");
     assert_matches_uncached_walk(&mut s, &r);
 }
+
+/// A seed read from the log it replaces. `changed` alters one message on its second read.
+struct FromLog {
+    generation: u64,
+    offsets: Vec<Offset>,
+    changed: Option<usize>,
+    reads: std::cell::RefCell<Vec<usize>>,
+}
+impl FromLog {
+    /// The prompt and the newest round.
+    fn newest_round(s: &Store, r: &Request) -> Self {
+        let history = s.history(r).unwrap();
+        let all = history.offsets();
+        let mut offsets = vec![all[0]];
+        offsets.extend(&all[all.len() - 2..]);
+        Self {
+            generation: s.generation(),
+            offsets,
+            changed: None,
+            reads: Default::default(),
+        }
+    }
+}
+impl SeedMessages for FromLog {
+    fn count(&self) -> usize {
+        self.offsets.len()
+    }
+    fn message(
+        &self,
+        store: &Store,
+        at: usize,
+    ) -> Result<std::borrow::Cow<'_, Message>, StoreError> {
+        let again = self.reads.borrow().contains(&at);
+        self.reads.borrow_mut().push(at);
+        if again && self.changed == Some(at) {
+            return Ok(std::borrow::Cow::Owned(user_request("changed")));
+        }
+        store
+            .pinned_message(self.generation, self.offsets[at])
+            .map(std::borrow::Cow::Owned)
+    }
+}
+fn encoded(s: &Store, offsets: &[Offset]) -> Vec<Vec<u8>> {
+    offsets
+        .iter()
+        .map(|&at| {
+            let message = s.pinned_message(s.generation(), at).unwrap();
+            message.encode().unwrap()
+        })
+        .collect()
+}
+#[test]
+fn a_seed_read_from_the_log_continues_with_the_same_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = open(root);
+    let r = start(&mut s, root);
+    for id in ["one", "two", "three"] {
+        large_round(&mut s, &r, id);
+    }
+    let seed = FromLog::newest_round(&s, &r);
+    let kept = encoded(&s, &seed.offsets);
+    let r = s.promote(&r, seed, SeedCarry::default()).unwrap();
+    let offsets = s.history(&r).unwrap().offsets().to_vec();
+    assert_eq!(encoded(&s, &offsets), kept);
+    assert_matches_uncached_walk(&mut s, &r);
+    finish(&mut s, &r);
+    drop(s);
+    verify(root, "chat").unwrap();
+    assert_eq!(encoded(&open(root), &offsets), kept);
+}
+#[test]
+fn a_seed_that_changes_while_it_is_written_is_not_published() {
+    for changed in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut s = open(root);
+        let r = start(&mut s, root);
+        for id in ["one", "two", "three"] {
+            large_round(&mut s, &r, id);
+        }
+        let mut seed = FromLog::newest_round(&s, &r);
+        seed.changed = Some(changed);
+        assert!(matches!(
+            s.promote(&r, seed, SeedCarry::default()),
+            Err(StoreError::Corrupt)
+        ));
+        drop(s);
+        let mut s = open(root);
+        assert_eq!(s.generation(), 0);
+        let retry = start(&mut s, root);
+        assert!(retry.retry);
+        finish(&mut s, &retry);
+    }
+}
