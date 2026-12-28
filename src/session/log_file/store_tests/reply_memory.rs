@@ -110,3 +110,27 @@ fn every_build_of_a_reply_message_is_the_same() {
     std::thread::sleep(std::time::Duration::from_millis(2));
     assert_eq!(first, assistant_request_in(empty, &result));
 }
+
+#[test]
+fn a_reply_written_in_place_has_the_bytes_of_one_built_first() {
+    let mut result = reply(&["c1"]);
+    result.text = "line one\nline \"two\" \\ \u{1}\u{e9}\u{1f600}\r\n".into();
+    let built = Reply {
+        codex_bucket: None,
+        identity: "send".into(),
+        response: serde_json::to_string(&result).unwrap(),
+        usage: result.usage.clone(),
+        input_tokens: Some(3),
+        executions: vec![],
+    };
+    let in_place = Reply {
+        codex_bucket: None,
+        identity: "send".into(),
+        response: JsonText(&result),
+        usage: result.usage.clone(),
+        input_tokens: Some(3),
+        executions: vec![],
+    };
+    let body = encode_json(&in_place, <Reply>::KIND, <Reply>::LIMIT).unwrap();
+    assert_eq!(body, built.encode().unwrap());
+}

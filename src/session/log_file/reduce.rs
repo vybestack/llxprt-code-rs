@@ -1,11 +1,12 @@
 //! The same state machine checks prospective batches and authenticated crash suffixes.
 use super::{
-    format::FileHeader, records::*, store::Result, Offset, Record, RecordKind, Request, Store,
-    StoreError,
+    format::FileHeader, records::*, reply_facts::ReplyFacts, store::Result, Offset, Record,
+    RecordKind, Request, Store, StoreError,
 };
 use crate::{
     context_gateway::{hash_valid, ExecutionIntent, ProviderClass},
     limits::*,
+    session::conversation::LlmResult,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};
@@ -132,7 +133,11 @@ impl Turn {
             (Phase::ResultMessage(_), _) => return Err(StoreError::Transition),
             (_, RecordKind::Message) => self.message(&Message::decode(frame)?)?,
             (Phase::Ready, RecordKind::SendIntent) => self.send(SendIntent::decode(frame)?)?,
-            (Phase::Sent, RecordKind::Reply) => self.reply(&Reply::decode(frame)?, frame.offset)?,
+            (Phase::Sent, RecordKind::Reply) => {
+                let reply = <Reply>::decode(frame)?;
+                let facts = || serde_json::from_str(&reply.response);
+                self.reply(&reply, reply.response.len(), facts, frame.offset)?
+            }
             (Phase::Starting, RecordKind::ToolStart) => {
                 let tool = ToolStart::decode(frame)?;
                 if self.planned.pop_front().as_ref() != Some(&tool) {
@@ -161,13 +166,18 @@ impl Turn {
         self.tip = frame.offset;
         Ok(())
     }
-    /// Applies a live reply before its record is encoded. The response JSON is parsed
-    /// back here, so a reply that could not be read again is refused before any append.
-    pub fn admit(&mut self, reply: &Reply, pos: Offset) -> Result<()> {
+    /// Applies a live reply before its record is encoded, and refuses one that could not be
+    /// read again before any append. `len` is the length of the reply's own JSON.
+    pub fn admit(
+        &mut self,
+        reply: &Reply<JsonText<'_, LlmResult>>,
+        len: usize,
+        pos: Offset,
+    ) -> Result<()> {
         if self.telemetry || !matches!(self.phase, Phase::Sent) {
             return Err(StoreError::Transition);
         }
-        self.reply(reply, pos)?;
+        self.reply(reply, len, || ReplyFacts::of(reply.response.0), pos)?;
         self.tip = pos;
         Ok(())
     }
@@ -368,13 +378,18 @@ impl Turn {
         self.phase = Phase::Sent;
         Ok(())
     }
-    fn reply(&mut self, reply: &Reply, pos: Offset) -> Result<()> {
+    fn reply<R>(
+        &mut self,
+        reply: &Reply<R>,
+        len: usize,
+        facts: impl FnOnce() -> serde_json::Result<ReplyFacts>,
+        pos: Offset,
+    ) -> Result<()> {
         let sent = self.sent.take().ok_or(StoreError::Transition)?;
-        if reply.identity != sent.identity || reply.response.len() > sent.allowance {
+        if reply.identity != sent.identity || len > sent.allowance {
             return Err(StoreError::Invalid("response identity or allowance"));
         }
-        let result: super::reply_facts::ReplyFacts =
-            serde_json::from_str(&reply.response).map_err(|_| StoreError::Invalid("response"))?;
+        let result = facts().map_err(|_| StoreError::Invalid("response"))?;
         if result.usage != reply.usage || result.calls.len() != reply.executions.len() {
             return Err(StoreError::Invalid("response metadata"));
         }
@@ -406,7 +421,7 @@ impl Turn {
         );
         let t = &mut self.totals;
         t.rounds += usize::from(result.has_round_content());
-        t.reply_bytes += reply.response.len() as u64;
+        t.reply_bytes += len as u64;
         t.assistant_bytes += result.assistant_bytes();
         t.request_tokens += u128::from(reply.usage.request_tokens.unwrap_or_default());
         t.response_tokens += u128::from(reply.usage.response_tokens.unwrap_or_default());

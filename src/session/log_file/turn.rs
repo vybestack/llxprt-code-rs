@@ -109,20 +109,21 @@ impl Store {
         let mut turn = self.current(r)?.clone();
         let mut batch = Batch::new(&self.log, Some(turn.tip));
         let (message, codex_bucket) = projection;
-        let response = encode_json(result, Reply::KIND, Reply::LIMIT)?;
+        let response_len = json_len(result, <Reply>::KIND, <Reply>::LIMIT)?;
         let reply = Reply {
             codex_bucket,
             input_tokens,
             identity: identity.into(),
-            response: String::from_utf8(response).map_err(|_| StoreError::Invalid("reply"))?,
+            response: JsonText(result),
             usage: result.usage.clone(),
             executions,
         };
         // Nothing is appended until the whole group has passed.
         let parent = turn.tip;
         let reply_at = super::Offset::new(batch.next)?;
-        turn.admit(&reply, reply_at)?;
-        batch.reserve(reply.encoded_len()?)?;
+        turn.admit(&reply, response_len, reply_at)?;
+        let reply_len = json_len(&reply, <Reply>::KIND, <Reply>::LIMIT)?;
+        batch.reserve(reply_len)?;
         let message_len = {
             let message = message();
             turn.admit_message(&message, super::Offset::new(batch.next)?)?;
@@ -134,10 +135,9 @@ impl Store {
         }
         // No effect can escape a final reply. Share its sync with TurnEnd and Head.
         let sync = !reply.executions.is_empty();
-        let body = reply.encode()?;
-        drop(reply);
         let lead = |log: &mut LogFile| {
-            log.append(Some(parent), Reply::KIND, body)
+            let body = encode_measured(&reply, <Reply>::KIND, reply_len)?;
+            log.append(Some(parent), <Reply>::KIND, body)
                 .map_err(StoreError::AppendDurabilityUnknown)?;
             let body = message().encode()?;
             if body.len() != message_len {

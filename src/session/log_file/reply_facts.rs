@@ -1,9 +1,9 @@
 //! What the reducer needs from a stored reply, read without keeping its text.
 use crate::{
     reasoning::Continuation,
-    session::conversation::{LlmUsage, ToolCall},
+    session::conversation::{LlmResult, LlmUsage, ToolCall},
 };
-use serde::{de::Visitor, Deserialize, Deserializer};
+use serde::{de::Visitor, Deserialize, Deserializer, Serialize};
 use serdes_ai::core::messages::FinishReason;
 use sha2::{Digest, Sha256};
 
@@ -17,7 +17,34 @@ pub(super) struct ReplyFacts {
     pub finish_reason: Option<FinishReason>,
     pub usage: LlmUsage,
 }
+/// `LlmResult` with its long texts left out.
+#[derive(Serialize)]
+struct Outline<'a> {
+    continuation: &'a Option<Continuation>,
+    thinking: &'a str,
+    text: &'a str,
+    calls: &'a [ToolCall],
+    finish_reason: &'a Option<FinishReason>,
+    usage: &'a LlmUsage,
+}
 impl ReplyFacts {
+    /// The facts of a reply that is about to be stored. Everything but the plain texts goes
+    /// through JSON, so a reply that could not be read back is refused here too.
+    pub fn of(reply: &LlmResult) -> serde_json::Result<Self> {
+        let outline = serde_json::to_string(&Outline {
+            continuation: &reply.continuation,
+            thinking: "",
+            text: "",
+            calls: &reply.calls,
+            finish_reason: &reply.finish_reason,
+            usage: &reply.usage,
+        })?;
+        Ok(Self {
+            thinking: TextFacts::of(&reply.thinking),
+            text: TextFacts::of(&reply.text),
+            ..serde_json::from_str(&outline)?
+        })
+    }
     /// Matches `LlmResult::has_round_content`.
     pub fn has_round_content(&self) -> bool {
         !self.calls.is_empty()
@@ -39,6 +66,15 @@ pub(super) struct TextFacts {
     pub blank: bool,
     pub hash: [u8; 32],
 }
+impl TextFacts {
+    fn of(text: &str) -> Self {
+        Self {
+            len: text.len(),
+            blank: text.trim().is_empty(),
+            hash: Sha256::digest(text).into(),
+        }
+    }
+}
 impl<'de> Deserialize<'de> for TextFacts {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Facts;
@@ -48,11 +84,7 @@ impl<'de> Deserialize<'de> for TextFacts {
                 f.write_str("a string")
             }
             fn visit_str<E>(self, text: &str) -> Result<TextFacts, E> {
-                Ok(TextFacts {
-                    len: text.len(),
-                    blank: text.trim().is_empty(),
-                    hash: Sha256::digest(text).into(),
-                })
+                Ok(TextFacts::of(text))
             }
         }
         deserializer.deserialize_str(Facts)
@@ -62,7 +94,6 @@ impl<'de> Deserialize<'de> for TextFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::conversation::LlmResult;
 
     #[test]
     fn facts_match_the_whole_reply() {
@@ -81,13 +112,15 @@ mod tests {
                 usage: Default::default(),
             };
             let json = serde_json::to_string(&whole).unwrap();
-            let facts: ReplyFacts = serde_json::from_str(&json).unwrap();
-            assert_eq!(facts.has_round_content(), whole.has_round_content());
-            assert_eq!(facts.assistant_bytes(), whole.assistant_bytes());
-            assert_eq!(facts.text.blank, text.trim().is_empty());
-            assert_eq!(facts.text.hash, <[u8; 32]>::from(Sha256::digest(text)));
-            assert_eq!(facts.finish_reason, whole.finish_reason);
-            assert!(facts.usage == whole.usage);
+            let read: ReplyFacts = serde_json::from_str(&json).unwrap();
+            for facts in [read, ReplyFacts::of(&whole).unwrap()] {
+                assert_eq!(facts.has_round_content(), whole.has_round_content());
+                assert_eq!(facts.assistant_bytes(), whole.assistant_bytes());
+                assert_eq!(facts.text.blank, text.trim().is_empty());
+                assert_eq!(facts.text.hash, <[u8; 32]>::from(Sha256::digest(text)));
+                assert_eq!(facts.finish_reason, whole.finish_reason);
+                assert!(facts.usage == whole.usage);
+            }
         }
     }
 

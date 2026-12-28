@@ -6,7 +6,10 @@ use crate::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serdes_ai::core::{messages::ToolCallArgs, ModelRequestPart, ModelResponsePart};
-use std::io::{self, Write};
+use std::{
+    fmt,
+    io::{self, Write},
+};
 
 impl Serialize for Offset {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -69,7 +72,7 @@ pub trait Payload: Serialize + DeserializeOwned {
     }
 }
 
-fn json_len<T: Serialize>(
+pub(super) fn json_len<T: Serialize>(
     value: &T,
     kind: RecordKind,
     limit: usize,
@@ -91,9 +94,43 @@ pub(super) fn encode_json<T: Serialize>(
     limit: usize,
 ) -> Result<Vec<u8>, PayloadError> {
     let len = json_len(value, kind, limit)?;
+    encode_measured(value, kind, len)
+}
+
+/// Encodes a value whose length [`json_len`] has already checked.
+pub(super) fn encode_measured<T: Serialize>(
+    value: &T,
+    kind: RecordKind,
+    len: usize,
+) -> Result<Vec<u8>, PayloadError> {
     let mut bytes = Vec::with_capacity(len + OVERHEAD);
     serde_json::to_writer(&mut bytes, value).map_err(|_| PayloadError::Json(kind))?;
     Ok(bytes)
+}
+
+/// Serializes as the string that holds the value's JSON, without building that string.
+/// The value must be one [`json_len`] has accepted.
+pub(super) struct JsonText<'a, T>(pub &'a T);
+impl<T: Serialize> Serialize for JsonText<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+impl<T: Serialize> fmt::Display for JsonText<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        serde_json::to_writer(TextWriter(f), self.0).map_err(|_| fmt::Error)
+    }
+}
+struct TextWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);
+impl Write for TextWriter<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let text = std::str::from_utf8(buf).map_err(|_| io::ErrorKind::InvalidData)?;
+        fmt::Write::write_str(self.0, text).map_err(io::Error::other)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn decode_json<T: DeserializeOwned>(
@@ -298,11 +335,11 @@ pub struct SendIntent {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Reply {
+pub struct Reply<R = String> {
     pub codex_bucket: Option<crate::session::buckets::ServingBucket>,
     pub identity: String,
     /// Exact UTF-8 JSON bytes of the validated adapter LlmResult.
-    pub response: String,
+    pub response: R,
     pub usage: LlmUsage,
     pub input_tokens: Option<u64>,
     pub executions: Vec<ExecutionIntent>,
