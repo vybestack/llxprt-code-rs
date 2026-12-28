@@ -14,7 +14,10 @@ struct Labels {
 }
 
 fn labels() -> Result<BTreeMap<String, String>, String> {
-    let home = crate::config::chat_dir()?;
+    // Leave configuration diagnostics to the CLI's config-home validation.
+    let Ok(home) = crate::config::chat_dir() else {
+        return Ok(BTreeMap::new());
+    };
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
