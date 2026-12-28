@@ -142,12 +142,6 @@ Project rule: worker and chat must use `src/app_paths.rs` only. Both read
 `<config>/chat/prefs.json`; there is no chat-specific override. Overrides
 are absolute roots, not parents. Do not point them at TypeScript config.
 
-Optional one-time import: quit both apps first. Before first launch run
-`python3 scripts/import-local.py OLD_CONFIG OLD_CHAT NEW_CONFIG` with absolute
-paths (old Mac defaults: `~/Library/Preferences/llxprt-code`, `~/.llxprt-chat`).
-Copies profiles, connections, UI preferences and session data, not OAuth files.
-Keychain is unchanged. Reauthenticate local OAuth. Never merge into an existing destination.
-
 Default profile: `dsflash-mi300x` (`<config>/profiles/dsflash-mi300x.json`).
 Override with `--profile NAME` or `--profile-load /path/to.json` (mutually exclusive).
 
