@@ -797,8 +797,8 @@ must be outside the session store; existing files and symlinks are refused.
 The first worker turn seeds `<config>/prompts/default/` from `prompts/default/`.
 Only missing defaults are written. Edit the UTF-8 Markdown files in place, or
 copy the complete set to a sibling directory such as `prompts/bob/`.
-Add `"promptset": "bob"` at the top level of `<config>/settings.json`.
-Both chat and the standalone worker use this setting. Omit it to use `default`.
+Launch `llxprt-chat --promptset bob` or pass `--promptset bob` to
+`llxprt-code-rs`. Omit the switch to use `default`.
 Names are single safe directory components,
 not paths. A selected custom set must be complete. Files are limited to 64 KiB.
 Keep the placeholders in each template (for example `{cwd}`, `{n}` and

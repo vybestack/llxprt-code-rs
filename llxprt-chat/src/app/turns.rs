@@ -99,6 +99,7 @@ impl App {
             },
             binding.clone(),
         );
+        request.promptset.clone_from(&self.launch.promptset);
         request.tools = call.tools;
         if let Err(e) = bridge::spawn_turn(
             self.launch.worker.clone(),

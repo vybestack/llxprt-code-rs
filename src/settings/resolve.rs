@@ -74,18 +74,7 @@ pub fn resolve(mut layers: SettingsLayers) -> Result<Settings, SettingsError> {
             .unwrap_or(DEFAULT_REQUEST_TIMEOUT),
         source: raw_timeout.source,
     };
-    let promptset = match layers.user_file.promptset {
-        Some(value) => Resolved {
-            value,
-            source: Source::UserFile,
-        },
-        None => Resolved {
-            value: "default".into(),
-            source: Source::Default,
-        },
-    };
     Ok(Settings {
-        promptset,
         provider,
         budgets: ResolvedBudgets {
             max_tool_calls: max,
