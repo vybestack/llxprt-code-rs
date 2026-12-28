@@ -33,7 +33,6 @@ fn ui_at(config: &std::path::Path, input: &str) -> Output {
         .arg("--api-version")
         .arg("1")
         .env("LLXPRT_CONFIG_HOME", config)
-        .env("LLXPRT_CHAT_HOME", config.join("chat"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
