@@ -184,7 +184,7 @@ try:
     wait("queue (1)",present=False,timeout=20); capture("06-queue-drained")
     # Rename the persisted session, leave it, and reopen it from the picker.
     palette("Rename chat", "Rename chat"); wait("Rename chat"); clear_field(80); type_text("second chat"); key("Enter"); wait("Rename chat",present=False)
-    prefs=json.loads((HOME/".llxprt-chat"/"prefs.json").read_text())
+    prefs=json.loads((CONFIG/"chat"/"prefs.json").read_text())
     assert prefs["data"]["labels"]["journey-main"] == "second chat", prefs
     (OUT/"rename-verified.json").write_text(json.dumps(prefs,indent=2)+"\n")
     capture("07-renamed")

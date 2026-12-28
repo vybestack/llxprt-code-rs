@@ -194,7 +194,7 @@ class Terminal:
             if os.path.exists(os.path.join(FX, name)):
                 os.remove(os.path.join(FX, name))
         shutil.rmtree(os.path.join(FX, "chat-home"), ignore_errors=True)
-        command = ("clear; stty -g > %s/before; HOME=%s LLXPRT_CHAT_HOME=%s/chat-home %s --profile fixture "
+        command = ("clear; stty -g > %s/before; HOME=%s LLXPRT_CONFIG_HOME=%s/chat-home %s --profile fixture "
                    "--cwd %s --worker %s %s; echo EXIT=$?; stty -g > %s/after"
                    % (FX, FX, FX, BIN, WORK, WORKER_PATH, " ".join(args), FX))
         self.type(command)

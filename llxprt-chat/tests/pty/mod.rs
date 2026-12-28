@@ -179,7 +179,7 @@ impl Pty {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir.path())
-            .env("LLXPRT_CHAT_HOME", dir.path().join("chat-home"))
+            .env("LLXPRT_CONFIG_HOME", dir.path().join("chat-home"))
             .env("TERM", "xterm-256color")
             .envs(launch.env.iter().cloned())
             .arg("--profile")

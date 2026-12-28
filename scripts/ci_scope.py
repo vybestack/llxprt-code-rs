@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 SHARED_FILES = {
+    b'src/app_paths.rs',
     b'rust-toolchain', b'rust-toolchain.toml', b'rustfmt.toml', b'.rustfmt.toml',
     b'clippy.toml', b'.clippy.toml', b'scripts/verify-registry-vendor.py',
     b'scripts/ci_scope.py', b'scripts/test_ci_scope.py', b'scripts/package-release.sh',

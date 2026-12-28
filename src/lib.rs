@@ -14,6 +14,7 @@ static GLOBAL_ALLOCATOR: allocation_counters::CountingAllocator =
 
 pub mod adapter;
 pub mod agent;
+mod app_paths;
 pub mod cache_output;
 pub mod cli;
 pub mod config;

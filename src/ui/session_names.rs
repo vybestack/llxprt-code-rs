@@ -1,10 +1,6 @@
 //! Resolve display names only at launch. Turn requests continue to carry IDs.
 use crate::session::SessionId;
-use std::{
-    collections::BTreeMap,
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, io::Read, path::Path};
 
 #[derive(serde::Deserialize)]
 struct Preferences {
@@ -18,12 +14,7 @@ struct Labels {
 }
 
 fn labels() -> Result<BTreeMap<String, String>, String> {
-    let Some(home) = std::env::var_os("LLXPRT_CHAT_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".llxprt-chat")))
-    else {
-        return Ok(BTreeMap::new());
-    };
+    let home = crate::config::chat_dir()?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
