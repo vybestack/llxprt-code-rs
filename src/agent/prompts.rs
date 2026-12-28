@@ -36,22 +36,18 @@ fn load(home: &Path, name: &str) -> std::io::Result<Set> {
         return Err(std::io::Error::other("symlinked prompt directory"));
     }
     let mut set = Set::new();
-    if name == "default" {
-        fs::create_dir_all(&dir)?;
-    }
     for &(key, seed) in SEED {
         let path = dir.join(format!("{key}.md"));
-        if name == "default" && !path.try_exists()? {
-            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-            file.write_all(seed.as_bytes())?;
-            if let Err(e) = file.persist_noclobber(&path) {
-                if e.error.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(e.error);
-                }
+        match path.symlink_metadata() {
+            Err(e) if name == "default" && e.kind() == std::io::ErrorKind::NotFound => {
+                set.insert(key, seed.to_owned());
+                continue;
             }
-        }
-        if !path.symlink_metadata()?.is_file() {
-            return Err(std::io::Error::other(format!("invalid {key}.md")));
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::other(format!("invalid {key}.md")))
+            }
+            Ok(_) => {}
         }
         let mut text = String::new();
         fs::File::open(path)?
@@ -63,6 +59,29 @@ fn load(home: &Path, name: &str) -> std::io::Result<Set> {
         set.insert(key, text);
     }
     Ok(set)
+}
+
+/// Publish missing defaults only after the session has been accepted.
+pub(crate) fn seed_defaults(home: &Path) -> std::io::Result<()> {
+    let parent = home.join("prompts");
+    let dir = parent.join("default");
+    if parent.is_symlink() || dir.is_symlink() {
+        return Err(std::io::Error::other("symlinked prompt directory"));
+    }
+    fs::create_dir_all(&dir)?;
+    for &(key, seed) in SEED {
+        let path = dir.join(format!("{key}.md"));
+        if !path.try_exists()? {
+            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+            file.write_all(seed.as_bytes())?;
+            if let Err(e) = file.persist_noclobber(&path) {
+                if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(e.error);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 const SEED: &[(&str, &str)] = &[
@@ -123,8 +142,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let original = load(home, "default").unwrap();
+        assert!(!home.join("prompts").exists());
+        seed_defaults(home).unwrap();
+        assert_eq!(load(home, "default").unwrap(), original);
         let dir = home.join("prompts/default");
         fs::write(dir.join("shell.md"), "custom").unwrap();
+        seed_defaults(home).unwrap();
         assert_eq!(load(home, "default").unwrap()["shell"], "custom");
         fs::rename(dir, home.join("prompts/bob")).unwrap();
         assert_eq!(load(home, "default").unwrap(), original);
