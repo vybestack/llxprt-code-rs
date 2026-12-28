@@ -137,7 +137,7 @@ fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
             .as_ref()
             .is_some_and(|live| live.rounds.is_empty());
     if waiting {
-        notices.push(("waiting…".to_string(), state.theme.dim()));
+        notices.push((crate::i18n::text("waiting").to_string(), state.theme.dim()));
     }
     if let Some(warning) = state.chat.live_warnings.last() {
         notices.push((format!("warning: {warning}"), state.theme.error()));
@@ -154,7 +154,7 @@ fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
     if state.chat.binding.profile.is_empty() {
         let palette = state.bindings.keys("palette").unwrap_or_default();
         notices.push((
-            format!("Load a profile: {palette} → Profiles"),
+            crate::i18n::text("load").replace("{palette}", &palette),
             state.theme.accent(),
         ));
     }

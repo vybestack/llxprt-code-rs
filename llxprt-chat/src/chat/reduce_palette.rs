@@ -74,6 +74,7 @@ fn command(id: &str) -> Option<Action> {
 
 fn local(state: &mut AppState, id: &str) -> Vec<Effect> {
     match id {
+        "language-en" | "language-es" | "language-pt" => vec![Effect::Language(id[9..].into())],
         "shortcuts" => {
             let text = state.bindings.help();
             let view = TerminalAction::ViewText {

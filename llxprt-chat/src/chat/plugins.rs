@@ -73,94 +73,57 @@ fn register_slots(registry: &mut Registry) {
 }
 
 fn register_actions(registry: &mut Registry) {
-    let mut group = |name: &str, entries: &[(&str, &str, &str)]| {
-        for &(id, label, hint) in entries {
-            registry.add_action(action(id, label, name, hint, None));
-        }
-    };
-    group(
-        "Chat",
-        &[
-            ("new-chat", "New chat", "fresh session"),
-            ("sessions", "Sessions", "switch chat"),
-            ("rename-chat", "Rename chat", "display label"),
-            ("cancel-turn", "Cancel turn", ""),
-        ],
-    );
-    group(
-        "Models & providers",
-        &[
-            ("profiles", "Profiles", "switch profile"),
-            ("configure-model", "Configure model", "edit profile"),
-            (
-                "list-models",
-                "List models by provider",
-                "saved connections",
-            ),
-            ("new-connection", "New connection", "add provider"),
-            (
-                "authentication",
-                "Authentication",
-                "saved connection status",
-            ),
-        ],
-    );
-    group(
-        "Workspace",
-        &[
-            ("tools", "Tools", "file and shell access"),
-            ("worktrees", "Worktrees", "inspect, removal dry run"),
-        ],
-    );
-    group(
-        "View",
-        &[
-            ("thinking", "Thinking display", ""),
-            ("expand-all", "Expand all details", "e"),
-            ("collapse-all", "Collapse all details", "c"),
-            ("format-toggle", "Markdown or plain text", "m"),
-            (
-                "configure-status",
-                "Configure status bar",
-                "fields and order",
-            ),
-        ],
-    );
-    group(
-        "History & navigation",
-        &[
-            ("jump-top", "Jump to top", ""),
-            ("jump-latest", "Jump to latest", ""),
-            ("inspect-recall", "Inspect last prompt", ""),
-            ("recall-last-prompt", "Recall last prompt", "Up on empty"),
-            ("recover-failed-prompt", "Recover failed prompt", ""),
-        ],
-    );
-    group(
-        "Queue",
-        &[
-            ("queue-show", "Show queue", ""),
-            ("queue-pause", "Pause queue", ""),
-            ("queue-move-up", "Move queue item up", ""),
-            ("queue-move-down", "Move queue item down", ""),
-            ("queue-remove", "Remove queue item", ""),
-            ("queue-clear", "Clear queue", ""),
-        ],
-    );
-    group(
-        "Clipboard & terminal",
-        &[
-            ("copy-reply", "Copy reply or selected source", ""),
-            ("copy-visible", "Copy visible text", "no gutters"),
-            ("select-view", "Plain text view", "for native selection"),
-            ("select-draft", "Select whole draft", ""),
-            ("inspect-pastes", "Inspect pastes", ""),
-            ("safe-paste", "Safe paste", "unframed text"),
-            ("mouse", "Mouse capture on or off", ""),
-            ("suspend", "Suspend", "fg returns"),
-        ],
-    );
-    group("Help", &[("shortcuts", "Keyboard shortcuts", "")]);
+    use crate::i18n::text;
+    for id in [
+        "new-chat",
+        "sessions",
+        "rename-chat",
+        "cancel-turn",
+        "profiles",
+        "configure-model",
+        "list-models",
+        "new-connection",
+        "authentication",
+        "tools",
+        "worktrees",
+        "thinking",
+        "expand-all",
+        "collapse-all",
+        "format-toggle",
+        "configure-status",
+        "jump-top",
+        "jump-latest",
+        "inspect-recall",
+        "recall-last-prompt",
+        "recover-failed-prompt",
+        "queue-show",
+        "queue-pause",
+        "queue-move-up",
+        "queue-move-down",
+        "queue-remove",
+        "queue-clear",
+        "copy-reply",
+        "copy-visible",
+        "select-view",
+        "select-draft",
+        "inspect-pastes",
+        "safe-paste",
+        "mouse",
+        "suspend",
+        "language-en",
+        "language-es",
+        "language-pt",
+        "shortcuts",
+    ] {
+        let key = format!("action.{id}");
+        registry.add_action(action(
+            id,
+            text(&key),
+            text(&format!("{key}.group")),
+            text(&format!("{key}.hint")),
+            None,
+        ));
+    }
 }
 
 fn validate_registry(registry: Registry) -> Result<Registry, String> {

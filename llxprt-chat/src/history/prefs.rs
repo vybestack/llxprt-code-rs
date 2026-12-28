@@ -12,6 +12,8 @@ pub struct Prefs {
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
+    pub language: String,
+    #[serde(default)]
     pub field_order: Vec<String>,
 }
 

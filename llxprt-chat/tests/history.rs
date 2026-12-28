@@ -26,6 +26,7 @@ fn preferences_store_round_trips_and_conflicts_on_stale_revision() {
     let store = ChatStore::new(dir.path().to_path_buf());
     let prefs = prefs::Prefs {
         labels: std::collections::BTreeMap::from([("chat-1".to_string(), "Alpha".to_string())]),
+        language: "pt".into(),
         theme: "greenscreen".to_string(),
         field_order: vec!["disk".to_string(), "branch".to_string()],
     };
