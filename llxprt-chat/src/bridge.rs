@@ -58,6 +58,8 @@ pub struct TurnRequest {
     pub cwd: PathBuf,
     pub prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub promptset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -103,6 +105,7 @@ impl TurnRequest {
             profile,
             cwd,
             prompt,
+            promptset: None,
             session,
             branch,
             localoauth,

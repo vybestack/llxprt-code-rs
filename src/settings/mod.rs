@@ -34,7 +34,6 @@ pub struct Resolved<T> {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Settings {
-    pub promptset: Resolved<String>,
     pub provider: ResolvedProvider,
     pub budgets: ResolvedBudgets,
     pub paths: ResolvedPaths,
@@ -68,8 +67,6 @@ pub struct ResolvedPaths {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SettingsLayer {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub promptset: Option<String>,
     #[serde(skip_serializing_if = "SettingsProvider::is_empty")]
     pub provider: SettingsProvider,
     #[serde(skip_serializing_if = "SettingsBudgets::is_empty")]

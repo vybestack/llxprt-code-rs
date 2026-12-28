@@ -96,6 +96,8 @@ pub struct Request {
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
+    pub promptset: Option<String>,
+    #[serde(default)]
     pub session: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
@@ -336,6 +338,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Request, AppError> {
         "profile",
         "cwd",
         "prompt",
+        "promptset",
         "session",
         "branch",
         "localoauth",

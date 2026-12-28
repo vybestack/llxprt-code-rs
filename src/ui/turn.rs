@@ -139,6 +139,7 @@ fn turn_args(
         profile_load: None,
         cwd: Some(turn.cwd),
         prompt: Some(turn.prompt),
+        promptset: None,
         cache_observations: None,
         telemetry_output: None,
         mem_profile: None,
@@ -171,7 +172,8 @@ pub(super) fn run_turn(req: Request) -> (UiReply, i32) {
     };
     let session_id = turn.session.clone();
     let tools = turn.tools;
-    let args = turn_args(turn, pinned, localoauth, req.branch.clone());
+    let mut args = turn_args(turn, pinned, localoauth, req.branch.clone());
+    args.promptset.clone_from(&req.promptset);
     let mut outcome = if matches!(tools, ToolsPolicy::Native | ToolsPolicy::Yolo) {
         cli::run_profiled(args, None)
     } else {
