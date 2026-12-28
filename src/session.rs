@@ -327,9 +327,6 @@ impl SessionStore {
         cwd: &Path,
     ) -> Result<Option<Self>, StoreError> {
         let root = config.join("code-rs-sessions");
-        // Legacy directories have no journal generation. Reject them before
-        // startup can treat the session as new and seed prompt files.
-        version::refuse_directory(&root, &session.id)?;
         if !root
             .try_exists()
             .map_err(|e| StoreError::Io(e.to_string()))?
