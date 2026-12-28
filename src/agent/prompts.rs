@@ -20,13 +20,8 @@ pub(super) fn get(key: &str) -> &'static str {
         .1
 }
 
-pub(crate) fn initialize(home: &Path) -> Result<(), String> {
-    let name = match std::env::var("LLXPRT_PROMPT_SET") {
-        Ok(name) => name,
-        Err(std::env::VarError::NotPresent) => "default".to_string(),
-        Err(_) => return Err("Invalid prompt set name".into()),
-    };
-    let set = load(home, &name).map_err(|e| format!("Cannot load prompt set {name}: {e}"))?;
+pub(crate) fn initialize(home: &Path, name: &str) -> Result<(), String> {
+    let set = load(home, name).map_err(|e| format!("Cannot load prompt set {name}: {e}"))?;
     let _ = ACTIVE.set(set);
     Ok(())
 }

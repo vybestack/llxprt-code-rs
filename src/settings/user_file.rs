@@ -17,6 +17,7 @@ const MAX_SETTINGS_FILE_BYTES: usize = 4096;
 /// migration, and no write-back of sibling keys.
 #[derive(serde::Deserialize)]
 struct File {
+    promptset: Option<String>,
     #[serde(default)]
     provider: SettingsProvider,
     #[serde(default)]
@@ -50,6 +51,7 @@ pub fn load_user_file(root: &Path) -> Result<SettingsLayer, String> {
     let file: File =
         serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
     Ok(SettingsLayer {
+        promptset: file.promptset,
         provider: file.provider,
         budgets: file.budgets,
         paths: file.paths,

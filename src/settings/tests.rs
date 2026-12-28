@@ -108,6 +108,7 @@ fn precedence_cli_overrides_env() {
 fn unresolved_layer_defers_downward() {
     let mut l = layers();
     l.user_file = SettingsLayer {
+        promptset: None,
         provider: SettingsProvider {
             model: Some("user-model".into()),
             ..Default::default()
@@ -781,4 +782,17 @@ fn digest_floor_override_changes_the_digest_verdict_for_a_fixed_payload() {
         RuleVerdict::Digest,
         "raising the floor stops the fixed payload being digested"
     );
+}
+
+#[test]
+fn promptset_uses_only_user_settings_or_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = layers();
+    input.env.promptset = Some("ignored".into());
+    assert_eq!(resolve(input.clone()).unwrap().promptset.value, "default");
+    std::fs::write(dir.path().join("settings.json"), r#"{"promptset":"bob"}"#).unwrap();
+    input.user_file = load_user_file(dir.path()).unwrap();
+    let selected = resolve(input).unwrap().promptset;
+    assert_eq!(selected.value, "bob");
+    assert_eq!(selected.source, Source::UserFile);
 }
