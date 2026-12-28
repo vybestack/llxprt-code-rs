@@ -25,26 +25,27 @@ fn check_copies(line: &str) {
     ))]);
     let mut result = None;
     let convert = test_peak(|| result = Some(LlmResult::from_response(&response, &[])));
-    let result = result.unwrap();
+    let mut result = result.unwrap();
     let mut message = None;
     let build = test_peak(|| message = Some(assistant_request(&result)));
     let message = message.unwrap();
     let encode = test_peak(|| drop(message.encode().unwrap()));
     drop(message);
-    // The save builds the message itself, so its copy counts here.
+    let before = result.text.clone();
     let empty = ModelResponse::new();
-    let project = || assistant_request_in(empty.clone(), &result);
+    let project = |result: &LlmResult, text| assistant_request_in(empty.clone(), result, text);
     let save = test_peak(|| {
-        s.admit_projected_reply(&r, &identity, &result, vec![], None, (&project, None))
+        s.admit_projected_reply(&r, &identity, &mut result, vec![], None, (&project, None))
             .unwrap()
     });
+    assert_eq!(result.text, before, "the reply keeps its text");
     // Records hold the text as JSON, where a line break takes two bytes.
     let stored = serde_json::to_string(&result.text).unwrap().len();
     for (step, peak, copies) in [
         ("provider response to reply", convert, 1),
         ("reply to history message", build, 1),
         ("encode message", encode, 1),
-        ("save reply and message", save, 2),
+        ("save reply and message", save, 1),
     ] {
         // A quarter of the text covers the small allocations around the copies.
         assert!(
@@ -75,22 +76,24 @@ fn a_message_that_changes_while_it_is_saved_is_never_written() {
     let r = start(&mut s, root);
     let permit = s.send_intent(&r, intent(&r, "changed")).unwrap();
     let identity = permit.consume().identity;
-    let result = reply(&[]);
+    let mut result = reply(&[]);
+    let text = result.text.clone();
     let empty = ModelResponse::new();
     let builds = std::cell::Cell::new(0);
-    let project = || {
+    let project = |result: &LlmResult, text| {
         builds.set(builds.get() + 1);
-        let mut message = assistant_request_in(empty.clone(), &result);
+        let mut message = assistant_request_in(empty.clone(), result, text);
         if builds.get() == 2 {
             message.kind.push('x');
         }
         message
     };
     assert!(matches!(
-        s.admit_projected_reply(&r, &identity, &result, vec![], None, (&project, None)),
+        s.admit_projected_reply(&r, &identity, &mut result, vec![], None, (&project, None)),
         Err(StoreError::Invalid(_))
     ));
     assert_eq!(builds.get(), 2);
+    assert_eq!(result.text, text);
     // The reply record is already appended, so only a reopen may resolve the turn.
     assert!(matches!(s.fail(&r, "error", None), Err(StoreError::Stale)));
     drop(s);
@@ -105,10 +108,11 @@ fn a_message_that_changes_while_it_is_saved_is_never_written() {
 fn every_build_of_a_reply_message_is_the_same() {
     let result = reply(&["c1"]);
     let empty = ModelResponse::new();
-    let first = assistant_request_in(empty.clone(), &result);
+    let text = || result.text.clone();
+    let first = assistant_request_in(empty.clone(), &result, text());
     // The clock moves on between the check and the write.
     std::thread::sleep(std::time::Duration::from_millis(2));
-    assert_eq!(first, assistant_request_in(empty, &result));
+    assert_eq!(first, assistant_request_in(empty, &result, text()));
 }
 
 #[test]

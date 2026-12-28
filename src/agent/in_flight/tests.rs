@@ -11,8 +11,8 @@ fn arguments_are_scrubbed_before_utf8_bounding() {
         id: "bounded".into(), name: "run_shell_command".into(),
         args_json: serde_json::json!({"command":format!("echo configured-secret https://u:password@example.com/?secret=hidden {}", "é".repeat(MAX_ARGS_BYTES))}).to_string(),
     };
-    let reply = super::super::naming_recovery_tests::reply(vec![call]);
-    store.admit(&reserved, &reply).unwrap();
+    let mut reply = super::super::naming_recovery_tests::reply(vec![call]);
+    store.admit(&reserved, &mut reply).unwrap();
     let flight = store
         .log()
         .unwrap()

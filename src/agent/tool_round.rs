@@ -315,7 +315,7 @@ mod tests {
         use crate::log_fixture::Fixture;
         let mut reply = fixture_reply();
         reply.calls = vec![write.clone()];
-        store.admit(reserved, &reply).unwrap();
+        store.admit(reserved, &mut reply).unwrap();
     }
     fn fixture_attempt() -> AttemptState {
         AttemptState {

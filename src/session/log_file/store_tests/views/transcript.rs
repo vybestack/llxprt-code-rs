@@ -29,7 +29,7 @@ fn only_the_physical_listing_and_explicit_sibling_read_a_damaged_attempt() {
     let parent = start(&mut s, root);
     finish(&mut s, &parent);
     let old = start(&mut s, root);
-    send(&mut s, &old, "discarded", &reply(&[]));
+    send(&mut s, &old, "discarded", &mut reply(&[]));
     let message = s.log.last().unwrap().unwrap();
     let damaged = message.back.unwrap().get() + format::RECORD_HEADER_SIZE as u64;
     s.finalize(&old, "answer", None).unwrap();
@@ -93,7 +93,7 @@ fn transcript_distinguishes_retries_from_forks_and_omits_private_values() {
         },
     )
     .unwrap();
-    send(&mut s, &r, "ok", &reasoning(&["a"]));
+    send(&mut s, &r, "ok", &mut reasoning(&["a"]));
     s.complete_tool(&r, &tool("a")).unwrap();
     finish(&mut s, &r);
     drop(s);
@@ -134,7 +134,7 @@ fn previous_reads_the_locked_predecessor_and_never_falls_back_to_current() {
         },
     )
     .unwrap();
-    send(&mut s, &r, "call", &reply(&["a"]));
+    send(&mut s, &r, "call", &mut reply(&["a"]));
     s.complete_tool(&r, &tool("a")).unwrap();
     let next = s
         .promote(
@@ -171,7 +171,7 @@ fn busy_then_all_read_views_leave_a_crash_suffix_and_key_untouched() {
     let root = dir.path();
     let mut s = open(root);
     let r = start(&mut s, root);
-    send(&mut s, &r, "call", &reply(&["a"]));
+    send(&mut s, &r, "call", &mut reply(&["a"]));
     assert!(matches!(
         Store::open_read_only(root, "chat", root),
         Err(StoreError::Busy)
@@ -207,7 +207,7 @@ fn journal_transcript_finds_a_journal_several_generations_back() {
     finish(&mut s, &r);
     for _ in 0..3 {
         let mut next = start(&mut s, root);
-        send(&mut s, &next, "call", &reply(&["a"]));
+        send(&mut s, &next, "call", &mut reply(&["a"]));
         s.complete_tool(&next, &tool("a")).unwrap();
         next = s
             .promote(

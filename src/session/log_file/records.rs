@@ -345,6 +345,19 @@ pub struct Reply<R = String> {
     pub executions: Vec<ExecutionIntent>,
 }
 
+impl<R> Reply<R> {
+    pub(super) fn with_response<S>(self, response: S) -> Reply<S> {
+        Reply {
+            codex_bucket: self.codex_bucket,
+            identity: self.identity,
+            response,
+            usage: self.usage,
+            input_tokens: self.input_tokens,
+            executions: self.executions,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolStart {
     pub id: String,

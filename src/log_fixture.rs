@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub trait Fixture {
     fn send(&self, r: &ReservedRequest) -> Result<String, StoreError>;
-    fn admit(&self, r: &ReservedRequest, reply: &LlmResult) -> Result<(), StoreError>;
+    fn admit(&self, r: &ReservedRequest, reply: &mut LlmResult) -> Result<(), StoreError>;
     fn publish(&self, r: &ReservedRequest, rounds: &[RoundRecord]) -> Result<(), StoreError>;
     fn finish(
         &self,
@@ -39,7 +39,7 @@ impl Fixture for SessionStore {
         };
         Ok(self.send_intent(r, intent)?.consume().identity)
     }
-    fn admit(&self, r: &ReservedRequest, reply: &LlmResult) -> Result<(), StoreError> {
+    fn admit(&self, r: &ReservedRequest, reply: &mut LlmResult) -> Result<(), StoreError> {
         let id = self.send(r)?;
         let calls = reply
             .calls
@@ -56,7 +56,7 @@ impl Fixture for SessionStore {
     }
     fn publish(&self, r: &ReservedRequest, rounds: &[RoundRecord]) -> Result<(), StoreError> {
         for round in rounds {
-            let reply = LlmResult {
+            let mut reply = LlmResult {
                 thinking: round.thinking.clone(),
                 continuation: round.continuation.clone(),
                 text: round.assistant.clone(),
@@ -72,7 +72,7 @@ impl Fixture for SessionStore {
                 usage: Default::default(),
                 finish_reason: None,
             };
-            self.admit(r, &reply)?;
+            self.admit(r, &mut reply)?;
             for call in &round.calls {
                 self.complete_provider_tool(r, call, None)?;
             }

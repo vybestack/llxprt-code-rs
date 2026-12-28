@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     context_gateway::ExecutionIntent,
-    session::conversation::{assistant_request_in, tool_return_request, LlmResult},
+    session::conversation::{assistant_request_in, tool_return_request, LlmResult, Project},
     session::ToolCallRecord,
 };
 use sha2::{Digest, Sha256};
@@ -68,16 +68,17 @@ impl Store {
         &mut self,
         r: &Request,
         identity: &str,
-        result: &LlmResult,
+        result: &mut LlmResult,
         executions: Vec<ExecutionIntent>,
     ) -> Result<()> {
-        self.admit_measured_reply(r, identity, result, executions, result.usage.request_tokens)
+        let input_tokens = result.usage.request_tokens;
+        self.admit_measured_reply(r, identity, result, executions, input_tokens)
     }
     pub fn admit_measured_reply(
         &mut self,
         r: &Request,
         identity: &str,
-        result: &LlmResult,
+        result: &mut LlmResult,
         executions: Vec<ExecutionIntent>,
         input_tokens: Option<u64>,
     ) -> Result<()> {
@@ -88,33 +89,34 @@ impl Store {
             result,
             executions,
             input_tokens,
-            (&|| assistant_request_in(empty.clone(), result), None),
+            (
+                &|result, text| assistant_request_in(empty.clone(), result, text),
+                None,
+            ),
         )
     }
     /// Builds the message twice, once to check and measure it and once to write it, so
     /// neither it nor its record is held while the reply record is. Both builds must be
-    /// identical, timestamp included.
+    /// identical, timestamp included. Each one borrows the text of `result`, which has it
+    /// back when this returns.
     pub(crate) fn admit_projected_reply(
         &mut self,
         r: &Request,
         identity: &str,
-        result: &LlmResult,
+        result: &mut LlmResult,
         executions: Vec<ExecutionIntent>,
         input_tokens: Option<u64>,
-        projection: (
-            &dyn Fn() -> Message,
-            Option<crate::session::buckets::ServingBucket>,
-        ),
+        projection: (Project<'_>, Option<crate::session::buckets::ServingBucket>),
     ) -> Result<()> {
         let mut turn = self.current(r)?.clone();
         let mut batch = Batch::new(&self.log, Some(turn.tip));
-        let (message, codex_bucket) = projection;
+        let (project, codex_bucket) = projection;
         let response_len = json_len(result, <Reply>::KIND, <Reply>::LIMIT)?;
         let reply = Reply {
             codex_bucket,
             input_tokens,
             identity: identity.into(),
-            response: JsonText(result),
+            response: JsonText(&*result),
             usage: result.usage.clone(),
             executions,
         };
@@ -124,11 +126,12 @@ impl Store {
         turn.admit(&reply, response_len, reply_at)?;
         let reply_len = json_len(&reply, <Reply>::KIND, <Reply>::LIMIT)?;
         batch.reserve(reply_len)?;
-        let message_len = {
-            let message = message();
-            turn.admit_message(&message, super::Offset::new(batch.next)?)?;
-            message.encoded_len()?
-        };
+        let reply = reply.with_response(());
+        let message_at = super::Offset::new(batch.next)?;
+        let message_len = result.with_request(project, |message| -> Result<usize> {
+            turn.admit_message(message, message_at)?;
+            Ok(message.encoded_len()?)
+        })?;
         batch.reserve(message_len)?;
         for call in &reply.executions {
             batch.push(&ToolStart::from(call))?;
@@ -136,10 +139,11 @@ impl Store {
         // No effect can escape a final reply. Share its sync with TurnEnd and Head.
         let sync = !reply.executions.is_empty();
         let lead = |log: &mut LogFile| {
+            let reply = reply.with_response(JsonText(&*result));
             let body = encode_measured(&reply, <Reply>::KIND, reply_len)?;
             log.append(Some(parent), <Reply>::KIND, body)
                 .map_err(StoreError::AppendDurabilityUnknown)?;
-            let body = message().encode()?;
+            let body = result.with_request(project, Message::encode)?;
             if body.len() != message_len {
                 return Err(StoreError::Invalid("message changed while it was saved"));
             }

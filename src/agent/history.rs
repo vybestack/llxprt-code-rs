@@ -857,7 +857,7 @@ mod tests {
         id: &str,
     ) {
         use crate::log_fixture::Fixture;
-        let reply = LlmResult {
+        let mut reply = LlmResult {
             thinking: String::new(),
             continuation: None,
             text: String::new(),
@@ -869,7 +869,7 @@ mod tests {
             usage: Default::default(),
             finish_reason: None,
         };
-        store.admit(reserved, &reply).unwrap();
+        store.admit(reserved, &mut reply).unwrap();
         history.push(crate::adapter::assistant_request(&reply));
         let call = crate::session::ToolCallRecord {
             id: id.into(),

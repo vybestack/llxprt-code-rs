@@ -47,7 +47,7 @@ fn script(store: &SessionStore, cwd: &Path, synced: impl Fn(u8)) -> Result<(), S
     store.admit_reply(
         &r,
         &id,
-        &reply("Counting", vec![call.clone()]),
+        &mut reply("Counting", vec![call.clone()]),
         vec![intent],
     )?;
     synced(2);
@@ -69,7 +69,7 @@ fn script(store: &SessionStore, cwd: &Path, synced: impl Fn(u8)) -> Result<(), S
     synced(3);
     let id = store.send(&r)?;
     synced(4);
-    store.admit_reply(&r, &id, &reply("done", vec![]), vec![])?;
+    store.admit_reply(&r, &id, &mut reply("done", vec![]), vec![])?;
     store.finalize(&r, "done", &Default::default())?;
     synced(5);
     Ok(())

@@ -108,7 +108,7 @@ fn measure(s: &mut Store, r: &Request, count: u64) {
     let _permit = s.send_intent(r, send).unwrap();
     let mut result = reply(&[]);
     result.usage.request_tokens = Some(count);
-    s.admit_reply(r, "send", &result, vec![]).unwrap();
+    s.admit_reply(r, "send", &mut result, vec![]).unwrap();
     s.finalize(r, "answer", None).unwrap();
 }
 #[test]

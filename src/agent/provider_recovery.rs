@@ -135,9 +135,9 @@ mod tests {
         let store =
             SessionStore::load_at(&crate::session::SessionId::fresh(), root.path()).unwrap();
         let reserved = store.start_request(None, None, "P", root.path()).unwrap();
-        let reply = super::super::naming_recovery_tests::reply(vec![]);
+        let mut reply = super::super::naming_recovery_tests::reply(vec![]);
         use crate::log_fixture::Fixture;
-        store.admit(&reserved, &reply).unwrap();
+        store.admit(&reserved, &mut reply).unwrap();
         let state = store.snapshot().unwrap();
         drop(store);
         let fresh = SessionStore::load_at(
