@@ -134,8 +134,19 @@ The config dir is discovered exactly like llxprt-code
 
 1. `LLXPRT_CONFIG_HOME` if set (tests and scripts use this),
 2. `LLXPRT_CONFIG_DIR` if set (legacy alias),
-3. `~/Library/Preferences/llxprt-code` on macOS,
-4. `$XDG_CONFIG_HOME/llxprt-code`, then `~/.config/llxprt-code` on Linux.
+3. `~/Library/Application Support/llxprt-code-rs` on macOS,
+4. `$XDG_CONFIG_HOME/llxprt-code-rs`, then `~/.config/llxprt-code-rs` on Linux,
+5. `%APPDATA%\llxprt-code-rs` on Windows.
+
+Project rule: worker and chat must use `src/app_paths.rs` only. Both read
+`<config>/chat/prefs.json`; there is no chat-specific override. Overrides
+are absolute roots, not parents. Do not point them at TypeScript config.
+
+Optional one-time import: quit both apps first. Before first launch run
+`python3 scripts/import-local.py OLD_CONFIG OLD_CHAT NEW_CONFIG` with absolute
+paths (old Mac defaults: `~/Library/Preferences/llxprt-code`, `~/.llxprt-chat`).
+Copies profiles, connections, UI preferences and session data, not OAuth files.
+Keychain is unchanged. Reauthenticate local OAuth. Never merge into an existing destination.
 
 Default profile: `dsflash-mi300x` (`<config>/profiles/dsflash-mi300x.json`).
 Override with `--profile NAME` or `--profile-load /path/to.json` (mutually exclusive).

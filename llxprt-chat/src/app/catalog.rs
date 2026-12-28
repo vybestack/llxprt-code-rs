@@ -5,7 +5,6 @@ use llxprt_chat::bridge;
 use llxprt_chat::chat::controls::Row;
 use llxprt_chat::chat::reducer::Action;
 use llxprt_chat::chat::state::AppState;
-use std::path::PathBuf;
 
 #[derive(serde::Deserialize)]
 struct Session {
@@ -296,10 +295,7 @@ impl App {
 
 /// Chat's private preferences live outside every workspace.
 pub(super) fn prefs_store() -> Result<llxprt_chat::history::ChatStore, String> {
-    let dir = std::env::var_os("LLXPRT_CHAT_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".llxprt-chat")))
-        .ok_or("neither LLXPRT_CHAT_HOME nor HOME is set")?;
+    let dir = llxprt_chat::app_paths::chat_dir()?;
     Ok(llxprt_chat::history::ChatStore::new(dir))
 }
 

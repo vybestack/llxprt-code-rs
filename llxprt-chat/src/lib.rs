@@ -1,3 +1,5 @@
+#[path = "../../src/app_paths.rs"]
+pub mod app_paths;
 pub mod bridge;
 pub mod chat;
 pub mod driver;
