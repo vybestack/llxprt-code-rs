@@ -36,20 +36,18 @@ pub(super) fn refused_call_record(call: &ToolCall, result: String) -> ToolCallRe
     }
 }
 
-const FINAL_SUMMARY: &str = "Provide your final plain-text summary now (no tool calls).";
-
 pub(super) fn final_summary_request() -> serdes_ai::core::ModelRequest {
     let mut request = serdes_ai::core::ModelRequest::new();
-    request.add_user_prompt(FINAL_SUMMARY);
+    request.add_user_prompt(crate::agent::prompts::get("final"));
     request
 }
 
 /// Whether the turn loop, not the user, wrote this prompt.
 pub(super) fn is_runtime_prompt(text: &str) -> bool {
     [
-        FINAL_SUMMARY,
-        super::truncation::NUDGE,
-        super::provider_validation::CORRECTION,
+        crate::agent::prompts::get("final"),
+        crate::agent::prompts::get("retry-short"),
+        crate::agent::prompts::get("retry-tool"),
     ]
     .contains(&text)
 }
@@ -69,11 +67,17 @@ pub(crate) fn budget_notice(budget: Option<usize>, used: usize) -> String {
     };
     let left = max.saturating_sub(used);
     if left == 0 {
-        format!("[budget: 0 of {max} tool calls left; reply with your final summary only]")
+        crate::agent::prompts::get("exhausted")
+            .replace("{left}", &left.to_string())
+            .replace("{max}", &max.to_string())
     } else if left <= 3 {
-        format!("[budget: only {left} of {max} tool calls left; wrap up and produce your final summary]")
+        crate::agent::prompts::get("low")
+            .replace("{left}", &left.to_string())
+            .replace("{max}", &max.to_string())
     } else {
-        format!("[budget: {left} of {max} tool calls left]")
+        crate::agent::prompts::get("remaining")
+            .replace("{left}", &left.to_string())
+            .replace("{max}", &max.to_string())
     }
 }
 

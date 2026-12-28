@@ -218,8 +218,7 @@ impl History {
         &mut self,
         system: &config::AgentPrompt,
     ) -> Result<bool, StoreError> {
-        let unchanged =
-            |head: &str| !head.starts_with(config::AGENT_INTRO) || system.same_policy(head);
+        let unchanged = |head: &str| system.same_policy(head);
         if let Some(origin) = &self.origin {
             let mut cursor = origin.records();
             if !cursor.advance()? {

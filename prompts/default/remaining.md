@@ -1,0 +1,1 @@
+[budget: {left} of {max} tool calls left]

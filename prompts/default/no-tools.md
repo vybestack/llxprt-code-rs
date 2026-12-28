@@ -1,0 +1,1 @@
+Tools are disabled for this discussion; answer from the conversation only and do not call any tool.

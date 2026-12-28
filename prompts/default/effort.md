@@ -1,0 +1,1 @@
+reasoning effort requested by profile (prompt note only): {s}
