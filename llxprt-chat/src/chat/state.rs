@@ -240,6 +240,7 @@ pub enum Effect {
     SafePaste,
     Suspend,
     Redraw,
+    Language(String),
     RenameChat {
         session_id: String,
         label: String,

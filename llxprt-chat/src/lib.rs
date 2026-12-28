@@ -3,6 +3,7 @@ pub mod chat;
 pub mod driver;
 pub mod history;
 pub mod host;
+pub mod i18n;
 pub mod probe;
 pub mod reader;
 pub mod screen;

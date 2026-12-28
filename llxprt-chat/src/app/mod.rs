@@ -56,10 +56,15 @@ pub struct App {
 impl App {
     pub fn new(
         launch: LaunchArgs,
-        registry: Registry,
+        mut registry: Registry,
         mut state: AppState,
         probes: Probes,
     ) -> Self {
+        if let Ok(store) = catalog::prefs_store() {
+            if let Ok((prefs, _)) = store.read() {
+                llxprt_chat::i18n::select(&prefs.language, &mut registry);
+            }
+        }
         state.bindings = launch.bindings.clone();
         state.copy_route = launch.copy_route;
         state.chat.mouse_capture = launch.mouse;
@@ -196,6 +201,19 @@ impl App {
             Effect::LoadPage(request) => self.load_page(request),
             Effect::OpenLink(link) => self.open_link(&link),
             Effect::LoadSessions { generation } => self.load_sessions(generation),
+            Effect::Language(code) => {
+                let result = catalog::prefs_store().and_then(|store| {
+                    let (mut prefs, revision) = store.read().map_err(|e| e.to_string())?;
+                    prefs.language.clone_from(&code);
+                    store.write(prefs, revision).map_err(|e| e.to_string())
+                });
+                match result {
+                    Ok(_) => llxprt_chat::i18n::select(&code, &mut self.registry),
+                    Err(e) => {
+                        self.reduce(Action::SetError(e));
+                    }
+                }
+            }
             Effect::RenameChat { session_id, label } => self.rename_chat(&session_id, &label),
             Effect::LoadProviders { generation } => self.load_providers(generation),
             Effect::LoadAuthentication { generation } => self.load_authentication(generation),

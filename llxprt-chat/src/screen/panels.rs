@@ -41,7 +41,13 @@ fn palette(grid: &mut Grid, area: Rect, state: &mut AppState, registry: &Registr
     let selected = state.chat.palette_selected;
     let count = actions.len();
     let pos = format!("{}/{}", (selected + 1).min(count), count);
-    grid.draw_text(area.x, area.y, "Find an action", theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y,
+        crate::i18n::text("search"),
+        theme.accent(),
+        area.width,
+    );
     if area.width >= 16 + text_width(&pos) {
         grid.draw_text(
             area.right() - text_width(&pos),
@@ -67,7 +73,13 @@ fn palette(grid: &mut Grid, area: Rect, state: &mut AppState, registry: &Registr
     grid.cursor_visible = true;
     let capacity = usize::from(area.height.saturating_sub(2));
     if count == 0 {
-        grid.draw_text(area.x, area.y + 2, "(no matches)", theme.dim(), area.width);
+        grid.draw_text(
+            area.x,
+            area.y + 2,
+            crate::i18n::text("empty"),
+            theme.dim(),
+            area.width,
+        );
         return;
     }
 
@@ -162,13 +174,24 @@ fn wrap_picker_row(text: &str, width: u16) -> Vec<String> {
     lines
 }
 
+fn localized_title(title: &str) -> &str {
+    use crate::i18n::text;
+    match title {
+        "Sessions" => text("action.sessions"),
+        "Profiles" => text("action.profiles"),
+        "Authentication" => text("action.authentication"),
+        "Providers" => text("providers"),
+        "Rename chat" => text("action.rename-chat"),
+        _ => title,
+    }
+}
 fn picker_header(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
     let theme = &state.theme;
     let picker = &state.chat.picker;
     let (heading, prompt) = if title == "Tools" {
-        ("Tools · ↑/↓ choose · Enter apply", "Filter: ")
+        (crate::i18n::text("tools"), crate::i18n::text("filter"))
     } else {
-        (title, "> ")
+        (localized_title(title), "> ")
     };
     grid.draw_text(area.x, area.y, heading, theme.accent(), area.width);
     grid.draw_text(
@@ -198,7 +221,7 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
             crate::chat::device::Phase::Waiting(Some(code)) => [
                 "https://auth.openai.com/codex/device",
                 &format!("enter code {}", code.0),
-                "Esc cancels. Limit: 15 minutes.",
+                crate::i18n::text("timer"),
             ]
             .iter()
             .flat_map(|line| wrap_picker_row(line, area.width))
@@ -259,13 +282,13 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
         && picker.error.is_none()
     {
         let message = if !picker.query.is_empty() {
-            "(no matches)"
+            crate::i18n::text("empty")
         } else {
             match title {
-                "Providers" => "No saved connections. Use New connection.",
-                "Sessions" => "No saved sessions. Start a new chat.",
-                "Profiles" => "No saved profiles. Use Configure model.",
-                _ => "(no entries)",
+                "Providers" => crate::i18n::text("connections"),
+                "Sessions" => crate::i18n::text("sessions"),
+                "Profiles" => crate::i18n::text("profiles"),
+                _ => crate::i18n::text("none"),
             }
         };
         grid.draw_text(area.x, body_y, message, theme.dim(), area.width);
@@ -283,7 +306,7 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
         grid.draw_text(
             area.x,
             area.bottom() - 1,
-            "Loading...",
+            crate::i18n::text("wait"),
             theme.dim(),
             area.width,
         );
@@ -296,7 +319,7 @@ fn confirmation(grid: &mut Grid, area: Rect, state: &AppState, message: &str) {
     grid.draw_text(
         area.x,
         area.y + 1,
-        "Enter: confirm   Esc: cancel",
+        crate::i18n::text("confirm"),
         theme.dim(),
         area.width,
     );
@@ -306,7 +329,13 @@ fn confirmation(grid: &mut Grid, area: Rect, state: &AppState, message: &str) {
 
 fn form(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
     let theme = &state.theme;
-    grid.draw_text(area.x, area.y, title, theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y,
+        localized_title(title),
+        theme.accent(),
+        area.width,
+    );
     if let Some(form) = &state.chat.form {
         for (i, f) in form.fields.iter().enumerate() {
             let y = area.y + 1 + i as u16;
@@ -326,7 +355,7 @@ fn form(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
     grid.draw_text(
         area.x,
         hint_y,
-        "Enter save  Ctrl+T use locally  Esc close",
+        crate::i18n::text("save"),
         theme.dim(),
         area.width,
     );
@@ -357,7 +386,13 @@ fn select_view(grid: &mut Grid, state: &AppState, text: &str, note: &str, offset
 
 fn pastes(grid: &mut Grid, area: Rect, state: &AppState) {
     let theme = &state.theme;
-    grid.draw_text(area.x, area.y, "Pastes", theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y,
+        crate::i18n::text("pastes"),
+        theme.accent(),
+        area.width,
+    );
     for (i, block) in state.chat.editor.paste_blocks.iter().enumerate() {
         let y = area.y + 1 + i as u16;
         if y >= area.bottom() {
@@ -381,7 +416,7 @@ fn pastes(grid: &mut Grid, area: Rect, state: &AppState) {
         grid.draw_text(
             area.x,
             area.y + 1,
-            "(no pasted blocks)",
+            crate::i18n::text("no-paste"),
             theme.dim(),
             area.width,
         );
@@ -390,7 +425,13 @@ fn pastes(grid: &mut Grid, area: Rect, state: &AppState) {
 
 fn recall(grid: &mut Grid, area: Rect, state: &AppState) {
     let theme = &state.theme;
-    grid.draw_text(area.x, area.y, "Last prompt", theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y,
+        crate::i18n::text("last"),
+        theme.accent(),
+        area.width,
+    );
     match &state.chat.last_prompt {
         Some(prompt) => {
             grid.draw_text(
@@ -403,7 +444,7 @@ fn recall(grid: &mut Grid, area: Rect, state: &AppState) {
             grid.draw_text(
                 area.x,
                 area.y + 2,
-                "Enter: insert at caret   Esc: close",
+                crate::i18n::text("insert"),
                 theme.dim(),
                 area.width,
             );
@@ -412,7 +453,7 @@ fn recall(grid: &mut Grid, area: Rect, state: &AppState) {
             grid.draw_text(
                 area.x,
                 area.y + 1,
-                "(no prompt yet)",
+                crate::i18n::text("no-last"),
                 theme.dim(),
                 area.width,
             );
@@ -422,7 +463,13 @@ fn recall(grid: &mut Grid, area: Rect, state: &AppState) {
 
 fn open_link(grid: &mut Grid, area: Rect, state: &AppState, link: &Link, open_focused: bool) {
     let theme = &state.theme;
-    grid.draw_text(area.x, area.y, "Open link?", theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y,
+        crate::i18n::text("link"),
+        theme.accent(),
+        area.width,
+    );
     let url = link.as_str();
     let columns = usize::from(area.width.max(1));
     let mut y = area.y + 1;
@@ -433,7 +480,10 @@ fn open_link(grid: &mut Grid, area: Rect, state: &AppState, link: &Link, open_fo
         y += 1;
     }
     let mut x = area.x;
-    for (label, focused) in [("Cancel", !open_focused), ("Open", open_focused)] {
+    for (label, focused) in [
+        (crate::i18n::text("cancel"), !open_focused),
+        (crate::i18n::text("open"), open_focused),
+    ] {
         let (label, style) = if focused {
             (format!("[{label}]"), theme.selection_text())
         } else {
