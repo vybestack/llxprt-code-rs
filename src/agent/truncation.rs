@@ -15,13 +15,6 @@
 use super::*;
 use serdes_ai::core::FinishReason;
 
-/// Terse reminder appended for the single re-issue: the discarded reply was cut by the
-/// output cap, so the replacement must stay short and act.
-pub(super) const NUDGE: &str =
-    "Your previous reply hit the maxOutputTokens cap and was discarded. \
-                     Reply again, much shorter: no preamble and no restating of the plan; \
-                     call a tool, or give the final summary.";
-
 /// Whether a completion was cut off by the output-token cap.
 pub fn is_output_truncation(result: &LlmResult) -> bool {
     matches!(result.finish_reason.as_ref(), Some(FinishReason::Length))
@@ -38,7 +31,7 @@ pub fn retryable(rounds: &[RoundRecord], result: &LlmResult) -> bool {
 /// the budget notices), so the nudge is one more request part rather than a history
 /// mutation: the truncated completion itself is never replayed as an assistant part.
 fn nudge_request() -> serdes_ai::core::ModelRequest {
-    user_request(NUDGE)
+    user_request(crate::agent::prompts::get("retry-short"))
 }
 
 impl super::Turn<'_> {

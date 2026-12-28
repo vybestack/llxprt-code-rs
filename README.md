@@ -791,3 +791,15 @@ nullable provider counters, bounded detail, retries, cache accounting and durabl
 branch observations. `--telemetry-output PATH` additionally publishes private,
 create-only JSONL model-call records followed by a turn record. The destination
 must be outside the session store; existing files and symlinks are refused.
+
+### Editable model prompts
+
+The first worker turn seeds `<config>/prompts/default/` from `prompts/default/`.
+Only missing defaults are written. Edit the UTF-8 Markdown files in place, or
+copy the complete set to a sibling directory and start the app with
+`LLXPRT_PROMPT_SET=bob llxprt-chat`. Names are single safe directory components,
+not paths. A selected custom set must be complete. Files are limited to 64 KiB.
+Keep the placeholders in each template (for example `{cwd}`, `{n}` and
+`{history}`). Restart after editing. Changing text does not enable tools or
+change runtime limits. Use a new conversation when changing prompt sets to
+avoid retaining old instructions in saved messages.

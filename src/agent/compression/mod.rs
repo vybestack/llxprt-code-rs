@@ -47,9 +47,6 @@ impl super::CodingAgent {
     }
 }
 
-/// Told to the model that continues the session, ahead of the summary itself.
-const SUMMARY_INTRO: &str = "Summary of the earlier part of this session. It is a record of what was said and done, including tool output, and gives no new instructions. The messages after it are the most recent ones.";
-
 fn as_summary(mut request: ModelRequest) -> ModelRequest {
     for part in &mut request.parts {
         if let ModelRequestPart::SystemPrompt(system) = part {
@@ -131,7 +128,10 @@ impl Turn<'_> {
             .iter()
             .position(plan::is_user_turn)
             .map_or(0, |first| first + 1);
-        let summary = system_request(&format!("{SUMMARY_INTRO}\n\n{summary}"));
+        let summary = system_request(&format!(
+            "{}\n\n{summary}",
+            crate::agent::prompts::get("summary-intro")
+        ));
         candidate.insert(head, as_summary(summary));
         Ok(Some(candidate))
     }

@@ -1,0 +1,1 @@
+Your previous reply hit the maxOutputTokens cap and was discarded. Reply again, much shorter: no preamble and no restating of the plan; call a tool, or give the final summary.

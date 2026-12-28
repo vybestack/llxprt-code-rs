@@ -53,6 +53,8 @@ fn run_inner(
     *guard = RunGuard::default();
     let config_home = crate::config::ConfigHomeRoot::discover()
         .map_err(|error| AppError::new(Code::Config, "config-home", error))?;
+    crate::agent::prompts::initialize(config_home.as_path())
+        .map_err(|error| AppError::new(Code::Config, "prompt-set", error))?;
     let session_id = resolve_session_id(&args)?;
     let cwd = resolve_cwd(&args)?;
     // Lock an existing generation before stdin or provider setup. New sessions

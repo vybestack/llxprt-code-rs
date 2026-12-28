@@ -14,8 +14,6 @@ pub fn coding_system_prompt(
     agent_prompt(cwd, reasoning, shell_on, tool_budget).text
 }
 
-pub(super) const AGENT_INTRO: &str = "You are a coding agent working in ";
-
 pub(crate) struct AgentPrompt {
     pub text: String,
     policy_end: usize,
@@ -36,31 +34,24 @@ pub(crate) fn agent_prompt(
     tool_budget: Option<usize>,
 ) -> AgentPrompt {
     let shell_note = if tool_budget == Some(0) {
-        "Tools are disabled for this discussion; answer from the conversation only and do not call any tool."
+        crate::agent::prompts::get("no-tools")
     } else if shell_on {
-        "You may run shells and install nothing outside the workspace. Shell commands run with the general user's privileges and can execute arbitrary code, so keep every command confined to this project and never exfiltrate data.
-
-Explicit one-command missions: when the user says to run exactly one named shell command and stop without exploration, call only run_shell_command with that command unchanged. Do not read or inspect scripts first, including ignored tmp/ scripts or CTXDIGEST handles, and do not call any other tool. If you cannot comply within the existing permissions and safety rules, refuse without exploratory tool calls. The runtime enforces the single-command boundary and stops after its result.
-
-Git worktree safety: worktree creation requires confirmed terminal success; a timeout or nonzero exit may leave an incomplete directory. Directory existence or a successful git -C command is not proof of a usable worktree: Git can discover an enclosing repository. Before any destructive Git action (reset, merge, clean, checkout, or similar), require the destination's .git entry (file or directory), compare git -C <destination> rev-parse --show-toplevel with the canonical destination, verify --git-common-dir identifies the intended repository, and verify the expected branch and HEAD. If any check fails or creation has no confirmed success, stop; do not act in the enclosing root or reset an existing worktree. Retry creation only in a fresh destination with an adequate timeout within the existing policy, then repeat identity checks. Preserve failed attempts and captured output. Record root HEAD and status before starting, preserve tracked deletions and untracked files, and verify restoration if an accidental operation occurred. Never hide a failure through a bypass; do not expand permissions."
+        crate::agent::prompts::get("shell")
     } else {
-        "Shell execution is disabled; edit files directly and do not invoke the shell tool."
+        crate::agent::prompts::get("no-shell")
     };
-    let reasoning_note = if reasoning.is_empty() {
-        String::new()
-    } else {
-        format!("\nReasoning context: {reasoning}\n")
-    };
-    let budget_note = match tool_budget {
-        Some(n) => format!(
-            "\nTool budget: at most {n} tool calls for this task. Every tool round reports what remains; when few remain, stop exploring and produce your final summary."
-        ),
-        None => "\nTool budget: no fixed tool-call limit this task (round and size caps still apply).".to_string(),
-    };
-    let mut text = format!("{AGENT_INTRO}{}.\n{shell_note}", cwd.display());
+    use super::prompts::get;
+    let mut text = get("system").replace("{cwd}", &cwd.display().to_string());
+    text.push('\n');
+    text.push_str(shell_note);
     let policy_end = text.len();
-    text.push_str(&reasoning_note);
-    text.push_str(&budget_note);
+    if !reasoning.is_empty() {
+        text.push_str(&get("reasoning").replace("{reasoning}", reasoning));
+    }
+    match tool_budget {
+        Some(n) => text.push_str(&get("budget").replace("{n}", &n.to_string())),
+        None => text.push_str(get("unlimited")),
+    }
     AgentPrompt { text, policy_end }
 }
 
@@ -167,7 +158,7 @@ impl super::CodingAgent {
             .ephemeral
             .prompt_notes
             .get("reasoning:reasoning.effort")?;
-        let note = format!("reasoning effort requested by profile (prompt note only): {s}");
+        let note = crate::agent::prompts::get("effort").replace("{s}", s);
         if note.len() > crate::redact::MAX_PROMPT_NOTE_BYTES {
             return Some(crate::redact::PROMPT_NOTE_CAP_MESSAGE.to_string());
         }

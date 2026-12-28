@@ -188,6 +188,7 @@ use helpers::{
     tool_call_record,
 };
 mod config;
+pub(crate) mod prompts;
 pub(crate) use config::agent_prompt;
 pub use config::{coding_system_prompt, round_limit_message};
 
