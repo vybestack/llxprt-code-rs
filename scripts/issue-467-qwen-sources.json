@@ -1,0 +1,29 @@
+{
+  "source_root": "tmp/llxprt-evidence/issue467/restart-c264db00/overflow",
+  "sources": [
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"original-direct","workload":"no-tool","where":{"sample":0,"mode":"original-direct","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"extracted-direct","workload":"no-tool","where":{"sample":0,"mode":"extracted-direct","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"docker","workload":"no-tool","where":{"sample":0,"mode":"docker","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"docker","workload":"five-tool","where":{"sample":0,"mode":"docker","workload":"five-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"podman","workload":"no-tool","where":{"sample":0,"mode":"podman","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"podman","workload":"five-tool","where":{"sample":0,"mode":"podman","workload":"five-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"original-direct","workload":"no-tool","where":{"sample":1,"mode":"original-direct","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"extracted-direct","workload":"no-tool","where":{"sample":1,"mode":"extracted-direct","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"docker","workload":"no-tool","where":{"sample":1,"mode":"docker","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"docker","workload":"five-tool","where":{"sample":1,"mode":"docker","workload":"five-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"podman","workload":"no-tool","where":{"sample":1,"mode":"podman","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"podman","workload":"five-tool","where":{"sample":1,"mode":"podman","workload":"five-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"original-direct","workload":"no-tool","where":{"sample":2,"mode":"original-direct","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"extracted-direct","workload":"no-tool","where":{"sample":2,"mode":"extracted-direct","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"docker","workload":"no-tool","where":{"sample":2,"mode":"docker","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"docker","workload":"five-tool","where":{"sample":2,"mode":"docker","workload":"five-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"podman","workload":"no-tool","where":{"sample":2,"mode":"podman","workload":"no-tool"}},
+    {"path":"paired/samples.jsonl","cohort":"paired-container","mode":"podman","workload":"five-tool","where":{"sample":2,"mode":"podman","workload":"five-tool"}},
+    {"path":"sandbox-dyld/direct-child-signal-validated-shell-20261228-real-warmups/sample-0-original.json","cohort":"sandbox-real-warmups","mode":"sandbox-original","workload":"five-tool"},
+    {"path":"sandbox-dyld/direct-child-signal-validated-shell-20261228-real-warmups/sample-0-extracted.json","cohort":"sandbox-real-warmups","mode":"sandbox-extracted","workload":"five-tool"},
+    {"path":"sandbox-dyld/direct-child-signal-validated-shell-20261228-real-warmups/sample-1-original.json","cohort":"sandbox-real-warmups","mode":"sandbox-original","workload":"five-tool"},
+    {"path":"sandbox-dyld/direct-child-signal-validated-shell-20261228-real-warmups/sample-1-extracted.json","cohort":"sandbox-real-warmups","mode":"sandbox-extracted","workload":"five-tool"},
+    {"path":"sandbox-dyld/continuation-sample-3-results-58236983cf/sample-2-original.json","cohort":"sandbox-continuation","mode":"sandbox-original","workload":"five-tool"},
+    {"path":"sandbox-dyld/continuation-sample-3-results-58236983cf/sample-2-extracted.json","cohort":"sandbox-continuation","mode":"sandbox-extracted","workload":"five-tool"}
+  ]
+}

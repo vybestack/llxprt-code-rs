@@ -76,6 +76,8 @@ pub fn verify_terminated(
                 "runtime identity changed or exec remains pending",
             ));
         }
+        verify_no_pending_execs(runtime, record, &inspect)
+            .map_err(|_| unconfirmed("runtime exec state is malformed or pending"))?;
         let out = runtime
             .run(&["top", &record.container_id])
             .map_err(|_| unconfirmed("runtime top failed"))?;
@@ -89,6 +91,89 @@ pub fn verify_terminated(
     }
 }
 
+/// Reject pending exec sessions. Podman retains completed session IDs in
+/// `ExecIDs`, so those IDs are accepted only when `top` confirms no exec
+/// process remains in the container.
+pub(crate) fn verify_no_pending_execs(
+    runtime: &dyn crate::runtime::Runtime,
+    record: &Record,
+    inspect: &str,
+) -> Result<(), String> {
+    let unconfirmed = || {
+        format!(
+            "container-quarantined: exec state is malformed or pending in container {}",
+            record.container_id
+        )
+    };
+    let parsed: serde_json::Value = serde_json::from_str(inspect).map_err(|_| unconfirmed())?;
+    let container = parsed
+        .as_array()
+        .and_then(|items| items.first())
+        .ok_or_else(unconfirmed)?;
+    let ids = parse_exec_ids(container.get("ExecIDs"), &record.runtime).ok_or_else(unconfirmed)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if record.runtime != "podman" {
+        return Err(unconfirmed());
+    }
+    let top = runtime
+        .run(&["top", &record.container_id])
+        .map_err(|_| unconfirmed())?;
+    if only_idle_init(&String::from_utf8_lossy(&top.stdout)) {
+        Ok(())
+    } else {
+        Err(unconfirmed())
+    }
+}
+
+/// A stopped container with an observed zero init PID proves that no exec
+/// process can remain. Its retained Podman IDs are historical; Docker IDs
+/// are not treated that way because Docker does not retain completed IDs.
+pub(crate) fn verify_stopped_execs(record: &Record, inspect: &str) -> Result<(), String> {
+    let unconfirmed = || {
+        format!(
+            "container-quarantined: stopped exec state is malformed or inconclusive in container {}",
+            record.container_id
+        )
+    };
+    let parsed: serde_json::Value = serde_json::from_str(inspect).map_err(|_| unconfirmed())?;
+    let container = parsed
+        .as_array()
+        .and_then(|items| items.first())
+        .ok_or_else(unconfirmed)?;
+    if container["Id"].as_str() != Some(&record.container_id)
+        || container["State"]["Running"].as_bool() != Some(false)
+        || container["State"]["Pid"].as_u64() != Some(0)
+        || container["State"]["Restarting"].as_bool() != Some(false)
+    {
+        return Err(unconfirmed());
+    }
+    let ids = parse_exec_ids(container.get("ExecIDs"), &record.runtime).ok_or_else(unconfirmed)?;
+    if record.runtime == "docker" && !ids.is_empty() {
+        return Err(unconfirmed());
+    }
+    Ok(())
+}
+
+fn parse_exec_ids<'a>(
+    exec_ids: Option<&'a serde_json::Value>,
+    runtime: &str,
+) -> Option<Vec<&'a str>> {
+    let exec_ids = exec_ids?;
+    if exec_ids.is_null() && runtime == "docker" {
+        return Some(Vec::new());
+    }
+    let ids = exec_ids.as_array()?;
+    if ids.iter().any(|id| {
+        !id.as_str()
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    }) {
+        return None;
+    }
+    ids.iter().map(serde_json::Value::as_str).collect()
+}
+
 fn same_running_container(inspect: &str, expected_id: &str) -> bool {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(inspect) else {
         return false;
@@ -98,9 +183,6 @@ fn same_running_container(inspect: &str, expected_id: &str) -> bool {
     };
     container["Id"].as_str() == Some(expected_id)
         && container["State"]["Running"].as_bool() == Some(true)
-        && container.get("ExecIDs").is_none_or(|exec_ids| {
-            exec_ids.is_null() || exec_ids.as_array().is_some_and(Vec::is_empty)
-        })
 }
 
 /// Docker and Podman differ in columns, but both name `PID` and `PPID` and
@@ -146,6 +228,88 @@ mod tests {
         assert_eq!(wait_bounded(&mut child, Duration::from_secs(5)), Some(0));
     }
 
+    fn record(runtime: &str) -> Record {
+        Record {
+            version: 1,
+            name: "test".into(),
+            generation: "generation-1".into(),
+            runtime: runtime.into(),
+            endpoint: "local".into(),
+            container_id: "container-1".into(),
+            container_name: "test".into(),
+            image_ref: "image:tag".into(),
+            image_digest: "sha256:image".into(),
+            worker_build: "build".into(),
+            protocol: crate::PROTOCOL_VERSION,
+            layers: Vec::new(),
+            mounts: Vec::new(),
+            grants: Vec::new(),
+            env: Default::default(),
+            network: "off".into(),
+            gpu: None,
+            limits: crate::Limits::default(),
+            created_at: "now".into(),
+            volume_stamps: Default::default(),
+            partial: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn docker_null_exec_ids_are_empty_but_malformed_values_are_rejected() {
+        let null = serde_json::Value::Null;
+        assert_eq!(parse_exec_ids(None, "docker"), None);
+        assert_eq!(parse_exec_ids(Some(&null), "docker"), Some(Vec::new()));
+        assert_eq!(parse_exec_ids(Some(&null), "podman"), None);
+        for malformed in [serde_json::json!({}), serde_json::json!(["unfinished"])] {
+            assert_eq!(parse_exec_ids(Some(&malformed), "docker"), None);
+        }
+        let valid_id =
+            serde_json::json!(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
+        assert!(parse_exec_ids(Some(&valid_id), "docker").is_some());
+    }
+
+    #[test]
+    fn stopped_exec_evidence_accepts_historical_podman_ids_only() {
+        let podman = record("podman");
+        let historical = serde_json::json!([{
+            "Id": "container-1",
+            "State": {"Running": false, "Pid": 0, "Restarting": false},
+            "ExecIDs": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        }])
+        .to_string();
+        assert!(verify_stopped_execs(&podman, &historical).is_ok());
+
+        let docker = record("docker");
+        let null_exec_ids = serde_json::json!([{
+            "Id": "container-1",
+            "State": {"Running": false, "Pid": 0, "Restarting": false},
+            "ExecIDs": null
+        }])
+        .to_string();
+        assert!(verify_stopped_execs(&docker, &null_exec_ids).is_ok());
+        let docker_exec_id = serde_json::json!([{
+            "Id": "container-1",
+            "State": {"Running": false, "Pid": 0, "Restarting": false},
+            "ExecIDs": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        }])
+        .to_string();
+        assert!(verify_stopped_execs(&docker, &docker_exec_id).is_err());
+        let malformed = historical.replace(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "not-an-id",
+        );
+        assert!(verify_stopped_execs(&podman, &malformed).is_err());
+        let inconclusive = historical.replace("\"Pid\":0", "\"Pid\":1");
+        assert!(verify_stopped_execs(&podman, &inconclusive).is_err());
+        let missing_exec_ids = serde_json::json!([{
+            "Id": "container-1",
+            "State": {"Running": false, "Pid": 0, "Restarting": false}
+        }])
+        .to_string();
+        assert!(verify_stopped_execs(&podman, &missing_exec_ids).is_err());
+        assert!(verify_stopped_execs(&docker, &missing_exec_ids).is_err());
+    }
+
     #[test]
     fn wait_bounded_times_out_on_live_child() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
@@ -188,7 +352,7 @@ mod close_evidence_tests {
     use super::*;
 
     #[test]
-    fn runtime_close_evidence_rejects_identity_drift_and_pending_execs() {
+    fn runtime_close_evidence_uses_process_inventory_not_exec_session_cache() {
         let expected = "container-1";
         assert!(same_running_container(
             r#"[{"Id":"container-1","State":{"Running":true},"ExecIDs":[]}]"#,
@@ -210,11 +374,11 @@ mod close_evidence_tests {
             r#"[{"Id":"container-1","State":{"Running":false},"ExecIDs":[]}]"#,
             expected
         ));
-        assert!(!same_running_container(
-            r#"[{"Id":"container-1","State":{"Running":true},"ExecIDs":["exec-1"]}]"#,
+        assert!(same_running_container(
+            r#"[{"Id":"container-1","State":{"Running":true},"ExecIDs":["finished-exec"]}]"#,
             expected
         ));
-        assert!(!same_running_container(
+        assert!(same_running_container(
             r#"[{"Id":"container-1","State":{"Running":true},"ExecIDs":{}}]"#,
             expected
         ));

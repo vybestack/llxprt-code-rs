@@ -7,6 +7,7 @@
 //! point `LLXPRT_WORKER_BIN` at a Linux worker and set
 //! `LLXPRT_AGENT_DOCKER_TESTS=1` or `LLXPRT_AGENT_PODMAN_TESTS=1`.
 
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -80,6 +81,16 @@ fn a_bound_session_refuses_another_mode_name_or_generation() {
         let path = registry.join(format!("{name}.json"));
         std::fs::write(&path, record.to_string()).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let lease = registry.join(format!("{name}.lease"));
+        if lease.exists() {
+            return;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(lease)
+            .unwrap();
     };
     register("first", "gen-1");
     register("second", "gen-1");

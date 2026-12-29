@@ -327,4 +327,6 @@ fn attach_journey(runtime: &str) {
     drop(lease);
     manage_ok(&env.registry, &["stop", &env.name]);
     assert!(!marker.exists(), "a verified stop clears quarantine");
+    manage_ok(&env.registry, &["clean", &env.name]);
+    manage_ok(&env.registry, &["clean", &env.name, "--yes"]);
 }

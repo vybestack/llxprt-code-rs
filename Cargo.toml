@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tools", "crates/tool-wire", "crates/worker", "crates/env"]
+members = ["crates/tools", "crates/tool-wire", "crates/worker", "crates/env", "crates/env-primitives"]
 # llxprt-chat and xtask keep their own lockfiles and are driven through `--manifest-path`.
 exclude = [
     "llxprt-chat",
@@ -65,6 +65,7 @@ path = "src/bin/llxprt-context-eval.rs"
 tempfile = "3"
 llxprt-tools = { path = "crates/tools" }
 llxprt-tool-wire = { path = "crates/tool-wire" }
+llxprt-env-primitives = { path = "crates/env-primitives" }
 # Phase 2 encrypted vault (issue #39): already in the locked tree; promoting the dev entry
 # adds no new package, only root membership in Cargo.lock.
 aes-gcm = "0.10"

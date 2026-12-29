@@ -1,9 +1,9 @@
 //! Production-source discovery, per-file and per-function measurement.
 //!
-//! The production set is exactly the root crate's `src/` tree (`src/**/*.rs`), which
-//! includes every binary under `src/bin/*`. `tests/`, `xtask/`, and `vendor/` live
-//! outside that set by construction: discovery only walks `root/src`. There are no allow-lists,
-//! baselines, or suppressions, and a syntax error in a production file is a fatal gate error.
+//! The production set is the root crate's `src/` tree plus every crate source tree under
+//! `crates/*/src/`. `tests/`, `xtask/`, and `vendor/` live outside that set by construction.
+//! There are no allow-lists, baselines, or suppressions, and a syntax error in a production file
+//! is a fatal gate error.
 //!
 //! Each function (free `fn` — including `async`/`unsafe`/`extern` with a body —
 //! `impl` method, trait method with a default body, and nested `fn`) is measured against its
@@ -49,11 +49,46 @@ pub struct FileReport {
     pub functions: Vec<FunctionReport>,
 }
 
-/// Deterministic, sorted list of production sources: every `*.rs` under `root/src`.
+/// Deterministic, sorted list of production sources in the root crate and workspace crates.
 pub fn find_production_sources(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut source_roots = vec![root.join("src")];
+    let crates_root = root.join("crates");
+    if crates_root.exists() {
+        let entries = fs::read_dir(&crates_root)
+            .map_err(|error| format!("read crate directory {}: {error}", crates_root.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!("read crate entry in {}: {error}", crates_root.display())
+            })?;
+            let crate_dir = entry.path();
+            if entry
+                .file_type()
+                .map_err(|error| format!("read crate type {}: {error}", crate_dir.display()))?
+                .is_dir()
+                && crate_dir.join("Cargo.toml").is_file()
+            {
+                source_roots.push(crate_dir.join("src"));
+            }
+        }
+    }
+
     let mut found = Vec::new();
-    let source_root = root.join("src");
-    let source_type = fs::symlink_metadata(&source_root)
+    source_roots.sort();
+    for source_root in source_roots {
+        collect_source_root(&source_root, &mut found)?;
+    }
+    found.sort();
+    if found.is_empty() {
+        return Err(format!(
+            "no production Rust sources found under {}",
+            root.display()
+        ));
+    }
+    Ok(found)
+}
+
+fn collect_source_root(source_root: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
+    let source_type = fs::symlink_metadata(source_root)
         .map_err(|error| format!("read source directory {}: {error}", source_root.display()))?
         .file_type();
     if source_type.is_symlink() {
@@ -68,7 +103,7 @@ pub fn find_production_sources(root: &Path) -> Result<Vec<PathBuf>, String> {
             source_root.display()
         ));
     }
-    let mut stack = vec![source_root];
+    let mut stack = vec![source_root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let mut entries = fs::read_dir(&dir)
             .map_err(|error| format!("read source directory {}: {error}", dir.display()))?
@@ -98,14 +133,7 @@ pub fn find_production_sources(root: &Path) -> Result<Vec<PathBuf>, String> {
             }
         }
     }
-    found.sort();
-    if found.is_empty() {
-        return Err(format!(
-            "no production Rust sources found under {}",
-            root.join("src").display()
-        ));
-    }
-    Ok(found)
+    Ok(())
 }
 
 /// The 1-based inclusive span `[lo, hi]` covered by the item's own tokens.
@@ -619,12 +647,26 @@ mod tests {
         let root = std::env::temp_dir().join(format!("llxprt-xtask-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src/bin")).unwrap();
+        fs::create_dir_all(root.join("crates/new-crate/src/nested")).unwrap();
         fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("crates/new-crate/Cargo.toml"),
+            "[package]\nname = \"new-crate\"\n",
+        )
+        .unwrap();
         fs::write(root.join("src/lib.rs"), "fn ok() {}\n").unwrap();
         fs::write(root.join("src/bin/b.rs"), "fn broken( {\n").unwrap();
+        fs::write(
+            root.join("crates/new-crate/src/nested/lib.rs"),
+            "fn new_production() {}\n",
+        )
+        .unwrap();
         fs::write(root.join("tests/ignored.rs"), "fn broken( {\n").unwrap();
         let found = find_production_sources(&root).unwrap();
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 3);
+        assert!(found
+            .iter()
+            .any(|path| path.ends_with("crates/new-crate/src/nested/lib.rs")));
         assert!(analyze_all(&root).unwrap_err().contains("parse"));
         fs::write(
             root.join("src/bin/b.rs"),
@@ -658,6 +700,7 @@ mod tests {
         fs::remove_dir_all(&symlink_root).unwrap();
         fs::remove_file(root.join("src/lib.rs")).unwrap();
         fs::remove_file(root.join("src/bin/b.rs")).unwrap();
+        fs::remove_file(root.join("crates/new-crate/src/nested/lib.rs")).unwrap();
         assert!(find_production_sources(&root)
             .unwrap_err()
             .contains("no production Rust sources"));

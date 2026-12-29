@@ -9,7 +9,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::mounts::Mount;
-use crate::{EnvError, TOOLS};
+use crate::EnvError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateRequest {
@@ -94,14 +94,16 @@ pub fn from_config_file(path: &Path) -> Result<CreateRequest, EnvError> {
         gpu: cfg.gpu,
     };
     req.validate()?;
-    if req
-        .mounts
-        .iter()
-        .any(|m| m.dest == "/workspace" && path.starts_with(&m.source))
-    {
-        return Err(EnvError::UnsafePath(
-            "--config must be outside the workspace".into(),
-        ));
+    let resolved_config = std::fs::canonicalize(path)
+        .map_err(|e| EnvError::Usage(format!("--config {}: {e}", path.display())))?;
+    for mount in req.mounts.iter().filter(|m| m.dest == "/workspace") {
+        if let Ok(resolved_workspace) = std::fs::canonicalize(&mount.source) {
+            if resolved_config.starts_with(resolved_workspace) {
+                return Err(EnvError::UnsafePath(
+                    "--config must be outside the workspace".into(),
+                ));
+            }
+        }
     }
     Ok(req)
 }
@@ -144,20 +146,75 @@ pub fn validate_gpu_host(gpu: &str) -> Result<(), EnvError> {
     Ok(())
 }
 
-impl CreateRequest {
-    pub fn validate(&self) -> Result<(), EnvError> {
-        match self.runtime.as_str() {
-            "docker" | "podman" => {}
-            other => {
+fn validate_env_pair(name: &str, value: &str, has_rust: bool) -> Result<(), EnvError> {
+    if value.contains('$') || value.contains('`') || value.contains('\n') {
+        return Err(EnvError::Usage(format!(
+            "env {name} value must be a literal string, no expansion"
+        )));
+    }
+    if name.contains('=') || name.contains('\0') || name.is_empty() {
+        return Err(EnvError::Usage(format!("invalid env name {name:?}")));
+    }
+    match name {
+        "CARGO_BUILD_JOBS" => {
+            if !has_rust {
+                return Err(EnvError::Usage(
+                    "CARGO_BUILD_JOBS requires the rust layer".into(),
+                ));
+            }
+            if value.is_empty()
+                || !value.chars().all(|c| c.is_ascii_digit())
+                || value.parse::<u32>().unwrap_or(0) == 0
+            {
                 return Err(EnvError::Usage(format!(
-                    "runtime {other:?} must be docker or podman"
-                )))
+                    "CARGO_BUILD_JOBS must be a positive decimal, got {value:?}"
+                )));
             }
         }
+        "RUST_BACKTRACE" => {
+            if !has_rust {
+                return Err(EnvError::Usage(
+                    "RUST_BACKTRACE requires the rust layer".into(),
+                ));
+            }
+            if !matches!(value, "0" | "1" | "full") {
+                return Err(EnvError::Usage(format!(
+                    "RUST_BACKTRACE must be 0, 1 or full, got {value:?}"
+                )));
+            }
+        }
+        other => {
+            return Err(EnvError::Usage(format!(
+                "env variable {other} is not configurable"
+            )))
+        }
+    }
+    Ok(())
+}
+
+impl CreateRequest {
+    pub fn validate(&self) -> Result<(), EnvError> {
+        self.validate_runtime()?;
         crate::layers::validate_layers(&self.layers)?;
-        for g in &self.grants {
-            if !TOOLS.contains(&g.as_str()) {
-                return Err(EnvError::Usage(format!("unknown grant {g:?}")));
+        self.validate_grants()?;
+        self.validate_network()?;
+        self.validate_gpu()?;
+        self.validate_env()
+    }
+
+    fn validate_runtime(&self) -> Result<(), EnvError> {
+        match self.runtime.as_str() {
+            "docker" | "podman" => Ok(()),
+            other => Err(EnvError::Usage(format!(
+                "runtime {other:?} must be docker or podman"
+            ))),
+        }
+    }
+
+    fn validate_grants(&self) -> Result<(), EnvError> {
+        for grant in &self.grants {
+            if !llxprt_tools::is_known_tool_name(grant) {
+                return Err(EnvError::Usage(format!("unknown grant {grant:?}")));
             }
         }
         if self
@@ -169,76 +226,40 @@ impl CreateRequest {
         {
             return Err(EnvError::Usage("duplicate grant".into()));
         }
+        Ok(())
+    }
+
+    fn validate_network(&self) -> Result<(), EnvError> {
         match self.network.as_str() {
-            "off" | "on" => {}
-            other => {
-                return Err(EnvError::Usage(format!(
-                    "network {other:?} must be off or on"
-                )))
-            }
+            "off" | "on" => Ok(()),
+            other => Err(EnvError::Usage(format!(
+                "network {other:?} must be off or on"
+            ))),
         }
-        if let Some(gpu) = &self.gpu {
-            if gpu.is_empty()
-                || gpu == "all"
-                || gpu.contains(',')
-                || gpu.contains('*')
-                || gpu.contains('/')
-                || gpu.chars().any(|c| c.is_whitespace())
-            {
-                return Err(EnvError::Usage(format!(
-                    "gpu {gpu:?} must be a single runtime identifier, no wildcards or paths"
-                )));
-            }
-            validate_gpu_host(gpu)?;
+    }
+
+    fn validate_gpu(&self) -> Result<(), EnvError> {
+        let Some(gpu) = &self.gpu else {
+            return Ok(());
+        };
+        if gpu.is_empty()
+            || gpu == "all"
+            || gpu.contains(',')
+            || gpu.contains('*')
+            || gpu.contains('/')
+            || gpu.chars().any(|c| c.is_whitespace())
+        {
+            return Err(EnvError::Usage(format!(
+                "gpu {gpu:?} must be a single runtime identifier, no wildcards or paths"
+            )));
         }
-        let has_rust = self.layers.iter().any(|l| l == "rust");
-        for (k, v) in &self.env {
-            // Literal values only: no shell-style expansion, in either
-            // form. A value containing `$` would let a later guest
-            // shell expand host-looking names if it were ever
-            // re-interpreted, so reject it at the boundary.
-            if v.contains('$') || v.contains('`') || v.contains('\n') {
-                return Err(EnvError::Usage(format!(
-                    "env {k} value must be a literal string, no expansion"
-                )));
-            }
-            if k.contains('=') || k.contains('\0') || k.is_empty() {
-                return Err(EnvError::Usage(format!("invalid env name {k:?}")));
-            }
-            match k.as_str() {
-                "CARGO_BUILD_JOBS" => {
-                    if !has_rust {
-                        return Err(EnvError::Usage(
-                            "CARGO_BUILD_JOBS requires the rust layer".into(),
-                        ));
-                    }
-                    if v.is_empty()
-                        || !v.chars().all(|c| c.is_ascii_digit())
-                        || v.parse::<u32>().unwrap_or(0) == 0
-                    {
-                        return Err(EnvError::Usage(format!(
-                            "CARGO_BUILD_JOBS must be a positive decimal, got {v:?}"
-                        )));
-                    }
-                }
-                "RUST_BACKTRACE" => {
-                    if !has_rust {
-                        return Err(EnvError::Usage(
-                            "RUST_BACKTRACE requires the rust layer".into(),
-                        ));
-                    }
-                    if !matches!(v.as_str(), "0" | "1" | "full") {
-                        return Err(EnvError::Usage(format!(
-                            "RUST_BACKTRACE must be 0, 1 or full, got {v:?}"
-                        )));
-                    }
-                }
-                other => {
-                    return Err(EnvError::Usage(format!(
-                        "env variable {other} is not configurable"
-                    )))
-                }
-            }
+        validate_gpu_host(gpu)
+    }
+
+    fn validate_env(&self) -> Result<(), EnvError> {
+        let has_rust = self.layers.iter().any(|layer| layer == "rust");
+        for (name, value) in &self.env {
+            validate_env_pair(name, value, has_rust)?;
         }
         Ok(())
     }
@@ -251,5 +272,57 @@ impl CreateRequest {
             return Err(EnvError::Usage(format!("--env {raw:?} has an empty part")));
         }
         Ok((k.to_string(), v.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use tempfile::tempdir;
+
+    use super::from_config_file;
+    use crate::EnvError;
+
+    #[test]
+    fn rejects_config_reached_through_symlinked_workspace_ancestor() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let config = workspace.join("config.json");
+        let contents = format!(
+            r#"{{"version":1,"mounts":["{}:/workspace"]}}"#,
+            workspace.display()
+        );
+        std::fs::write(&config, contents).unwrap();
+        let alias = temp.path().join("workspace-alias");
+        symlink(&workspace, &alias).unwrap();
+
+        let result = from_config_file(&alias.join("config.json"));
+
+        let is_expected = match result {
+            Err(EnvError::UnsafePath(message)) => {
+                message == "--config must be outside the workspace"
+            }
+            _ => false,
+        };
+        assert!(is_expected);
+    }
+
+    #[test]
+    fn accepts_config_in_a_legitimate_sibling_path() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        let sibling = temp.path().join("project-config");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let config = sibling.join("config.json");
+        let contents = format!(
+            r#"{{"version":1,"mounts":["{}:/workspace"]}}"#,
+            workspace.display()
+        );
+        std::fs::write(&config, contents).unwrap();
+
+        assert!(from_config_file(&config).is_ok());
     }
 }

@@ -816,6 +816,121 @@ fn worker_backpressures_large_results_until_stalled_consumer_resumes() {
 }
 
 #[test]
+fn worker_cancels_queued_call_before_execution_under_pipe_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("active.pid");
+    let queued_effect = dir.path().join("queued-ran");
+    let mut worker = Worker::spawn(dir.path());
+    let active_id = worker.next_id;
+    let queued_id = active_id + 1;
+    worker.next_id += 2;
+
+    let active_command = format!("echo $$ > '{}'; exec sleep 30", pidfile.display());
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "call", "id": active_id,
+                "name": "run_shell_command", "result_cap": 4096}),
+    )
+    .unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "args", "id": active_id, "seq": 0,
+                "data": serde_json::to_string(&json!({"command": active_command})).unwrap()}),
+    )
+    .unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "end", "id": active_id}),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pidfile.exists() {
+        assert!(Instant::now() < deadline, "active shell did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "call", "id": queued_id,
+                "name": "run_shell_command", "result_cap": 4096}),
+    )
+    .unwrap();
+    let queued_command = format!("echo executed > '{}'", queued_effect.display());
+    let queued_args = serde_json::to_string(&json!({"command": queued_command})).unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "args", "id": queued_id, "seq": 0,
+                "data": queued_args}),
+    )
+    .unwrap();
+    // Fill most of the bounded deferred queue with chunks for this call. This
+    // makes cancellation race with sustained stdin traffic, not an idle pipe.
+    for seq in 1..16 {
+        write_frame(
+            worker.stdin.as_mut().unwrap(),
+            &json!({"v": PROTOCOL_VERSION, "kind": "args", "id": queued_id, "seq": seq,
+                    "data": " ".repeat(60_000)}),
+        )
+        .unwrap();
+    }
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "end", "id": queued_id}),
+    )
+    .unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "cancel", "id": queued_id}),
+    )
+    .unwrap();
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "cancel", "id": active_id}),
+    )
+    .unwrap();
+
+    assert_eq!(
+        read_frame(&mut worker.stdout).unwrap(),
+        json!({"v": PROTOCOL_VERSION, "kind": "cancelled", "id": active_id})
+    );
+    assert_eq!(
+        read_frame(&mut worker.stdout).unwrap(),
+        json!({"v": PROTOCOL_VERSION, "kind": "cancelled", "id": queued_id})
+    );
+    assert!(
+        !queued_effect.exists(),
+        "queued tool executed despite its cancellation"
+    );
+    write_frame(
+        worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "call", "id": queued_id,
+                "name": "read_file", "result_cap": 4096}),
+    )
+    .unwrap();
+    drop(worker.stdin.take());
+    let status = worker
+        .child
+        .wait()
+        .expect("wait for reused deferred id refusal");
+    let mut stderr = String::new();
+    worker
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !status.success(),
+        "cancelled deferred id was accepted again"
+    );
+    assert!(
+        stderr.contains("duplicate sequence"),
+        "unexpected error: {stderr}"
+    );
+}
+
+#[test]
 fn worker_cancellation_kills_active_shell_and_serves_queued_request() {
     let dir = tempfile::tempdir().unwrap();
     seed_note(dir.path());
@@ -943,7 +1058,7 @@ fn direct_and_worker_match_for_all_six_tools_on_success_and_error() {
         ),
         (
             "read_file",
-            json!({"path": "note"}),
+            json!({"path": "note", "max_output_bytes": 1024}),
             "read_file",
             json!({"path": "missing"}),
         ),
@@ -1022,90 +1137,112 @@ fn container_image() -> String {
 
 #[test]
 #[ignore = "requires LLXPRT_TEST_RUNTIME=docker or podman and a Linux image"]
-fn container_worker_reads_note_and_completes_write() {
+fn container_worker_executes_all_tools_without_host_fixture_leakage() {
     let Some(runtime) = runtime_binary() else {
         panic!("set LLXPRT_TEST_RUNTIME=docker|podman for container tests");
     };
-    let dir = tempfile::tempdir().unwrap();
-    seed_note(dir.path());
-    let worker = WORKER;
-    // Copy the worker binary into the workspace so the container can run
-    // the exact artifact the host built (no registry, no image rebuild).
-    let staged = dir.path().join("llxprt-code-rs-tools");
-    std::fs::copy(worker, &staged).expect("stage worker into workspace");
+    // The existing macOS Podman VM shares /private but not external volumes.
+    let dir = if cfg!(target_os = "macos") {
+        tempfile::tempdir_in("/private/tmp").unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
+    let worker = std::env::var_os("LLXPRT_TEST_WORKER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(WORKER));
+    let staged_worker = dir.path().join("llxprt-code-rs-tools");
+    std::fs::copy(worker, &staged_worker).expect("stage Linux worker");
+
     let guest = dir.path().join("guest");
     std::fs::create_dir(&guest).unwrap();
     std::fs::write(guest.join("note"), "red").unwrap();
+    std::fs::write(dir.path().join("host-fixture.txt"), "host-only-secret").unwrap();
 
-    // Drive a real framed workload inside the container: the in-container
-    // Python driver writes length-prefixed JSON frames to the worker's
-    // stdin and reads them back, performing hello, read_file, replace and
-    // close, then asserts the guest file changed on the bind mount.
     let driver = r#"
-import json, struct, subprocess, sys
+import json, struct, subprocess
+
 def frame(obj):
-    b = json.dumps(obj).encode()
-    return struct.pack(">I", len(b)) + b
+    data = json.dumps(obj, separators=(",", ":")).encode()
+    return struct.pack(">I", len(data)) + data
+
 def read_frame(p):
-    hdr = b""
-    while len(hdr) < 4:
-        chunk = p.stdout.read(4 - len(hdr))
-        if not chunk:
-            raise EOFError("worker closed stdout")
-        hdr += chunk
-    (n,) = struct.unpack(">I", hdr)
-    data = b""
-    while len(data) < n:
-        chunk = p.stdout.read(n - len(data))
-        if not chunk:
-            raise EOFError("worker closed stdout mid-frame")
-        data += chunk
+    header = p.stdout.read(4)
+    if len(header) != 4:
+        raise EOFError("worker closed stdout")
+    (size,) = struct.unpack(">I", header)
+    data = p.stdout.read(size)
+    if len(data) != size:
+        raise EOFError("worker closed stdout mid-frame")
     return json.loads(data.decode())
+
+def call(p, ident, name, args):
+    p.stdin.write(frame({"v": 2, "kind": "call", "id": ident,
+                         "name": name, "result_cap": 4096}))
+    encoded = json.dumps(args, separators=(",", ":"))
+    p.stdin.write(frame({"v": 2, "kind": "args", "id": ident,
+                         "seq": 0, "data": encoded}))
+    p.stdin.write(frame({"v": 2, "kind": "end", "id": ident}))
+    p.stdin.flush()
+    result = None
+    text = ""
+    while True:
+        reply = read_frame(p)
+        assert reply["id"] == ident, reply
+        if reply["kind"] == "result":
+            result = reply["ok"]
+        elif reply["kind"] == "data":
+            text += reply["data"]
+        elif reply["kind"] == "end":
+            assert result is not None, reply
+            return result, text
+        else:
+            raise AssertionError("unexpected worker frame: " + repr(reply))
+
 p = subprocess.Popen(
-    ["/workspace/llxprt-code-rs-tools", "--root", "/workspace/guest",
-     "--build", "issue461-worker-1"],
+    ["/worker", "--root", "/workspace",
+     "--build", "issue461-worker-1", "--allow-shell"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-p.stdin.write(frame({"v": 2, "kind": "hello", "id": 0, "build": "issue461-worker-1"}))
+p.stdin.write(frame({"v": 2, "kind": "hello", "id": 0,
+                     "build": "issue461-worker-1"}))
 p.stdin.flush()
-assert read_frame(p)["kind"] == "ready"
-p.stdin.write(frame({"v": 2, "kind": "call", "id": 1, "name": "read_file", "result_cap": 4096}))
-p.stdin.write(frame({"v": 2, "kind": "args", "id": 1, "seq": 0, "data": '{"path":"note"}'}))
-p.stdin.write(frame({"v": 2, "kind": "end", "id": 1}))
-p.stdin.flush()
-text = ""
-while True:
-    f = read_frame(p)
-    if f["kind"] == "data":
-        text += f["data"]
-    elif f["kind"] == "end":
-        break
-assert "red" in text, text
-p.stdin.write(frame({"v": 2, "kind": "call", "id": 2, "name": "replace", "result_cap": 4096}))
-p.stdin.write(frame({"v": 2, "kind": "args", "id": 2, "seq": 0,
-                     "data": '{"path":"note","old_string":"red","new_string":"blue"}'}))
-p.stdin.write(frame({"v": 2, "kind": "end", "id": 2}))
-p.stdin.flush()
-seen_ok = None
-while True:
-    f = read_frame(p)
-    if f["kind"] == "result":
-        seen_ok = f["ok"]
-    elif f["kind"] == "end":
-        assert seen_ok is True, f
-        break
+ready = read_frame(p)
+assert ready["kind"] == "ready" and ready["build"] == "issue461-worker-1", ready
+
+ok, listing = call(p, 1, "list_directory", {"path": "."})
+assert ok and "note" in listing and "host-fixture.txt" not in listing, listing
+ok, read = call(p, 2, "read_file", {"path": "note", "offset": 0})
+assert ok and "red" in read, read
+ok, search = call(p, 3, "search_file_content", {"pattern": "red"})
+assert ok and "note" in search and "red" in search, search
+ok, replaced = call(p, 4, "replace", {
+    "path": "note", "old_string": "red", "new_string": "blue"})
+assert ok, replaced
+ok, shell = call(p, 5, "run_shell_command", {"command": "cat note"})
+assert ok and shell.strip() == "blue", shell
+ok, written = call(p, 6, "write_file", {
+    "path": "sixth.txt", "content": "guest-only-write"})
+assert ok, written
+ok, leaked = call(p, 7, "read_file", {"path": "../host-fixture.txt"})
+assert not ok and "host-only-secret" not in leaked, leaked
+
 p.stdin.write(frame({"v": 2, "kind": "close", "id": 0}))
 p.stdin.flush()
-assert read_frame(p)["kind"] == "closed"
+closed = read_frame(p)
+assert closed["kind"] == "closed" and closed["id"] == 0, closed
 p.stdin.close()
 assert p.wait(timeout=10) == 0, "worker must exit cleanly after close"
-print("container workload ok")
 "#;
+    let worker_mount = format!("{}:/worker:ro", staged_worker.display());
+    let guest_mount = format!("{}:/workspace:rw", guest.display());
     let status = Command::new(runtime)
         .args([
             "run",
             "--rm",
+            "--network=none",
             "-v",
-            &format!("{}:/workspace", dir.path().display()),
+            &worker_mount,
+            "-v",
+            &guest_mount,
             &container_image(),
             "python3",
             "-c",
@@ -1114,6 +1251,205 @@ print("container workload ok")
         .status()
         .expect("run container");
     assert!(status.success(), "container run failed: {status}");
-    // The replace must be visible on the host bind mount.
     assert_eq!(read_note(&guest), "blue");
+    assert_eq!(
+        std::fs::read_to_string(guest.join("sixth.txt")).unwrap(),
+        "guest-only-write"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("host-fixture.txt")).unwrap(),
+        "host-only-secret"
+    );
+}
+
+#[test]
+fn worker_rejects_argument_reconstruction_above_turn_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(WORKER)
+        .arg("--root")
+        .arg(dir.path())
+        .arg("--build")
+        .arg(HELLO_BUILD)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn worker");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    write_frame(
+        &mut stdin,
+        &json!({"v": PROTOCOL_VERSION, "kind": "hello", "id": 0, "build": HELLO_BUILD}),
+    )
+    .unwrap();
+    assert_eq!(read_frame(&mut stdout).unwrap()["kind"], "ready");
+    write_frame(
+        &mut stdin,
+        &json!({"v": PROTOCOL_VERSION, "kind": "call", "id": 1, "name": "read_file", "result_cap": 4096}),
+    )
+    .unwrap();
+    let oversized = "x".repeat(1024 * 1024 + 1);
+    for (seq, chunk) in chunks_on_char_boundaries(&oversized, 60_000)
+        .into_iter()
+        .enumerate()
+    {
+        write_frame(
+            &mut stdin,
+            &json!({"v": PROTOCOL_VERSION, "kind": "args", "id": 1, "seq": seq, "data": chunk}),
+        )
+        .unwrap();
+    }
+    write_frame(
+        &mut stdin,
+        &json!({"v": PROTOCOL_VERSION, "kind": "end", "id": 1}),
+    )
+    .unwrap();
+    let result = read_frame(&mut stdout);
+    assert!(
+        result.is_err(),
+        "oversized reconstructed arguments must fail before a result"
+    );
+    drop(stdin);
+    let status = child
+        .wait()
+        .expect("wait for bounded reconstruction refusal");
+    assert!(
+        !status.success(),
+        "oversized reconstructed arguments must fail"
+    );
+}
+
+#[test]
+fn worker_rejects_a_deferred_frame_flood_while_tool_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(WORKER)
+        .arg("--root")
+        .arg(dir.path())
+        .arg("--build")
+        .arg(HELLO_BUILD)
+        .arg("--allow-shell")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn worker");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    write_frame(
+        &mut stdin,
+        &json!({"v": PROTOCOL_VERSION, "kind": "hello", "id": 0, "build": HELLO_BUILD}),
+    )
+    .unwrap();
+    assert_eq!(read_frame(&mut stdout).unwrap()["kind"], "ready");
+    write_frame(
+        &mut stdin,
+        &json!({"v": PROTOCOL_VERSION, "kind": "call", "id": 1, "name": "run_shell_command", "result_cap": 4096}),
+    )
+    .unwrap();
+    let pid_file = dir.path().join("active-shell-pid");
+    let command = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+    write_frame(
+        &mut stdin,
+        &json!({"v": PROTOCOL_VERSION, "kind": "args", "id": 1, "seq": 0,
+                "data": serde_json::to_string(&json!({"command": command})).unwrap()}),
+    )
+    .unwrap();
+    write_frame(
+        &mut stdin,
+        &json!({"v": PROTOCOL_VERSION, "kind": "end", "id": 1}),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let shell_pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "shell did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let deferred_data = "x".repeat(60_000);
+    for id in 2..44 {
+        if write_frame(
+            &mut stdin,
+            &json!({"v": PROTOCOL_VERSION, "kind": "call", "id": id, "name": "read_file", "result_cap": 4096}),
+        )
+        .is_err()
+        {
+            break;
+        }
+        if write_frame(
+            &mut stdin,
+            &json!({"v": PROTOCOL_VERSION, "kind": "args", "id": id, "seq": 0, "data": deferred_data}),
+        )
+        .is_err()
+        {
+            break;
+        }
+    }
+    let _ = write_frame(
+        &mut stdin,
+        &json!({"v": PROTOCOL_VERSION, "kind": "close", "id": 0}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("wait for deferred queue refusal");
+    let group = Command::new("ps")
+        .args(["-o", "pgid=", "-p", &shell_pid.to_string()])
+        .output()
+        .expect("inspect active shell process group");
+    assert!(
+        !group.status.success() && group.stderr.is_empty(),
+        "could not confirm active shell process group {shell_pid} is gone: {}",
+        String::from_utf8_lossy(&group.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&group.stdout).trim(),
+        "",
+        "active shell process group {shell_pid} survived deferred queue overflow"
+    );
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !status.success(),
+        "deferred frame flood must fail while bounded"
+    );
+    assert!(
+        stderr.contains("deferred worker input exceeded bounds"),
+        "unexpected worker error: {stderr}"
+    );
+}
+
+#[test]
+fn worker_ignores_late_cancel_for_any_retired_id() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_note(dir.path());
+    let mut worker = Worker::spawn(dir.path());
+    assert!(worker.call("read_file", json!({"path": "note"}), 4096).0);
+    assert!(worker.call("read_file", json!({"path": "note"}), 4096).0);
+    write_frame(
+        &mut worker.stdin.as_mut().unwrap(),
+        &json!({"v": PROTOCOL_VERSION, "kind": "cancel", "id": 1}),
+    )
+    .unwrap();
+    worker.close();
+}
+
+#[test]
+fn worker_accepts_the_full_turn_argument_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut worker = Worker::spawn(dir.path());
+    let path = "x".repeat(1024 * 1024 - 11);
+    let (ok, _, _) = worker.call_bytes("read_file", json!({"path": path}), 4096, 60_000);
+    assert!(!ok, "the large path should return a bounded tool error");
+    worker.close();
 }

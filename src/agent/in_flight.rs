@@ -4,6 +4,7 @@ use super::*;
 impl Turn<'_> {
     pub(super) fn dispatch_recorded(
         &self,
+        direct_executor: &crate::tools::DirectExecutor<'_>,
         config: &crate::tools::ToolConfig,
         call: &ToolCall,
         parsed: JsonValue,
@@ -26,7 +27,7 @@ impl Turn<'_> {
             result_cap: cap,
             shell_cap: Some(config.shell.max_shell_output),
             timeout_seconds: None,
-            read_hint: None,
+            read_hint: (call.name == "read_file").then_some(cap),
         };
         if self.container.is_some() {
             // Dispatch through the single live attachment. Loss of evidence
@@ -48,14 +49,9 @@ impl Turn<'_> {
         }
         // Direct executor: the shared library in-process. No pipes, frames,
         // or runtime probes on this path.
-        let executor = crate::tools::DirectExecutor::new(config);
-        Ok(match crate::tools::Executor::execute(&executor, admitted) {
-            Ok(outcome) => (outcome.ok, outcome.text),
-            Err(error) => (
-                false,
-                crate::redact::truncate_utf8(format!("error: execution lost: {error}"), cap),
-            ),
-        })
+        crate::tools::Executor::execute(direct_executor, admitted)
+            .map(|outcome| (outcome.ok, outcome.text))
+            .map_err(|error| ToolCallFailure::Interrupted(error.to_string()))
     }
 }
 

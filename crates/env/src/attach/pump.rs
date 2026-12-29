@@ -12,11 +12,10 @@ use std::io::{self, Read, Write};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-pub const PIPE_CHUNK: usize = 8192;
-
 pub struct Pump {
-    from_child: std::thread::JoinHandle<()>,
-    stderr: std::thread::JoinHandle<()>,
+    to_child: Option<std::thread::JoinHandle<io::Result<()>>>,
+    from_child: Option<std::thread::JoinHandle<io::Result<()>>>,
+    stderr: Option<std::thread::JoinHandle<io::Result<()>>>,
 }
 
 impl Pump {
@@ -36,63 +35,92 @@ impl Pump {
         })?;
 
         // Runtime diagnostics are drained and discarded, never relayed.
-        let stderr = std::thread::spawn(move || {
-            let _ = io::copy(&mut child_stderr, &mut io::sink());
-        });
+        let stderr =
+            std::thread::spawn(move || io::copy(&mut child_stderr, &mut io::sink()).map(|_| ()));
 
         // Ends with the process: the host keeps stdin open until teardown.
-        std::thread::spawn(move || {
+        let to_child = std::thread::spawn(move || {
             let mut stdin = stdin;
-            let mut buf = [0u8; PIPE_CHUNK];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if child_stdin.write_all(&buf[..n]).is_err() || child_stdin.flush().is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
+            io::copy(&mut stdin, &mut child_stdin)?;
+            child_stdin.flush()?;
             // Dropping child_stdin closes the worker's stdin (EOF).
+            Ok(())
         });
 
         let from_child = std::thread::spawn(move || {
             let mut stdout = stdout;
-            let mut buf = [0u8; PIPE_CHUNK];
+            // Binary replies need not contain a newline. The host waits for
+            // each reply before sending the next request or closing stdin.
+            let mut buffer = [0; 8192];
             loop {
-                match child_stdout.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err() {
-                            break;
-                        }
+                match child_stdout.read(&mut buffer) {
+                    Ok(0) => return Ok(()),
+                    Ok(count) => {
+                        stdout.write_all(&buffer[..count])?;
+                        stdout.flush()?;
                     }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
                 }
             }
-            // Dropping child_stdout closes our stdout on helper exit.
         });
 
-        Ok(Pump { from_child, stderr })
+        Ok(Pump {
+            to_child: Some(to_child),
+            from_child: Some(from_child),
+            stderr: Some(stderr),
+        })
     }
 
     /// Wait until the child's output is fully relayed. Returns false if that
     /// does not happen within `timeout`.
-    pub fn join_output(&self, timeout: Duration) -> bool {
+    pub fn join_output(&mut self, timeout: Duration) -> io::Result<bool> {
         let deadline = Instant::now() + timeout;
-        for handle in [&self.from_child, &self.stderr] {
+        for handle in [&self.from_child, &self.stderr].into_iter().flatten() {
             while !handle.is_finished() {
                 if Instant::now() >= deadline {
-                    return false;
+                    return Ok(false);
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        true
+        let mut failure = None;
+        for handle in [self.from_child.take(), self.stderr.take()]
+            .into_iter()
+            .flatten()
+        {
+            let result = handle
+                .join()
+                .map_err(|_| io::Error::other("pump drain thread panicked"))
+                .and_then(|result| result);
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        // Host stdin can remain open after the worker exits. Its forwarding
+        // thread is therefore observed only when it has naturally finished.
+        if self
+            .to_child
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
+        {
+            let result = self
+                .to_child
+                .take()
+                .expect("finished input handle is present")
+                .join()
+                .map_err(|_| io::Error::other("pump input thread panicked"))
+                .and_then(|result| result);
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(true),
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,7 +150,7 @@ mod tests {
             .spawn()
             .unwrap();
         let output = Arc::new(StdMutex::new(Vec::new()));
-        let pump = Pump::start(
+        let mut pump = Pump::start(
             &mut child,
             Box::new(io::Cursor::new(b"hello worker".to_vec())),
             Box::new(SharedWriter(Arc::clone(&output))),
@@ -130,7 +158,7 @@ mod tests {
         .unwrap();
         let status = child.wait().unwrap();
         assert!(status.success());
-        assert!(pump.join_output(Duration::from_secs(5)));
+        assert!(pump.join_output(Duration::from_secs(5)).unwrap());
         assert_eq!(output.lock().unwrap().as_slice(), b"hello worker");
     }
 
@@ -143,15 +171,96 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let pump = Pump::start(
+        let mut pump = Pump::start(
             &mut child,
             Box::new(io::Cursor::new(Vec::<u8>::new())),
             Box::new(io::sink()),
         )
         .unwrap();
-        assert!(!pump.join_output(Duration::from_millis(50)));
+        assert!(!pump.join_output(Duration::from_millis(50)).unwrap());
         let _ = child.kill();
         let _ = child.wait();
-        assert!(pump.join_output(Duration::from_secs(5)));
+        assert!(pump.join_output(Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn forwards_binary_reply_before_worker_exit() {
+        use std::os::unix::net::UnixStream;
+        let (mut host, input) = UnixStream::pair().unwrap();
+        let (mut output, sink) = UnixStream::pair().unwrap();
+        output
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pump = Pump::start(
+            &mut child,
+            Box::new(input),
+            Box::new(io::BufWriter::new(sink)),
+        )
+        .unwrap();
+        host.write_all(b"\0reply").unwrap();
+        let mut reply = [0; 6];
+        let read = output.read_exact(&mut reply);
+        drop(host);
+        assert!(child.wait().unwrap().success());
+        assert!(pump.join_output(Duration::from_secs(10)).unwrap());
+        read.unwrap();
+        assert_eq!(&reply, b"\0reply");
+    }
+
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected stdin read failure"))
+        }
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected stdout write failure"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn real_child_input_reader_failure_is_not_a_clean_drain() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("cat >/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pump =
+            Pump::start(&mut child, Box::new(FailingReader), Box::new(io::sink())).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(pump.join_output(Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn real_child_output_writer_failure_is_not_a_clean_drain() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("printf payload")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pump =
+            Pump::start(&mut child, Box::new(io::empty()), Box::new(FailingWriter)).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(pump.join_output(Duration::from_secs(5)).is_err());
     }
 }

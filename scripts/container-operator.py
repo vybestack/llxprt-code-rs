@@ -12,6 +12,8 @@ import tempfile
 from pathlib import Path
 
 READ_GRANTS = ("list_directory", "read_file")
+MODEL_TURN_TIME = "900s"
+MODEL_TURN_TIMEOUT = 1800
 
 
 class OperatorError(Exception):
@@ -69,7 +71,9 @@ def read_only(prefix, engine, output, profile):
         before = {f.name: hash_file(f) for f in project.iterdir()}
         session = name
         base = [str(agent), "--profile", profile, "--local-auth", "--container", name,
-                "--session", session, "--cwd", str(project), "--emit", "all", "--turn-time", "180s"]
+                "--session", session, "--cwd", str(project), "--emit", "all"]
+        model_turn = base + ["--turn-time", MODEL_TURN_TIME]
+        negative_turn = base + ["--turn-time", "180s"]
         created = False
         try:
             invoke([str(env), "create", name, "--runtime", engine, "--mount",
@@ -87,7 +91,8 @@ def read_only(prefix, engine, output, profile):
                     or inspected["worker_build"] != hash_file(prefix / "bin/llxprt-code-rs-tools")):
                 raise OperatorError("read-only installation, grants or mount mismatch")
             prompt = "List the files, then read README.md. Do not change anything. Summarize the README."
-            first = invoke(base + ["-p", prompt], output, "ro-first")
+            first = invoke(model_turn + ["-p", prompt], output, "ro-first",
+                           timeout=MODEL_TURN_TIMEOUT)
             first_obj = verify_read_turn(first, list(READ_GRANTS))
             read_journal = invoke([str(agent), "transcript", "--session", session, "--turn", "1", "--json"], output, "ro-transcript")
             turn = json.loads(read_journal)["turns"][0]
@@ -96,9 +101,11 @@ def read_only(prefix, engine, output, profile):
                     or any(not c["ok"] or c["refused"] for c in calls)
                     or turn["summary"] != first_obj["summary"]):
                 raise OperatorError("read-only transcript does not match successful turn")
-            replay = invoke(base + ["--turn", "1", "-p", prompt], output, "ro-replay")
+            replay = invoke(model_turn + ["--turn", "1", "-p", prompt], output, "ro-replay",
+                            timeout=MODEL_TURN_TIMEOUT)
             verify_read_turn(replay, list(READ_GRANTS), replay=True)
-            changed = invoke(base + ["--turn", "2"], output, "ro-changed-prompt",
+            changed = invoke(model_turn + ["--turn", "2"], output, "ro-changed-prompt",
+                             timeout=MODEL_TURN_TIMEOUT,
                              stdin=b"What exact test command does README.md mention?")
             changed_obj = verify_read_turn(changed, [])
             if "cargo test" not in changed_obj.get("summary", "").lower():
@@ -114,14 +121,15 @@ def read_only(prefix, engine, output, profile):
                 invoke([str(env), "stop", name], output, "ro-stop")
                 invoke([str(env), "clean", name], output, "ro-preview")
                 invoke([str(env), "clean", name, "--yes"], output, "ro-clean")
-        saved = invoke(base + ["--turn", "1", "-p", prompt], output, "ro-removed-replay")
+        saved = invoke(model_turn + ["--turn", "1", "-p", prompt], output, "ro-removed-replay",
+                       timeout=MODEL_TURN_TIMEOUT)
         if verify_read_turn(saved, [], replay=True).get("summary") != first_obj.get("summary"):
             raise OperatorError("removed-environment replay changed the saved answer")
         if any(line.startswith(b"{") for line in (output / "ro-removed-replay.stderr").read_bytes().splitlines()):
             raise OperatorError("unexpected replay events")
         if before != {f.name: hash_file(f) for f in project.iterdir()}:
             raise OperatorError("read-only fixture changed")
-        miss = invoke(base + ["--turn", "1", "-p", prompt + " Check again."], output,
+        miss = invoke(negative_turn + ["--turn", "1", "-p", prompt + " Check again."], output,
                       "ro-removed-changed", expected=3)
         if json.loads(miss).get("error", {}).get("code") != "container-attach":
             raise OperatorError("changed prompt after cleanup did not attempt a live turn")
@@ -219,7 +227,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--prefixes", type=Path, required=True)
-    parser.add_argument("--profile", choices=("glimmer-mi300x", "qwen4-dell1"), required=True)
+    parser.add_argument("--profile", choices=("qwen4-dell1",), required=True)
     parser.add_argument("--local-auth", action="store_true", required=True)
     parser.add_argument("--run", action="store_true", required=True,
                         help="run live read-only turns and fetch a Rust dependency in a disposable guest")

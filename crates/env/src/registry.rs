@@ -13,7 +13,7 @@ use crate::{EnvError, Record};
 
 pub fn validate_name(name: &str) -> Result<(), EnvError> {
     let mut chars = name.chars();
-    let ok = matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+    let ok = chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && name.len() <= 48
         && name
             .chars()
@@ -33,12 +33,7 @@ pub fn home_dir() -> Result<PathBuf, EnvError> {
 }
 
 pub fn registry_dir() -> Result<PathBuf, EnvError> {
-    if let Some(d) = std::env::var_os("LLXPRT_ENV_DIR") {
-        if !d.is_empty() {
-            return Ok(PathBuf::from(d));
-        }
-    }
-    Ok(home_dir()?.join(".config").join("llxprt-env"))
+    llxprt_env_primitives::registry_dir().map_err(EnvError::UnsafePath)
 }
 
 pub fn ensure_registry_dir() -> Result<PathBuf, EnvError> {
@@ -164,6 +159,7 @@ fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<(), EnvError> {
     f.write_all(bytes)?;
     f.sync_all()?;
     std::fs::rename(&staged, path)?;
+    sync_registry()?;
     Ok(())
 }
 
@@ -193,7 +189,7 @@ pub fn update_record(rec: &Record) -> Result<(), EnvError> {
 pub fn remove_record(name: &str) -> Result<(), EnvError> {
     let path = record_path(name)?;
     match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
+        Ok(()) => sync_registry(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Err(EnvError::NotFound(name.to_string()))
         }
@@ -226,14 +222,20 @@ pub fn acquire_lease(name: &str) -> Result<LeaseGuard, EnvError> {
         .read(true)
         .write(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)?;
+    crate::lease::validate_file(&file, &path).map_err(EnvError::UnsafePath)?;
     file.try_lock_exclusive()
         .map_err(|_| EnvError::Busy(name.to_string()))?;
     Ok(LeaseGuard {
         _file: file,
         name: name.to_string(),
     })
+}
+
+fn sync_registry() -> Result<(), EnvError> {
+    std::fs::File::open(registry_dir()?)?.sync_all()?;
+    Ok(())
 }
 
 fn marker_path(name: &str) -> Result<PathBuf, EnvError> {
@@ -250,7 +252,7 @@ pub fn write_active_marker(name: &str, rec: &Record, invocation: &str) -> Result
 
 pub fn clear_active_marker(name: &str) -> Result<(), EnvError> {
     match std::fs::remove_file(marker_path(name)?) {
-        Ok(()) => Ok(()),
+        Ok(()) => sync_registry(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }

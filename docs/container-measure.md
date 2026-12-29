@@ -3,12 +3,14 @@
 `scripts/container-measure.py` compares real CLI turns with a local provider. It
 requires an explicit `--profile` (`qwen4-dell1` or `glimmer-mi300x`) and mandatory
 `--local-auth`; it never falls back to another profile or auth mode. A measurement uses
-one warmup and `--samples` recorded samples per direct/container no-tool workload and
-one container five-tool workload. `--samples` accepts integers from 1 through 30 and
-defaults to 1. Every turn gets a unique session, and the five-tool fixture is reset
-before each turn. Model calls are serial. Direct five-tool execution is unavailable
-because the workload includes `run_shell_command`, and enabling it would allow
-model-controlled commands on the host.
+one warmup and three recorded attempts by default for each scheduled direct/container
+no-tool workload and each container five-tool workload. `--samples` accepts integers
+from 1 through 30; set it explicitly to change the number of recorded attempts. Every
+turn gets a unique session, and the five-tool fixture is reset before each turn. Model
+calls are serial. Direct five-tool execution is omitted by default because it includes
+`run_shell_command`, which would allow model-controlled commands on the host. Use
+`--skip-direct-shell` to state that default explicitly. `--allow-direct-shell` opts in
+to those direct five-tool turns and carries that host-command risk.
 
 The fixture must be a dedicated disposable directory with a regular `README.md`. Use a
 private temp directory that the local engine can mount, not a checkout with valuable
@@ -34,59 +36,47 @@ scripts/container-measure.py \
   --profile qwen4-dell1 --local-auth --preflight-only
 ```
 
-For a live series, add `--samples 30` and replace `--preflight-only` with `--run`. Use
-the matching engine-specific installed prefix, and choose a separate fixture and output
-path for Podman. `glimmer-mi300x` is an explicit option, but was not used for the
-measurements below.
+For a live series, `--run` replaces `--preflight-only`; the default is three recorded
+attempts per scheduled mode/workload after one warmup. Add `--samples 30` for thirty
+recorded attempts, or use `--samples 1` for one attempt. Use the matching engine-specific
+installed prefix, and choose a separate fixture and output path for Podman.
+`--allow-direct-shell` enables direct five-tool turns and permits model-selected commands
+on the host. `--skip-direct-shell` explicitly keeps those turns omitted.
+`glimmer-mi300x` is an explicit option, but was not used for the measurements below.
 
 ## Recorded evidence and interpretation
 
-The captured series used installed release binaries under
-`tmp/llxprt-evidence/issue467/v2/{podman,docker}-prefix` and only
-`qwen4-dell1 --local-auth`. Batches are in `tmp/llxprt-evidence/issue467/v2/{podman,docker}-series`.
-Each engine completed 30 samples for each of direct no-tool, attached no-tool, and
-attached five-tool workloads. Docker verified all 30 direct and attached no-tool turns
-and all 30 attached five-tool turns. Podman verified 28 direct no-tool, 27 attached
-no-tool, and 30 attached five-tool turns. Two direct and three Podman no-tool rows
-were outcome divergences despite exit code zero, and are excluded from statistics.
+The retained Issue #467 Qwen export contains 24 real turns from
+`tmp/llxprt-evidence/issue467/restart-c264db00/overflow`. Its explicit source list is
+`scripts/issue-467-qwen-sources.json`; the report exporter does not discover cohorts by
+matching dated directory names. It checks normalized arguments, unique call IDs,
+call/result order where captured, successful tool telemetry, the final shell effect,
+turn status, paired-run binary IDs, and container lifecycle records. It rejects a
+manifest that does not resolve to 24 unique selected samples. The corresponding
+content-limited records are retained in [issue-467-qwen-raw.json](issue-467-qwen-raw.json),
+and the descriptive distributions are in [issue-467-qwen-summary.md](issue-467-qwen-summary.md).
 
-Turn-wall medians and nearest-rank p95s were:
-
-| Engine/workload | Verified | Median (ms) | p95 (ms) |
-| --- | ---: | ---: | ---: |
-| Docker direct no-tool | 30 | 1,613 | 9,073 |
-| Docker attached no-tool | 30 | 2,956 | 10,441 |
-| Docker attached five-tool | 30 | 57,802 | 114,511 |
-| Podman direct no-tool | 28 | 1,615 | 3,995 |
-| Podman attached no-tool | 27 | 4,254 | 11,810 |
-| Podman attached five-tool | 30 | 52,608.5 | 98,848 |
-
-These are real inference turns, not an isolated measure of attach cost. The turn includes
-provider wait and varying prompt/output work. Do not interpret attached-minus-direct
-turn time as container or helper overhead, and do not compare the five-tool workload to
-a direct five-tool control. The latter remains disabled to avoid model-directed host
-shell execution. Batch summaries and raw records are preserved in the v2 evidence.
-The v2 series summary is `tmp/llxprt-evidence/issue467/v2/qwen-series-summary.json`.
-
-The content-free export `scripts/container-measure-report.py` reads only timing,
-outcome and sample-index fields from the sanitized `samples.jsonl` rows. It excludes
-prompts, paths, stream contents, tool arguments/results, secrets and provider error text.
-Run it against the v2 evidence to create the phase-484 export:
+Recreate the export at a new path with:
 
 ```sh
 scripts/container-measure-report.py \
-  --evidence tmp/llxprt-evidence/issue467/v2 \
-  --output tmp/llxprt-evidence/issue467/phase484/sanitized-timings.json
+  --evidence tmp/llxprt-evidence/issue467/restart-c264db00/overflow \
+  --output /tmp/issue-467-qwen-report.json
 ```
 
-Its paired no-tool values pair verified direct and attached rows by batch and sample
-index. This preserves the recorded serial order, not a randomized or contemporaneous
-pair. The pair delta remains an inference-turn difference, not isolated overhead. The
-export records that limitation and unavailable metrics explicitly.
+The five-tool verifier checks the five normalized requests in order, including replacement
+of the complete `before measurement-token` line with `after measurement-token`. It confirms
+unique call IDs and matching result IDs when the capture includes tool-result events. For
+captures that retain only call events, it checks the successful CLI envelope, tool
+telemetry and final shell-effect summary instead. The tracked report contains measured
+binary IDs for paired container/direct records and lifecycle outcomes. Sandbox runs
+remain a separate descriptive cohort, not a container comparison.
 
-The CLI envelope exposes turn-wall, model-round and tool wall times. It does not expose
-separate lease/attach timing, provider wait split, control-frame bytes, host peak RSS,
-guest memory, or worker/helper launch counts. Those values are unavailable for the
-captured v2 runs. Existing raw output captures are not safe to publish because provider
-output can contain arbitrary text; the phase-484 export contains no such content. No
-synthetic values or mocked inference comparisons are used.
+Turn wall time includes provider wait and prompt/output variation. It does not isolate
+container, helper, or sandbox overhead. Sandbox records export their captured turn wall time, individual model-round wall times,
+and each captured tool's wall-time telemetry; missing source telemetry remains unavailable
+rather than being replaced with estimates. Host peak RSS, guest memory, attach/lease
+timing, control-frame bytes and worker/helper launch counts were not measured in the
+retained model-turn cohorts. The separate `container-five-calls.py --measure-output`
+harness measures helper RSS, live engine-reported guest memory, frame bytes, launch
+counts and lifecycle timings without making model calls.

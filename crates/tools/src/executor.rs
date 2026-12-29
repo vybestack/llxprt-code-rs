@@ -96,6 +96,7 @@ impl Executor for DirectExecutor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::tools::{ShellConfig, ShellTimeoutPolicy, ToolConfig, WorkspaceCap};
     use serde_json::json;
 
