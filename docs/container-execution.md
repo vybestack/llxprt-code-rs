@@ -125,8 +125,9 @@ scripts/container-live.py --prefix "$HOME/opt/llxprt-container" \
   --engine docker --profile qwen4-dell1 --local-auth --output "$PWD/live-docker" --run
 ```
 
-Use `--profile glimmer-mi300x` or `--engine podman` to select the other supported
-profile or engine. The run checks isolation before the turn, the exact successful
+The profile is an explicit choice and the script currently accepts only
+`qwen4-dell1`; there is no profile fallback. Use `--engine podman` to select Podman.
+The run checks isolation before the turn, the exact successful
 five-tool sequence and its file change, transcript and verification, a stopped then
 restarted second turn, and replay after stop and clean. The replay must match the first
 result and leave the mounted file unchanged. Cleanup targets only the uniquely named
@@ -262,6 +263,43 @@ not rerun a tool on its own, and it never falls back to running it on the host.
 An environment keeps the worker it was created with. Before attachment, `llxprt-env`
 compares the installed worker's SHA-256 with the registry and the running container's
 build label. A missing or different worker stops the turn before the model request.
+Older Podman records may contain only `unix://local`, which does not identify which
+Podman Machine owns the environment. The current helper refuses to attach such a record
+when Podman selects a machine. It does not change the selected connection, rewrite the
+record or remove a container or volume. Native Linux Podman can continue using the local
+`unix://local` endpoint.
+
+Before upgrading an installation that created Podman environments, keep its binaries
+available and use that matching older installation to inspect each environment. Save any
+needed files from the container and its private volumes, and verify the saved copies
+before stopping it. Use the old prefix explicitly rather than whichever helper is first
+on `PATH`:
+
+```sh
+OLD="$HOME/opt/llxprt-container-old/bin"
+"$OLD/llxprt-env" inspect NAME
+"$OLD/llxprt-env" stop NAME
+```
+
+Do not edit or delete the registry record or switch the Podman default connection to
+make the old record appear to match. Do not run `clean` until required data is safely
+saved. After installing the new binaries, recreate the environment with the new
+installation and start a new session. Keep the old prefix and environment until the new
+one is verified and any required data has been copied. If the matching older installation
+is no longer available, do not bypass the refusal; recover or export the environment data
+using Podman's normal inspection and copy tools before explicitly recreating it.
+
+Only after the backup is verified and you choose to discard the old environment, remove it
+with the matching older helper so its registry entry and private volumes are removed
+explicitly:
+
+```sh
+"$OLD/llxprt-env" clean NAME --yes
+```
+
+Then create the replacement with the new helper. Do not run this cleanup if the old
+container or private-volume data still needs to be retained.
+
 Before switching prefixes, save any files you need, then `stop` and `clean` the old
 environments. Recreate them with the new installation and start new sessions.
 
@@ -292,6 +330,42 @@ inspect and remove a named volume in separate operations.
 The registry is `~/.config/llxprt-env/`. Do not edit or delete its record, lease or
 marker files to get past an error.
 
+## Measure container turns
+
+The #467 turn benchmark is documented in [container-measure.md](container-measure.md).
+A combined run accepts `--engine both` and one shared installed `--prefix` and
+`--original-binary`. With direct shell disabled, it schedules four modes
+(`original-direct`, `extracted-direct`, `docker`, `podman`) for `no-tool`, and only the
+two container modes for `five-tool`. At three measured attempts by default, this is 18
+samples and two omitted direct five-tool cells. Direct baselines run once and are shared
+by both engine comparisons. Failed and divergent rows remain in evidence, are not
+retried, and are excluded only from verified timing statistics. `--plan-only` prints
+the counts and omitted cells without validating an engine or contacting a model.
+
+The report script accepts either the combined evidence folder or the historical
+Docker/Podman series folders. It carries the combined run's omitted cells into the
+report, sanitizes sample rows, reports per-mode median and range for turn wall time,
+summed model-round wall time and summed tool wall time, and summarizes lifecycle
+cleanup outcomes. It does not report p95 for fewer than 20 verified observations.
+Existing v2 evidence and its historical summaries are retained unchanged.
+
+The selected 24 Qwen measurements and their sanitized summary are in
+[issue-467-qwen-summary.md](issue-467-qwen-summary.md), with compact raw timing rows in
+[issue-467-qwen-raw.json](issue-467-qwen-raw.json). The 18 paired-container rows and six
+sandbox rows are separate cohorts. The sandbox controls allowed the relay port while
+denial of the upstream port was checked; they are not equivalent to the container relay
+path. Per-tool wall telemetry is omitted for the sandbox rows because it was not captured.
+The report also omits unavailable memory, attach/lease and process-launch metrics.
+Reproduce the export into a new path using the command in the summary, then compare it
+with the tracked JSON. The report contains measured numbers only, not source transcripts
+or private evidence.
+
+The benchmark is opt-in and makes real model requests and, for the five-tool workload,
+enables shell execution in a disposable fixture. Model/provider wait is part of each
+turn's measured wall time, while CLI model-round telemetry is recorded separately; this
+does not isolate container overhead. Do not use `--run` to validate the scripts.
+Use `--plan-only` and the reporting script against captured evidence for non-live checks.
+
 ## Recheck an installation
 
 Install into `docker-prefix` and `podman-prefix` under the same directory. Use a
@@ -300,9 +374,14 @@ model requests and enables networking in a separate guest to fetch a Rust depend
 It stores private streams, command exits and artifact hashes in the evidence directory.
 
 ```sh
-scripts/container-operator.py --run --local-auth --profile glimmer-mi300x \
+scripts/container-operator.py --run --local-auth --profile qwen4-dell1 \
   --prefixes "$HOME/opt/container-builds" --evidence "$HOME/operator-check-1"
 ```
+
+`qwen4-dell1` is the only accepted profile, and `--profile` remains required; the
+script does not select a fallback profile. The Dell serves about 8 tokens per second,
+so positive operator model turns allow a 900-second turn deadline and 1800-second
+process wait. Cleanup and negative attach checks retain their existing deadlines.
 
 The agent lists a read-only project, reads its README and answers a second
 question supplied on stdin. After cleanup the first turn must replay, and a
@@ -320,6 +399,6 @@ The two missing-permission cases and the empty grant set use explicit one-comman
 missions. They must exit 6 before dispatch, with no tool events or journaled calls.
 
 ```sh
-python3 scripts/container-missions.py --run --local-auth --profile glimmer-mi300x \
+python3 scripts/container-missions.py --run --local-auth --profile qwen4-dell1 \
   --prefixes "$HOME/opt/container-builds" --evidence "$HOME/mission-check-1"
 ```

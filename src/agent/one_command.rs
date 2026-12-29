@@ -71,6 +71,7 @@ impl Turn<'_> {
         reserved: &ReservedRequest,
         command: &str,
         config: &crate::tools::ToolConfig,
+        direct_executor: &crate::tools::DirectExecutor<'_>,
         mut attempt: AttemptState,
     ) -> Result<CompletedRun, AgentError> {
         let reply = attempt.current.as_ref().expect("first completion");
@@ -78,7 +79,7 @@ impl Turn<'_> {
             .map_err(|message| self.mission_error(store, reserved, REFUSED, &message, &[]))?;
         // Validate the entire batch before the ordinary executor splits budgets
         // or dispatches any side effect. A mixed batch never runs even its prefix.
-        self.execute_tool_round(store, reserved, config, &mut attempt)?;
+        self.execute_tool_round(store, reserved, config, direct_executor, &mut attempt)?;
         let record = &attempt.rounds[0].calls[0];
         if !record.ok {
             return Err(self.mission_error(

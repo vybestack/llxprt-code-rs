@@ -17,6 +17,8 @@ path = "src/lib.rs"
 
 [dependencies]
 llxprt-tool-wire = { path = "../tool-wire" }
+llxprt-env-primitives = { path = "../env-primitives" }
+llxprt-tools = { path = "../tools" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 fs2 = "0.4"

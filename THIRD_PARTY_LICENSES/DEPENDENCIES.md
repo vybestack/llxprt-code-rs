@@ -25,6 +25,7 @@ authoritative list. The crate's own license is `Apache-2.0` (see `LICENSE`).
 | serdes-ai-responses            | 0.3.0    | runtime       | MIT       | vendored `vendor/serdes-ai-responses` |
 | llxprt-tools                   | 0.1.0    | runtime       | Apache-2.0 | path `crates/tools` |
 | llxprt-tool-wire               | 0.1.0    | runtime       | Apache-2.0 | path `crates/tool-wire` |
+| llxprt-env-primitives          | 0.1.0    | runtime       | Apache-2.0 | path `crates/env-primitives` |
 | serde                          | 1.0.229  | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | serde_json                     | 1.0.157  | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | schemars                       | 1.2.1    | runtime       | MIT       | registry (locked in `Cargo.lock`) |

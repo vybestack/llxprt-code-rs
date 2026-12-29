@@ -52,6 +52,21 @@ fn saved_note(saved: &Result<crate::process::SavedOutput, String>) -> String {
     }
 }
 
+fn saved_output_note(
+    saved: Option<&Result<crate::process::SavedOutput, String>>,
+    max_output: usize,
+) -> String {
+    let note = saved.map(saved_note).unwrap_or_default();
+    if note.len() < max_output {
+        return note;
+    }
+    // A file the model is never told about would only be litter.
+    if let Some(Ok(saved)) = saved {
+        let _ = std::fs::remove_file(&saved.path);
+    }
+    String::new()
+}
+
 /// Run a shell command via the shared bounded runner. Nonzero exit, a signal, or a timeout
 /// is an `Err` carrying the captured output (the model sees `ok=false`).
 pub(super) fn shell_tool(
@@ -111,17 +126,7 @@ pub(super) fn shell_tool(
             None => format!("command was killed by a signal{clamp_note}; output:\n"),
         }
     };
-    // Reserved like the framing below, so the path is never the part that is cut.
-    let note = o.saved.as_ref().map(saved_note).unwrap_or_default();
-    let note = if note.len() < max_output {
-        note
-    } else {
-        // A file the model is never told about would only be litter.
-        if let Some(Ok(saved)) = &o.saved {
-            let _ = std::fs::remove_file(&saved.path);
-        }
-        String::new()
-    };
+    let note = saved_output_note(o.saved.as_ref(), max_output);
     let max_output = max_output - note.len();
     let bounded = if clamped || o.timed_out {
         // Reserve the diagnostic before truncating payload; large output must not

@@ -147,6 +147,30 @@ fn concurrent_stdout_stderr_flood_is_capped() {
 /// `timed_out` promptly instead of blocking on the reader threads.
 #[test]
 fn descendant_pipes_past_deadline_return_timed_out() {
+    const ISOLATED: &str = "LLXPRT_ISOLATED_DESCENDANT_PIPES_TEST";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "descendant_pipes_past_deadline_return_timed_out",
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .expect("run descendant pipe scenario in an isolated test process");
+        assert!(
+            output.status.success(),
+            "isolated descendant pipe scenario failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("DESCENDANT_OUTPUT:"),
+            "isolated descendant pipe scenario must capture descendant output"
+        );
+        return;
+    }
+
     let t0 = std::time::Instant::now();
     let out = run_sh(
         "(while :; do echo x; sleep 0.02; done) & /bin/sleep 0.05; exit 0",
@@ -160,12 +184,14 @@ fn descendant_pipes_past_deadline_return_timed_out() {
         out.timed_out,
         "descendant keeping the pipe open past the deadline must time out"
     );
+    assert!(!out.stdout.is_empty(), "descendant must produce output");
     // The runner stops at deadline + a short grace; it never waits out the descendant.
     assert!(
         t0.elapsed() < Duration::from_secs(5),
         "runner must not wait beyond the deadline ({:?})",
         t0.elapsed()
     );
+    println!("DESCENDANT_OUTPUT:{}", String::from_utf8_lossy(&out.stdout));
 }
 
 /// The runner captures raw bytes: invalid UTF-8 never becomes a lossy splice on the way in and the

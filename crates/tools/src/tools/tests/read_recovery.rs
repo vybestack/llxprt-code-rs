@@ -456,7 +456,8 @@ fn unsized_reads_page_through_the_file_and_explicit_sizes_are_honoured() {
     std::fs::write(d.path().join("big.txt"), long).unwrap();
     let out = call("search_file_content", json!({"pattern": "needle"}));
     assert!(out.len() <= DEFAULT_PAGE_BYTES);
-    assert!(out.contains("result_bytes") && !out.contains("output budget"));
+    assert!(out.contains("result_bytes"));
+    assert!(!out.contains("output budget"));
     let sized = json!({"pattern": "needle", "max_output_bytes": 1024 * 1024});
     assert!(call("search_file_content", sized).len() > 200 * 2000);
 }

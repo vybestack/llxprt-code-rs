@@ -763,6 +763,83 @@ fn budget_exhaustion_refuses_excess_and_forces_a_summary() {
 }
 
 #[test]
+fn captured_qwen_six_call_request_runs_four_host_tools_and_refuses_two() {
+    let capture: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/qwen-issue467-six-call-transcript.json"
+    ))
+    .expect("captured Qwen transcript fixture is valid JSON");
+    assert_eq!(
+        capture["source"],
+        "tmp/llxprt-evidence/issue467/restart-c264db00/diagnostics/qwen-docker/missions/unlimited-sixth-transcript.stdout"
+    );
+
+    let replies: Vec<LlmResult> = capture["turns"]
+        .as_array()
+        .expect("captured turns")
+        .iter()
+        .map(|turn| LlmResult {
+            continuation: None,
+            thinking: String::new(),
+            usage: LlmUsage::default(),
+            text: String::new(),
+            calls: turn["calls"]
+                .as_array()
+                .expect("captured tool calls")
+                .iter()
+                .map(|call| ToolCall {
+                    id: call["id"].as_str().expect("captured call id").into(),
+                    name: call["name"].as_str().expect("captured tool name").into(),
+                    args_json: serde_json::to_string(&call["args"])
+                        .expect("captured arguments serialize"),
+                })
+                .collect(),
+            finish_reason: Some(FinishReason::ToolCall),
+        })
+        .chain(std::iter::once(result("forced budget-four summary")))
+        .collect();
+
+    let cwd = new_cwd();
+    std::fs::write(cwd.join("note"), "red\n").unwrap();
+    let st = store("issue465-qwen-budget-four");
+    let request = reserved(&st, None, None, "captured Qwen request", &cwd).unwrap();
+    let run = agent(Box::new(MockBackend::new(replies)), &cwd)
+        .with_max_tool_calls(Some(4))
+        .run(&st, &request)
+        .expect("budget exhaustion completes via a forced summary");
+
+    assert_eq!(run.tool_count, 4);
+    assert_eq!(run.declared_tool_calls, Some(4));
+    assert!(run.budget_exhausted);
+    assert_eq!(run.summary, "forced budget-four summary");
+    assert_eq!(std::fs::read_to_string(cwd.join("note")).unwrap(), "blue\n");
+    assert!(
+        !cwd.join("sixth.txt").exists(),
+        "refused write had no effect"
+    );
+
+    let branch = st
+        .snapshot()
+        .unwrap()
+        .branches
+        .into_iter()
+        .find(|branch| branch.branch_id == "b1")
+        .expect("captured request branch");
+    let first = st.read_archived_round(&branch.branch_id, 0).unwrap();
+    let second = st.read_archived_round(&branch.branch_id, 1).unwrap();
+    assert_eq!(first.calls.len(), 3);
+    assert_eq!(second.calls.len(), 3);
+    assert!(first.calls.iter().all(|call| call.ok && !call.refused));
+    assert!(second.calls[0].ok && !second.calls[0].refused);
+    assert!(second.calls[1..]
+        .iter()
+        .all(|call| !call.ok && call.refused));
+    assert_eq!(second.calls[1].name, "run_shell_command");
+    assert_eq!(second.calls[2].name, "write_file");
+    assert!(second.calls[1].result.contains("budget"));
+    assert!(second.calls[2].result.contains("budget"));
+}
+
+#[test]
 fn budget_cap_reached_by_natural_wrapup_reports_exhausted() {
     // Two fitting calls against a 2-call cap, then the model stops on its own:
     // total == declared, so the envelope must still report exhaustion — the

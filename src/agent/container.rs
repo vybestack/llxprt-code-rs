@@ -21,6 +21,9 @@ use llxprt_tools::{AdmittedCall, ExecutionLost, ToolConfig, ToolOutcome};
 
 use crate::envelope::Code;
 
+mod diagnostics;
+use diagnostics::{classify_attach_diagnostic, drain_helper_stderr, HelperDiagnostic};
+
 /// Longest the helper may take to report a verified running exec.
 const ATTACH_BOUND: Duration = Duration::from_secs(60);
 /// Longest wait for a reply from a tool other than the shell.
@@ -33,7 +36,8 @@ const FRAME_BOUND: Duration = Duration::from_secs(30);
 const CANCEL_BOUND: Duration = Duration::from_secs(15);
 /// Longest wait for `closed` plus the helper's termination evidence.
 const CLOSE_BOUND: Duration = Duration::from_secs(60);
-const HELPER_DIAGNOSTIC_CAP: u64 = 4096;
+/// Cleanup is independent of the turn deadline, which may already have expired.
+const CLEANUP_BOUND: Duration = Duration::from_secs(2);
 const ARGS_CHUNK: usize = 4096;
 
 pub fn is_valid_name(name: &str) -> bool {
@@ -95,10 +99,7 @@ impl ContainerError {
 
 /// Registry directory: `$HOME/.config/llxprt-env`. Never workspace-relative.
 pub fn registry_dir() -> Result<PathBuf, ContainerError> {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| ContainerError::Attach("HOME is not set".into()))?;
-    Ok(PathBuf::from(home).join(".config").join("llxprt-env"))
+    llxprt_env_primitives::registry_dir().map_err(ContainerError::Attach)
 }
 
 fn registry_file(name: &str, suffix: &str) -> Result<PathBuf, ContainerError> {
@@ -225,29 +226,20 @@ pub struct Lease {
 }
 
 impl Lease {
+    pub fn check_available(name: &str) -> Result<(), ContainerError> {
+        let path = registry_file(name, "lease")?;
+        llxprt_env_primitives::lease::open_existing(&path)
+            .map(drop)
+            .map_err(|error| {
+                ContainerError::Attach(format!("cannot open lease for {name}: {error}"))
+            })
+    }
+
     pub fn acquire(name: &str) -> Result<Lease, ContainerError> {
-        registered_record(name)?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(registry_file(name, "lease")?)
-            .map_err(|e| ContainerError::Attach(format!("cannot open lease for {name}: {e}")))?;
-        let metadata = file
-            .metadata()
-            .map_err(|e| ContainerError::Attach(format!("cannot inspect lease for {name}: {e}")))?;
-        // SAFETY: getuid has no preconditions.
-        if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::getuid() }
-            || metadata.mode() & 0o777 != 0o600
-        {
-            return Err(ContainerError::Attach(format!(
-                "lease for {name} is not an owner-only regular file"
-            )));
-        }
+        let path = registry_file(name, "lease")?;
+        let file = llxprt_env_primitives::lease::open_existing(&path).map_err(|error| {
+            ContainerError::Attach(format!("cannot open lease for {name}: {error}"))
+        })?;
         // SAFETY: flock on an owned open file descriptor.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = io::Error::last_os_error();
@@ -414,6 +406,7 @@ fn call_fields(
     name: &str,
     cap: usize,
     config: &ToolConfig,
+    read_hint: Option<usize>,
 ) -> Vec<(&'static str, serde_json::Value)> {
     let mut fields = vec![
         ("name", name.into()),
@@ -422,6 +415,9 @@ fn call_fields(
         ("shell_cap", config.shell.max_shell_output.max(1).into()),
         ("digest_floor", config.digest_size_floor.max(1).into()),
     ];
+    if let Some(hint) = read_hint {
+        fields.push(("read_hint", hint.into()));
+    }
     let timeouts = config.shell.timeouts;
     for (key, timeout) in [
         ("shell_timeout_ms", timeouts.default),
@@ -458,6 +454,7 @@ fn reply_bound(name: &str, config: &ToolConfig) -> Option<Instant> {
 /// Dropping it closes both, which the helper treats as host loss.
 pub struct WorkerAttachment {
     helper: Child,
+    diagnostic: Option<HelperDiagnostic>,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     control: UnixStream,
@@ -470,9 +467,12 @@ impl Drop for WorkerAttachment {
     fn drop(&mut self) {
         drop(self.stdin.take());
         let _ = self.control.shutdown(std::net::Shutdown::Both);
-        if wait_child_until(&mut self.helper, Instant::now() + CLOSE_BOUND).is_err() {
+        if wait_child_until(&mut self.helper, Instant::now() + CLEANUP_BOUND).is_err() {
             let _ = self.helper.kill();
             let _ = self.helper.wait();
+        }
+        if let Some(diagnostic) = self.diagnostic.take() {
+            let _ = diagnostic.finish();
         }
     }
 }
@@ -480,7 +480,11 @@ impl Drop for WorkerAttachment {
 impl WorkerAttachment {
     /// Spawn `llxprt-env attach NAME` sharing the held lease, require the
     /// helper's `attach-ready` for this generation, then `hello`/`ready`.
-    pub fn attach(lease: &Lease, record: &RegistryRecord) -> Result<Self, ContainerError> {
+    pub fn attach(
+        lease: &Lease,
+        record: &RegistryRecord,
+        deadline: Option<Instant>,
+    ) -> Result<Self, ContainerError> {
         let (control, control_helper) = UnixStream::pair()
             .map_err(|e| ContainerError::Attach(format!("cannot create control channel: {e}")))?;
         let control_fd = control_helper.as_raw_fd();
@@ -494,7 +498,6 @@ impl WorkerAttachment {
             .stderr(Stdio::piped())
             .env("LLXPRT_ENV_CONTROL_FD", control_fd.to_string())
             .env("LLXPRT_ENV_LEASE_FD", lease_fd.to_string())
-            .env_remove("LLXPRT_ENV_DIR")
             // A terminal interrupt must not kill the helper before it cleans up.
             .process_group(0);
         // SAFETY: fcntl is async-signal-safe; both descriptors outlive spawn.
@@ -512,12 +515,12 @@ impl WorkerAttachment {
             .spawn()
             .map_err(|e| ContainerError::Attach(format!("cannot start llxprt-env attach: {e}")))?;
         drop(control_helper);
+        let diagnostic = drain_helper_stderr(helper.stderr.take().expect("piped helper stderr"));
         let stdin = helper.stdin.take().expect("piped helper stdin");
         let stdout = helper.stdout.take().expect("piped helper stdout");
-        set_nonblocking(stdin.as_raw_fd())
-            .map_err(|e| ContainerError::Attach(format!("cannot bound helper input: {e}")))?;
         let mut attachment = WorkerAttachment {
             helper,
+            diagnostic: Some(diagnostic),
             stdin: Some(stdin),
             stdout,
             control,
@@ -525,7 +528,9 @@ impl WorkerAttachment {
             generation: record.generation.clone(),
             lost: false,
         };
-        match attachment.handshake(record) {
+        set_nonblocking(attachment.stdin.as_ref().expect("helper stdin").as_raw_fd())
+            .map_err(|e| ContainerError::Attach(format!("cannot bound helper input: {e}")))?;
+        match attachment.handshake(record, deadline) {
             Ok(()) => Ok(attachment),
             Err(()) => Err(attachment.attach_failure(&lease.name)),
         }
@@ -536,32 +541,21 @@ impl WorkerAttachment {
     fn attach_failure(mut self, name: &str) -> ContainerError {
         drop(self.stdin.take());
         let _ = self.control.shutdown(std::net::Shutdown::Both);
-        if wait_child_until(&mut self.helper, Instant::now() + CLOSE_BOUND).is_err() {
+        if wait_child_until(&mut self.helper, Instant::now() + CLEANUP_BOUND).is_err() {
             let _ = self.helper.kill();
             let _ = self.helper.wait();
         }
-        let mut diagnostic = String::new();
-        if let Some(stderr) = self.helper.stderr.take() {
-            // An unreadable diagnostic leaves the generic attach class.
-            let _ = stderr
-                .take(HELPER_DIAGNOSTIC_CAP)
-                .read_to_string(&mut diagnostic);
-        }
-        if diagnostic.contains("container-busy:") {
-            ContainerError::Busy(name.to_string())
-        } else if diagnostic.contains("container-quarantined:") {
-            ContainerError::Quarantined(name.to_string())
-        } else if diagnostic.contains("container-interrupted:") {
-            ContainerError::Interrupted("helper could not confirm termination".into())
-        } else {
-            ContainerError::Attach(format!(
-                "environment {name} could not be attached; check `llxprt-env inspect {name}`"
-            ))
-        }
+        let diagnostic = self
+            .diagnostic
+            .take()
+            .and_then(|reader| reader.finish().ok())
+            .unwrap_or_default();
+        classify_attach_diagnostic(name, &diagnostic)
     }
 
-    fn handshake(&mut self, record: &RegistryRecord) -> Result<(), ()> {
-        let until = Instant::now() + ATTACH_BOUND;
+    fn handshake(&mut self, record: &RegistryRecord, deadline: Option<Instant>) -> Result<(), ()> {
+        let attach_until = Instant::now() + ATTACH_BOUND;
+        let until = deadline.map_or(attach_until, |deadline| deadline.min(attach_until));
         let ready = self.control_frame(until).map_err(|_| ())?;
         if ready["kind"] != "attach-ready"
             || ready["generation"] != record.generation.as_str()
@@ -662,7 +656,11 @@ impl WorkerAttachment {
         let overdue = reply_bound(call.name, config);
         let write_deadline = [deadline, overdue].into_iter().flatten().min();
         self.send(
-            &frame(Kind::Call, id, call_fields(call.name, cap, config)),
+            &frame(
+                Kind::Call,
+                id,
+                call_fields(call.name, cap, config, call.read_hint),
+            ),
             write_deadline,
         )?;
         let mut rest = args.as_str();

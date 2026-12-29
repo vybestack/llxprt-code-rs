@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -13,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-PROFILES = ("qwen4-dell1", "glimmer-mi300x")
+PROFILES = ("qwen4-dell1",)
 TOOLS = ("list_directory", "read_file", "search_file_content", "replace", "run_shell_command")
 BINS = ("llxprt-code-rs", "llxprt-env", "llxprt-code-rs-tools")
 
@@ -66,16 +67,42 @@ def check_preflight(args):
     if not (fixture / "README.md").is_file() or (fixture / "README.md").is_symlink():
         raise MeasureError("fixture must contain a regular README.md")
     validate_install(prefix, binaries)
-    engine = shutil.which(args.engine)
-    if engine is None:
-        raise MeasureError(f"{args.engine} is not on PATH")
-    probe, _, error = run([engine, "info"], timeout=15)
-    if error or probe.returncode != 0:
-        raise MeasureError(f"{args.engine} engine is unavailable: {error or probe.stderr.strip()}")
+    if args.original_binary is not None:
+        original = args.original_binary.resolve(strict=True)
+        if not original.is_file() or not os.access(original, os.X_OK):
+            raise MeasureError(f"original baseline is not an executable regular file: {original}")
+        original_hash = hashlib.sha256(original.read_bytes()).digest()
+        extracted_hash = hashlib.sha256(binaries["llxprt-code-rs"].read_bytes()).digest()
+        if original_hash == extracted_hash:
+            raise MeasureError("original baseline must not be the extracted installed CLI binary")
+        baseline, _, error = run([str(original), "--help"], timeout=15)
+        if error or baseline.returncode != 0:
+            raise MeasureError(f"original baseline startup check failed: {error or baseline.stderr.strip()}")
+        baseline_help = baseline.stdout + baseline.stderr
+        if "--localoauth" not in baseline_help or "--local-auth" in baseline_help:
+            raise MeasureError("original baseline does not expose the expected historical --localoauth option")
+        legacy_probe, _, error = run([str(original), "--localoauth", "--help"], timeout=15)
+        if error or legacy_probe.returncode != 0:
+            raise MeasureError("original baseline rejected --localoauth")
+        alias_probe, _, error = run([str(original), "--local-auth", "--help"], timeout=15)
+        if error or alias_probe is None or alias_probe.returncode == 0:
+            raise MeasureError("could not verify that original baseline rejects --local-auth")
+    engines = {}
+    for engine_name in (("docker", "podman") if args.engine == "both" else (args.engine,)):
+        engine = shutil.which(engine_name)
+        if engine is None:
+            raise MeasureError(f"{engine_name} is not on PATH")
+        probe, _, error = run([engine, "info"], timeout=15)
+        if error or probe.returncode != 0:
+            raise MeasureError(f"{engine_name} engine is unavailable: {error or probe.stderr.strip()}")
+        engines[engine_name] = engine
     cli, _, error = run([str(binaries["llxprt-code-rs"]), "--help"], timeout=15)
     if error or cli.returncode != 0:
         raise MeasureError(f"installed CLI startup check failed: {error or cli.stderr.strip()}")
-    return prefix, fixture, output, binaries, engine
+    current_probe, _, error = run([str(binaries["llxprt-code-rs"]), "--local-auth", "--help"], timeout=15)
+    if error or current_probe.returncode != 0:
+        raise MeasureError("installed CLI rejected required --local-auth spelling")
+    return prefix, fixture, output, binaries, engines
 
 
 def validate_install(prefix, binaries):
@@ -116,45 +143,84 @@ def endpoint_failure(row):
         "timed out", "timeout", "endpoint unavailable", "service unavailable"))
 
 
-def cli_turn(binary, fixture, session, prompt, profile, container=None):
-    argv = [str(binary), "--profile", profile, "--local-auth", "--session", session,
+def cli_turn(binary, fixture, session, prompt, profile, workload, container=None,
+             allow_shell=False, auth_flag="--local-auth"):
+    argv = [str(binary), "--profile", profile, auth_flag, "--session", session,
             "--cwd", str(fixture), "--emit", "all"]
     if container:
-        argv += ["--container", container, "--allow-shell"]
+        argv += ["--container", container]
+    if allow_shell:
+        argv += ["--allow-shell"]
     argv += ["-p", prompt]
     result, elapsed, launch_error = run(argv, cwd=fixture, timeout=600)
     stdout = result.stdout if result else ""
     stderr = result.stderr if result else ""
-    envelope = None
+    envelopes = []
     for line in stdout.splitlines():
         try:
             candidate = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(candidate, dict) and isinstance(candidate.get("telemetry"), dict):
-            envelope = candidate
+        if isinstance(candidate, dict) and "status" in candidate:
+            envelopes.append(candidate)
+    envelope = envelopes[-1] if len(envelopes) == 1 else None
     event_rows = []
     for line in stderr.splitlines():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if event.get("type") in ("tool_call", "tool_result"):
+        if isinstance(event, dict) and event.get("type") in ("tool_call", "tool_result"):
             event_rows.append(event)
-    calls = [event.get("name") for event in event_rows if event.get("type") == "tool_call"]
+    calls = [event for event in event_rows if event.get("type") == "tool_call"]
     results = [event for event in event_rows if event.get("type") == "tool_result"]
+    names = [event.get("name") for event in calls]
+    expected_arguments = (
+        {"path": "."},
+        {"path": "README.md"},
+        {"path": ".", "pattern": "measurement-token"},
+        {"new_string": "after measurement-token", "old_string": "before measurement-token", "path": "measurement.txt"},
+        {"command": "cat measurement.txt"},
+    )
+    try:
+        normalized_arguments = [json.loads(event["args"]) for event in calls]
+    except (KeyError, TypeError, json.JSONDecodeError):
+        normalized_arguments = []
     telemetry = envelope.get("telemetry", {}) if envelope else {}
+    telemetry = telemetry if isinstance(telemetry, dict) else {}
     tool_timings = telemetry.get("tools", [])
-    verified_calls = (calls == list(TOOLS) and len(results) == len(TOOLS) and
+    tool_timings = tool_timings if isinstance(tool_timings, list) else None
+    call_ids = [event.get("id") for event in calls]
+    result_ids = [event.get("id") for event in results]
+    successful_terminal = (result is not None and result.returncode == 0 and envelope is not None and
+                           envelope.get("status") == "ok" and envelope.get("session_id") == session and
+                           isinstance(envelope.get("turn"), int) and not isinstance(envelope["turn"], bool) and
+                           envelope["turn"] > 0 and envelope.get("terminal_outcome") in (None, "wrap_up"))
+    try:
+        final_content_ok = ((fixture / "measurement.txt").read_text(encoding="utf-8") ==
+                           "after measurement-token\n")
+    except (OSError, UnicodeError):
+        final_content_ok = False
+    turn_events_match = all(event.get("turn") == envelope.get("turn") for event in event_rows) if envelope else False
+    shell_result_ok = (len(results) == len(TOOLS) and
+                       isinstance(results[-1].get("result"), str) and
+                       results[-1]["result"].startswith("after measurement-token\n"))
+    verified_calls = (successful_terminal and names == list(TOOLS) and
+                      normalized_arguments == list(expected_arguments) and shell_result_ok and
+                      len(results) == len(TOOLS) and
+                      all(isinstance(call_id, str) and call_id for call_id in call_ids) and
+                      len(set(call_ids)) == len(TOOLS) and result_ids == call_ids and turn_events_match and
+                      envelope.get("tool_calls") == len(TOOLS) and
                       all(event.get("ok") is True and event.get("refused") is False for event in results) and
-                      [tool.get("name") for tool in tool_timings] == list(TOOLS) and
-                      all(tool.get("exit_class") == "ok" and isinstance(tool.get("wall_ms"), int)
-                          for tool in tool_timings))
-    no_tool = not calls and not results and envelope is not None and envelope.get("tool_calls") == 0
-    if calls:
-        verified = verified_calls
-    else:
-        verified = no_tool
+                      all(isinstance(tool, dict) and tool.get("exit_class") == "ok" and
+                          isinstance(tool.get("wall_ms"), int) and
+                          not isinstance(tool.get("wall_ms"), bool) and tool["wall_ms"] >= 0
+                          for tool in tool_timings) and
+                      [tool.get("name") for tool in tool_timings] == list(TOOLS) and final_content_ok)
+    no_tool = (successful_terminal and not calls and not results and
+               envelope.get("tool_calls") == 0 and tool_timings == [] and
+               envelope.get("summary") == "measurement-ready")
+    verified = verified_calls if workload == "five-tool" else no_tool
     rounds = telemetry.get("rounds", [])
     model_round_ms = [round_.get("wall_ms") for round_ in rounds
                       if isinstance(round_.get("wall_ms"), (int, float))]
@@ -179,54 +245,104 @@ def prompt_for(workload, fixture):
     return ("Use each of these tools exactly once, in order: "
         "list_directory for '.', read_file for 'README.md', "
         "search_file_content for 'measurement-token' in '.', "
-        "replace 'before' with 'after' in 'measurement.txt', then "
+        "replace the full line 'before measurement-token' with 'after measurement-token' in 'measurement.txt', then "
         "run_shell_command with `cat measurement.txt`. Do not do anything else.")
 
 
+def direct_turn(binary, source_fixture, session, workload, profile, auth_flag="--local-auth"):
+    isolated = Path(tempfile.mkdtemp(prefix="llxprt-measure-direct-",
+                                     dir=source_fixture.parent))
+    os.chmod(isolated, 0o700)
+    try:
+        private_write(isolated / "README.md",
+                      (source_fixture / "README.md").read_text(encoding="utf-8"))
+        return cli_turn(binary, isolated, session, prompt_for(workload, isolated), profile,
+                        workload, allow_shell=workload == "five-tool", auth_flag=auth_flag)
+    finally:
+        shutil.rmtree(isolated)
+
+
+def reset_measurement_fixture(fixture, source_fixture):
+    for entry in fixture.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    private_write(fixture / "README.md",
+                  (source_fixture / "README.md").read_text(encoding="utf-8"))
+
+
 def run_measurement(args, context):
-    prefix, fixture, output, bins, _engine = context
+    prefix, fixture, output, bins, engines = context
+    original_binary = args.original_binary.resolve() if args.original_binary else None
     output.mkdir(mode=0o700, parents=True)
     work = output / "streams"
     work.mkdir(mode=0o700)
-    name = f"measure-{os.getpid()}-{time.time_ns():x}"
+    run_id = secrets.token_hex(16)
+    next_session = 0
+
+    def session_id():
+        nonlocal next_session
+        value = f"measure-{run_id}-{next_session:x}"
+        next_session += 1
+        return value
+
     env = dict(os.environ)
     env["PATH"] = str(prefix / "bin") + os.pathsep + env.get("PATH", "")
     manager = [str(bins["llxprt-env"])]
     lifecycle, samples, warmups = [], [], []
-    created = False
-    guest_fixture = Path(tempfile.mkdtemp(prefix="llxprt-measure-guest-", dir=fixture.parent))
-    os.chmod(guest_fixture, 0o700)
+    created = {}
+    guest_fixtures = {}
+    names = {engine: f"measure-{run_id[:12]}-{engine}" for engine in engines}
     try:
-        private_write(guest_fixture / "README.md", (fixture / "README.md").read_text(encoding="utf-8"))
-        create, _, error = run(manager + ["create", name, "--runtime", args.engine,
-            "--mount", f"{guest_fixture}:/workspace:rw", "--grant", "list_directory",
-            "--grant", "read_file", "--grant", "search_file_content", "--grant", "replace",
-            "--grant", "run_shell_command"], env=env)
-        lifecycle.append({"stage": "create", "exit_code": create.returncode if create else None,
-                          "error": error or (create.stderr[-2000:] if create and create.returncode else None)})
-        if error or not create or create.returncode:
-            raise MeasureError(f"environment create failed: {error or create.stderr[-2000:]}")
-        created = True
-        for stage, command in (("inspect-created", ["inspect", name]), ("start", ["start", name]),
-                               ("inspect-running", ["inspect", name])):
-            result, _, error = run(manager + command, env=env)
-            lifecycle.append({"stage": stage, "exit_code": result.returncode if result else None,
-                              "error": error or (result.stderr[-2000:] if result and result.returncode else None)})
-            if error or not result or result.returncode:
-                raise MeasureError(f"environment {stage} failed: {error or result.stderr[-2000:]}")
-            if stage.startswith("inspect"):
-                state = json.loads(result.stdout)
-                if state.get("network") != "off" or state.get("isolation") != "verified":
-                    raise MeasureError("environment preflight rejected network/isolation state")
-                if stage == "inspect-running" and state.get("observed_running") is not True:
-                    raise MeasureError("environment is not observed running")
+        for engine in engines:
+            guest_fixture = Path(tempfile.mkdtemp(prefix=f"llxprt-measure-{engine}-", dir=fixture.parent))
+            os.chmod(guest_fixture, 0o700)
+            guest_fixtures[engine] = guest_fixture
+            private_write(guest_fixture / "README.md", (fixture / "README.md").read_text(encoding="utf-8"))
+            name = names[engine]
+            create, _, error = run(manager + ["create", name, "--runtime", engine,
+                "--mount", f"{guest_fixture}:/workspace:rw", "--grant", "list_directory",
+                "--grant", "read_file", "--grant", "search_file_content", "--grant", "replace",
+                "--grant", "run_shell_command"], env=env)
+            lifecycle.append({"engine": engine, "stage": "create",
+                              "exit_code": create.returncode if create else None,
+                              "error": error or (create.stderr[-2000:] if create and create.returncode else None)})
+            if error or not create or create.returncode:
+                raise MeasureError(f"{engine} environment create failed: {error or create.stderr[-2000:]}")
+            created[engine] = True
+            for stage, command in (("inspect-created", ["inspect", name]), ("start", ["start", name]),
+                                   ("inspect-running", ["inspect", name])):
+                result, _, error = run(manager + command, env=env)
+                lifecycle.append({"engine": engine, "stage": stage,
+                                  "exit_code": result.returncode if result else None,
+                                  "error": error or (result.stderr[-2000:] if result and result.returncode else None)})
+                if error or not result or result.returncode:
+                    raise MeasureError(f"{engine} environment {stage} failed: {error or result.stderr[-2000:]}")
+                if stage.startswith("inspect"):
+                    state = json.loads(result.stdout)
+                    if state.get("network") != "off" or state.get("isolation") != "verified":
+                        raise MeasureError(f"{engine} environment preflight rejected network/isolation state")
+                    if stage == "inspect-running" and state.get("observed_running") is not True:
+                        raise MeasureError(f"{engine} environment is not observed running")
 
-        modes = (("direct", None, "no-tool"), (args.engine, name, "no-tool"),
-                 (args.engine, name, "five-tool"))
-        for mode, container, workload in modes:
-            turn_fixture = guest_fixture if container else fixture
-            row = cli_turn(bins["llxprt-code-rs"], turn_fixture, f"{name}-warm-{mode}-{workload}",
-                           prompt_for(workload, turn_fixture), args.profile, container)
+        direct_modes = [("extracted-direct", bins["llxprt-code-rs"])]
+        if original_binary is not None:
+            direct_modes.insert(0, ("original-direct", original_binary))
+        mode_binaries = [(mode, binary, None) for mode, binary in direct_modes]
+        mode_binaries.extend((engine, bins["llxprt-code-rs"], names[engine])
+                             for engine in engines)
+        modes, omitted = schedule_workloads(mode_binaries, args.allow_direct_shell)
+        for mode, binary, container, workload in modes:
+            if container:
+                guest_fixture = guest_fixtures[mode]
+                reset_measurement_fixture(guest_fixture, fixture)
+                row = cli_turn(binary, guest_fixture, session_id(),
+                               prompt_for(workload, guest_fixture), args.profile, workload, container,
+                               allow_shell=workload == "five-tool")
+            else:
+                row = direct_turn(binary, fixture, session_id(), workload, args.profile,
+                                  auth_flag="--localoauth" if mode == "original-direct" else "--local-auth")
             row.update({"mode": mode, "workload": workload})
             for stream in ("stdout", "stderr"):
                 path = work / f"warmup-{mode}-{workload}.{stream}"
@@ -238,12 +354,18 @@ def run_measurement(args, context):
         private_write(output / "samples.jsonl", "")
         private_write(output / "provider-divergences.jsonl", "")
         for sample in range(args.samples):
-            for mode, container, workload in modes:
-                turn_fixture = guest_fixture if container else fixture
-                row = cli_turn(bins["llxprt-code-rs"], turn_fixture,
-                               f"{name}-sample-{sample:02d}-{mode}-{workload}",
-                               prompt_for(workload, turn_fixture), args.profile, container)
-                row.update({"sample": sample, "mode": mode, "workload": workload})
+            for mode, binary, container, workload in modes:
+                if container:
+                    guest_fixture = guest_fixtures[mode]
+                    reset_measurement_fixture(guest_fixture, fixture)
+                    row = cli_turn(binary, guest_fixture, session_id(),
+                                   prompt_for(workload, guest_fixture), args.profile, workload, container,
+                                   allow_shell=workload == "five-tool")
+                else:
+                    row = direct_turn(binary, fixture, session_id(), workload, args.profile,
+                                      auth_flag="--localoauth" if mode == "original-direct" else "--local-auth")
+                row.update({"sample": sample, "mode": mode, "workload": workload,
+                            "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()})
                 for stream in ("stdout", "stderr"):
                     path = work / f"sample-{sample:02d}-{mode}-{workload}.{stream}"
                     private_write(path, row.pop(stream))
@@ -255,67 +377,103 @@ def run_measurement(args, context):
                 print(f"sample {sample + 1}/{args.samples}: {mode}/{workload} "
                       f"exit={row['exit_code']} verified={str(row['verified_outcome']).lower()}",
                       flush=True)
-                if endpoint_failure(row):
-                    raise MeasureError(f"provider endpoint failure during sample {sample} "
-                                       f"{mode}/{workload}; partial evidence retained")
 
-        divergences = [r for r in samples if not r["verified_outcome"]]
         comparable = {}
+        observed_modes = sorted({row["mode"] for row in samples})
         for workload in ("no-tool", "five-tool"):
             comparable[workload] = {}
-            for mode in ("direct", args.engine):
+            for mode in observed_modes:
                 eligible = [r for r in samples if r["mode"] == mode and r["workload"] == workload and
                             r["exit_code"] == 0 and r["verified_outcome"] and
                             isinstance(r["turn_wall_ms"], (int, float))]
                 times = [r["turn_wall_ms"] for r in eligible]
-                comparable[workload][mode] = {"verified_count": len(eligible),
+                summary = {"row_count": sum(r["mode"] == mode and r["workload"] == workload
+                                             for r in samples),
+                    "verified_count": len(eligible),
                     "turn_wall_ms": times,
                     "median_turn_wall_ms": statistics.median(times) if times else None,
-                    "p95_turn_wall_ms": percentile95(times) if times else None,
+                    "range_turn_wall_ms": [min(times), max(times)] if times else None,
                     "model_round_wall_ms": [r["model_round_wall_ms"] for r in eligible],
                     "phase_telemetry": [r["phase_telemetry"] for r in eligible],
                     "per_tool": [r["per_tool"] for r in eligible]}
-        direct_by_sample = {r["sample"]: r["turn_wall_ms"] for r in samples
-                            if r["mode"] == "direct" and r["workload"] == "no-tool" and
-                            r["exit_code"] == 0 and r["verified_outcome"] and
-                            isinstance(r["turn_wall_ms"], (int, float))}
-        container_by_sample = {r["sample"]: r["turn_wall_ms"] for r in samples
-                               if r["mode"] == args.engine and r["workload"] == "no-tool" and
-                               r["exit_code"] == 0 and r["verified_outcome"] and
-                               isinstance(r["turn_wall_ms"], (int, float))}
-        pairs = [{"sample": index,
-                  "container_minus_direct_ms": container_by_sample[index] - direct_by_sample[index]}
-                 for index in sorted(direct_by_sample.keys() & container_by_sample.keys())]
+                if len(times) >= 20:
+                    summary["p95_turn_wall_ms"] = percentile95(times)
+                comparable[workload][mode] = summary
+        by_sample = {(row["sample"], row["mode"]): row["turn_wall_ms"] for row in samples
+                     if row["workload"] == "no-tool" and row["exit_code"] == 0 and
+                     row["verified_outcome"] and isinstance(row["turn_wall_ms"], (int, float))}
+        pairs = {}
+        for baseline in ("original-direct", "extracted-direct"):
+            for engine in engines:
+                matched = [{"sample": sample, "container_minus_baseline_ms":
+                            by_sample[(sample, engine)] - by_sample[(sample, baseline)]}
+                           for sample in range(args.samples)
+                           if (sample, engine) in by_sample and (sample, baseline) in by_sample]
+                if matched:
+                    pairs[f"{engine}-vs-{baseline}"] = matched
         report = {"profile": args.profile, "local_auth": True, "engine": args.engine,
                   "warmups_per_mode_workload": 1, "samples_per_mode_workload": args.samples,
                   "samples": samples, "verified_outcomes_by_mode": comparable,
+                  "omitted": omitted,
                   "paired_no_tool_container_minus_direct_ms": pairs,
-                  "unavailable": {"direct five-tool": "disabled to avoid model-controlled host shell execution",
+                  "unavailable": ({"original-direct": "not run because --original-binary was not supplied"}
+                    if original_binary is None else {}) | {
                     "lease/attach timing and provider wait split": "not exposed by the CLI envelope",
                     "framed bytes, helper launches, host RSS, guest memory": "not exposed by the CLI envelope"}}
         (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         os.chmod(output / "summary.json", 0o600)
     finally:
-        if created:
-            for stage, command in (("stop", ["stop", name]), ("clean", ["clean", name, "--yes"])):
+        cleanup_failures = []
+        for engine in created:
+            for stage, command in (("stop", ["stop", names[engine]]),
+                                   ("clean", ["clean", names[engine], "--yes"])):
                 result, _, error = run(manager + command, env=env)
-                lifecycle.append({"stage": stage, "exit_code": result.returncode if result else None,
-                                  "error": error or (result.stderr[-2000:] if result and result.returncode else None)})
+                failure = error or (result.stderr[-2000:] if result and result.returncode else None)
+                lifecycle.append({"engine": engine, "stage": stage,
+                                  "exit_code": result.returncode if result else None,
+                                  "error": failure})
+                if failure:
+                    cleanup_failures.append(f"{engine} {stage}: {failure}")
         if output.exists():
             emit_jsonl(output / "lifecycle.jsonl", lifecycle)
-        shutil.rmtree(guest_fixture)
+        for guest_fixture in guest_fixtures.values():
+            shutil.rmtree(guest_fixture)
+        if cleanup_failures:
+            raise MeasureError("environment cleanup failed: " + "; ".join(cleanup_failures))
+
+
+def schedule_workloads(mode_binaries, allow_direct_shell):
+    modes = []
+    omitted = []
+    for mode, binary, container in mode_binaries:
+        for workload in ("no-tool", "five-tool"):
+            if workload == "five-tool" and container is None and not allow_direct_shell:
+                omitted.append({"mode": mode, "workload": workload,
+                                "reason": "direct shell disabled"})
+                continue
+            modes.append((mode, binary, container, workload))
+    return modes, omitted
 
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    result.add_argument("--prefix", required=True, type=Path)
-    result.add_argument("--engine", required=True, choices=("docker", "podman"))
-    result.add_argument("--fixture", required=True, type=Path)
-    result.add_argument("--output", required=True, type=Path)
-    result.add_argument("--profile", required=True, choices=PROFILES)
-    result.add_argument("--samples", type=int, choices=range(1, 31), default=1)
+    result.add_argument("--prefix", type=Path)
+    result.add_argument("--engine", required=True, choices=("docker", "podman", "both"))
+    result.add_argument("--fixture", type=Path)
+    result.add_argument("--output", type=Path)
+    result.add_argument("--profile", choices=PROFILES)
+    result.add_argument("--original-binary", type=Path,
+                        help="executable for the original-direct baseline")
+    shell_mode = result.add_mutually_exclusive_group()
+    shell_mode.add_argument("--allow-direct-shell", action="store_true",
+                            help="include direct five-tool turns, which allow model-selected shell")
+    shell_mode.add_argument("--skip-direct-shell", action="store_true",
+                            help="omit direct five-tool turns while keeping both container workloads")
+    result.add_argument("--samples", type=int, choices=range(1, 31), default=3)
+    result.add_argument("--plan-only", action="store_true",
+                        help="print scheduled counts without checking engines or making model requests")
     result.add_argument("--local-auth", action="store_true", required=True)
-    action = result.add_mutually_exclusive_group(required=True)
+    action = result.add_mutually_exclusive_group(required=False)
     action.add_argument("--preflight-only", action="store_true")
     action.add_argument("--run", action="store_true")
     return result
@@ -323,6 +481,27 @@ def parser():
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.plan_only:
+        engines = ("docker", "podman") if args.engine == "both" else (args.engine,)
+        direct_modes = (("original-direct", "extracted-direct") if args.original_binary
+                        else ("extracted-direct",))
+        mode_binaries = [(mode, None, None) for mode in direct_modes]
+        mode_binaries.extend((engine, None, engine) for engine in engines)
+        schedule, omitted = schedule_workloads(mode_binaries, args.allow_direct_shell)
+        print(json.dumps({"warmups": len(schedule),
+                          "samples": len(schedule) * args.samples,
+                          "samples_per_mode_workload": args.samples,
+                          "modes": list(dict.fromkeys(item[0] for item in schedule)),
+                          "workloads": list(dict.fromkeys(item[3] for item in schedule)),
+                          "scheduled_mode_workloads": [{"mode": mode, "workload": workload}
+                                                       for mode, _, _, workload in schedule],
+                          "omitted": omitted,
+                          "direct_runs_shared_across_engines": True}, indent=2))
+        return 0
+    if args.prefix is None or args.fixture is None or args.output is None or args.profile is None:
+        parser().error("--prefix, --fixture, --output and --profile are required outside --plan-only")
+    if args.preflight_only == args.run:
+        parser().error("choose exactly one of --preflight-only or --run")
     try:
         context = check_preflight(args)
         print(f"preflight passed: profile={args.profile} local-auth=yes engine={args.engine}")

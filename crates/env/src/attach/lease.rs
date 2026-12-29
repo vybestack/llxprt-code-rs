@@ -1,10 +1,8 @@
 //! The agent's lease, inherited as an open file description.
 
+use crate::EnvError;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::MetadataExt;
-
-use crate::EnvError;
 
 pub const ENV_LEASE_FD: &str = "LLXPRT_ENV_LEASE_FD";
 
@@ -36,13 +34,7 @@ impl Inherited {
     /// lock. Re-locking the holder's own description succeeds.
     pub fn verify(self, name: &str) -> Result<Inherited, EnvError> {
         let path = crate::registry::lease_path(name)?;
-        let expected = std::fs::symlink_metadata(&path)?;
-        let actual = self.0.metadata()?;
-        if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
-            return Err(EnvError::UnsafePath(
-                "inherited lease is not this environment's lease file".into(),
-            ));
-        }
+        crate::lease::validate_file(&self.0, &path).map_err(EnvError::UnsafePath)?;
         // SAFETY: flock on an owned open descriptor.
         if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(EnvError::Busy(name.to_string()));

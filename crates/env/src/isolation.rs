@@ -1,7 +1,8 @@
 //! Effective-restriction verification against observed runtime state.
 //! `verify_inspect` is used at create, start and attach;
 //! `verify_enforced` additionally reads the kernel's view once the
-//! container runs. Fail closed.
+//! container runs. Running-environment reports must use both checks;
+//! stopped environments cannot provide a live kernel view. Fail closed.
 
 use serde_json::Value;
 
@@ -63,6 +64,18 @@ fn verify_identity(rec: &Record, c: &Value) -> Result<(), EnvError> {
         return Err(err(format!(
             "image drift: record {} != observed {reference:?}",
             rec.image_ref
+        )));
+    }
+    verify_generation(rec, c)?;
+    Ok(())
+}
+
+fn verify_generation(rec: &Record, c: &Value) -> Result<(), EnvError> {
+    let label = c["Config"]["Labels"]["llxprt.generation"].as_str();
+    if label != Some(rec.generation.as_str()) {
+        return Err(err(format!(
+            "generation label drift: record {} != observed {label:?}",
+            rec.generation
         )));
     }
     Ok(())
@@ -345,6 +358,31 @@ pub fn verify_enforced(rt: &dyn Runtime, rec: &Record) -> Result<(), EnvError> {
     }
 }
 
+/// Shell preflight run by the same runtime exec that starts the worker.
+/// The worker is not executed unless every kernel-visible restriction holds.
+pub(crate) fn attach_preflight() -> String {
+    let limits = Limits::default();
+    let nano_cpus = (limits.cpus * 1e9) as u64;
+    format!(
+        "set -eu; cd /sys/fs/cgroup; \\
+        test \"$(cat memory.max)\" = \"{}\"; \\
+        test \"$(cat memory.swap.max)\" = 0; \\
+        cpu=$(cat cpu.max); quota=${{cpu%% *}}; period=${{cpu#* }}; \\
+        test $((quota * 100000)) -eq $(({} * period)); \\
+        test \"$(cat pids.max)\" = \"{}\"; \\
+        tmp=$(stat -f -c '%b %S' /tmp); blocks=${{tmp%% *}}; size=${{tmp#* }}; \\
+        test \"$((blocks * size))\" = \"{}\"; \\
+        grep -q '^CapEff:[[:space:]]*0000000000000000$' /proc/self/status; \\
+        grep -q '^CapBnd:[[:space:]]*0000000000000000$' /proc/self/status; \\
+        grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status; \\
+        printf 'LLXPRT-ENFORCED\\n'; cd /workspace; exec \"$@\"",
+        limits.memory_bytes,
+        nano_cpus / 10_000,
+        limits.pids,
+        limits.tmp_bytes
+    )
+}
+
 pub fn verify_stopped(rec: &Record, inspect_json: &str) -> Result<(), EnvError> {
     let c = first_container(inspect_json)?;
     if c["Id"].as_str() != Some(&rec.container_id) {
@@ -358,13 +396,78 @@ pub fn verify_stopped(rec: &Record, inspect_json: &str) -> Result<(), EnvError> 
     if c["State"]["Restarting"].as_bool() == Some(true) {
         return Err(err("container is restarting"));
     }
-    // Podman keeps finished exec session records on a stopped
-    // container for minutes; Docker drops them.
-    if rec.runtime != "podman" && !is_empty(&c["ExecIDs"]) {
-        return Err(err(format!(
-            "exec sessions still pending: {}",
-            c["ExecIDs"]
-        )));
-    }
+    // Runtime exec-session IDs can outlive the processes they named,
+    // especially on Podman. Running=false and Pid=0 are the engine's
+    // authoritative evidence that no container process remains.
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(runtime: &str) -> Record {
+        Record {
+            version: 1,
+            name: "test".into(),
+            generation: "generation-1".into(),
+            runtime: runtime.into(),
+            endpoint: "local".into(),
+            container_id: "container-1".into(),
+            container_name: "test".into(),
+            image_ref: "image:tag".into(),
+            image_digest: "sha256:image".into(),
+            worker_build: "build".into(),
+            protocol: crate::PROTOCOL_VERSION,
+            layers: Vec::new(),
+            mounts: Vec::new(),
+            grants: Vec::new(),
+            env: Default::default(),
+            network: "off".into(),
+            gpu: None,
+            limits: Limits::default(),
+            created_at: "now".into(),
+            volume_stamps: Default::default(),
+            partial: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stopped_state_not_exec_session_cache_proves_no_pending_process() {
+        for runtime in ["docker", "podman"] {
+            let rec = record(runtime);
+            let stopped_with_old_exec_id = serde_json::json!([{
+                "Id": "container-1",
+                "State": {"Running": false, "Pid": 0, "Restarting": false},
+                "ExecIDs": ["finished-exec"]
+            }])
+            .to_string();
+            assert!(verify_stopped(&rec, &stopped_with_old_exec_id).is_ok());
+
+            let running_pid = serde_json::json!([{
+                "Id": "container-1",
+                "State": {"Running": false, "Pid": 21, "Restarting": false}
+            }])
+            .to_string();
+            assert!(verify_stopped(&rec, &running_pid).is_err());
+        }
+    }
+
+    #[test]
+    fn generation_label_must_match_record() {
+        let rec = record("docker");
+        assert!(verify_generation(
+            &rec,
+            &serde_json::json!({"Config":{"Labels":{"llxprt.generation":"generation-1"}}})
+        )
+        .is_ok());
+        for labels in [
+            serde_json::json!({}),
+            serde_json::json!({"llxprt.generation":"other"}),
+        ] {
+            assert!(
+                verify_generation(&rec, &serde_json::json!({"Config":{"Labels":labels}})).is_err()
+            );
+        }
+    }
 }

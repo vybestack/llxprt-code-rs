@@ -1,3 +1,58 @@
+#[cfg(target_os = "macos")]
+#[test]
+fn denied_guardian_signal_closes_owner_pipe_before_waiting() {
+    const WORKER: &str = "OWNERSHIP_DENIED_SIGNAL_WORKER";
+    if std::env::var_os(WORKER).is_some() {
+        let scope = super::ownership::Scope::new().unwrap();
+        assert_eq!(
+            unsafe { libc::kill(-scope.pgid, libc::SIGKILL) },
+            -1,
+            "sandbox must deny signaling the owned process group"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM),
+            "sandbox must deny with EPERM"
+        );
+        let mut command = Command::new("/bin/sleep");
+        command.arg("1");
+        scope.configure(&mut command);
+        let mut child = TestChild(command.spawn().unwrap());
+        drop(scope);
+        child.wait().unwrap();
+        return;
+    }
+
+    let mut worker = TestChild(
+        Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                "(version 1)(allow default)(deny signal (target others))",
+                &std::env::current_exe().unwrap().to_string_lossy(),
+                "--exact",
+                "process::ownership_tests::denied_guardian_signal_closes_owner_pipe_before_waiting",
+                "--nocapture",
+            ])
+            .env(WORKER, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = worker.try_wait().unwrap() {
+            assert!(status.success(), "denied-signal worker failed: {status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "owner pipe was not closed before waiting for the guardian"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 use super::*;
 
 // Retain the Child handle (and therefore its unreaped identity) until cleanup.

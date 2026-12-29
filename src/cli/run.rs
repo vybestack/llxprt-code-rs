@@ -162,14 +162,34 @@ fn setup_guest(
     if replay {
         return Ok(agent);
     }
-    let (record, lease) = namespace::live(name, bound)?;
-    if guard.session.is_none() {
-        guard.session = Some(namespace::claim(
+    let initial_claim = guard.session.is_none();
+    if initial_claim {
+        namespace::check_lease(name)?;
+        guard.session = Some(namespace::prepare_claim(
             target.config,
             target.id,
             target.cwd,
-            &record,
         )?);
+    }
+    let (record, lease) = match namespace::live(name, bound) {
+        Ok(live) => live,
+        Err(error)
+            if initial_claim && matches!(error.key, "container-busy" | "container-quarantined") =>
+        {
+            if let Some(store) = guard.session.take() {
+                namespace::release_unbound_claim(target.config, target.id, store)?;
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    if initial_claim || bound.is_none() {
+        namespace::bind(
+            target.config,
+            target.id,
+            guard.session.as_ref().expect("session claim reserved"),
+            &record,
+        )?;
     }
     guard.lease = Some(lease.clone());
     Ok(agent.with_container(record, lease))

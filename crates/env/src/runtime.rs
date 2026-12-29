@@ -171,6 +171,7 @@ pub struct Adapter {
     client: PathBuf,
     endpoint: String,
     env: Vec<(&'static str, String)>,
+    podman_machine: bool,
 }
 
 fn resolve_client(kind: &str) -> Result<PathBuf, EnvError> {
@@ -234,6 +235,7 @@ fn docker_adapter() -> Result<Adapter, EnvError> {
         client: resolve_client("docker")?,
         endpoint: String::new(),
         env: base_env()?,
+        podman_machine: false,
     };
     // Read the selected context with the user's configuration, then
     // pin its endpoint and drop that configuration.
@@ -261,31 +263,81 @@ fn docker_adapter() -> Result<Adapter, EnvError> {
 }
 
 fn podman_adapter() -> Result<Adapter, EnvError> {
-    let mut env = base_env()?;
+    podman_adapter_with_home(crate::registry::home_dir()?)
+}
+
+fn podman_adapter_with_home(home: PathBuf) -> Result<Adapter, EnvError> {
+    let mut env = vec![
+        ("HOME", home.to_string_lossy().into_owned()),
+        ("PATH", "/usr/local/bin:/usr/bin:/bin".to_string()),
+    ];
     // containers.conf can inject environment, mounts and devices.
     env.push(("CONTAINERS_CONF", "/dev/null".to_string()));
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         env.push(("XDG_RUNTIME_DIR", dir));
     }
-    let adapter = Adapter {
+    let mut adapter = Adapter {
         kind_name: "podman",
         client: resolve_client("podman")?,
-        endpoint: "unix://local".into(),
+        endpoint: String::new(),
         env,
+        podman_machine: false,
     };
     let out = adapter.run(&["system", "connection", "list", "--format", "json"])?;
     let connections: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| EnvError::Runtime(format!("podman connection list: {e}")))?;
-    for c in connections.as_array().into_iter().flatten() {
-        let local = c["IsMachine"].as_bool() == Some(true)
-            || c["URI"].as_str().is_some_and(|u| u.starts_with("unix://"));
-        if c["Default"].as_bool() == Some(true) && !local {
-            return Err(EnvError::RuntimeUnavailable(format!(
-                "podman connection {} is not local; remote runtimes are unsupported",
-                c["Name"]
-            )));
+    let entries = match &connections {
+        serde_json::Value::Array(entries) => entries,
+        serde_json::Value::Null if cfg!(target_os = "linux") => {
+            adapter.endpoint = "unix://local".into();
+            return Ok(adapter);
+        }
+        _ => {
+            return Err(EnvError::Runtime(
+                "podman connection list must be an array".into(),
+            ));
+        }
+    };
+    if entries.is_empty() && cfg!(target_os = "linux") {
+        adapter.endpoint = "unix://local".into();
+        return Ok(adapter);
+    }
+    let mut defaults = Vec::new();
+    for entry in entries {
+        if !entry.is_object() {
+            return Err(EnvError::Runtime(
+                "podman connection list contains a malformed entry".into(),
+            ));
+        }
+        let is_default = entry["Default"].as_bool().ok_or_else(|| {
+            EnvError::Runtime("podman connection has a malformed Default field".into())
+        })?;
+        if is_default {
+            defaults.push(entry);
         }
     }
+    let [selected] = defaults.as_slice() else {
+        return Err(EnvError::RuntimeUnavailable(
+            "Podman must have exactly one selected connection".into(),
+        ));
+    };
+    let name = selected["Name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| EnvError::Runtime("selected Podman connection has no name".into()))?;
+    let uri = selected["URI"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| EnvError::Runtime("selected Podman connection has no URI".into()))?;
+    let local = selected["IsMachine"].as_bool() == Some(true) || uri.starts_with("unix://");
+    if !local {
+        return Err(EnvError::RuntimeUnavailable(format!(
+            "podman connection {name} is not local; remote runtimes are unsupported"
+        )));
+    }
+    adapter.endpoint = format!("{name}@{uri}");
+    adapter.podman_machine = selected["IsMachine"].as_bool() == Some(true);
+    adapter.env.push(("CONTAINER_CONNECTION", name.to_string()));
     Ok(adapter)
 }
 
@@ -460,6 +512,12 @@ impl Runtime for Adapter {
 }
 
 pub fn adapter_for(kind: &str) -> Result<Box<dyn Runtime>, EnvError> {
+    let adapter = adapter_for_unchecked(kind)?;
+    adapter.version()?;
+    Ok(Box::new(adapter))
+}
+
+fn adapter_for_unchecked(kind: &str) -> Result<Adapter, EnvError> {
     let adapter = match kind {
         "docker" => docker_adapter()?,
         "podman" => podman_adapter()?,
@@ -469,21 +527,42 @@ pub fn adapter_for(kind: &str) -> Result<Box<dyn Runtime>, EnvError> {
             )))
         }
     };
+    Ok(adapter)
+}
+
+pub fn adapter_for_record(rec: &Record) -> Result<Box<dyn Runtime>, EnvError> {
+    let adapter = adapter_for_unchecked(&rec.runtime)?;
+    ensure_record_endpoint_matches(
+        &rec.runtime,
+        &rec.endpoint,
+        adapter.endpoint(),
+        adapter.podman_machine,
+    )?;
     adapter.version()?;
     Ok(Box::new(adapter))
 }
 
-pub fn adapter_for_record(rec: &Record) -> Result<Box<dyn Runtime>, EnvError> {
-    let adapter = adapter_for(&rec.runtime)?;
-    if adapter.endpoint() != rec.endpoint {
+fn ensure_endpoint_matches(runtime: &str, recorded: &str, selected: &str) -> Result<(), EnvError> {
+    if recorded != selected {
         return Err(EnvError::RuntimeUnavailable(format!(
-            "{} endpoint changed: record {:?} != selected {:?}",
-            rec.runtime,
-            rec.endpoint,
-            adapter.endpoint()
+            "{runtime} endpoint changed: record {recorded:?} != selected {selected:?}"
         )));
     }
-    Ok(adapter)
+    Ok(())
+}
+
+fn ensure_record_endpoint_matches(
+    runtime: &str,
+    recorded: &str,
+    selected: &str,
+    podman_machine: bool,
+) -> Result<(), EnvError> {
+    if runtime == "podman" && recorded == "unix://local" && podman_machine {
+        return Err(EnvError::RuntimeUnavailable(
+            "this Podman record has an ambiguous legacy unix://local endpoint for a Podman machine; use the matching older llxprt installation to stop and inspect the environment, save any needed data, then recreate it with the new installation. Do not edit the registry record or change the selected connection to bypass this check".into(),
+        ));
+    }
+    ensure_endpoint_matches(runtime, recorded, selected)
 }
 
 /// Spawn the worker attach exec. Private to the helper; no TTY.
@@ -496,6 +575,10 @@ pub fn exec_attach(rt: &dyn Runtime, rec: &Record) -> Result<Child, EnvError> {
         "--workdir".into(),
         "/workspace".into(),
         rec.container_id.clone(),
+        "sh".into(),
+        "-c".into(),
+        crate::isolation::attach_preflight(),
+        "llxprt-env-attach".into(),
         "/usr/local/bin/llxprt-code-rs-tools".into(),
         "--root".into(),
         "/workspace".into(),
@@ -537,4 +620,91 @@ pub fn image_id_for(image_inspect_json: &str) -> Result<String, EnvError> {
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| EnvError::Runtime("image inspect returned no Id".into()))
+}
+
+#[cfg(test)]
+mod podman_identity_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    #[ignore = "requires real Podman config copied into a disposable HOME"]
+    fn podman_endpoint_records_selected_connection_identity() {
+        let installed_home = crate::registry::home_dir().expect("HOME is available");
+        let temp = tempfile::tempdir().expect("temporary HOME can be created");
+        let private_home = temp.path();
+        let config_dir = private_home.join(".config/containers");
+        std::fs::create_dir_all(&config_dir).expect("private config directory can be created");
+        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private config directory permissions can be set");
+        let private_config = config_dir.join("podman-connections.json");
+        std::fs::copy(
+            installed_home.join(".config/containers/podman-connections.json"),
+            &private_config,
+        )
+        .expect("installed Podman connection config can be copied privately");
+        std::fs::set_permissions(&private_config, std::fs::Permissions::from_mode(0o600))
+            .expect("private config permissions can be set");
+
+        let adapter = podman_adapter_with_home(private_home.to_path_buf())
+            .expect("private Podman config is readable");
+        assert_ne!(adapter.endpoint(), "unix://local");
+        let (selected_name, selected_uri) = adapter
+            .endpoint()
+            .split_once('@')
+            .expect("Podman endpoint includes its selected connection name");
+        let supported_transport =
+            selected_uri.starts_with("ssh://") || selected_uri.starts_with("unix://");
+        assert!(supported_transport);
+        let selected_name = selected_name.to_owned();
+        let selected_endpoint = adapter.endpoint().to_owned();
+        let listed = adapter
+            .run(&["system", "connection", "list", "--format", "json"])
+            .expect("private Podman connection list is readable");
+        let connections: serde_json::Value =
+            serde_json::from_slice(&listed.stdout).expect("private connection list is valid JSON");
+        let alternate = connections
+            .as_array()
+            .expect("Podman returned a connection list")
+            .iter()
+            .find(|connection| {
+                connection["Name"].as_str() != Some(selected_name.as_str())
+                    && (connection["IsMachine"].as_bool() == Some(true)
+                        || connection["URI"]
+                            .as_str()
+                            .is_some_and(|uri| uri.starts_with("unix://")))
+            })
+            .and_then(|connection| connection["Name"].as_str())
+            .expect("installed config has another local connection")
+            .to_owned();
+        let output = adapter
+            .command()
+            .args(["system", "connection", "default", &alternate])
+            .output()
+            .expect("Podman can select the alternate private connection");
+        assert!(output.status.success());
+
+        let changed = podman_adapter_with_home(private_home.to_path_buf())
+            .expect("changed private selection is readable");
+        let error = ensure_endpoint_matches("podman", &selected_endpoint, changed.endpoint())
+            .expect_err("changed selection must be refused");
+        assert!(error.to_string().contains("endpoint changed"));
+    }
+
+    #[test]
+    fn legacy_local_podman_record_is_refused_for_machine_without_rebinding() {
+        let error = ensure_record_endpoint_matches(
+            "podman",
+            "unix://local",
+            "podman-machine@unix:///machine.sock",
+            true,
+        )
+        .expect_err("legacy endpoint is ambiguous for a Podman machine");
+        let message = error.to_string();
+        assert!(message.contains("ambiguous"));
+        assert!(message.contains("older"));
+
+        ensure_record_endpoint_matches("podman", "unix://local", "unix://local", false)
+            .expect("native Linux local endpoint remains valid");
+    }
 }

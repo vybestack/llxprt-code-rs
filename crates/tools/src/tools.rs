@@ -987,19 +987,22 @@ pub fn execute_tool_with_limit(
         }
         _ => Err(format!("unknown tool {name}")),
     };
+    finish_tool_result(name, result, output_limit, budget_clamped)
+}
+
+fn finish_tool_result(
+    name: &str,
+    result: Result<String, String>,
+    output_limit: usize,
+    budget_clamped: bool,
+) -> (bool, String) {
     let result = match result {
-        Ok(text) => {
-            if name == "search_file_content" {
-                Ok(read_window::append_search_clamp(
-                    text,
-                    output_limit,
-                    budget_clamped,
-                ))
-            } else {
-                Ok(text)
-            }
-        }
-        Err(text) => Err(text),
+        Ok(text) if name == "search_file_content" => Ok(read_window::append_search_clamp(
+            text,
+            output_limit,
+            budget_clamped,
+        )),
+        other => other,
     };
     match result {
         Ok(s) => (true, truncate(&s, output_limit)),

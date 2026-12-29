@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 use crate::{EnvError, MountRecord};
 
+#[cfg(target_os = "macos")]
+static MOUNT_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
     pub source: PathBuf,
@@ -162,6 +165,7 @@ pub fn validate_mounts(
         }
         seen_source.push(m.source.clone());
         scan_tree(&m.source)?;
+        verify_source_identity(&m.source, (meta.dev(), meta.ino()))?;
         identities.push((meta.dev(), meta.ino()));
     }
     // Overlap: no source may be an ancestor of another source.
@@ -182,7 +186,8 @@ pub fn validate_mounts(
 /// Reject sockets, devices, FIFOs and submounts anywhere under a bind
 /// source. Symlinks are not followed: they resolve inside the guest.
 pub fn scan_tree(root: &Path) -> Result<(), EnvError> {
-    let device = std::fs::symlink_metadata(root)?.dev();
+    let identity = source_identity(root)?;
+    reject_nested_mounts(root)?;
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let unreadable = |e: std::io::Error| {
@@ -200,6 +205,136 @@ pub fn scan_tree(root: &Path) -> Result<(), EnvError> {
                 )));
             }
             if kind.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    reject_nested_mounts(root)?;
+    verify_source_identity(root, identity)?;
+    Ok(())
+}
+
+fn source_identity(root: &Path) -> Result<(u64, u64), EnvError> {
+    let meta = std::fs::symlink_metadata(root)
+        .map_err(|e| EnvError::UnsafePath(format!("mount source {}: {e}", root.display())))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(EnvError::UnsafePath(format!(
+            "mount source {} must be a real directory",
+            root.display()
+        )));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn verify_source_identity(root: &Path, expected: (u64, u64)) -> Result<(), EnvError> {
+    let observed = source_identity(root)?;
+    if observed != expected {
+        return Err(EnvError::UnsafePath(format!(
+            "mount source identity changed during validation: {}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn reject_nested_mounts(root: &Path) -> Result<(), EnvError> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| {
+        EnvError::UnsafePath(format!(
+            "cannot inspect mount table for {}: {e}",
+            root.display()
+        ))
+    })?;
+    let root = std::fs::canonicalize(root).map_err(|e| {
+        EnvError::UnsafePath(format!(
+            "cannot resolve mount source {}: {e}",
+            root.display()
+        ))
+    })?;
+    for line in mountinfo.lines() {
+        let Some(mountpoint) = line.split_whitespace().nth(4) else {
+            return Err(EnvError::UnsafePath("malformed host mount table".into()));
+        };
+        let mountpoint = unescape_mountinfo(mountpoint);
+        let mountpoint = Path::new(&mountpoint);
+        if mountpoint != root && mountpoint.starts_with(&root) {
+            return Err(EnvError::UnsafePath(format!(
+                "mount source holds a submount: {}",
+                mountpoint.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo(path: &str) -> String {
+    path.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+#[cfg(target_os = "macos")]
+fn reject_nested_mounts(root: &Path) -> Result<(), EnvError> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let root = std::fs::canonicalize(root).map_err(|e| {
+        EnvError::UnsafePath(format!(
+            "cannot resolve mount source {}: {e}",
+            root.display()
+        ))
+    })?;
+    // getmntinfo returns a process-owned buffer that a later call may replace.
+    // Keep the buffer stable until all entries have been inspected.
+    let _mount_table_guard = MOUNT_TABLE_LOCK
+        .lock()
+        .map_err(|_| EnvError::UnsafePath("host mount table lock is poisoned".into()))?;
+    let root_bytes = root.as_os_str().as_bytes();
+    let mut mounts = std::ptr::null_mut();
+    // SAFETY: getmntinfo initializes a process-owned array and reports its element count.
+    let count = unsafe { libc::getmntinfo(&mut mounts, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return Err(EnvError::UnsafePath(
+            "cannot inspect host mount table".into(),
+        ));
+    }
+    // SAFETY: libc returned `count` valid statfs entries in the process-owned array.
+    let entries = unsafe { std::slice::from_raw_parts(mounts, count as usize) };
+    for entry in entries {
+        // SAFETY: f_mntonname is NUL-terminated in each valid statfs entry.
+        let mountpoint = unsafe { CStr::from_ptr(entry.f_mntonname.as_ptr()) }.to_bytes();
+        if mountpoint != root_bytes
+            && mountpoint.starts_with(root_bytes)
+            && mountpoint.get(root_bytes.len()) == Some(&b'/')
+        {
+            return Err(EnvError::UnsafePath(format!(
+                "mount source holds a submount: {}",
+                String::from_utf8_lossy(mountpoint)
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn reject_nested_mounts(root: &Path) -> Result<(), EnvError> {
+    let device = source_identity(root)?.0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| {
+            EnvError::UnsafePath(format!("cannot scan mount source {}: {e}", dir.display()))
+        })? {
+            let path = entry
+                .map_err(|e| {
+                    EnvError::UnsafePath(format!("cannot scan mount source {}: {e}", dir.display()))
+                })?
+                .path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                EnvError::UnsafePath(format!("cannot scan mount source {}: {e}", dir.display()))
+            })?;
+            if meta.is_dir() {
                 if meta.dev() != device {
                     return Err(EnvError::UnsafePath(format!(
                         "mount source holds a submount: {}",
@@ -306,5 +441,92 @@ pub fn to_record(
         volume_id,
         source_dev: identity.map(|i| i.0),
         source_ino: identity.map(|i| i.1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_nested_source_roots_but_accepts_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        // macOS TMPDIR can start with /var or /tmp, both symlinks. Test overlap
+        // with real directories so the symlink check cannot mask the result.
+        let root = temp.path().canonicalize().unwrap();
+        let parent = root.join("project");
+        let child = parent.join("inputs");
+        let sibling = root.join("cache");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let registry = root.join("registry");
+
+        let mounts = [
+            Mount {
+                source: parent.clone(),
+                dest: "/workspace".into(),
+                mode: "ro".into(),
+            },
+            Mount {
+                source: child,
+                dest: "/inputs/data".into(),
+                mode: "ro".into(),
+            },
+        ];
+        let error = validate_mounts(&mounts, &registry, &home).unwrap_err();
+        let EnvError::Usage(message) = error else {
+            panic!("expected a mount overlap error, got {error:?}");
+        };
+        assert!(message.contains("overlap"));
+
+        let mounts = [
+            Mount {
+                source: parent,
+                dest: "/workspace".into(),
+                mode: "ro".into(),
+            },
+            Mount {
+                source: sibling,
+                dest: "/deps".into(),
+                mode: "rw".into(),
+            },
+        ];
+        assert!(validate_mounts(&mounts, &registry, &home).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn concurrent_mount_table_scans_accept_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = (0..16)
+            .map(|index| {
+                let root = temp.path().join(format!("source-{index}"));
+                std::fs::create_dir(&root).unwrap();
+                root
+            })
+            .collect();
+
+        std::thread::scope(|scope| {
+            for root in roots {
+                scope.spawn(move || scan_tree(&root).unwrap());
+            }
+        });
+    }
+
+    #[test]
+    fn scan_tree_checks_real_source_and_rejects_replaced_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let before = std::fs::symlink_metadata(&source).unwrap();
+        let identity = (before.dev(), before.ino());
+
+        scan_tree(&source).unwrap();
+        std::fs::rename(&source, temp.path().join("original")).unwrap();
+        std::fs::create_dir(&source).unwrap();
+
+        assert!(verify_source_identity(&source, identity).is_err());
     }
 }
