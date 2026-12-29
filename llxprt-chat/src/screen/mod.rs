@@ -69,6 +69,14 @@ pub fn render(
             grid.draw_text(0, row.y, notice, state.theme.selection_text(), width);
         }
     }
+    if grid.cursor_visible && grid.cursor.0 < width && grid.cursor.1 < height && grid.flow.is_none()
+    {
+        let mut style = state.theme.role(crate::ui::theme::Role::Cursor);
+        if style.bg == state.theme.background().bg {
+            std::mem::swap(&mut style.fg, &mut style.bg);
+        }
+        grid.cursor_style = Some(style);
+    }
     grid
 }
 
