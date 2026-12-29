@@ -190,6 +190,7 @@ fn wrap_picker_row(text: &str, width: u16) -> Vec<String> {
 fn localized_title(title: &str) -> &str {
     use crate::i18n::text;
     match title {
+        "Language" => text("action.language"),
         "Sessions" => text("action.sessions"),
         "Profiles" => text("action.profiles"),
         "Authentication" => text("action.authentication"),

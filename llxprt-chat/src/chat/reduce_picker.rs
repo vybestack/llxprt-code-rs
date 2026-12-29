@@ -266,6 +266,11 @@ fn confirm(state: &mut AppState) -> Vec<Effect> {
         return vec![];
     };
     let title = chat.picker.title.clone();
+    if title == "Language" {
+        crate::chat::reducer::pop_panel(chat);
+        crate::chat::reducer::pop_panel(chat);
+        return vec![Effect::Language(row.id)];
+    }
     if let Some(operation) = title.strip_prefix("Queue: ") {
         crate::chat::reduce_queue::apply_queue_edit(state, operation);
         crate::chat::reducer::pop_panel(&mut state.chat);

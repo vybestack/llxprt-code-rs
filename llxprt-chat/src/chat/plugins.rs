@@ -111,9 +111,7 @@ fn register_actions(registry: &mut Registry) {
         "emojis",
         "mouse",
         "suspend",
-        "language-en",
-        "language-es",
-        "language-pt",
+        "language",
         "shortcuts",
     ] {
         let key = format!("action.{id}");

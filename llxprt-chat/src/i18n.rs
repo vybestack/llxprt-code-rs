@@ -26,6 +26,10 @@ pub fn text(key: &str) -> &'static str {
         .unwrap_or("?")
 }
 
+pub(crate) fn current() -> &'static str {
+    ["en", "es", "pt"][CURRENT.get()]
+}
+
 /// Expand indexed placeholders once. Values are never interpreted as templates.
 pub fn render(key: &str, values: &[&str]) -> String {
     let mut out = String::new();
