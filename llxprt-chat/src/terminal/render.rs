@@ -63,7 +63,14 @@ impl Renderer {
         let mut link = None;
         for x in 0..grid.width {
             let idx = usize::from(y) * usize::from(grid.width) + usize::from(x);
-            let cell = grid.cells[idx];
+            let mut cell = grid.cells[idx];
+            // Paint the block in-band. OSC 12 would change the user's terminal
+            // preference and OSC 112 cannot restore a custom cursor color.
+            if grid.cursor_visible && grid.cursor == (x, y) {
+                if let Some(cursor_style) = grid.cursor_style {
+                    cell.style = cursor_style;
+                }
+            }
             let target = grid.link(idx).filter(|_| self.hyperlinks);
             if target != link {
                 match target {
@@ -114,7 +121,7 @@ impl Renderer {
 }
 
 fn cursor(grid: &Grid) -> Vec<u8> {
-    if !grid.cursor_visible {
+    if !grid.cursor_visible || grid.cursor_style.is_some() {
         return b"\x1b[?25l".to_vec();
     }
     format!("\x1b[{};{}H\x1b[?25h", grid.cursor.1 + 1, grid.cursor.0 + 1).into_bytes()

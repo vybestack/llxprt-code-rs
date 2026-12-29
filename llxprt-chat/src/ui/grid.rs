@@ -122,6 +122,7 @@ pub struct Grid {
     pub cells: Vec<Cell>,
     pub cursor: (u16, u16),
     pub cursor_visible: bool,
+    pub cursor_style: Option<Style>,
     pub frame_no: u64,
     /// Full grapheme cluster for cells holding more than one scalar.
     clusters: BTreeMap<usize, String>,
@@ -146,6 +147,7 @@ impl Grid {
             cells: vec![Cell::blank(style); width as usize * height as usize],
             cursor: (0, 0),
             cursor_visible: false,
+            cursor_style: None,
             frame_no,
             clusters: BTreeMap::new(),
             links: BTreeMap::new(),
