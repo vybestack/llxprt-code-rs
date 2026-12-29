@@ -193,3 +193,26 @@ fn palette_uses_all_available_command_rows() {
         assert!(d.frame_text().contains("> New chat"));
     }
 }
+
+#[test]
+fn double_escape_only_clears_uninterrupted_idle_draft() {
+    let mut d = driver(80, 24);
+    let esc = Key::plain(KeyKind::Escape);
+    d.state.chat.editor.insert("one\ntwo");
+    d.key(esc);
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    d.key(esc);
+    assert_eq!(d.state.chat.editor.text, "one\ntwo");
+    d.key(Key::char('!'));
+    d.key(esc);
+    assert_eq!(d.state.chat.editor.text, "one\ntwo!");
+    d.key(Key::ctrl('k'));
+    d.key(esc);
+    d.key(esc);
+    assert_eq!(d.state.chat.editor.text, "one\ntwo!");
+    let before = d.effects.len();
+    d.key(esc);
+    assert!(d.state.chat.editor.text.is_empty());
+    assert_eq!(d.state.chat.editor.caret, 0);
+    assert_eq!(d.effects.len(), before);
+}
