@@ -65,6 +65,7 @@ pub struct SourceBinding {
 }
 
 pub struct Registry {
+    pub panels: crate::workbench::Layout,
     pub actions: Vec<ActionDef>,
     pub slots: Vec<SlotBinding>,
     pub sources: Vec<SourceBinding>,
@@ -81,6 +82,7 @@ impl Default for Registry {
 impl Registry {
     pub fn new() -> Self {
         Self {
+            panels: Default::default(),
             actions: Vec::new(),
             slots: Vec::new(),
             sources: Vec::new(),

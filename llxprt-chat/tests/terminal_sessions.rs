@@ -92,3 +92,31 @@ fn continue_reports_a_busy_session_instead_of_starting_fresh() {
     assert!(!t.exit().success());
     assert!(t.stderr().contains("default is busy"));
 }
+
+#[test]
+fn workbench_switches_real_dispatch_targets_and_keeps_drafts_private() {
+    let mut t = Pty::start(Launch {
+        args: vec!["--session".into(), "lead-session".into()],
+        size: (118, 32),
+        ..Launch::default()
+    });
+    t.send(b"lead draft\x0bprojects\r");
+    t.shows("Use as coordinator");
+    t.send(b"\r\x02new\r");
+    t.shows("chat-");
+    assert!(!t.screen().text().contains("lead draft"));
+    t.send(b"child prompt\r");
+    t.shows("short reply");
+    t.settle();
+    t.send(b"\x02sessions\r");
+    t.shows("Coordinator · lead-session");
+    t.send(b"lead-session\r");
+    t.shows("lead draft");
+    t.send(b"\r");
+    t.wait_prompts(2);
+    let ids = t.turn_sessions();
+    assert!(ids[0].starts_with("chat-"));
+    assert_eq!(ids[1], "lead-session");
+    t.settle();
+    t.quit();
+}

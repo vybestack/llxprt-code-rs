@@ -54,8 +54,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
         }
         Action::PickerNext => chat.picker.move_down(),
         Action::PickerPrev => chat.picker.move_up(),
-        Action::PickerPageDown => chat.picker.page_down(8),
-        Action::PickerPageUp => chat.picker.page_up(8),
+        Action::PickerPageDown => chat.picker.page_down(chat.picker.page_size),
+        Action::PickerPageUp => chat.picker.page_up(chat.picker.page_size),
         Action::PickerConfirm => return confirm(state),
         Action::CompletePicker { generation, rows } => {
             if generation == chat.picker_generation {
@@ -65,6 +65,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
         }
         Action::OpenSessionsPicker => {
             let generation = open(chat, "Sessions".to_string());
+            chat.picker.search_ids = true;
+            chat.picker.always_visible.insert(":others".into());
             return vec![Effect::LoadSessions { generation }];
         }
         Action::OpenProvidersPicker => {
@@ -290,9 +292,9 @@ fn confirm(state: &mut AppState) -> Vec<Effect> {
     } else if title == "Sessions" {
         if row.id == ":others" {
             let picker = &mut chat.picker;
-            picker.show_other_sessions = !picker.show_other_sessions;
+            picker.show_secondary = !picker.show_secondary;
             if let Some(toggle) = picker.rows.iter_mut().find(|r| r.id == ":others") {
-                toggle.label = if picker.show_other_sessions {
+                toggle.label = if picker.show_secondary {
                     crate::i18n::text("sessions.back")
                 } else {
                     crate::i18n::text("sessions.others")
@@ -305,7 +307,7 @@ fn confirm(state: &mut AppState) -> Vec<Effect> {
             picker.sync_selection();
             return vec![];
         }
-        if row.hint.starts_with("Unavailable: ") {
+        if chat.picker.secondary.contains(&row.id) {
             chat.picker.error = Some(crate::i18n::text("session.unavailable").into());
             return vec![];
         }

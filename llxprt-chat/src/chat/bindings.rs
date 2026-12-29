@@ -60,6 +60,7 @@ fn chat_bindings() -> Vec<Binding> {
             &[Key::plain(KeyKind::Escape)],
             Action::CancelTurn,
         ),
+        entry("projects", "Projects", &[ctrl('b')], Action::Projects),
         entry(
             "palette",
             "Find an action",

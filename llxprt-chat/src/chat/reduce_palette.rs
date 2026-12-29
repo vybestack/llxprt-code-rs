@@ -62,6 +62,7 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
 /// Palette entries that are exactly one action.
 fn command(id: &str) -> Option<Action> {
     let action = match id {
+        "projects" => Action::Projects,
         "tools" => Action::OpenTools,
         "sessions" => Action::OpenSessionsPicker,
         "configure-status" => Action::Status(StatusAction::OpenEditor),

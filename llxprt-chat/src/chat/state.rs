@@ -22,6 +22,8 @@ pub struct FrozenBinding {
 /// kept: it is reloaded from the worker.
 #[derive(Debug, Clone)]
 pub struct ChatSnapshot {
+    pub binding: FrozenBinding,
+    pub tools: crate::bridge::ToolsPolicy,
     pub editor: TextEditor,
     pub view: ViewState,
     pub queue: Vec<QueuedItem>,
@@ -38,6 +40,8 @@ pub struct ChatSnapshot {
 impl ChatSnapshot {
     pub fn from_chat(chat: &ChatState) -> Self {
         Self {
+            binding: chat.binding.clone(),
+            tools: chat.tools,
             editor: chat.editor.clone(),
             view: chat.reader.view.clone(),
             queue: chat.queue.clone(),
@@ -53,6 +57,8 @@ impl ChatSnapshot {
     }
 
     pub fn restore_into(&self, chat: &mut ChatState) {
+        chat.binding = self.binding.clone();
+        chat.tools = self.tools;
         chat.editor = self.editor.clone();
         chat.reader = Reader::new(self.view.clone());
         chat.queue = self.queue.clone();
@@ -193,6 +199,7 @@ pub struct PanelFrame {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    RefreshProject,
     StartDeviceLogin {
         generation: u64,
     },
@@ -290,6 +297,8 @@ pub enum Effect {
 
 #[derive(Debug, Clone)]
 pub struct AppState {
+    pub bench: crate::workbench::Model,
+    pub surface: crate::host::panels::Surface,
     pub(crate) draft_escape: Option<std::time::Instant>,
     pub hide_emoji: bool,
     pub chat: ChatState,
@@ -368,6 +377,8 @@ impl AppState {
         let mut chat = ChatState::default();
         chat.binding.profile = profile.clone();
         Self {
+            bench: Default::default(),
+            surface: Default::default(),
             draft_escape: None,
             hide_emoji: false,
             chat,

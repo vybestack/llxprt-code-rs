@@ -199,6 +199,13 @@ impl App {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
+                let mut secondary: std::collections::BTreeSet<_> = page
+                    .items
+                    .iter()
+                    .filter(|s| !s.matches_workspace || s.workspace_error.is_some())
+                    .map(|s| s.id.clone())
+                    .collect();
+                secondary.extend(page.states.iter().map(|s| format!("unavailable:{}", s.id)));
                 let mut rows: Vec<_> = page
                     .items
                     .into_iter()
@@ -210,7 +217,7 @@ impl App {
                             &row.id,
                             labels.label_for(&row.id),
                         );
-                        if row.hint.starts_with("Unavailable:") {
+                        if secondary.contains(&row.id) {
                             row.label = format!("Other · {name}");
                         } else {
                             let marker = if self.state.chat.session_id.as_ref() == Some(&row.id) {
@@ -247,8 +254,8 @@ impl App {
                     ),
                     enabled: true,
                 }));
-                if rows.iter().any(|r| r.hint.starts_with("Unavailable:")) {
-                    let label = if rows.iter().all(|r| r.hint.starts_with("Unavailable:")) {
+                if !secondary.is_empty() {
+                    let label = if rows.len() == secondary.len() {
                         llxprt_chat::i18n::text("sessions.none")
                     } else {
                         llxprt_chat::i18n::text("sessions.others")
@@ -259,6 +266,9 @@ impl App {
                         hint: String::new(),
                         enabled: true,
                     });
+                }
+                if self.state.chat.picker_generation == generation {
+                    self.state.chat.picker.secondary = secondary;
                 }
                 self.reduce(Action::CompletePicker { generation, rows });
             }
@@ -352,6 +362,93 @@ pub(super) fn session_rows(state: &AppState) -> Vec<Row> {
             enabled: true,
         }],
         _ => Vec::new(),
+    }
+}
+
+use llxprt_chat::history::store::PrivateStore;
+use llxprt_chat::workbench::Project;
+impl App {
+    fn project_store(&self) -> Result<PrivateStore<Project>, String> {
+        use std::os::unix::fs::MetadataExt;
+        self.probes.verify_workspace().map_err(|e| e.to_string())?;
+        let meta = self.launch.cwd.metadata().map_err(|e| e.to_string())?;
+        let dir = llxprt_chat::app_paths::chat_dir()?
+            .join("projects")
+            .join(format!("{}-{}", meta.dev(), meta.ino()));
+        Ok(PrivateStore::new(dir))
+    }
+    pub(super) fn refresh_project(&mut self) -> Result<(), String> {
+        let page = self.sessions(50)?;
+        let labels = prefs_store()?.read().map_err(|e| e.to_string())?.0.labels;
+        if !self.state.bench.loaded {
+            let (project, revision) = self.project_store()?.read().map_err(|e| e.to_string())?;
+            let cwd = self.launch.cwd.canonicalize().map_err(|e| e.to_string())?;
+            let b = &mut self.state.bench;
+            b.name = std::env::var("LLXPRT_CHAT_PROJECTS")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    cwd.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            b.persisted = project.clone();
+            b.project = project;
+            b.revision = revision;
+            b.loaded = true;
+            let chat = &mut self.state.chat;
+            if let Some(p) = chat
+                .session_id
+                .as_ref()
+                .and_then(|id| b.project.members.get(id))
+            {
+                chat.binding = llxprt_chat::chat::state::FrozenBinding {
+                    profile: p.name.clone(),
+                    profile_revision: p.revision,
+                    model: None,
+                    connection: None,
+                    overrides: serde_json::Value::Null,
+                };
+            }
+            b.remember(chat);
+        }
+        let b = &mut self.state.bench;
+        b.labels = labels;
+        b.available.clear();
+        b.unavailable.clear();
+        for session in page.items {
+            if session.matches_workspace && session.workspace_error.is_none() {
+                b.available.insert(
+                    session.id,
+                    session.branch_heads.first().map(|h| h.branch_id.clone()),
+                );
+            } else {
+                b.unavailable.insert(session.id);
+            }
+        }
+        b.unavailable.extend(page.states.into_iter().map(|s| s.id));
+        for id in self.registry.panels.instances("sessions") {
+            b.sessions(id);
+        }
+        Ok(())
+    }
+    pub(super) fn save_project(&mut self) -> Result<(), String> {
+        let b = &mut self.state.bench;
+        b.remember(&self.state.chat);
+        if b.project == b.persisted {
+            return Ok(());
+        }
+        let store = self.project_store()?;
+        let b = &mut self.state.bench;
+        b.revision = store
+            .write(b.project.clone(), b.revision)
+            .map_err(|e| format!("Project not saved: {e}"))?;
+        b.persisted = b.project.clone();
+        for id in self.registry.panels.instances("sessions") {
+            b.sessions(id);
+        }
+        Ok(())
     }
 }
 

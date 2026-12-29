@@ -1,4 +1,7 @@
 {
+  "action.projects": "Projetos",
+  "action.projects.group": "Área de trabalho",
+  "action.projects.hint": "Explorar conversas do projeto",
   "action.emojis": "Emojis",
   "action.emojis.group": "Configurações",
   "action.emojis.hint": "Alternar exibição e instruções ao modelo",

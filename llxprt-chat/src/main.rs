@@ -38,7 +38,10 @@ fn main() -> ExitCode {
 fn run(argv: &[String]) -> Result<u8, Failure> {
     app::initialize_language();
     let launch = parse_args(argv)?;
-    let registry = chat_registry().map_err(|e| -> Failure { e.into() })?;
+    let mut registry = chat_registry().map_err(|e| -> Failure { e.into() })?;
+    if let Ok(layout) = std::env::var("LLXPRT_CHAT_LAYOUT") {
+        registry.panels.configure(serde_json::from_str(&layout)?)?;
+    }
     let mut state = build_app_state(&registry, launch.profile.clone());
     // Negotiate before entering raw mode: a bad worker must leave an
     // ordinary shell, and the UI must not pretend connectivity.
@@ -63,6 +66,12 @@ fn run(argv: &[String]) -> Result<u8, Failure> {
     let hyperlinks = launch.hyperlinks;
     let mut app = App::new(launch, registry, state, Probes::new(monitor, workspace));
     app.open_launch_session()?;
+    if std::env::var_os("LLXPRT_CHAT_PROJECTS").is_some()
+        || std::env::var_os("LLXPRT_CHAT_LAYOUT").is_some()
+    {
+        let effects = app.reduce(Action::Projects);
+        app.handle_effects(effects);
+    }
     let mut term = RealTerminal::open(hyperlinks)?;
     app.open_status();
     let result = event_loop(&mut term, &mut app);
@@ -136,7 +145,12 @@ fn supported_tools(capabilities: &serde_json::Value) -> Vec<bridge::ToolsPolicy>
 
 /// The first Ctrl+C with unsent work arms the quit; any other key disarms it.
 fn confirm_quit(app: &mut App) -> bool {
-    let unsent = !app.state.chat.editor.text.trim().is_empty() || !app.state.chat.queue.is_empty();
+    let unsent = !app.state.chat.editor.text.trim().is_empty()
+        || !app.state.chat.queue.is_empty()
+        || app.state.chat.chats.iter().any(|(id, c)| {
+            Some(id) != app.state.chat.session_id.as_ref()
+                && (!c.queue.is_empty() || !c.editor.text.is_empty())
+        });
     if unsent && !app.state.chat.quit_pending {
         app.state.chat.quit_pending = true;
         app.reduce(Action::SetError(

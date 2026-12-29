@@ -310,3 +310,46 @@ cargo build --offline --locked --manifest-path llxprt-chat/Cargo.toml
 python3 llxprt-chat/tests/tmux/journey.py \
   "$PWD/llxprt-chat/target/debug/llxprt-chat" /tmp/chat-journey
 ```
+
+## Project chat trial (through #556)
+
+Open **Ctrl+K → Projects** (or Ctrl+B outside tmux). To open directly from the
+repository root, with the release binaries built:
+
+```sh
+LLXPRT_CHAT_PROJECTS=llxprt-code-rs ./llxprt-chat/target/release/llxprt-chat \
+  --worker "$PWD/target/release/llxprt-code-rs" --cwd "$PWD"
+```
+
+Append your normal `--profile NAME`, `--localoauth` or `--session ID` options.
+One local project per launch directory for this trial. The environment value
+is a display label, not a way to change the workspace. No worktree is created.
+
+1. **Coordinator** adopts the current chat the first time. To adopt another,
+   open **Sessions**, filter by name or ID, press Enter, then reopen Projects
+   and choose **Use as coordinator**. Browsing alone does not change the target.
+2. **Choose profile** sets the current chat. **Set project default** uses its
+   saved profile for future **+ New** sessions. **Set lead default** applies to
+   **+ Coordinator** (a new successor); otherwise it uses the project default.
+   New chats fall back to the launch profile. Choose a profile before sending
+   if unbound. Reselect a changed or deleted profile via the picker. Tools
+   start off in new sessions. Use **Rename chat** in the palette for labels.
+3. Return via **Projects → Coordinator**. Drafts survive switching, not quitting.
+   The coordinator ID, named bindings and defaults persist in private chat
+   preferences. Relaunch in the same directory and select Coordinator again.
+   Wait for the current turn to finish before switching. The coordinator is a
+   designated conversation, not an automatic dispatcher in this trial.
+
+**Hide projects** hides the panels. To change the preset, pass an ordered JSON
+array in `LLXPRT_CHAT_LAYOUT` on launch. For example, to swap sides and move
+Sessions below Chat, prefix the launch command with this assignment:
+
+```sh
+LLXPRT_CHAT_LAYOUT='[{"id":"nav","plugin":"projects","edge":"right","size":30},{"id":"list","plugin":"sessions","edge":"bottom","size":8},{"id":"main","plugin":"chat","edge":"fill"}]'
+```
+
+The host accepts registered compiled plugins, not executable code in JSON.
+Each ID must be unique. Docks consume space in order (left/right columns or
+upper/lower rows, minimum 3); exactly one `fill` mount gets the remaining area.
+Small screens show a focused dock full-screen. Multiple mounts do not create
+additional independent chat engines. Unset both variables for normal startup.

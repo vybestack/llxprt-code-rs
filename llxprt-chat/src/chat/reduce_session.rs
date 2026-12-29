@@ -6,6 +6,14 @@ use crate::host::registry::Registry;
 use crate::reader::Reader;
 
 pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<Effect> {
+    if (state.bench.loaded || state.bench.enabled)
+        && matches!(action, Action::NewChat | Action::SwitchChat { .. })
+        && state.chat.running.is_some()
+    {
+        return vec![Effect::ShowError(
+            "Wait for the current turn or cancel it before switching in this trial".into(),
+        )];
+    }
     let chat = &mut state.chat;
     match action {
         Action::SwitchChat {
@@ -13,8 +21,13 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
             branch_id,
             label,
         } => {
+            if state.bench.loaded || state.bench.enabled {
+                state.bench.remember(chat);
+            }
             park(chat);
-            let saved = chat.chats.get(&session_id).cloned();
+            let saved = chat.chats.remove(&session_id);
+            chat.error = None;
+            chat.notice = None;
             chat.session_id = Some(session_id.clone());
             chat.branch_id = branch_id.clone();
             chat.chat_label = label;
@@ -24,17 +37,49 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
                 snapshot.restore_into(chat);
             } else {
                 reset_chat(chat);
+                if state.bench.loaded || state.bench.enabled {
+                    chat.binding = state
+                        .bench
+                        .project
+                        .members
+                        .get(&session_id)
+                        .cloned()
+                        .unwrap_or_default()
+                        .binding();
+                    chat.tools = crate::bridge::ToolsPolicy::None;
+                }
             }
-            vec![Effect::OpenHistory {
+            let mut effects = vec![Effect::OpenHistory {
                 session: session_id,
-            }]
+            }];
+            if (state.bench.loaded || state.bench.enabled) && chat.binding.profile.is_empty() {
+                effects.extend(dispatch(state, registry, Action::OpenProfilesPicker));
+            }
+            effects
         }
         Action::NewChat => {
+            if state.bench.loaded || state.bench.enabled {
+                state.bench.remember(chat);
+            }
             park(chat);
             chat.session_id = Some(fresh_session_id());
             chat.branch_id = None;
             chat.chat_label = None;
             reset_chat(chat);
+            if state.bench.loaded || state.bench.enabled {
+                chat.binding = state
+                    .bench
+                    .project
+                    .default
+                    .clone()
+                    .unwrap_or_else(|| crate::workbench::Profile {
+                        name: state.profile.clone(),
+                        revision: None,
+                    })
+                    .binding();
+                chat.tools = crate::bridge::ToolsPolicy::None;
+                state.bench.remember(chat);
+            }
             chat.running = None;
             vec![]
         }
@@ -109,6 +154,8 @@ fn park(chat: &mut ChatState) {
 
 /// An empty chat that keeps nothing from the previous one.
 fn reset_chat(chat: &mut ChatState) {
+    chat.error = None;
+    chat.notice = None;
     chat.editor = super::controls::TextEditor::new();
     chat.reader = Reader::default();
     chat.queue.clear();

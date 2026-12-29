@@ -13,6 +13,8 @@ pub enum QueueEdit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    Projects,
+    ProjectCommand(String),
     OpenPalette,
     OpenTools,
     ActivatePalette(usize),
@@ -176,6 +178,8 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
         state.draft_escape = None;
     }
     match action {
+        Action::Projects => crate::workbench::open(state, registry),
+        Action::ProjectCommand(id) => crate::workbench::activate(state, registry, &id),
         Action::CodexStatus {
             generation,
             after_login,

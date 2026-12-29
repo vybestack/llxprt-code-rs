@@ -1,3 +1,4 @@
+pub mod collection;
 pub mod grid;
 pub mod keys;
 pub mod layout;

@@ -28,39 +28,26 @@ pub fn render(
     let mut grid = Grid::new(width, height, frame_no);
     let area = Rect::full(width, height);
     grid.fill(area, state.theme.background());
-    let bar = status::bar(state, width, height);
-    let (_, composer, status) = shell_split(area, COMPOSER_ROWS, bar.len() as u16);
-    grid.draw_text(0, 0, title(state), state.theme.accent(), width);
+    state.chat.reader.formatter = registry
+        .formatters
+        .get(state.chat.reader.view.format)
+        .cloned();
+    if state.bench.enabled {
+        let mut surface = std::mem::take(&mut state.surface);
+        registry.panels.layout(state, &mut surface, area);
+        let theme = state.theme.clone();
+        registry.panels.paint(state, &surface, &theme, &mut grid);
+        state.surface = surface;
+    } else {
+        paint_chat(state, "", &state.theme.clone(), true, &mut grid);
+    }
+    let composer = Rect::new(
+        0,
+        height.saturating_sub(COMPOSER_ROWS),
+        width,
+        COMPOSER_ROWS,
+    );
 
-    let notices = notices(state, width, composer.y);
-    let queue_rows = queue_rows(state);
-    let footer = queue_rows + notices.len() as u16;
-    let bottom = composer.y.saturating_sub(footer);
-    let body = Rect::new(0, 1, width, bottom.saturating_sub(1));
-    let reader = &mut state.chat.reader;
-    reader.formatter = registry.formatters.get(reader.view.format).cloned();
-    reader.hide_emoji = state.hide_emoji;
-    reader.width = body.width;
-    reader.height = body.height;
-    reader.hits.clear();
-    if state.chat.panel_stack.is_empty() {
-        let hits = crate::reader::paint::paint(reader, body, &state.theme, &mut grid);
-        state.chat.reader.hits = hits;
-    }
-    if queue_rows > 0 {
-        let queue = Rect::new(0, bottom, width, queue_rows);
-        QueueDrawerView
-            .render(&state.chat, queue, &state.theme)
-            .paint(&mut grid, &state.theme);
-    }
-    for (i, (text, style)) in notices.iter().enumerate() {
-        let y = bottom + queue_rows + i as u16;
-        grid.draw_text(0, y, text, *style, width);
-    }
-    paint_composer(&mut grid, state, composer);
-    for (i, row) in bar.iter().take(usize::from(status.height)).enumerate() {
-        grid.draw_text(0, status.y + i as u16, row, state.theme.dim(), width);
-    }
     if !state.chat.panel_stack.is_empty() {
         panels::paint(&mut grid, state, registry);
         // The panel may cover the row the notice was painted on.
@@ -81,8 +68,55 @@ pub fn render(
     grid
 }
 
+pub(crate) fn paint_chat(
+    state: &mut AppState,
+    _id: &str,
+    _theme: &crate::ui::Theme,
+    _focused: bool,
+    grid: &mut Grid,
+) {
+    let (width, height) = (grid.width, grid.height);
+    let area = Rect::full(width, height);
+    let bar = status::bar(state, width, height);
+    let (_, composer, status) = shell_split(area, COMPOSER_ROWS, bar.len() as u16);
+    grid.draw_text(0, 0, title(state), state.theme.accent(), width);
+
+    let notices = notices(state, width, composer.y);
+    let queue_rows = queue_rows(state);
+    let footer = queue_rows + notices.len() as u16;
+    let bottom = composer.y.saturating_sub(footer);
+    let body = Rect::new(0, 1, width, bottom.saturating_sub(1));
+    let reader = &mut state.chat.reader;
+
+    reader.hide_emoji = state.hide_emoji;
+    reader.width = body.width;
+    reader.height = body.height;
+    reader.hits.clear();
+    if state.chat.panel_stack.is_empty() {
+        let hits = crate::reader::paint::paint(reader, body, &state.theme, grid);
+        state.chat.reader.hits = hits;
+    }
+    if queue_rows > 0 {
+        let queue = Rect::new(0, bottom, width, queue_rows);
+        QueueDrawerView
+            .render(&state.chat, queue, &state.theme)
+            .paint(grid, &state.theme);
+    }
+    for (i, (text, style)) in notices.iter().enumerate() {
+        let y = bottom + queue_rows + i as u16;
+        grid.draw_text(0, y, text, *style, width);
+    }
+    paint_composer(grid, state, composer);
+    for (i, row) in bar.iter().take(usize::from(status.height)).enumerate() {
+        grid.draw_text(0, status.y + i as u16, row, state.theme.dim(), width);
+    }
+}
 fn title(state: &AppState) -> String {
-    let mut title = "llxprt".to_owned();
+    let mut title = if state.bench.enabled {
+        state.bench.destination(&state.chat)
+    } else {
+        "llxprt".to_owned()
+    };
     if let Some(turn) = &state.chat.running {
         if turn.tools != state.chat.tools {
             title.push_str(&crate::i18n::render(
@@ -100,8 +134,10 @@ fn title(state: &AppState) -> String {
         state.chat.binding.profile, state.theme.id
     ));
     if let Some(session) = &state.chat.session_id {
-        let name = crate::chat::state::display_name(session, state.chat.chat_label.as_deref());
-        title.push_str(&format!(" · {name}"));
+        if !state.bench.enabled || state.bench.project.coordinator.as_ref() == Some(session) {
+            let name = crate::chat::state::display_name(session, state.chat.chat_label.as_deref());
+            title.push_str(&format!(" · {name}"));
+        }
     }
     if state.chat.mouse_capture {
         title.push_str(crate::i18n::text("title.mouse"));

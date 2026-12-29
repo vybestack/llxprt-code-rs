@@ -171,10 +171,22 @@ impl App {
         for effect in effects {
             self.handle_effect(effect);
         }
+        if self.state.bench.loaded {
+            if let Err(e) = self.save_project() {
+                self.state.chat.error = Some(e);
+            }
+        }
     }
 
     fn handle_effect(&mut self, effect: Effect) {
         match effect {
+            Effect::RefreshProject => {
+                if let Err(e) = self.refresh_project() {
+                    self.state.bench.enabled = false;
+                    self.state.surface.focus = None;
+                    self.state.chat.error = Some(e);
+                }
+            }
             Effect::DispatchTurn {
                 request_id,
                 prompt,

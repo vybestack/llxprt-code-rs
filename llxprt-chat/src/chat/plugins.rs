@@ -41,6 +41,7 @@ pub fn chat_registry() -> Result<Registry, String> {
     register_formatters_and_themes(&mut registry);
     register_slots(&mut registry);
     register_actions(&mut registry);
+    crate::workbench::install(&mut registry.panels)?;
     validate_registry(registry)
 }
 
@@ -112,6 +113,7 @@ fn register_actions(registry: &mut Registry) {
         "mouse",
         "suspend",
         "language",
+        "projects",
         "shortcuts",
     ] {
         let key = format!("action.{id}");

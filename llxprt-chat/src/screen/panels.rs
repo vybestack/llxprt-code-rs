@@ -13,6 +13,7 @@ pub(super) fn paint(grid: &mut Grid, state: &mut AppState, registry: &Registry) 
     };
     let theme = &state.theme;
     let area = area(grid, kind);
+    state.chat.picker.page_size = area.height.saturating_sub(2).max(1) as usize;
     // Clear first so nothing bleeds through.
     grid.fill(area, theme.background());
     match kind {
@@ -250,7 +251,7 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
             .collect(),
             _ if title == "Sessions" => {
                 if picker.selected_id.as_ref() == Some(&row.id)
-                    && row.hint.starts_with("Unavailable:")
+                    && picker.secondary.contains(&row.id)
                 {
                     crate::ui::text::wrap(&format!("{} {}", row.label, row.hint), area.width)
                 } else {
@@ -603,7 +604,8 @@ mod tests {
     fn sessions_picker_wraps_workspace_path_and_keeps_recovery_visible_at_80x24() {
         let theme = crate::ui::theme::greenscreen();
         let mut state = AppState::new(vec![theme], "test");
-        state.chat.picker.show_other_sessions = true;
+        state.chat.picker.show_secondary = true;
+        state.chat.picker.secondary.insert("foreign-session".into());
         let pinned = format!("/workspace/{}", "nested/".repeat(12));
         state.chat.picker.refresh(vec![Row {
             id: "foreign-session".into(),
@@ -628,6 +630,11 @@ mod tests {
     fn sessions_hide_foreign_rows_and_branch_encoding_on_narrow_screen() {
         let mut state = AppState::new(vec![crate::ui::theme::greenscreen()], "demo");
         state.chat.picker.title = "Sessions".into();
+        state
+            .chat
+            .picker
+            .secondary
+            .extend((0..60).map(|i| i.to_string()));
         let mut rows: Vec<_> = (0..60)
             .map(|i| Row {
                 id: i.to_string(),
@@ -649,7 +656,7 @@ mod tests {
         picker(&mut grid, rect, &state, "Sessions");
         let text = grid.text();
         assert!(text.contains("Mine") && !text.contains("b1|") && !text.contains("Foreign"));
-        state.chat.picker.show_other_sessions = true;
+        state.chat.picker.show_secondary = true;
         assert_eq!(state.chat.picker.filtered().len(), 60);
     }
 }

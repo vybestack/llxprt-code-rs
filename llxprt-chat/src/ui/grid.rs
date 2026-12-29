@@ -266,3 +266,34 @@ impl fmt::Display for Grid {
         write!(f, "{}", self.text())
     }
 }
+
+impl Grid {
+    /// Tiles already clip glyphs to their own width. Move metadata with cells.
+    pub(crate) fn place(&mut self, area: Rect, tile: Grid, focused: bool) {
+        if area.is_empty() {
+            return;
+        }
+        assert_eq!((area.width, area.height), (tile.width, tile.height));
+        let width = usize::from(area.width);
+        let target = |i: usize| {
+            (i / width + area.y as usize) * self.width as usize + area.x as usize + i % width
+        };
+        for (y, row) in tile.cells.chunks(width).enumerate() {
+            let start = target(y * width);
+            self.cells[start..start + width].copy_from_slice(row);
+        }
+        self.clusters
+            .extend(tile.clusters.into_iter().map(|(i, v)| (target(i), v)));
+        self.links
+            .extend(tile.links.into_iter().map(|(i, v)| (target(i), v)));
+        if focused
+            && tile.cursor_visible
+            && tile.cursor.0 < area.width
+            && tile.cursor.1 < area.height
+        {
+            self.cursor_visible = true;
+            self.cursor = (area.x + tile.cursor.0, area.y + tile.cursor.1);
+            self.cursor_style = tile.cursor_style;
+        }
+    }
+}

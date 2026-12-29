@@ -1,4 +1,7 @@
 {
+  "action.projects": "Projects",
+  "action.projects.group": "Workspace",
+  "action.projects.hint": "Browse project conversations",
   "action.emojis": "Emojis",
   "action.emojis.group": "Settings",
   "action.emojis.hint": "Toggle display and model guidance",

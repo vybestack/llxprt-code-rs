@@ -39,19 +39,24 @@ impl std::fmt::Display for StoreError {
 impl std::error::Error for StoreError {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Envelope {
+struct Envelope<T> {
     version: u32,
     revision: u64,
-    data: Prefs,
+    data: T,
 }
 
-pub struct ChatStore {
+pub type ChatStore = PrivateStore<Prefs>;
+pub struct PrivateStore<T> {
+    marker: std::marker::PhantomData<T>,
     dir: PathBuf,
 }
 
-impl ChatStore {
+impl<T: Default + Serialize + serde::de::DeserializeOwned> PrivateStore<T> {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            marker: std::marker::PhantomData,
+        }
     }
 
     fn prefs_path(&self) -> PathBuf {
@@ -102,12 +107,12 @@ impl ChatStore {
         std::fs::File::open(path).map_err(|e| StoreError::Io(e.to_string()))
     }
 
-    fn read_envelope(&self) -> Result<(Prefs, u64), StoreError> {
+    fn read_envelope(&self) -> Result<(T, u64), StoreError> {
         let path = self.prefs_path();
         let file = match Self::open_no_follow(&path, libc::O_RDONLY) {
             Ok(f) => f,
             Err(StoreError::Io(ref m)) if m.contains("No such file") => {
-                return Ok((Prefs::default(), 0));
+                return Ok((T::default(), 0));
             }
             Err(e) => return Err(e),
         };
@@ -118,7 +123,7 @@ impl ChatStore {
         if bytes.len() > PREFS_CAP {
             return Err(StoreError::Unreadable("preferences exceed byte cap".into()));
         }
-        let envelope: Envelope =
+        let envelope: Envelope<T> =
             serde_json::from_slice(&bytes).map_err(|e| StoreError::Unreadable(e.to_string()))?;
         if envelope.version != VERSION {
             return Err(StoreError::Invalid(format!(
@@ -129,12 +134,12 @@ impl ChatStore {
         Ok((envelope.data, envelope.revision))
     }
 
-    pub fn read(&self) -> Result<(Prefs, u64), StoreError> {
+    pub fn read(&self) -> Result<(T, u64), StoreError> {
         self.ensure_private_dir()?;
         self.read_envelope()
     }
 
-    pub fn write(&self, data: Prefs, expected_revision: u64) -> Result<u64, StoreError> {
+    pub fn write(&self, data: T, expected_revision: u64) -> Result<u64, StoreError> {
         self.ensure_private_dir()?;
         let lock_path = self.dir.join("prefs.lock");
         let lock = Self::open_no_follow(&lock_path, libc::O_RDWR | libc::O_CREAT)?;

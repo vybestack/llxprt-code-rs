@@ -12,4 +12,5 @@ pub mod screen;
 pub mod status;
 pub mod terminal;
 pub mod ui;
+pub mod workbench;
 pub mod worktrees;

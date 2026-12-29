@@ -201,6 +201,9 @@ pub fn plain_paste(state: &mut AppState, text: String) -> Vec<Effect> {
 /// expansion keeps the draft editable instead of dropping it.
 pub fn submit(state: &mut AppState) -> Vec<Effect> {
     if state.chat.binding.profile.is_empty() {
+        if state.bench.loaded || state.bench.enabled {
+            return vec![Effect::ShowError("Choose a profile before sending".into())];
+        }
         return vec![];
     }
     let Ok(text) = state.chat.editor.expand() else {

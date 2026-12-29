@@ -255,34 +255,8 @@ pub(super) fn picker_key(state: &mut AppState, registry: &Registry, key: Key) ->
     if key.is_plain(KeyKind::Enter) {
         return reduce(state, registry, Action::PickerConfirm);
     }
-    if key.is_plain(KeyKind::Down) {
-        return reduce(state, registry, Action::PickerNext);
-    }
-    if key.is_plain(KeyKind::Up) {
-        return reduce(state, registry, Action::PickerPrev);
-    }
-    if key.is_plain(KeyKind::PageDown) {
-        return reduce(state, registry, Action::PickerPageDown);
-    }
-    if key.is_plain(KeyKind::PageUp) {
-        return reduce(state, registry, Action::PickerPageUp);
-    }
-    if !matches!(state.chat.device, super::device::Phase::Idle) {
-        return vec![];
-    }
-    if key.is_plain(KeyKind::Backspace) {
-        state.chat.picker.query.pop();
-        state.chat.picker.sync_selection();
-        return vec![];
-    }
-    if key.is_plain(KeyKind::Tab) || key.is_plain(KeyKind::BackTab) {
-        return vec![];
-    }
-    if let KeyKind::Char(c) = key.kind {
-        if key.mods == crate::ui::keys::Mod::NONE {
-            state.chat.picker.query.push(c);
-            state.chat.picker.sync_selection();
-        }
+    if matches!(state.chat.device, super::device::Phase::Idle) {
+        state.chat.picker.navigate(key);
     }
     vec![]
 }
@@ -383,6 +357,10 @@ fn form_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effect> 
 }
 
 pub fn handle_event(state: &mut AppState, registry: &Registry, event: InputEvent) -> Vec<Effect> {
+    let event = match crate::workbench::route(state, registry, event) {
+        Ok(event) => event,
+        Err(effects) => return effects,
+    };
     if !matches!(event, InputEvent::Tick | InputEvent::Key(_)) {
         state.draft_escape = None;
     }
