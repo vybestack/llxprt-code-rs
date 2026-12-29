@@ -240,6 +240,7 @@ pub enum Effect {
     SafePaste,
     Suspend,
     Redraw,
+    ToggleEmoji,
     Language(String),
     RenameChat {
         session_id: String,
@@ -285,6 +286,7 @@ pub enum Effect {
 
 #[derive(Debug, Clone)]
 pub struct AppState {
+    pub hide_emoji: bool,
     pub chat: ChatState,
     pub theme: Theme,
     pub themes: Vec<Theme>,
@@ -360,6 +362,7 @@ impl AppState {
         let mut chat = ChatState::default();
         chat.binding.profile = profile.clone();
         Self {
+            hide_emoji: false,
             chat,
             theme,
             themes,

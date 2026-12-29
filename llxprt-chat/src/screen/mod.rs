@@ -39,6 +39,7 @@ pub fn render(
     let body = Rect::new(0, 1, width, bottom.saturating_sub(1));
     let reader = &mut state.chat.reader;
     reader.formatter = registry.formatters.get(reader.view.format).cloned();
+    reader.hide_emoji = state.hide_emoji;
     reader.width = body.width;
     reader.height = body.height;
     reader.hits.clear();

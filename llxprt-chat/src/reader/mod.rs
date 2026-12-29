@@ -41,6 +41,7 @@ pub struct Saved {
 
 #[derive(Debug, Clone)]
 pub struct Reader {
+    pub hide_emoji: bool,
     pub doc: Document,
     pub view: ViewState,
     pub formatter: Option<format::RegisteredFormat>,
@@ -62,6 +63,7 @@ impl Reader {
         Self {
             doc: Document::default(),
             view,
+            hide_emoji: false,
             formatter: None,
             width: 80,
             height: 19,
@@ -74,6 +76,7 @@ impl Reader {
         let turns = self.doc.turns();
         let items = flow::build(&turns, &self.view, self.formatter.as_ref());
         let rows = Rows {
+            hide_emoji: self.hide_emoji,
             items: &items,
             width: self.width,
             format: self.formatter.as_ref(),

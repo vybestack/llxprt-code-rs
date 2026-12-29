@@ -1,4 +1,7 @@
 {
+  "action.emojis": "Emojis",
+  "action.emojis.group": "Settings",
+  "action.emojis.hint": "Toggle display and model guidance",
   "action.new-chat": "New chat",
   "action.new-chat.hint": "fresh session",
   "action.new-chat.group": "Chat",
