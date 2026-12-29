@@ -47,12 +47,12 @@ fn command(id: &str) -> Option<Action> {
         "queue-pause" => Action::QueuePauseToggle,
         "new-chat" => Action::NewChat,
         "cancel-turn" => Action::CancelTurn,
-        "providers" | "list-models" => Action::OpenProvidersPicker,
+        "list-models" => Action::OpenProvidersPicker,
         "authentication" => Action::OpenAuthenticationPicker,
         "profiles" => Action::OpenProfilesPicker,
         "configure-model" => Action::OpenProfileForm(None),
         "new-connection" => Action::OpenConnectionForm(None),
-        "inspect-last-prompt" => Action::InspectRecall,
+        "inspect-recall" => Action::InspectRecall,
         "recall-last-prompt" => Action::RecallLastPrompt,
         "recover-failed-prompt" => Action::RecoverFailedPrompt,
         "inspect-pastes" => Action::InspectPastes,
@@ -74,6 +74,7 @@ fn command(id: &str) -> Option<Action> {
 
 fn local(state: &mut AppState, id: &str) -> Vec<Effect> {
     match id {
+        "language-en" | "language-es" | "language-pt" => vec![Effect::Language(id[9..].into())],
         "shortcuts" => {
             let text = state.bindings.help();
             let view = TerminalAction::ViewText {

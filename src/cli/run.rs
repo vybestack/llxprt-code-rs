@@ -76,6 +76,9 @@ fn run_inner(
     };
     // Resolve every settings layer before production dependencies can read credentials.
     let settings = resolve_settings_in(&args, config_home.as_path())?;
+    let promptset = args.promptset.as_deref().unwrap_or("default");
+    crate::agent::prompts::initialize(config_home.as_path(), promptset)
+        .map_err(|error| AppError::new(Code::Config, "prompt-set", error))?;
     let dependencies = RuntimeDependencies::production(config_home, args.localoauth, true);
     let profile = turn_profile(&args, &settings)?;
     profile_event(&profiler, "profile_parsed", Default::default())?;
@@ -101,6 +104,10 @@ fn run_inner(
     };
     let agent = setup_guest(&target, &args, &prompt, bound.as_ref(), guard, agent)?;
     let store = open_session(&target, &mut guard.session, &settings, &agent)?;
+    if promptset == "default" {
+        crate::agent::prompts::seed_defaults(target.config)
+            .map_err(|error| AppError::new(Code::Config, "prompt-set", error.to_string()))?;
+    }
     profile_event(&profiler, "session_store_opened", Default::default())?;
     run_request(RunRequest {
         args,

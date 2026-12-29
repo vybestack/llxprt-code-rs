@@ -138,7 +138,7 @@ fn prompts_added_by_the_turn_loop_do_not_start_a_turn() {
     let mut requests = vec![system_request("system")];
     (1..=3).for_each(|n| requests.extend(turn(n)));
     requests.push(user_request("prompt 4"));
-    requests.push(user_request(crate::agent::truncation::NUDGE));
+    requests.push(user_request(crate::agent::prompts::get("retry-short")));
     requests.push(crate::agent::final_summary_request());
     // Turn 2 starts at 5 and is one of the two finished turns that stay.
     let expected: Vec<usize> = [0, 1].into_iter().chain(5..=15).collect();

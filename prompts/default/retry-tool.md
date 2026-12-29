@@ -1,0 +1,1 @@
+Your previous tool-call reply was refused: a function name was invalid or exceeded the 64-byte cap. None of that reply's tools ran. Use only the exact registered tool names, or provide your final plain-text summary.

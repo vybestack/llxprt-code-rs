@@ -18,7 +18,7 @@ check_features() {
   local feature
   while IFS= read -r feature; do
     [[ "$feature" == default ]] && continue
-    cargo +1.88.0 check --offline --locked \
+    cargo +stable check --offline --locked \
       --manifest-path "$manifest" --no-default-features --features "$feature"
   done < <(awk '
     /^\[features\]$/ { in_features = 1; next }
@@ -32,7 +32,7 @@ check_features() {
   # Models and Responses already compile this combination in the direct crate suite.
   case "$package" in
     serdes-ai-models|serdes-ai-responses) ;;
-    *) cargo +1.88.0 check --offline --locked --manifest-path "$manifest" --all-features ;;
+    *) cargo +stable check --offline --locked --manifest-path "$manifest" --all-features ;;
   esac
 }
 

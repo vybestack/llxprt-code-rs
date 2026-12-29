@@ -255,5 +255,15 @@ fn run_case(off: bool, cached_overflow: bool) {
         .unwrap()
         .is_empty());
     std::fs::remove_file(work.path().join("cache.jsonl")).unwrap();
-    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 3);
+    // The fixture doubles as the config home, so first use seeds the default prompts.
+    assert!(work.path().join("prompts/default/system.md").is_file());
+    let mut entries: Vec<_> = std::fs::read_dir(work.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        ["code-rs-sessions", "fixture.txt", "profiles", "prompts"]
+    );
 }

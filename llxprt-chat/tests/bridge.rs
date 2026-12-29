@@ -13,7 +13,7 @@ fn registry_registers_only_implemented_actions() {
     let registry = chat_registry().expect("registry validates");
     for id in [
         "sessions",
-        "inspect-last-prompt",
+        "inspect-recall",
         "cancel-turn",
         "shortcuts",
         "jump-top",
@@ -30,7 +30,6 @@ fn registry_registers_only_implemented_actions() {
         assert!(action.available, "{id} should be available");
     }
     for id in [
-        "providers",
         "authentication",
         "profiles",
         "configure-model",
@@ -362,10 +361,9 @@ exec sleep 30
 }
 
 #[test]
-fn missing_profile_is_rejected_before_terminal() {
-    // parse_args is private; the binary itself must exit 2 without a
-    // PTY when --profile/--cwd are absent.
+fn missing_profile_value_is_rejected_before_terminal() {
     let output = Command::new(env!("CARGO_BIN_EXE_llxprt-chat"))
+        .arg("--profile")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));

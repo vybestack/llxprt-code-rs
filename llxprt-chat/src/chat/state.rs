@@ -83,6 +83,7 @@ pub struct ChatState {
     pub authentication_connections: Vec<crate::chat::providers::ConnectionRow>,
     pub palette_query: String,
     pub palette_selected: usize,
+    pub palette_page: usize,
     pub session_id: Option<String>,
     pub branch_id: Option<String>,
     pub chat_label: Option<String>,
@@ -239,6 +240,7 @@ pub enum Effect {
     SafePaste,
     Suspend,
     Redraw,
+    Language(String),
     RenameChat {
         session_id: String,
         label: String,
@@ -313,6 +315,7 @@ impl Default for ChatState {
             authentication_connections: Vec::new(),
             palette_query: String::new(),
             palette_selected: 0,
+            palette_page: 1,
             session_id: None,
             branch_id: None,
             chat_label: None,
@@ -344,6 +347,9 @@ impl Default for ChatState {
     }
 }
 
+pub fn display_name<'a>(id: &'a str, label: Option<&'a str>) -> &'a str {
+    label.filter(|s| !s.is_empty()).unwrap_or(id)
+}
 impl AppState {
     pub fn new(themes: Vec<Theme>, profile: impl Into<String>) -> Self {
         let theme = themes

@@ -23,7 +23,7 @@ pub enum BindError {
     Unknown(String),
     #[error("{0} would stop that key from typing; use Ctrl, Alt or a function key")]
     Plain(Key),
-    #[error("Ctrl+C always cancels or quits")]
+    #[error("Ctrl+C is reserved for quitting")]
     Reserved,
     #[error("{0} cannot be told apart from {1}: terminals send the same byte")]
     Unsendable(Key, &'static str),
@@ -54,6 +54,12 @@ fn chat_bindings() -> Vec<Binding> {
     let enter = |mods| with(KeyKind::Enter, mods);
     let pause = with(KeyKind::Char('q'), Mod(Mod::CTRL.0 | Mod::ALT.0));
     vec![
+        entry(
+            "cancel-turn",
+            "Cancel turn",
+            &[Key::plain(KeyKind::Escape)],
+            Action::CancelTurn,
+        ),
         entry(
             "palette",
             "Find an action",
@@ -193,7 +199,7 @@ impl Bindings {
         let fixed = [
             "Keyboard shortcuts",
             "Enter  Submit",
-            "Ctrl+C  Cancel turn, or quit",
+            "Ctrl+C  Quit when idle",
             "Up (empty)  Recall last prompt",
             "Tab  Read the transcript",
             "Esc  Close panel",

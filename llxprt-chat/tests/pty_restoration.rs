@@ -30,7 +30,7 @@ mod pty {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                &raw mut ws,
             )
         };
         assert_eq!(rc, 0, "openpty failed");
@@ -83,7 +83,7 @@ mod pty {
             .stderr(Stdio::inherit())
             .env("TERM", "xterm-256color")
             .env(
-                "LLXPRT_CHAT_HOME",
+                "LLXPRT_CONFIG_HOME",
                 std::env::temp_dir().join(format!("llxprt-pty-prefs-{}", std::process::id())),
             )
             .arg("--profile")

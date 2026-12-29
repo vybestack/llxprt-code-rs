@@ -44,7 +44,7 @@ authoritative list. The crate's own license is `Apache-2.0` (see `LICENSE`).
 | sha2                          | 0.10.9      | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | libc (Unix)                   | 0.2.189    | runtime (unix-tgt) + xtask runtime | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | aes-gcm                       | 0.10.3     | runtime      | Apache-2.0 OR MIT | registry (locked in `Cargo.lock`) |
-| tempfile                      | 3.27.0     | dev-only     | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
+| tempfile                      | 3.27.0     | runtime      | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 | jsonschema                    | 0.33.0     | dev-only     | MIT       | registry (locked in `Cargo.lock`) |
 | tungstenite                   | 0.28.0     | dev-only     | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |
 

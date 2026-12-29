@@ -23,8 +23,54 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      chat: ${{ steps.scope.outputs.chat }}
+      worker: ${{ steps.scope.outputs.worker }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 scripts/test_ci_scope.py
+      - id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || (github.ref_type == 'branch' && github.event.before) || '' }}
+        run: python3 scripts/ci_scope.py "$BASE" >> "$GITHUB_OUTPUT"
+
+  chat:
+    name: llxprt-chat
+    needs: changes
+    if: needs.changes.outputs.chat == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_NET_OFFLINE: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          components: rustfmt, clippy
+      - name: Verify registry closure when worker lint is skipped
+        if: needs.changes.outputs.worker != 'true' || github.event_name == 'schedule'
+        run: python3 scripts/verify-registry-vendor.py
+      - name: Format, lint and test standalone chat (including PTY tests)
+        env:
+          CARGO_HOME: ${{ runner.temp }}/chat-cargo-home
+        run: |
+          cargo fmt --manifest-path llxprt-chat/Cargo.toml --all -- --check
+          cargo clippy --offline --locked --manifest-path llxprt-chat/Cargo.toml --all-targets --all-features -- -D warnings
+          # Concurrent forks can inherit another test's writable fixture
+          # descriptor, making exec fail with ETXTBSY on Linux.
+          cargo test --offline --locked --manifest-path llxprt-chat/Cargo.toml --all-features -- --test-threads=1
+
   lint:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: needs.changes.outputs.worker == 'true' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -37,11 +83,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      # dtolnay/rust-toolchain@1.88.0
-      - uses: dtolnay/rust-toolchain@2eae45db285e407f22119950686d47e1101e071b
-        with:
-          toolchain: 1.88.0
-          components: clippy
       # dtolnay/rust-toolchain@stable
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
@@ -118,23 +159,24 @@ jobs:
           python3 scripts/test-validate-coupling-owners.py
           bash scripts/test-vendor-license.sh
           bash scripts/test-upstream-evidence.sh
-      - name: Workspace Clippy on stable and MSRV (warnings denied)
+      - name: Workspace Clippy on stable (warnings denied)
         run: |
           cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
-          cargo +1.88.0 clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
       - name: Envelope schema drift
         run: cargo xtask envelope-schema --check
-      - name: Workspace and xtask rustdoc on MSRV (warnings denied)
+      - name: Workspace and xtask rustdoc on stable (warnings denied)
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          cargo +1.88.0 doc --offline --locked --manifest-path xtask/Cargo.toml --all-features --no-deps
-          cargo +1.88.0 doc --offline --locked --workspace --all-features --no-deps
+          cargo doc --offline --locked --manifest-path xtask/Cargo.toml --all-features --no-deps
+          cargo doc --offline --locked --workspace --all-features --no-deps
           test -z "$(find "$CARGO_HOME/registry" -mindepth 1 ! -name CACHEDIR.TAG 2>/dev/null)"
 
   test:
-    name: ${{ matrix.os }} (Rust ${{ matrix.rust }})
+    name: ${{ matrix.os }} (Rust stable)
     runs-on: ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.outputs.worker == 'true'
     # Intel macOS has taken 26 to 35 minutes; arm64 took about 12.
     timeout-minutes: 45
     env:
@@ -145,15 +187,12 @@ jobs:
         # GitHub is short of arm64 macOS runners and cancels jobs that wait too
         # long, so pull requests and pushes use Intel; the daily run covers arm64.
         os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest"]' || '["ubuntu-latest","macos-26-intel"]') }}
-        rust: [stable, '1.88.0']
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-26-intel","rust":"1.88.0"}]' || '[]') }}
     steps:
       # actions/checkout@v4
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       # dtolnay/rust-toolchain@stable
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
-          toolchain: ${{ matrix.rust }}
           components: clippy
       - name: Use an empty Cargo home and exempt loopback from the blackhole proxy
         run: |
@@ -172,12 +211,12 @@ jobs:
       # Lint compiles only Linux code; keychain, memory sampling and other
       # target_os = "macos" code is linted here.
       - name: Workspace Clippy for macOS-only code (warnings denied)
-        if: runner.os == 'macOS' && matrix.rust == 'stable'
+        if: runner.os == 'macOS'
         run: cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
       - name: Direct vendored SerdesAI Clippy and tests
         run: bash scripts/test-vendor-crates.sh
-      - name: Compile individual vendored feature surfaces at MSRV
-        if: matrix.os == 'ubuntu-latest' && matrix.rust == '1.88.0'
+      - name: Compile individual vendored feature surfaces on stable
+        if: matrix.os == 'ubuntu-latest'
         run: bash scripts/test-vendor-feature-surfaces.sh
       # Recent Cargo writes registry/CACHEDIR.TAG even for offline vendored
       # builds; anything else there means a crate was fetched.
@@ -185,7 +224,8 @@ jobs:
         run: test -z "$(find "$CARGO_HOME/registry" -mindepth 1 ! -name CACHEDIR.TAG 2>/dev/null)"
 
   release-build:
-    if: github.event_name == 'push'
+    needs: changes
+    if: needs.changes.outputs.worker == 'true' && github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -193,10 +233,8 @@ jobs:
     steps:
       # actions/checkout@v4
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      # dtolnay/rust-toolchain@1.88.0
-      - uses: dtolnay/rust-toolchain@2eae45db285e407f22119950686d47e1101e071b
-        with:
-          toolchain: 1.88.0
+      # dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
       - name: Build from a clean cache and verify offline dependency closure
         env:
           CARGO_HOME: ${{ runner.temp }}/release-cargo-home
@@ -211,6 +249,8 @@ jobs:
           test -z "$(find "$CARGO_HOME/registry" -mindepth 1 ! -name CACHEDIR.TAG 2>/dev/null)"
 
   audit:
+    needs: changes
+    if: needs.changes.outputs.worker == 'true'
     name: cargo audit (pinned, advisory fetch)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -247,3 +287,36 @@ jobs:
           for lockfile in vendor/*/Cargo.lock; do
             cargo audit --color always --file "$lockfile"
           done
+
+  ci-result:
+    name: CI result
+    needs: [changes, chat, lint, test, release-build, audit]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require all selected jobs to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          jobs = json.loads(os.environ['RESULTS'])
+          scope = jobs['changes']['outputs']
+          required = {'changes'}
+          if scope.get('chat') == 'true':
+              required.add('chat')
+          if scope.get('worker') == 'true':
+              required.update(['test', 'audit'])
+              if os.environ['EVENT'] != 'schedule':
+                  required.add('lint')
+              if os.environ['EVENT'] == 'push':
+                  required.add('release-build')
+          if len(required) == 1:
+              raise SystemExit('Missing CI scope')
+          for name, job in jobs.items():
+              expected = 'success' if name in required else 'skipped'
+              if job['result'] != expected:
+                  raise SystemExit(f"{name}: expected {expected}, got {job['result']}")
+          PY

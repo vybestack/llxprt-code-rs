@@ -340,7 +340,31 @@ fn auth_target(req: &Request) -> Result<AuthTarget, Box<(UiReply, i32)>> {
     Ok(AuthTarget { root, connection })
 }
 
+fn codex_status(name: &str, revision: Option<u64>, local: bool) -> &'static str {
+    let Ok(root) = crate::config::ConfigHomeRoot::discover() else {
+        return "unavailable";
+    };
+    let policy = if name.is_empty() {
+        None
+    } else {
+        let Ok(profile) =
+            crate::ui_turn::resolve_without_credentials(root.as_path(), name, revision, None)
+        else {
+            return "unavailable";
+        };
+        profile.auth
+    };
+    crate::model_api::codex_status::inspect(&root, policy.as_ref(), local)
+}
+
 pub(super) fn auth_status(req: Request) -> (UiReply, i32) {
+    if req.data.is_none() {
+        if let Some(name) = req.profile.as_deref() {
+            let status = codex_status(name, req.profile_revision, req.localoauth);
+            let store = if req.localoauth { "local" } else { "system" };
+            return ok(req.id, serde_json::json!({"status":status,"store":store}));
+        }
+    }
     let target = match auth_target(&req) {
         Ok(target) => target,
         Err(reply) => return *reply,

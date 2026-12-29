@@ -223,6 +223,8 @@ fn protected_trees(registry_dir: &Path, home: &Path) -> Vec<PathBuf> {
             ".config/llxprt-env",
             ".config/llxprt-code",
             "Library/Preferences/llxprt-code",
+            ".config/llxprt-code-rs",
+            "Library/Application Support/llxprt-code-rs",
             ".docker",
             ".config/containers",
             ".local/share/containers",
@@ -233,6 +235,9 @@ fn protected_trees(registry_dir: &Path, home: &Path) -> Vec<PathBuf> {
         trees.extend(std::env::var_os(name).map(PathBuf::from));
     }
     trees.extend(std::env::var_os("XDG_CONFIG_HOME").map(|p| PathBuf::from(p).join("llxprt-code")));
+    for key in ["XDG_CONFIG_HOME", "APPDATA"] {
+        trees.extend(std::env::var_os(key).map(|p| PathBuf::from(p).join("llxprt-code-rs")));
+    }
     trees
 }
 

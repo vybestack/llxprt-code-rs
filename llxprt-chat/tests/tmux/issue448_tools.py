@@ -220,8 +220,8 @@ def main():
         assert server.turns[2:4] == [prior, prior]
         shell_turn = prior + ['run the harmless shell fixture']
         assert server.turns[4:6] == [shell_turn, shell_turn]
-        # The queued prompt captured the branch before the shell turn finished.
-        assert server.turns[6] == prior + ['fifth']
+        # The queued prompt follows the shell turn but cannot regain tools.
+        assert server.turns[6] == shell_turn + ['fifth']
         assert server.turns[7] == ['sixth']
         assert server.turns[8] == ['sixth', 'seventh']
 

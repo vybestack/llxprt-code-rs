@@ -1,0 +1,1 @@
+Shell execution is disabled; edit files directly and do not invoke the shell tool.

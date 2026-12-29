@@ -3,11 +3,6 @@
 use super::History;
 use super::{LlmResult, RoundFailure};
 
-pub(super) const CORRECTION: &str =
-    "Your previous tool-call reply was refused: a function name was invalid or exceeded \
-     the 64-byte cap. None of that reply's tools ran. Use only the exact registered \
-     tool names, or provide your final plain-text summary.";
-
 pub(super) fn validate(result: &LlmResult, secrets: &[String]) -> Result<(), RoundFailure> {
     if let Some(state) = &result.continuation {
         state
@@ -91,7 +86,7 @@ impl super::Turn<'_> {
             Err(RoundFailure::ToolCallRefusal(message)) => message,
             other => return other,
         };
-        let correction = crate::adapter::user_request(CORRECTION);
+        let correction = crate::adapter::user_request(crate::agent::prompts::get("retry-tool"));
         requests.push(correction.clone());
         if requests.over_budget(tools, self.context_limit) {
             requests.pop_pending();

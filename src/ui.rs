@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 mod catalog;
 mod context;
+pub mod session_names;
 mod stored;
 mod turn;
 mod workspace;
@@ -29,9 +30,10 @@ pub const FRAME_CAP: usize = 16_384;
 pub const PAGE_CAP: usize = 65_536;
 pub const FINAL_CAP: usize = 1_048_576;
 
-pub const OPS: [&str; 20] = [
+pub const OPS: [&str; 21] = [
     "capabilities",
     "turn.run",
+    "sessions.resolve",
     "sessions.list",
     "sessions.get",
     "history.page",
@@ -93,6 +95,8 @@ pub struct Request {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub prompt: Option<String>,
+    #[serde(default)]
+    pub promptset: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
     #[serde(default)]
@@ -156,6 +160,18 @@ pub fn dispatch(req: Request) -> (UiReply, i32) {
     match req.op.as_str() {
         "capabilities" => (capabilities_reply(req.id), 0),
         "turn.run" => run_turn(req),
+        "sessions.resolve" => {
+            if let Err(e) = check_scope(&req) {
+                return *e;
+            }
+            match session_names::resolve(
+                req.session.as_deref().unwrap_or_default(),
+                req.cwd.as_deref(),
+            ) {
+                Ok(id) => ok(req.id, serde_json::json!({"id":id})),
+                Err(message) => err(req.id, "session", message, false, 2),
+            }
+        }
         "sessions.list" => sessions_list(req),
         "sessions.get" => sessions_get(req),
         "history.page" => history_page(req),
@@ -322,6 +338,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Request, AppError> {
         "profile",
         "cwd",
         "prompt",
+        "promptset",
         "session",
         "branch",
         "localoauth",

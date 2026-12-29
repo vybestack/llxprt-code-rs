@@ -26,7 +26,7 @@ pub struct Args {
     /// Returned readable thinking is emitted and persisted by default, including compatible Chat.
     #[arg(long, value_delimiter = ',')]
     pub emit: Vec<crate::transcript::Emit>,
-    /// Session id: a safe identifier of [A-Za-z0-9_-]; no '/', '.', '..'.
+    /// Exact conversation name here, or session ID: a safe identifier of [A-Za-z0-9_-]; no '/', '.', '..'.
     #[arg(long, default_value = "default")]
     pub session: String,
 
@@ -70,6 +70,10 @@ pub struct Args {
     /// Explicit opt-in to allow plaintext HTTP to a remote host (dsflash-mi300x style).
     #[arg(long)]
     pub allow_insecure_http: bool,
+
+    /// Select a named prompt directory under prompts/ (default: default).
+    #[arg(long, value_name = "NAME")]
+    pub promptset: Option<String>,
 
     /// Use filesystem OAuth storage (0700 directory, 0600 files), never Keychain.
     #[arg(long, alias = "local-auth")]

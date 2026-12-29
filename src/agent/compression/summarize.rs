@@ -6,7 +6,6 @@ use crate::adapter::buckets::{Reissue, Rejection};
 use crate::telemetry::{millis, ModelCall};
 use serdes_ai::models::history::SharedHistory;
 
-const PROMPT: &str = include_str!("prompt.md");
 const LINE_BYTES: usize = 64 * 1024;
 /// Smallest history share of a summary request worth sending.
 const MIN_INPUT_BYTES: usize = 4096;
@@ -14,7 +13,9 @@ const MIN_INPUT_BYTES: usize = 4096;
 #[cfg(test)]
 pub(in crate::agent) fn is_summary_call(requests: &[ModelRequest]) -> bool {
     match requests[0].parts.as_slice() {
-        [serdes_ai::core::ModelRequestPart::SystemPrompt(system)] => system.content == PROMPT,
+        [serdes_ai::core::ModelRequestPart::SystemPrompt(system)] => {
+            system.content == crate::agent::prompts::get("summary")
+        }
         _ => false,
     }
 }
@@ -67,7 +68,9 @@ impl Turn<'_> {
         let output = backend.max_output_tokens().unwrap_or(0) as usize;
         let input = materialization_budget(context_limit)
             .saturating_sub(output.saturating_mul(3))
-            .saturating_sub(REQUEST_FIXED_OVERHEAD_BYTES + 2 * PROMPT.len());
+            .saturating_sub(
+                REQUEST_FIXED_OVERHEAD_BYTES + 2 * crate::agent::prompts::get("summary").len(),
+            );
         if input < MIN_INPUT_BYTES {
             return Err(RoundFailure::Model(
                 "the summary model's context limit leaves no room for the history".into(),
@@ -123,10 +126,10 @@ impl Turn<'_> {
         }
         history.push_str(piece);
         let request = SharedHistory::new(vec![
-            system_request(PROMPT),
-            user_request(&format!(
-                "The history, one JSON record per line:\n\n{history}\nEnd of the history. Write the summary now."
-            )),
+            system_request(crate::agent::prompts::get("summary")),
+            user_request(
+                &crate::agent::prompts::get("summary-input").replace("{history}", &history),
+            ),
         ]);
         self.summary_text(store, backend, &request, round)
     }

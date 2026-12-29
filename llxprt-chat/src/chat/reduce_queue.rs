@@ -196,6 +196,9 @@ pub fn plain_paste(state: &mut AppState, text: String) -> Vec<Effect> {
 /// Submit one draft. The text is expanded once here; an oversized
 /// expansion keeps the draft editable instead of dropping it.
 pub fn submit(state: &mut AppState) -> Vec<Effect> {
+    if state.chat.binding.profile.is_empty() {
+        return vec![];
+    }
     let Ok(text) = state.chat.editor.expand() else {
         let err = "expanded prompt exceeds 512 KiB; draft kept".to_string();
         state.chat.error = Some(err.clone());
@@ -281,8 +284,9 @@ pub fn drain_after_completion(state: &mut AppState) -> Vec<Effect> {
     else {
         return vec![];
     };
-    if item.session.is_some() && item.session != state.chat.session_id {
-        // Head belongs to another session: keep it in place.
+    if item.session != state.chat.session_id || item.branch != state.chat.branch_id {
+        // Never silently switch a pending chain to a different branch.
+        state.chat.queue_paused = true;
         state.chat.queue.insert(0, item);
         return vec![];
     }

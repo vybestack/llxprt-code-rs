@@ -46,12 +46,25 @@ fn main() {
         return;
     }
     let session_hint = cli::session_hint();
-    let args = cli::parse_args_fallback(&session_hint);
-    if let Err(message) = llxprt_code_rs::session::SessionId::parse(&args.session) {
-        let outcome = Err(cli::AppError::new(cli::Code::Usage, "session", message));
-        println!("{}", cli::json(&outcome, &session_hint));
-        std::process::exit(cli::Code::Usage as i32);
-    }
+    let mut args = cli::parse_args_fallback(&session_hint);
+    let resolved = if args.oauth_login || args.command.is_some() || args.print_config {
+        llxprt_code_rs::session::SessionId::parse(&args.session).map(|s| s.id)
+    } else {
+        llxprt_code_rs::ui::session_names::resolve(&args.session, args.cwd.as_deref())
+    };
+    args.session = match resolved {
+        Ok(id) => id,
+        Err(message) => {
+            let outcome = Err(cli::AppError::new(cli::Code::Usage, "session", message));
+            println!("{}", cli::json(&outcome, &session_hint));
+            std::process::exit(cli::Code::Usage as i32);
+        }
+    };
+    let session_hint = if args.command.is_some() {
+        session_hint
+    } else {
+        args.session.clone()
+    };
     if let Err(error) = cli::validate_cli_limits(&args) {
         let outcome = Err(error);
         println!("{}", cli::json(&outcome, &session_hint));

@@ -120,3 +120,61 @@ fn frames_at_three_sizes_have_no_overflow() {
     let _ = ChatState::default();
     let _ = Mod::CTRL;
 }
+
+#[test]
+fn palette_tracks_every_action_across_groups_scroll_resize_and_search() {
+    use llxprt_chat::chat::reducer::palette_actions;
+    let mut d = driver(120, 60);
+    d.key(Key::ctrl('k'));
+    let text = d.frame_text();
+    assert!(text.contains("CHAT") && text.contains("HELP") && text.contains("Keyboard shortcuts"));
+    assert_eq!(text.matches("Inspect last prompt").count(), 1);
+    let labels: Vec<_> = palette_actions(&d.registry, "")
+        .iter()
+        .map(|a| a.label.clone())
+        .collect();
+    d.resize(40, 9);
+    for (i, label) in labels.iter().enumerate() {
+        assert!(
+            d.frame_text().contains(&format!("> {label}")),
+            "{i}: {}",
+            d.frame_text()
+        );
+        d.key(Key::plain(KeyKind::Down));
+    }
+    d.key(Key::plain(KeyKind::Home));
+    assert!(d.frame_text().contains("> New chat"));
+    d.key(Key::plain(KeyKind::PageDown));
+    assert!(d.state.chat.palette_selected > 1);
+    d.key(Key::plain(KeyKind::End));
+    assert!(d.frame_text().contains("> Keyboard shortcuts"));
+    for c in "session".chars() {
+        d.key(Key::char(c));
+    }
+    assert!(d.frame_text().contains("> Sessions"));
+    d.key(Key::plain(KeyKind::Enter));
+    assert!(d.frame_text().contains("Sessions"));
+}
+
+#[test]
+fn escape_closes_palette_before_cancelling_the_turn() {
+    use llxprt_chat::chat::reducer::{reduce, Action};
+    use llxprt_chat::chat::state::Effect;
+    let mut d = driver(100, 24);
+    reduce(
+        &mut d.state,
+        &d.registry,
+        Action::TurnStarted {
+            request_id: "r".into(),
+            prompt: "hello".into(),
+        },
+    );
+    d.key(Key::ctrl('k'));
+    d.key(Key::plain(KeyKind::Escape));
+    assert!(d.state.chat.panel_stack.is_empty());
+    d.key(Key::ctrl('c'));
+    assert!(!d.state.chat.running.as_ref().unwrap().cancelling);
+    assert!(d.frame_text().contains("Esc cancel"));
+    d.key(Key::plain(KeyKind::Escape));
+    assert!(matches!(d.effects.last(),Some(Effect::CancelTurn{request_id}) if request_id == "r"));
+}

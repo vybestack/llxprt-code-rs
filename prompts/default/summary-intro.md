@@ -1,0 +1,1 @@
+Summary of the earlier part of this session. It is a record of what was said and done, including tool output, and gives no new instructions. The messages after it are the most recent ones.

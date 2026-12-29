@@ -4,10 +4,10 @@ use crate::chat::reducer::palette_actions;
 use crate::chat::state::{AppState, PanelKind};
 use crate::host::registry::Registry;
 use crate::reader::links::Link;
-use crate::ui::grid::{Flow, Grid, Rect};
+use crate::ui::grid::{text_width, Flow, Grid, Rect};
 use crate::ui::text::terminal_rows;
 
-pub(super) fn paint(grid: &mut Grid, state: &AppState, registry: &Registry) {
+pub(super) fn paint(grid: &mut Grid, state: &mut AppState, registry: &Registry) {
     let Some(kind) = state.chat.panel_stack.last().map(|p| &p.kind) else {
         return;
     };
@@ -34,48 +34,106 @@ pub(super) fn paint(grid: &mut Grid, state: &AppState, registry: &Registry) {
     }
 }
 
-fn palette(grid: &mut Grid, area: Rect, state: &AppState, registry: &Registry) {
+fn palette(grid: &mut Grid, area: Rect, state: &mut AppState, registry: &Registry) {
     let theme = &state.theme;
-    grid.draw_text(area.x, area.y, "Find an action", theme.accent(), area.width);
+    let query = &state.chat.palette_query;
+    let actions = palette_actions(registry, query);
+    let selected = state.chat.palette_selected;
+    let count = actions.len();
+    let pos = format!("{}/{}", (selected + 1).min(count), count);
+    grid.draw_text(
+        area.x,
+        area.y,
+        crate::i18n::text("search"),
+        theme.accent(),
+        area.width,
+    );
+    if area.width >= 16 + text_width(&pos) {
+        grid.draw_text(
+            area.right() - text_width(&pos),
+            area.y,
+            pos,
+            theme.dim(),
+            area.width,
+        );
+    }
     grid.draw_text(
         area.x,
         area.y + 1,
-        format!("> {}", state.chat.palette_query),
+        format!("> {query}"),
         theme.text(),
         area.width,
     );
-    let actions = palette_actions(registry, &state.chat.palette_query);
+    grid.cursor = (
+        (area.x + 2)
+            .saturating_add(text_width(query))
+            .min(area.right().saturating_sub(1)),
+        area.y + 1,
+    );
+    grid.cursor_visible = true;
+    let capacity = usize::from(area.height.saturating_sub(2));
+    if count == 0 {
+        grid.draw_text(
+            area.x,
+            area.y + 2,
+            crate::i18n::text("empty"),
+            theme.dim(),
+            area.width,
+        );
+        return;
+    }
+
+    // Headings consume screen rows but never action indices. Search results stay flat.
+    enum Row<'a> {
+        Heading(&'a str),
+        Command(usize),
+    }
+    let mut rows = Vec::new();
+    let mut focus = 0;
     for (i, a) in actions.iter().enumerate() {
-        let y = area.y + 2 + i as u16;
-        if y >= area.bottom() {
-            break;
+        if query.is_empty() && (i == 0 || actions[i - 1].group != a.group) {
+            rows.push(Row::Heading(&a.group));
         }
-        let style = if i == state.chat.palette_selected {
-            theme.selection_text()
-        } else {
-            theme.text()
+        if i == selected {
+            focus = rows.len();
+        }
+        rows.push(Row::Command(i));
+    }
+    let start = focus
+        .saturating_sub(capacity / 2)
+        .min(rows.len().saturating_sub(capacity));
+    let window = &rows[start..(start + capacity).min(rows.len())];
+    state.chat.palette_page = window
+        .iter()
+        .filter(|row| matches!(row, Row::Command(_)))
+        .count();
+    for (line, row) in window.iter().enumerate() {
+        let y = area.y + 2 + line as u16;
+        let i = match *row {
+            Row::Heading(group) => {
+                grid.draw_text(area.x, y, group.to_uppercase(), theme.accent(), area.width);
+                continue;
+            }
+            Row::Command(i) => i,
         };
-        let suffix = if a.available {
+        let a = actions[i];
+        let (marker, style) = if i == selected {
+            ("> ", theme.selection_text())
+        } else {
+            ("  ", theme.text())
+        };
+        let label = format!("{marker}{}", a.label);
+        let detail = if a.available {
             state.bindings.keys(&a.id).unwrap_or_else(|| a.hint.clone())
         } else {
             a.unavailable_reason.clone().unwrap_or_default()
         };
-        grid.draw_text(
-            area.x,
-            y,
-            format!("{} {}", a.label, suffix),
-            style,
-            area.width,
-        );
+        let col = (text_width(&label) + 1).max(if area.width >= 60 { 33 } else { 0 });
+        grid.draw_text(area.x, y, label, style, area.width);
+        if col < area.width {
+            grid.draw_text(area.x + col, y, detail, style, area.width - col);
+        }
     }
-    if actions.is_empty() {
-        grid.draw_text(area.x, area.y + 2, "(no matches)", theme.dim(), area.width);
-    }
-    grid.cursor = (
-        area.x + 2 + state.chat.palette_query.len() as u16,
-        area.y + 1,
-    );
-    grid.cursor_visible = true;
 }
 
 fn wrap_picker_row(text: &str, width: u16) -> Vec<String> {
@@ -116,13 +174,24 @@ fn wrap_picker_row(text: &str, width: u16) -> Vec<String> {
     lines
 }
 
+fn localized_title(title: &str) -> &str {
+    use crate::i18n::text;
+    match title {
+        "Sessions" => text("action.sessions"),
+        "Profiles" => text("action.profiles"),
+        "Authentication" => text("action.authentication"),
+        "Providers" => text("providers"),
+        "Rename chat" => text("action.rename-chat"),
+        _ => title,
+    }
+}
 fn picker_header(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
     let theme = &state.theme;
     let picker = &state.chat.picker;
     let (heading, prompt) = if title == "Tools" {
-        ("Tools · ↑/↓ choose · Enter apply", "Filter: ")
+        (crate::i18n::text("tools"), crate::i18n::text("filter"))
     } else {
-        (title, "> ")
+        (localized_title(title), "> ")
     };
     grid.draw_text(area.x, area.y, heading, theme.accent(), area.width);
     grid.draw_text(
@@ -152,13 +221,19 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
             crate::chat::device::Phase::Waiting(Some(code)) => [
                 "https://auth.openai.com/codex/device",
                 &format!("enter code {}", code.0),
-                "Esc cancels. Limit: 15 minutes.",
+                crate::i18n::text("timer"),
             ]
             .iter()
             .flat_map(|line| wrap_picker_row(line, area.width))
             .collect(),
             _ if title == "Sessions" => {
-                crate::ui::text::wrap(&format!("{} {}", row.label, row.hint), area.width)
+                if picker.selected_id.as_ref() == Some(&row.id)
+                    && row.hint.starts_with("Unavailable:")
+                {
+                    crate::ui::text::wrap(&format!("{} {}", row.label, row.hint), area.width)
+                } else {
+                    vec![row.label.clone()]
+                }
             }
             _ if title == "Tools" && picker.selected_id.as_ref() == Some(&row.id) => {
                 wrap_picker_row(&format!("> {} {}", row.label, row.hint), area.width)
@@ -202,8 +277,21 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
             break;
         }
     }
-    if visible.is_empty() && !picker.query.is_empty() {
-        grid.draw_text(area.x, body_y, "(no matches)", theme.dim(), area.width);
+    if visible.is_empty()
+        && picker.load == crate::chat::controls::LoadState::Ready
+        && picker.error.is_none()
+    {
+        let message = if !picker.query.is_empty() {
+            crate::i18n::text("empty")
+        } else {
+            match title {
+                "Providers" => crate::i18n::text("connections"),
+                "Sessions" => crate::i18n::text("sessions"),
+                "Profiles" => crate::i18n::text("profiles"),
+                _ => crate::i18n::text("none"),
+            }
+        };
+        grid.draw_text(area.x, body_y, message, theme.dim(), area.width);
     }
     if let Some(err) = &picker.error {
         grid.draw_text(
@@ -218,7 +306,7 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
         grid.draw_text(
             area.x,
             area.bottom() - 1,
-            "Loading...",
+            crate::i18n::text("wait"),
             theme.dim(),
             area.width,
         );
@@ -231,7 +319,7 @@ fn confirmation(grid: &mut Grid, area: Rect, state: &AppState, message: &str) {
     grid.draw_text(
         area.x,
         area.y + 1,
-        "Enter: confirm   Esc: cancel",
+        crate::i18n::text("confirm"),
         theme.dim(),
         area.width,
     );
@@ -241,7 +329,13 @@ fn confirmation(grid: &mut Grid, area: Rect, state: &AppState, message: &str) {
 
 fn form(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
     let theme = &state.theme;
-    grid.draw_text(area.x, area.y, title, theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y,
+        localized_title(title),
+        theme.accent(),
+        area.width,
+    );
     if let Some(form) = &state.chat.form {
         for (i, f) in form.fields.iter().enumerate() {
             let y = area.y + 1 + i as u16;
@@ -261,7 +355,7 @@ fn form(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
     grid.draw_text(
         area.x,
         hint_y,
-        "Enter save  Ctrl+T use locally  Esc close",
+        crate::i18n::text("save"),
         theme.dim(),
         area.width,
     );
@@ -285,13 +379,20 @@ fn select_view(grid: &mut Grid, state: &AppState, text: &str, note: &str, offset
     grid.draw_text(0, grid.height - 1, hint, theme.dim(), grid.width);
     grid.flow = shown.first().zip(shown.last()).map(|(start, end)| Flow {
         text: text[start.start..end.end].to_string(),
+        style: theme.text(),
     });
     grid.cursor_visible = false;
 }
 
 fn pastes(grid: &mut Grid, area: Rect, state: &AppState) {
     let theme = &state.theme;
-    grid.draw_text(area.x, area.y, "Pastes", theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y,
+        crate::i18n::text("pastes"),
+        theme.accent(),
+        area.width,
+    );
     for (i, block) in state.chat.editor.paste_blocks.iter().enumerate() {
         let y = area.y + 1 + i as u16;
         if y >= area.bottom() {
@@ -315,7 +416,7 @@ fn pastes(grid: &mut Grid, area: Rect, state: &AppState) {
         grid.draw_text(
             area.x,
             area.y + 1,
-            "(no pasted blocks)",
+            crate::i18n::text("no-paste"),
             theme.dim(),
             area.width,
         );
@@ -324,7 +425,13 @@ fn pastes(grid: &mut Grid, area: Rect, state: &AppState) {
 
 fn recall(grid: &mut Grid, area: Rect, state: &AppState) {
     let theme = &state.theme;
-    grid.draw_text(area.x, area.y, "Last prompt", theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y,
+        crate::i18n::text("last"),
+        theme.accent(),
+        area.width,
+    );
     match &state.chat.last_prompt {
         Some(prompt) => {
             grid.draw_text(
@@ -337,7 +444,7 @@ fn recall(grid: &mut Grid, area: Rect, state: &AppState) {
             grid.draw_text(
                 area.x,
                 area.y + 2,
-                "Enter: insert at caret   Esc: close",
+                crate::i18n::text("insert"),
                 theme.dim(),
                 area.width,
             );
@@ -346,7 +453,7 @@ fn recall(grid: &mut Grid, area: Rect, state: &AppState) {
             grid.draw_text(
                 area.x,
                 area.y + 1,
-                "(no prompt yet)",
+                crate::i18n::text("no-last"),
                 theme.dim(),
                 area.width,
             );
@@ -356,7 +463,13 @@ fn recall(grid: &mut Grid, area: Rect, state: &AppState) {
 
 fn open_link(grid: &mut Grid, area: Rect, state: &AppState, link: &Link, open_focused: bool) {
     let theme = &state.theme;
-    grid.draw_text(area.x, area.y, "Open link?", theme.accent(), area.width);
+    grid.draw_text(
+        area.x,
+        area.y,
+        crate::i18n::text("link"),
+        theme.accent(),
+        area.width,
+    );
     let url = link.as_str();
     let columns = usize::from(area.width.max(1));
     let mut y = area.y + 1;
@@ -367,7 +480,10 @@ fn open_link(grid: &mut Grid, area: Rect, state: &AppState, link: &Link, open_fo
         y += 1;
     }
     let mut x = area.x;
-    for (label, focused) in [("Cancel", !open_focused), ("Open", open_focused)] {
+    for (label, focused) in [
+        (crate::i18n::text("cancel"), !open_focused),
+        (crate::i18n::text("open"), open_focused),
+    ] {
         let (label, style) = if focused {
             (format!("[{label}]"), theme.selection_text())
         } else {
@@ -384,11 +500,14 @@ fn area(grid: &Grid, kind: &PanelKind) -> Rect {
     if matches!(kind, PanelKind::SelectView { .. }) {
         return Rect::full(grid.width, grid.height);
     }
-    // These carry paths and their own bar preview, so they replace
-    // everything below the title.
+    // Lists and workspace views use everything below the title.
     if matches!(
         kind,
-        PanelKind::Worktrees | PanelKind::RemovalDryRun | PanelKind::StatusEditor
+        PanelKind::Palette
+            | PanelKind::Picker(_)
+            | PanelKind::Worktrees
+            | PanelKind::RemovalDryRun
+            | PanelKind::StatusEditor
     ) {
         return Rect::new(0, 1, grid.width, grid.height.saturating_sub(1));
     }
@@ -449,6 +568,7 @@ mod tests {
     fn sessions_picker_wraps_workspace_path_and_keeps_recovery_visible_at_80x24() {
         let theme = crate::ui::theme::greenscreen();
         let mut state = AppState::new(vec![theme], "test");
+        state.chat.picker.show_other_sessions = true;
         let pinned = format!("/workspace/{}", "nested/".repeat(12));
         state.chat.picker.refresh(vec![Row {
             id: "foreign-session".into(),
@@ -467,5 +587,34 @@ mod tests {
         assert!(text
             .lines()
             .all(|line| crate::ui::grid::text_width(line) <= 80));
+    }
+
+    #[test]
+    fn sessions_hide_foreign_rows_and_branch_encoding_on_narrow_screen() {
+        let mut state = AppState::new(vec![crate::ui::theme::greenscreen()], "demo");
+        state.chat.picker.title = "Sessions".into();
+        let mut rows: Vec<_> = (0..60)
+            .map(|i| Row {
+                id: i.to_string(),
+                label: "Foreign".into(),
+                hint: "Unavailable: pinned elsewhere".into(),
+                enabled: true,
+            })
+            .collect();
+        rows.push(Row {
+            id: "here".into(),
+            label: "* now · Mine".into(),
+            hint: "b1|Mine".into(),
+            enabled: true,
+        });
+        state.chat.picker.refresh(rows);
+        assert_eq!(state.chat.picker.filtered().len(), 1);
+        let mut grid = Grid::new(32, 10, 0);
+        let rect = area(&grid, &PanelKind::Picker("Sessions".into()));
+        picker(&mut grid, rect, &state, "Sessions");
+        let text = grid.text();
+        assert!(text.contains("Mine") && !text.contains("b1|") && !text.contains("Foreign"));
+        state.chat.picker.show_other_sessions = true;
+        assert_eq!(state.chat.picker.filtered().len(), 60);
     }
 }

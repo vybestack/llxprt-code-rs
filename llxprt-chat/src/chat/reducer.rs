@@ -119,6 +119,11 @@ pub enum Action {
         generation: u64,
         result: Result<(), &'static str>,
     },
+    CodexStatus {
+        generation: u64,
+        after_login: bool,
+        status: &'static str,
+    },
     AuthenticationConnectionsLoaded {
         generation: u64,
         result: Result<Vec<crate::chat::providers::ConnectionRow>, String>,
@@ -158,6 +163,46 @@ pub enum Action {
 
 pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<Effect> {
     match action {
+        Action::CodexStatus {
+            generation,
+            after_login,
+            status,
+        } => {
+            let chat = &mut state.chat;
+            if generation != chat.picker_generation {
+                return vec![];
+            }
+            let store = if chat.localoauth { "disk" } else { "system" };
+            let message = format!("Codex ({store}): {status}");
+            if after_login {
+                if chat
+                    .notice
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("Signed in to Codex"))
+                {
+                    chat.notice = Some(message);
+                }
+            } else if matches!(chat.device, super::device::Phase::Idle)
+                && matches!(chat.panel_stack.last().map(|p|&p.kind),Some(super::state::PanelKind::Picker(title)) if title=="Authentication")
+            {
+                if let Some(row) = chat
+                    .picker
+                    .rows
+                    .iter_mut()
+                    .find(|r| r.id == "device:start:")
+                {
+                    row.hint = message;
+                } else {
+                    chat.picker.rows.push(super::controls::Row {
+                        id: "device:status".into(),
+                        label: message,
+                        hint: String::new(),
+                        enabled: false,
+                    });
+                }
+            }
+            vec![]
+        }
         Action::DeviceReady { generation, code } => {
             if super::device::active(&state.chat, generation) {
                 state.chat.device = super::device::Phase::Waiting(Some(code));
@@ -314,15 +359,20 @@ pub fn palette_actions<'a>(
     query: &str,
 ) -> Vec<&'a crate::host::registry::ActionDef> {
     let q = query.to_lowercase();
-    registry
-        .actions
-        .iter()
-        .filter(|a| {
-            q.is_empty()
-                || a.label.to_lowercase().contains(&q)
-                || a.group.to_lowercase().contains(&q)
-        })
-        .collect()
+    let mut matches = Vec::new();
+    let mut related = Vec::new();
+    for action in &registry.actions {
+        if q.is_empty() || action.label.to_lowercase().contains(&q) {
+            matches.push(action);
+        } else if action.hint.to_lowercase().contains(&q)
+            || action.group.to_lowercase().contains(&q)
+        {
+            related.push(action);
+        }
+    }
+    // A description like "fresh session" must not outrank the Sessions command.
+    matches.extend(related);
+    matches
 }
 
 /// Capture-and-append helper for callers outside the reducer. The

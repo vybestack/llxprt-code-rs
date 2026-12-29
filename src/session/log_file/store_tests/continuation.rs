@@ -337,3 +337,35 @@ fn a_seed_that_changes_while_it_is_written_is_not_published() {
         finish(&mut s, &retry);
     }
 }
+
+#[test]
+fn followups_continue_completed_tip_across_journal_promotion() {
+    for promote in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut store = open(root);
+        let first = start(&mut store, root);
+        finish(&mut store, &first);
+        let mut busy = store
+            .start_request(None, Some(&first.branch_id), "busy", root)
+            .unwrap();
+        round(&mut store, &busy, "tool");
+        if promote {
+            busy = store
+                .promote(&busy, vec![user_request("busy")], SeedCarry::default())
+                .unwrap();
+        }
+        finish(&mut store, &busy);
+        drop(store);
+        let mut tip = busy.branch_id;
+        for turn in 3..=4 {
+            let mut store = open(root);
+            let next = store
+                .start_request(None, Some(&tip), &format!("follow {turn}"), root)
+                .unwrap();
+            assert_eq!(next.turn, turn);
+            finish(&mut store, &next);
+            tip = next.branch_id;
+        }
+    }
+}

@@ -141,6 +141,7 @@ fn capabilities_is_side_effect_free_and_typed() {
         serde_json::json!([
             "capabilities",
             "turn.run",
+            "sessions.resolve",
             "sessions.list",
             "sessions.get",
             "history.page",

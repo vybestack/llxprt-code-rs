@@ -1,0 +1,1 @@
+[budget: only {left} of {max} tool calls left; wrap up and produce your final summary]

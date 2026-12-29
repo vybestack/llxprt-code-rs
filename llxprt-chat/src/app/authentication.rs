@@ -43,11 +43,28 @@ impl App {
                 return;
             }
         };
+        if result.is_ok() {
+            self.refresh_codex(generation, true);
+        }
         let effects = self.reduce(Action::DeviceFinished { generation, result });
         self.handle_effects(effects);
     }
 
+    fn status_request(&self) -> serde_json::Value {
+        let binding = &self.state.chat.binding;
+        serde_json::json!({"v":1,"id":"codex-status","op":"auth.status","profile":binding.profile,"profile_revision":binding.profile_revision,"localoauth":self.launch.localoauth})
+    }
+
+    fn refresh_codex(&self, generation: u64, after_login: bool) {
+        let request = self.status_request();
+        let worker = self.launch.worker.clone();
+        let tx = self.probes.reporter();
+        std::thread::spawn(move || {
+            let _ = tx.send(status_action(&worker, &request, generation, after_login));
+        });
+    }
     pub(super) fn load_authentication(&self, generation: u64) {
+        let request = self.status_request();
         let worker = self.launch.worker.clone();
         let tx = self.probes.reporter();
         std::thread::spawn(move || {
@@ -73,6 +90,7 @@ impl App {
                     _ => "Saved connections unavailable (invalid worker response).".to_string(),
                 });
             let _ = tx.send(Action::AuthenticationConnectionsLoaded { generation, result });
+            let _ = tx.send(status_action(&worker, &request, generation, false));
         });
     }
 
@@ -229,4 +247,44 @@ mod tests {
         assert_eq!(status.credential_present, None);
         assert!(status.label().contains("credential status unknown"));
     }
+}
+
+fn status_action(
+    worker: &std::path::Path,
+    request: &serde_json::Value,
+    generation: u64,
+    after_login: bool,
+) -> Action {
+    let data = bridge::request_op(worker, request).unwrap_or_default();
+    let status = decode_codex(&data, request["localoauth"] == true);
+    Action::CodexStatus {
+        generation,
+        after_login,
+        status,
+    }
+}
+
+fn decode_codex(data: &serde_json::Value, local: bool) -> &'static str {
+    if data["store"] != if local { "local" } else { "system" } {
+        return "store unavailable";
+    }
+    match data["status"].as_str() {
+        Some("signed_out") => "signed out",
+        Some("unverified") => "credentials present, unverified",
+        Some("expired") => "expired",
+        Some("verified") => "verified",
+        _ => "store unavailable",
+    }
+}
+
+#[test]
+fn codex_status_is_store_scoped_and_never_echoes_worker_values() {
+    let mut data = serde_json::json!({"store":"local","status":"unverified"});
+    assert_eq!(decode_codex(&data, true), "credentials present, unverified");
+    assert_eq!(decode_codex(&data, false), "store unavailable");
+    data["store"] = "system".into();
+    data["status"] = "private-value".into();
+    assert_eq!(decode_codex(&data, false), "store unavailable");
+    data["status"] = "verified".into();
+    assert_eq!(decode_codex(&data, false), "verified");
 }

@@ -5,11 +5,12 @@ use llxprt_chat::bridge;
 use llxprt_chat::chat::controls::Row;
 use llxprt_chat::chat::reducer::Action;
 use llxprt_chat::chat::state::AppState;
-use std::path::PathBuf;
 
 #[derive(serde::Deserialize)]
 struct Session {
     id: String,
+    #[serde(default)]
+    last_activity: u64,
     matches_workspace: bool,
     workspace_error: Option<String>,
     branch_heads: Vec<Head>,
@@ -29,6 +30,7 @@ struct SessionState {
 
 #[derive(serde::Deserialize)]
 struct SessionPage {
+    next_cursor: Option<String>,
     items: Vec<Session>,
     states: Vec<SessionState>,
 }
@@ -37,6 +39,9 @@ impl Session {
     fn row(self) -> Row {
         let hint = match self.workspace_error {
             Some(reason) => format!("Unavailable: {reason}"),
+            None if !self.matches_workspace => {
+                "Unavailable: No matching workspace. Choose New chat.".into()
+            }
             None => format!(
                 "{}|",
                 self.branch_heads.first().map_or("", |h| &h.branch_id)
@@ -166,10 +171,16 @@ impl App {
     }
 
     fn sessions(&self, limit: usize) -> Result<SessionPage, String> {
-        let request = serde_json::json!({"v":1, "id":"sessions", "op":"sessions.list",
+        let mut request = serde_json::json!({"v":1, "id":"sessions", "op":"sessions.list",
             "cwd":self.launch.cwd, "limit":limit});
-        let data = bridge::request_op(&self.launch.worker, &request).map_err(|e| e.to_string())?;
-        serde_json::from_value(data).map_err(|e| format!("sessions.list: {e}"))
+        collect_pages(limit, |cursor| {
+            if let Some(c) = cursor {
+                request["cursor"] = c.into();
+            }
+            let data =
+                bridge::request_op(&self.launch.worker, &request).map_err(|e| e.to_string())?;
+            serde_json::from_value(data).map_err(|e| format!("sessions.list: {e}"))
+        })
     }
 
     pub(super) fn latest_session(&self) -> Result<Option<String>, String> {
@@ -179,7 +190,52 @@ impl App {
     pub(super) fn load_sessions(&mut self, generation: u64) {
         match self.sessions(50) {
             Ok(page) => {
-                let mut rows: Vec<_> = page.items.into_iter().map(Session::row).collect();
+                let labels = prefs_store()
+                    .ok()
+                    .and_then(|store| store.read().ok())
+                    .map(|(prefs, _)| prefs)
+                    .unwrap_or_default();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut rows: Vec<_> = page
+                    .items
+                    .into_iter()
+                    .map(|session| {
+                        let age = now.saturating_sub(session.last_activity / 1_000_000_000);
+                        let session_time = session.last_activity;
+                        let mut row = session.row();
+                        let name = llxprt_chat::chat::state::display_name(
+                            &row.id,
+                            labels.label_for(&row.id),
+                        );
+                        if row.hint.starts_with("Unavailable:") {
+                            row.label = format!("Other · {name}");
+                        } else {
+                            let marker = if self.state.chat.session_id.as_ref() == Some(&row.id) {
+                                "* "
+                            } else {
+                                ""
+                            };
+                            let when = match age {
+                                _ if session_time == 0 => "—".into(),
+                                0..60 => "now".into(),
+                                60..3600 => format!("{}m", age / 60),
+                                3600..86400 => format!("{}h", age / 3600),
+                                _ => format!("{}d", age / 86400),
+                            };
+                            row.label = format!("{marker}{when} · {name}");
+                            if name != row.id {
+                                row.label.push_str(&format!(" ({})", row.id));
+                            }
+                            if let Some(label) = labels.label_for(&row.id) {
+                                row.hint.push_str(label);
+                            }
+                        }
+                        row
+                    })
+                    .collect();
                 rows.extend(page.states.into_iter().map(|state| Row {
                     id: format!("unavailable:{}", state.id),
                     label: format!("{} ({})", state.id, state.status),
@@ -191,6 +247,19 @@ impl App {
                         ),
                     enabled: true,
                 }));
+                if rows.iter().any(|r| r.hint.starts_with("Unavailable:")) {
+                    let label = if rows.iter().all(|r| r.hint.starts_with("Unavailable:")) {
+                        "None here · Show other sessions"
+                    } else {
+                        "Show other sessions"
+                    };
+                    rows.push(Row {
+                        id: ":others".into(),
+                        label: label.into(),
+                        hint: String::new(),
+                        enabled: true,
+                    });
+                }
                 self.reduce(Action::CompletePicker { generation, rows });
             }
             Err(e) => {
@@ -226,11 +295,32 @@ impl App {
 
 /// Chat's private preferences live outside every workspace.
 pub(super) fn prefs_store() -> Result<llxprt_chat::history::ChatStore, String> {
-    let dir = std::env::var_os("LLXPRT_CHAT_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".llxprt-chat")))
-        .ok_or("neither LLXPRT_CHAT_HOME nor HOME is set")?;
+    let dir = llxprt_chat::app_paths::chat_dir()?;
     Ok(llxprt_chat::history::ChatStore::new(dir))
+}
+
+fn collect_pages(
+    limit: usize,
+    mut read: impl FnMut(Option<String>) -> Result<SessionPage, String>,
+) -> Result<SessionPage, String> {
+    let mut page = read(None)?;
+    // The worker ranks before slicing and repeats all unavailable states on every page.
+    if limit > 1 {
+        let mut offset = 0;
+        while let Some(cursor) = page.next_cursor.take() {
+            let next = cursor
+                .parse::<usize>()
+                .map_err(|_| "Invalid session cursor")?;
+            if next <= offset {
+                return Err("Session cursor did not advance".into());
+            }
+            offset = next;
+            let more = read(Some(cursor))?;
+            page.items.extend(more.items);
+            page.next_cursor = more.next_cursor;
+        }
+    }
+    Ok(page)
 }
 
 fn latest_session(page: SessionPage) -> Result<Option<String>, String> {
@@ -272,6 +362,7 @@ mod tests {
     fn session(id: &str) -> Session {
         Session {
             id: id.into(),
+            last_activity: 0,
             matches_workspace: true,
             workspace_error: None,
             branch_heads: Vec::new(),
@@ -281,6 +372,7 @@ mod tests {
     #[test]
     fn continue_refuses_to_guess_when_any_session_store_is_unavailable() {
         let result = latest_session(SessionPage {
+            next_cursor: None,
             items: vec![session("older-known-session")],
             states: vec![SessionState {
                 id: "newer-busy-session".into(),
@@ -296,6 +388,7 @@ mod tests {
     #[test]
     fn continue_uses_the_most_recent_available_matching_session() {
         let selected = latest_session(SessionPage {
+            next_cursor: None,
             items: vec![session("latest"), session("older")],
             states: Vec::new(),
         });
@@ -314,5 +407,26 @@ mod tests {
         assert!(row.label.contains("other-workspace-session"));
         assert!(row.hint.contains("Choose New chat"));
         assert!(row.enabled);
+    }
+
+    #[test]
+    fn second_page_and_busy_state_are_available_once() {
+        let page = collect_pages(50, |cursor| {
+            let first = cursor.is_none();
+            Ok(SessionPage {
+                items: (0..if first { 50 } else { 3 })
+                    .map(|i| session(&format!("{first}-{i}")))
+                    .collect(),
+                next_cursor: first.then(|| "50".into()),
+                states: vec![SessionState {
+                    id: "busy".into(),
+                    status: "busy".into(),
+                    reason: None,
+                }],
+            })
+        })
+        .unwrap();
+        assert_eq!(page.items.len(), 53);
+        assert_eq!(page.states.len(), 1);
     }
 }

@@ -1,8 +1,11 @@
+#[path = "../../src/app_paths.rs"]
+pub mod app_paths;
 pub mod bridge;
 pub mod chat;
 pub mod driver;
 pub mod history;
 pub mod host;
+pub mod i18n;
 pub mod probe;
 pub mod reader;
 pub mod screen;

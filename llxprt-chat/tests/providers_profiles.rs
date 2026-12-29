@@ -220,10 +220,12 @@ fn list_models_action_opens_provider_picker_without_session_effect() {
     let mut state = build_app_state(&registry, "launch-profile");
     state.chat.session_id = Some("active-session".into());
     let _ = reduce(&mut state, &registry, Action::OpenPalette);
-    let selected = llxprt_chat::chat::reducer::palette_actions(&registry, "list models")
-        .iter()
-        .position(|action| action.id == "list-models")
-        .expect("List models action registered");
+    state.chat.palette_query = "list models".into();
+    let selected =
+        llxprt_chat::chat::reducer::palette_actions(&registry, &state.chat.palette_query)
+            .iter()
+            .position(|action| action.id == "list-models")
+            .expect("List models action registered");
     let effects = reduce(&mut state, &registry, Action::ActivatePalette(selected));
     assert_eq!(state.chat.session_id.as_deref(), Some("active-session"));
     assert!(matches!(effects.as_slice(), [Effect::LoadProviders { .. }]));
@@ -232,7 +234,11 @@ fn list_models_action_opens_provider_picker_without_session_effect() {
 #[test]
 fn profiles_palette_action_closes_palette_after_picker_confirmation() {
     let registry = chat_registry().expect("registry");
-    let mut state = build_app_state(&registry, "launch-profile");
+    let mut state = build_app_state(&registry, "");
+    state.chat.editor.insert("my draft");
+    assert!(reduce(&mut state, &registry, Action::Submit).is_empty());
+    assert!(state.chat.queue.is_empty());
+    assert_eq!(state.chat.editor.expand().unwrap(), "my draft");
     let _ = reduce(&mut state, &registry, Action::OpenPalette);
     let selected = llxprt_chat::chat::reducer::palette_actions(&registry, "")
         .iter()
@@ -258,6 +264,9 @@ fn profiles_palette_action_closes_palette_after_picker_confirmation() {
     assert!(matches!(effects.as_slice(), [Effect::LoadProfiles { .. }]));
     assert!(state.chat.panel_stack.is_empty());
     assert_eq!(state.chat.binding.profile, "saved-profile");
+    assert!(
+        matches!(reduce(&mut state,&registry,Action::Submit).as_slice(),[Effect::DispatchTurn{binding,prompt,..}] if binding.profile=="saved-profile" && prompt=="my draft")
+    );
 }
 
 #[test]

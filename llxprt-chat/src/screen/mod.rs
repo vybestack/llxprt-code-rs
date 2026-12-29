@@ -87,15 +87,20 @@ fn title(state: &AppState) -> String {
     } else if state.chat.tools != crate::bridge::ToolsPolicy::None {
         title.push_str(&format!(" · {}", state.chat.tools.status()));
     }
-    title.push_str(&format!("  {} · {}", state.profile, state.theme.id));
+    title.push_str(&format!(
+        "  {} · {}",
+        state.chat.binding.profile, state.theme.id
+    ));
     if let Some(session) = &state.chat.session_id {
-        title.push_str(&format!(" · {session}"));
+        let name = crate::chat::state::display_name(session, state.chat.chat_label.as_deref());
+        title.push_str(&format!(" · {name}"));
     }
     if state.chat.mouse_capture {
         title.push_str(" · mouse captured");
     }
     if state.chat.running.is_some() {
-        title.push_str(" · running · Ctrl+C cancel");
+        let cancel = state.bindings.keys("cancel-turn").unwrap_or_default();
+        title.push_str(&format!(" · running · {cancel} cancel"));
     } else {
         let palette = state.bindings.keys("palette").unwrap_or_default();
         title.push_str(&format!(" · {palette} · Ctrl+C quit"));
@@ -132,7 +137,7 @@ fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
             .as_ref()
             .is_some_and(|live| live.rounds.is_empty());
     if waiting {
-        notices.push(("waiting…".to_string(), state.theme.dim()));
+        notices.push((crate::i18n::text("waiting").to_string(), state.theme.dim()));
     }
     if let Some(warning) = state.chat.live_warnings.last() {
         notices.push((format!("warning: {warning}"), state.theme.error()));
@@ -145,6 +150,13 @@ fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
                 .take(usize::from((rows / 2).max(1)))
                 .map(|line| (line, state.theme.error())),
         );
+    }
+    if state.chat.binding.profile.is_empty() {
+        let palette = state.bindings.keys("palette").unwrap_or_default();
+        notices.push((
+            crate::i18n::text("load").replace("{palette}", &palette),
+            state.theme.accent(),
+        ));
     }
     if let Some(notice) = &state.chat.notice {
         notices.push((notice.clone(), state.theme.accent()));
