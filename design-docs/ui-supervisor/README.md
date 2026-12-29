@@ -1,6 +1,10 @@
 # UI supervisor design
 
-Start with [Autonomous development workbench](workbench.md). It records
+Start with [Project chat: local workbench design](project-chat-design.md) for the
+first usable view and implementation gates. See the [roadmap](project-chat-roadmap.md)
+for the service boundary and later coordination model.
+
+[Autonomous development workbench](workbench.md) records
 Andrew's decisions on [how to judge progress](workbench.md#whats-going-on)
 and [standalone chat](workbench.md#standalone-chat). The [chat brief](standalone-chat.md)
 compares the proposed interaction with what `llxprt-code-rs` supports today.
@@ -13,8 +17,7 @@ The [Green Screen mockup](mockup/index.html) simulates chat in the page.
 Press [Ctrl+K](standalone-chat.md#ctrlk-actions) to filter actions. Choose
 **Demos** at the bottom of the list for simulations and sample pastes.
 Reloading clears changes. The [proposed Rust architecture](architecture.md)
-shows how to compose `llxprt-chat` from reusable UI plugins. Work on the
-Rust client and Rust prototypes remains on hold.
+shows how to compose `llxprt-chat` from reusable UI plugins. The current Rust client lives in `llxprt-chat/`.
 
 ## Historical drafts
 
