@@ -217,7 +217,7 @@ impl super::Turn<'_> {
                 crate::envelope::Code::Turn,
                 "turn-budget",
                 &format!(
-                    "turn tool output reached the {} byte cap",
+                    "turn tool output would exceed the {} byte cap",
                     self.output_caps.turn
                 ),
                 rounds,
