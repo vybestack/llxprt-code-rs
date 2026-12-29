@@ -26,6 +26,7 @@ pub struct ChatSnapshot {
     pub view: ViewState,
     pub queue: Vec<QueuedItem>,
     pub queue_paused: bool,
+    pub(crate) prompts: super::navigation::History,
     pub last_prompt: Option<String>,
     pub failed_prompt: Option<String>,
     pub session_id: String,
@@ -41,6 +42,7 @@ impl ChatSnapshot {
             view: chat.reader.view.clone(),
             queue: chat.queue.clone(),
             queue_paused: chat.queue_paused,
+            prompts: chat.prompts.clone(),
             last_prompt: chat.last_prompt.clone(),
             failed_prompt: chat.failed_prompt.clone(),
             session_id: chat.session_id.clone().unwrap_or_default(),
@@ -55,6 +57,7 @@ impl ChatSnapshot {
         chat.reader = Reader::new(self.view.clone());
         chat.queue = self.queue.clone();
         chat.queue_paused = self.queue_paused;
+        chat.prompts = self.prompts.clone();
         chat.last_prompt = self.last_prompt.clone();
         chat.failed_prompt = self.failed_prompt.clone();
         chat.session_id = Some(self.session_id.clone());
@@ -73,6 +76,7 @@ pub struct ChatState {
     pub queue_open: bool,
     pub theme_id: String,
     pub error: Option<String>,
+    pub(crate) prompts: super::navigation::History,
     pub last_prompt: Option<String>,
     pub failed_prompt: Option<String>,
     pub panel_stack: Vec<PanelFrame>,
@@ -305,6 +309,7 @@ impl Default for ChatState {
             queue_open: false,
             theme_id: "greenscreen".to_string(),
             error: None,
+            prompts: Default::default(),
             last_prompt: None,
             failed_prompt: None,
             panel_stack: Vec::new(),
