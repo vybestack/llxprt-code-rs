@@ -96,6 +96,8 @@ pub struct Request {
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
+    pub avoid_emoji: bool,
+    #[serde(default)]
     pub promptset: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
@@ -338,6 +340,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Request, AppError> {
         "profile",
         "cwd",
         "prompt",
+        "avoid_emoji",
         "promptset",
         "session",
         "branch",

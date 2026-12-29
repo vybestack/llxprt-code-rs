@@ -20,12 +20,21 @@ pub(super) fn get(key: &str) -> &'static str {
         .1
 }
 
-pub(crate) fn initialize(home: &Path, name: &str) -> Result<(), String> {
-    let set = load(home, name).map_err(|e| format!("Cannot load prompt set {name}: {e}"))?;
+pub(crate) fn initialize(home: &Path, name: &str, avoid_emoji: bool) -> Result<(), String> {
+    let mut set = load(home, name).map_err(|e| format!("Cannot load prompt set {name}: {e}"))?;
+    configure_emoji(&mut set, avoid_emoji);
     let _ = ACTIVE.set(set);
     Ok(())
 }
 
+fn configure_emoji(set: &mut Set, avoid: bool) {
+    if avoid {
+        let note = set["avoid-emoji"].clone();
+        let system = set.get_mut("system").expect("loaded system");
+        system.push('\n');
+        system.push_str(&note);
+    }
+}
 fn load(home: &Path, name: &str) -> std::io::Result<Set> {
     if !crate::session::paths::is_safe_component(name) {
         return Err(std::io::Error::other("expected a single directory name"));
@@ -39,7 +48,10 @@ fn load(home: &Path, name: &str) -> std::io::Result<Set> {
     for &(key, seed) in SEED {
         let path = dir.join(format!("{key}.md"));
         match path.symlink_metadata() {
-            Err(e) if name == "default" && e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e)
+                if (name == "default" || key == "avoid-emoji")
+                    && e.kind() == std::io::ErrorKind::NotFound =>
+            {
                 set.insert(key, seed.to_owned());
                 continue;
             }
@@ -85,6 +97,10 @@ pub(crate) fn seed_defaults(home: &Path) -> std::io::Result<()> {
 }
 
 const SEED: &[(&str, &str)] = &[
+    (
+        "avoid-emoji",
+        include_str!("../../prompts/default/avoid-emoji.md"),
+    ),
     ("budget", include_str!("../../prompts/default/budget.md")),
     ("effort", include_str!("../../prompts/default/effort.md")),
     (
@@ -137,6 +153,16 @@ const SEED: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn emoji_setting_controls_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let mut set = load(home.path(), "default").unwrap();
+        let original = set["system"].clone();
+        configure_emoji(&mut set, false);
+        assert_eq!(set["system"], original);
+        configure_emoji(&mut set, true);
+        assert_eq!(set["system"], format!("{original}\n{}", set["avoid-emoji"]));
+    }
     #[test]
     fn seed_preserves_edits_and_loads_only_the_named_set() {
         let temp = tempfile::tempdir().unwrap();

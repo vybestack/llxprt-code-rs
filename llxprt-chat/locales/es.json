@@ -1,4 +1,7 @@
 {
+  "action.emojis": "Emojis",
+  "action.emojis.group": "Configuración",
+  "action.emojis.hint": "Cambiar visualización e instrucciones al modelo",
   "action.new-chat": "Nuevo chat",
   "action.new-chat.hint": "sesión nueva",
   "action.new-chat.group": "Chat",

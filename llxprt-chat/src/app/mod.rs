@@ -62,6 +62,7 @@ impl App {
     ) -> Self {
         if let Ok(store) = catalog::prefs_store() {
             if let Ok((prefs, _)) = store.read() {
+                state.hide_emoji = prefs.hide_emoji;
                 llxprt_chat::i18n::select(&prefs.language, &mut registry);
             }
         }
@@ -201,6 +202,20 @@ impl App {
             Effect::LoadPage(request) => self.load_page(request),
             Effect::OpenLink(link) => self.open_link(&link),
             Effect::LoadSessions { generation } => self.load_sessions(generation),
+            Effect::ToggleEmoji => {
+                let hide = !self.state.hide_emoji;
+                let result = catalog::prefs_store().and_then(|store| {
+                    let (mut prefs, revision) = store.read().map_err(|e| e.to_string())?;
+                    prefs.hide_emoji = hide;
+                    store.write(prefs, revision).map_err(|e| e.to_string())
+                });
+                match result {
+                    Ok(_) => self.state.hide_emoji = hide,
+                    Err(e) => {
+                        self.reduce(Action::SetError(e));
+                    }
+                }
+            }
             Effect::Language(code) => {
                 let result = catalog::prefs_store().and_then(|store| {
                     let (mut prefs, revision) = store.read().map_err(|e| e.to_string())?;

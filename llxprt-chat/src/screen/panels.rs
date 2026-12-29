@@ -127,7 +127,15 @@ fn palette(grid: &mut Grid, area: Rect, state: &mut AppState, registry: &Registr
         } else {
             ("  ", theme.text())
         };
-        let label = format!("{marker}{}", a.label);
+        let label = if a.id == "emojis" {
+            format!(
+                "{marker}{}: {}",
+                a.label,
+                if state.hide_emoji { "OFF" } else { "ON" }
+            )
+        } else {
+            format!("{marker}{}", a.label)
+        };
         let detail = if a.available {
             state.bindings.keys(&a.id).unwrap_or_else(|| a.hint.clone())
         } else {
