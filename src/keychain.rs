@@ -91,7 +91,7 @@ pub(crate) fn delete(service: &str, account: &str) -> Result<(), Status> {
     let api = Api::open()?;
     let (service, account) = (api.string(service)?, api.string(account)?);
     let query = api.dictionary(&api.item(&service, &account))?;
-    let symbol = api.libraries[0].symbol(c"SecItemDelete")?;
+    let symbol = api._libraries[0].symbol(c"SecItemDelete")?;
     // SAFETY: the signature matches Apple's header and the dictionary is live.
     check(unsafe {
         std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Ref) -> i32>(symbol)(query.object)
@@ -154,82 +154,139 @@ impl Drop for Owned<'_> {
     }
 }
 
-macro_rules! api {
-    (
-        libraries $security:ident $core:ident;
-        functions { $($function:ident: $function_library:ident $function_name:literal $signature:ty,)* }
-        constants { $($constant:ident: $constant_library:ident $constant_name:literal,)* }
-    ) => {
-        struct Api {
-            $($function: $signature,)*
-            $($constant: Ref,)*
-            key_callbacks: Ref,
-            value_callbacks: Ref,
-            /// Security, then CoreFoundation; held open while the symbols are in use.
-            #[allow(dead_code)]
-            libraries: [Library; 2],
-        }
+type SecItemCopyMatching = unsafe extern "C" fn(Ref, *mut Ref) -> i32;
+type SecItemAdd = unsafe extern "C" fn(Ref, *mut Ref) -> i32;
+type SecItemUpdate = unsafe extern "C" fn(Ref, Ref) -> i32;
+type CFRelease = unsafe extern "C" fn(Ref);
+type CFGetTypeID = unsafe extern "C" fn(Ref) -> usize;
+type CFDataGetTypeID = unsafe extern "C" fn() -> usize;
+type CFArrayGetTypeID = unsafe extern "C" fn() -> usize;
+type CFStringGetTypeID = unsafe extern "C" fn() -> usize;
+type CFDataCreate = unsafe extern "C" fn(Ref, *const u8, isize) -> Ref;
+type CFDataGetLength = unsafe extern "C" fn(Ref) -> isize;
+type CFDataGetBytePtr = unsafe extern "C" fn(Ref) -> *const u8;
+type CFStringCreateWithBytes = unsafe extern "C" fn(Ref, *const u8, isize, u32, u8) -> Ref;
+type CFStringCreateExternalRepresentation = unsafe extern "C" fn(Ref, Ref, u32, u8) -> Ref;
+type CFDictionaryCreate = unsafe extern "C" fn(Ref, *const Ref, *const Ref, isize, Ref, Ref) -> Ref;
+type CFDictionaryGetValue = unsafe extern "C" fn(Ref, Ref) -> Ref;
+type CFArrayGetCount = unsafe extern "C" fn(Ref) -> isize;
+type CFArrayGetValueAtIndex = unsafe extern "C" fn(Ref, isize) -> Ref;
 
-        impl Api {
-            fn open() -> Result<Self, Status> {
-                let $security = Library::open(SECURITY)?;
-                let $core = Library::open(CORE_FOUNDATION)?;
-                Ok(Self {
-                    // SAFETY: each signature matches the declaration in Apple's headers.
-                    $($function: unsafe {
-                        std::mem::transmute::<*mut c_void, $signature>(
-                            $function_library.symbol($function_name)?,
-                        )
-                    },)*
-                    $($constant: $constant_library.constant($constant_name)?,)*
-                    key_callbacks: $core.symbol(c"kCFTypeDictionaryKeyCallBacks")?,
-                    value_callbacks: $core.symbol(c"kCFTypeDictionaryValueCallBacks")?,
-                    libraries: [$security, $core],
-                })
-            }
-        }
-    };
-}
-
-api! {
-    libraries security core;
-    functions {
-        item_find: security c"SecItemCopyMatching" unsafe extern "C" fn(Ref, *mut Ref) -> i32,
-        item_add: security c"SecItemAdd" unsafe extern "C" fn(Ref, *mut Ref) -> i32,
-        item_update: security c"SecItemUpdate" unsafe extern "C" fn(Ref, Ref) -> i32,
-        release: core c"CFRelease" unsafe extern "C" fn(Ref),
-        type_id: core c"CFGetTypeID" unsafe extern "C" fn(Ref) -> usize,
-        data_type: core c"CFDataGetTypeID" unsafe extern "C" fn() -> usize,
-        array_type: core c"CFArrayGetTypeID" unsafe extern "C" fn() -> usize,
-        string_type: core c"CFStringGetTypeID" unsafe extern "C" fn() -> usize,
-        data_new: core c"CFDataCreate" unsafe extern "C" fn(Ref, *const u8, isize) -> Ref,
-        data_len: core c"CFDataGetLength" unsafe extern "C" fn(Ref) -> isize,
-        data_bytes: core c"CFDataGetBytePtr" unsafe extern "C" fn(Ref) -> *const u8,
-        string_new: core c"CFStringCreateWithBytes"
-            unsafe extern "C" fn(Ref, *const u8, isize, u32, u8) -> Ref,
-        string_encode: core c"CFStringCreateExternalRepresentation"
-            unsafe extern "C" fn(Ref, Ref, u32, u8) -> Ref,
-        dictionary_new: core c"CFDictionaryCreate"
-            unsafe extern "C" fn(Ref, *const Ref, *const Ref, isize, Ref, Ref) -> Ref,
-        dictionary_get: core c"CFDictionaryGetValue" unsafe extern "C" fn(Ref, Ref) -> Ref,
-        array_count: core c"CFArrayGetCount" unsafe extern "C" fn(Ref) -> isize,
-        array_get: core c"CFArrayGetValueAtIndex" unsafe extern "C" fn(Ref, isize) -> Ref,
-    }
-    constants {
-        class: security c"kSecClass",
-        generic_password: security c"kSecClassGenericPassword",
-        attr_service: security c"kSecAttrService",
-        attr_account: security c"kSecAttrAccount",
-        value_data: security c"kSecValueData",
-        return_data: security c"kSecReturnData",
-        return_attributes: security c"kSecReturnAttributes",
-        match_limit: security c"kSecMatchLimit",
-        match_limit_all: security c"kSecMatchLimitAll",
-        yes: core c"kCFBooleanTrue",
-    }
+struct Api {
+    item_find: SecItemCopyMatching,
+    item_add: SecItemAdd,
+    item_update: SecItemUpdate,
+    release: CFRelease,
+    type_id: CFGetTypeID,
+    data_type: CFDataGetTypeID,
+    array_type: CFArrayGetTypeID,
+    string_type: CFStringGetTypeID,
+    data_new: CFDataCreate,
+    data_len: CFDataGetLength,
+    data_bytes: CFDataGetBytePtr,
+    string_new: CFStringCreateWithBytes,
+    string_encode: CFStringCreateExternalRepresentation,
+    dictionary_new: CFDictionaryCreate,
+    dictionary_get: CFDictionaryGetValue,
+    array_count: CFArrayGetCount,
+    array_get: CFArrayGetValueAtIndex,
+    class: Ref,
+    generic_password: Ref,
+    attr_service: Ref,
+    attr_account: Ref,
+    value_data: Ref,
+    return_data: Ref,
+    return_attributes: Ref,
+    match_limit: Ref,
+    match_limit_all: Ref,
+    yes: Ref,
+    key_callbacks: Ref,
+    value_callbacks: Ref,
+    /// Keep both libraries open until the last use of their symbols.
+    _libraries: [Library; 2],
 }
 
 impl Api {
+    fn open() -> Result<Self, Status> {
+        use std::mem::transmute;
+
+        let security = Library::open(SECURITY)?;
+        let core = Library::open(CORE_FOUNDATION)?;
+        Ok(Self {
+            // SAFETY: each signature matches the declaration in Apple's headers.
+            item_find: unsafe {
+                transmute::<*mut c_void, SecItemCopyMatching>(
+                    security.symbol(c"SecItemCopyMatching")?,
+                )
+            },
+            item_add: unsafe {
+                transmute::<*mut c_void, SecItemAdd>(security.symbol(c"SecItemAdd")?)
+            },
+            item_update: unsafe {
+                transmute::<*mut c_void, SecItemUpdate>(security.symbol(c"SecItemUpdate")?)
+            },
+            release: unsafe { transmute::<*mut c_void, CFRelease>(core.symbol(c"CFRelease")?) },
+            type_id: unsafe { transmute::<*mut c_void, CFGetTypeID>(core.symbol(c"CFGetTypeID")?) },
+            data_type: unsafe {
+                transmute::<*mut c_void, CFDataGetTypeID>(core.symbol(c"CFDataGetTypeID")?)
+            },
+            array_type: unsafe {
+                transmute::<*mut c_void, CFArrayGetTypeID>(core.symbol(c"CFArrayGetTypeID")?)
+            },
+            string_type: unsafe {
+                transmute::<*mut c_void, CFStringGetTypeID>(core.symbol(c"CFStringGetTypeID")?)
+            },
+            data_new: unsafe {
+                transmute::<*mut c_void, CFDataCreate>(core.symbol(c"CFDataCreate")?)
+            },
+            data_len: unsafe {
+                transmute::<*mut c_void, CFDataGetLength>(core.symbol(c"CFDataGetLength")?)
+            },
+            data_bytes: unsafe {
+                transmute::<*mut c_void, CFDataGetBytePtr>(core.symbol(c"CFDataGetBytePtr")?)
+            },
+            string_new: unsafe {
+                transmute::<*mut c_void, CFStringCreateWithBytes>(
+                    core.symbol(c"CFStringCreateWithBytes")?,
+                )
+            },
+            string_encode: unsafe {
+                transmute::<*mut c_void, CFStringCreateExternalRepresentation>(
+                    core.symbol(c"CFStringCreateExternalRepresentation")?,
+                )
+            },
+            dictionary_new: unsafe {
+                transmute::<*mut c_void, CFDictionaryCreate>(core.symbol(c"CFDictionaryCreate")?)
+            },
+            dictionary_get: unsafe {
+                transmute::<*mut c_void, CFDictionaryGetValue>(
+                    core.symbol(c"CFDictionaryGetValue")?,
+                )
+            },
+            array_count: unsafe {
+                transmute::<*mut c_void, CFArrayGetCount>(core.symbol(c"CFArrayGetCount")?)
+            },
+            array_get: unsafe {
+                transmute::<*mut c_void, CFArrayGetValueAtIndex>(
+                    core.symbol(c"CFArrayGetValueAtIndex")?,
+                )
+            },
+            class: security.constant(c"kSecClass")?,
+            generic_password: security.constant(c"kSecClassGenericPassword")?,
+            attr_service: security.constant(c"kSecAttrService")?,
+            attr_account: security.constant(c"kSecAttrAccount")?,
+            value_data: security.constant(c"kSecValueData")?,
+            return_data: security.constant(c"kSecReturnData")?,
+            return_attributes: security.constant(c"kSecReturnAttributes")?,
+            match_limit: security.constant(c"kSecMatchLimit")?,
+            match_limit_all: security.constant(c"kSecMatchLimitAll")?,
+            yes: core.constant(c"kCFBooleanTrue")?,
+            key_callbacks: core.symbol(c"kCFTypeDictionaryKeyCallBacks")?,
+            value_callbacks: core.symbol(c"kCFTypeDictionaryValueCallBacks")?,
+            _libraries: [security, core],
+        })
+    }
+
     fn own(&self, object: Ref) -> Result<Owned<'_>, Status> {
         if object.is_null() {
             return Err(Status(ERR_SEC_PARAM));

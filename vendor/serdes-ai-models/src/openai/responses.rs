@@ -869,8 +869,7 @@ impl OpenAIResponsesModel {
                                     ModelError::api("missing original Responses reasoning item")
                                 })?;
                             }
-                            ModelResponsePart::File(_)
-                            | ModelResponsePart::BuiltinToolCall(_) => {
+                            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => {
                                 return Err(ModelError::api(
                                     "unsupported assistant output in Responses transcript",
                                 ));

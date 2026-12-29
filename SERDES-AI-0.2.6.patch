@@ -18247,7 +18247,7 @@ index c1e00c9..34b9981 100644
  
  /// Create a new OpenAI chat model.
 diff --git a/vendor/serdes-ai-models/src/openai/responses.rs b/vendor/serdes-ai-models/src/openai/responses.rs
-index 9384750..96038fb 100644
+index 9384750..eef56f1 100644
 --- a/vendor/serdes-ai-models/src/openai/responses.rs
 +++ b/vendor/serdes-ai-models/src/openai/responses.rs
 @@ -10,23 +10,28 @@
@@ -18683,7 +18683,7 @@ index 9384750..96038fb 100644
      /// Set the default timeout.
      #[must_use]
      pub fn with_timeout(mut self, timeout: Duration) -> Self {
-@@ -761,77 +812,80 @@ impl OpenAIResponsesModel {
+@@ -761,77 +812,79 @@ impl OpenAIResponsesModel {
          }
      }
  
@@ -18801,8 +18801,7 @@ index 9384750..96038fb 100644
 +                                    ModelError::api("missing original Responses reasoning item")
 +                                })?;
 +                            }
-+                            ModelResponsePart::File(_)
-+                            | ModelResponsePart::BuiltinToolCall(_) => {
++                            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => {
 +                                return Err(ModelError::api(
 +                                    "unsupported assistant output in Responses transcript",
 +                                ));
@@ -18824,7 +18823,7 @@ index 9384750..96038fb 100644
              UserContentPart::Image { image } => {
                  let url = match image {
                      ImageContent::Url(u) => u.url.clone(),
-@@ -843,61 +897,12 @@ impl OpenAIResponsesModel {
+@@ -843,61 +896,12 @@ impl OpenAIResponsesModel {
                          )
                      }
                  };
@@ -18888,7 +18887,7 @@ index 9384750..96038fb 100644
          }
      }
  
-@@ -922,12 +927,16 @@ impl OpenAIResponsesModel {
+@@ -922,12 +926,16 @@ impl OpenAIResponsesModel {
      /// Build the request body.
      fn build_request(
          &self,
@@ -18908,7 +18907,7 @@ index 9384750..96038fb 100644
  
          let tools = if params.tools.is_empty() {
              None
-@@ -951,10 +960,11 @@ impl OpenAIResponsesModel {
+@@ -951,10 +959,11 @@ impl OpenAIResponsesModel {
              .truncation
              .map(|t| TruncationConfig { truncation_type: t });
  
@@ -18922,7 +18921,7 @@ index 9384750..96038fb 100644
              tools,
              reasoning,
              max_output_tokens: settings.max_tokens,
-@@ -965,55 +975,117 @@ impl OpenAIResponsesModel {
+@@ -965,55 +974,117 @@ impl OpenAIResponsesModel {
              service_tier: self.default_settings.service_tier,
              truncation,
              user: None,
@@ -19059,7 +19058,7 @@ index 9384750..96038fb 100644
                              }
                          }
                      }
-@@ -1022,32 +1094,34 @@ impl OpenAIResponsesModel {
+@@ -1022,32 +1093,34 @@ impl OpenAIResponsesModel {
                      call_id,
                      name,
                      arguments,
@@ -19110,7 +19109,7 @@ index 9384750..96038fb 100644
          };
  
          let usage = resp.usage.map(|u| RequestUsage {
-@@ -1076,31 +1150,138 @@ impl OpenAIResponsesModel {
+@@ -1076,31 +1149,138 @@ impl OpenAIResponsesModel {
              kind: "response".to_string(),
          })
      }
@@ -19268,7 +19267,7 @@ index 9384750..96038fb 100644
  }
  
  #[async_trait]
-@@ -1123,8 +1304,26 @@ impl Model for OpenAIResponsesModel {
+@@ -1123,8 +1303,26 @@ impl Model for OpenAIResponsesModel {
          settings: &ModelSettings,
          params: &ModelRequestParameters,
      ) -> Result<ModelResponse, ModelError> {
@@ -19296,7 +19295,7 @@ index 9384750..96038fb 100644
          let timeout = settings.timeout.unwrap_or(self.default_timeout);
  
          let mut request = self
-@@ -1141,18 +1340,29 @@ impl Model for OpenAIResponsesModel {
+@@ -1141,18 +1339,29 @@ impl Model for OpenAIResponsesModel {
              request = request.header("OpenAI-Project", project);
          }
  
@@ -19334,7 +19333,7 @@ index 9384750..96038fb 100644
  
          self.process_response(resp)
      }
-@@ -1162,10 +1372,20 @@ impl Model for OpenAIResponsesModel {
+@@ -1162,10 +1371,20 @@ impl Model for OpenAIResponsesModel {
          messages: &[ModelRequest],
          settings: &ModelSettings,
          params: &ModelRequestParameters,
@@ -19356,7 +19355,7 @@ index 9384750..96038fb 100644
  
          // Convert to a single-event stream
          let events: Vec<Result<serdes_ai_core::messages::ModelResponseStreamEvent, ModelError>> =
-@@ -1204,6 +1424,14 @@ mod tests {
+@@ -1204,6 +1423,14 @@ mod tests {
              serde_json::to_string(&ReasoningEffort::High).unwrap(),
              "\"high\""
          );
@@ -19371,7 +19370,7 @@ index 9384750..96038fb 100644
      }
  
      #[test]
-@@ -1266,22 +1494,250 @@ mod tests {
+@@ -1266,22 +1493,250 @@ mod tests {
  
      #[test]
      fn test_response_input_serialization() {

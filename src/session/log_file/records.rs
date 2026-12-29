@@ -207,8 +207,10 @@ fn raw_arguments(message: &Message) -> Vec<(usize, usize)> {
             continue;
         };
         for (slot, part) in reply.parts.iter().enumerate() {
-            if matches!(part, ModelResponsePart::ToolCall(call) if matches!(call.args, ToolCallArgs::String(_)))
-            {
+            let ModelResponsePart::ToolCall(call) = part else {
+                continue;
+            };
+            if matches!(call.args, ToolCallArgs::String(_)) {
                 raw.push((index, slot));
             }
         }
