@@ -37,8 +37,7 @@ fn spawn_launch_cancellation_child(
             ])
             .env(LAUNCH_READY, marker)
             .env(LAUNCH_SIDE_EFFECT, side_effect)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()),
+            .stdout(std::process::Stdio::null()),
     )
 }
 
