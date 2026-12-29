@@ -451,14 +451,17 @@ mod tests {
     #[test]
     fn rejects_nested_source_roots_but_accepts_siblings() {
         let temp = tempfile::tempdir().unwrap();
-        let parent = temp.path().join("project");
+        // macOS TMPDIR can start with /var or /tmp, both symlinks. Test overlap
+        // with real directories so the symlink check cannot mask the result.
+        let root = temp.path().canonicalize().unwrap();
+        let parent = root.join("project");
         let child = parent.join("inputs");
-        let sibling = temp.path().join("cache");
+        let sibling = root.join("cache");
         std::fs::create_dir_all(&child).unwrap();
         std::fs::create_dir(&sibling).unwrap();
-        let home = temp.path().join("home");
+        let home = root.join("home");
         std::fs::create_dir(&home).unwrap();
-        let registry = temp.path().join("registry");
+        let registry = root.join("registry");
 
         let mounts = [
             Mount {
@@ -472,7 +475,8 @@ mod tests {
                 mode: "ro".into(),
             },
         ];
-        assert!(validate_mounts(&mounts, &registry, &home).is_err());
+        let error = validate_mounts(&mounts, &registry, &home).unwrap_err();
+        assert!(matches!(error, EnvError::Usage(message) if message.contains("overlap")));
 
         let mounts = [
             Mount {
