@@ -134,6 +134,23 @@ def write_measurement(path, record):
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         json.dump(record, stream, indent=2)
         stream.write("\n")
+
+
+def worker_process_inventory(operator, container_id):
+    result = operator.engine_run("top", container_id, "-eo", "pid,args")
+    if result.returncode != 0:
+        return {"available": False, "reason": result.stderr.strip() or
+                "engine process inventory command failed"}
+    pids = set()
+    for line in result.stdout.splitlines()[1:]:
+        fields = line.strip().split(None, 1)
+        if len(fields) == 2 and fields[0].isdigit() and "llxprt-code-rs-tools" in fields[1]:
+            pids.add(int(fields[0]))
+    if not pids:
+        return {"available": False, "reason": "worker absent from engine process inventory"}
+    return {"available": True, "pids": sorted(pids)}
+
+
 Failed = _acceptance.Failed
 Operator = _acceptance.Operator
 check = _acceptance.check
@@ -186,6 +203,7 @@ def main():
     op = None
     attachment = None
     created = False
+    status = 0
     try:
         work.mkdir(mode=0o700, parents=True, exist_ok=True)
         if any(work.iterdir()):
@@ -220,6 +238,9 @@ def main():
         attachment = MeasuredAttachment(op) if measured else Attachment(op)
         if measured:
             measurements["launch_counts"]["llxprt-env_attach"] += 1
+            measurements.setdefault("worker_processes", []).append(
+                worker_process_inventory(op, record["container_id"])
+            )
             rss = PeakRss()
             rss.start(attachment.helper.pid)
 
@@ -248,6 +269,9 @@ def main():
         reconnected = MeasuredAttachment(op) if measured else Attachment(op)
         if measured:
             measurements["launch_counts"]["llxprt-env_attach"] += 1
+            measurements.setdefault("worker_processes", []).append(
+                worker_process_inventory(op, record["container_id"])
+            )
             second_rss = PeakRss()
             second_rss.start(reconnected.helper.pid)
         persisted = call(reconnected, "run_shell_command",
@@ -276,11 +300,10 @@ def main():
         created = False
         check(not (op.registry / f"{name}.json").exists(), "owned environment cleaned")
         print(f"ACCEPTED {args.engine} {name}")
-        return 0
     except (Failed, OSError, _acceptance.subprocess.TimeoutExpired,
             _acceptance.json.JSONDecodeError) as error:
         print(f"FAIL {error}", file=sys.stderr)
-        return 1
+        status = 1
     finally:
         if attachment is not None:
             attachment.abandon()
@@ -303,6 +326,8 @@ def main():
                 write_measurement(args.measure_output, measurements)
             except OSError as error:
                 print(f"measurement output failed: {error}", file=sys.stderr)
+                status = 1
+    return status
 
 
 if __name__ == "__main__":
