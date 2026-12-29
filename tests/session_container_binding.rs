@@ -6,6 +6,7 @@ pub mod log_fixture;
 use llxprt_code_rs::session::{RoundRecord, SessionId, SessionStore};
 use log_fixture::Fixture as _;
 use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -47,6 +48,16 @@ impl Scratch {
         let path = self.registry().join(format!("{name}.json"));
         std::fs::write(&path, record.to_string()).unwrap();
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let lease = self.registry().join(format!("{name}.lease"));
+        if lease.exists() {
+            return;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(lease)
             .unwrap();
     }
 
@@ -140,6 +151,23 @@ fn hold_lease(path: &Path) -> std::fs::File {
         0
     );
     file
+}
+
+#[test]
+fn missing_lease_fails_before_binding_and_preserves_local_first_use() {
+    let scratch = Scratch::new();
+    scratch.register("review", "gen-1");
+    std::fs::remove_file(scratch.registry().join("review.lease")).unwrap();
+
+    scratch.refused("hello", &["--container", "review"], 3, "container-attach");
+    let binding = scratch
+        .root
+        .join("code-rs-sessions/bound.0001.log/binding.json");
+    assert!(!binding.exists());
+
+    let (_, local) = scratch.run("hello", &["--request-timeout", "2s"]);
+    assert_eq!(local["error"]["code"], "model-connectivity", "{local}");
+    assert!(!binding.exists());
 }
 
 #[test]

@@ -9,6 +9,7 @@ pub mod attach;
 pub mod error;
 pub mod isolation;
 pub mod layers;
+pub use llxprt_env_primitives::lease;
 pub mod lifecycle;
 pub mod mounts;
 pub mod recipe;
@@ -21,15 +22,9 @@ pub use recipe::CreateRequest;
 pub use record::{Limits, MountRecord, Record};
 
 pub use llxprt_tool_wire::PROTOCOL_VERSION;
-pub const TOOLS: &[&str] = &[
-    "list_directory",
-    "read_file",
-    "search_file_content",
-    "write_file",
-    "replace",
-    "run_shell_command",
-];
 
+/// Tool names are owned by the shared execution crate so the manager and
+/// agent cannot accept different grant catalogues.
 pub fn is_known_tool(name: &str) -> bool {
-    TOOLS.contains(&name)
+    llxprt_tools::is_known_tool_name(name)
 }

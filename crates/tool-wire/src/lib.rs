@@ -237,6 +237,7 @@ fn allowed_fields(kind: Kind) -> &'static [&'static str] {
             "digest_floor",
             "shell_timeout_ms",
             "shell_timeout_max_ms",
+            "read_hint",
         ],
         Kind::Args | Kind::Data => &["seq", "data"],
         Kind::End => &[],
@@ -364,6 +365,12 @@ fn validate_call_bounds(
 ) -> Result<(), WireError> {
     let invalid = |message: String| Err(WireError::InvalidJson(message));
     for (name, value) in fields.iter().filter(|(name, _)| *name != "name") {
+        if *name == "read_hint" {
+            if value.as_u64().is_none() {
+                return invalid("read_hint must be a non-negative integer".into());
+            }
+            continue;
+        }
         if value.as_u64().filter(|n| *n >= 1).is_none() {
             return invalid(format!("{name} must be >= 1"));
         }

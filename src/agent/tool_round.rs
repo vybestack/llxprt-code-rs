@@ -6,6 +6,7 @@ impl super::Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
         config: &crate::tools::ToolConfig,
+        direct_executor: &crate::tools::DirectExecutor<'_>,
         attempt: &mut AttemptState,
     ) -> Result<bool, AgentError> {
         self.check_round_limit(store, reserved, &attempt.rounds)?;
@@ -44,7 +45,13 @@ impl super::Turn<'_> {
             assistant: current.text,
             calls: Vec::new(),
         };
-        self.execute_calls(config, attempt, &mut round, &calls, store, reserved)?;
+        let context = ToolExecutionContext {
+            config,
+            store,
+            reserved,
+            direct_executor,
+        };
+        self.execute_calls(&context, attempt, &mut round, &calls)?;
         for call in &skipped {
             self.observations
                 .borrow_mut()
@@ -128,12 +135,10 @@ impl super::Turn<'_> {
     }
     fn execute_calls(
         &self,
-        config: &crate::tools::ToolConfig,
+        context: &ToolExecutionContext<'_>,
         attempt: &mut AttemptState,
         round: &mut RoundRecord,
         calls: &[ToolCall],
-        store: &SessionStore,
-        reserved: &ReservedRequest,
     ) -> Result<(), AgentError> {
         for (index, call) in calls.iter().enumerate() {
             let position = (index, calls.len());
@@ -147,23 +152,31 @@ impl super::Turn<'_> {
                     ..Default::default()
                 },
             )?;
-            let outcome = self.execute_one_call(config, store, attempt, round, call, position);
-            let admission = outcome
-                .map_err(|failure| self.tool_failure(store, reserved, failure, &attempt.rounds))?;
-            let message = store
+            let outcome = self.execute_one_call(context, attempt, round, call, position);
+            let admission = outcome.map_err(|failure| {
+                self.tool_failure(context.store, context.reserved, failure, &attempt.rounds)
+            })?;
+            let message = context
+                .store
                 .complete_tool_message(
-                    reserved,
+                    context.reserved,
                     round.calls.last().expect("admitted call record"),
                     admission,
                 )
                 .map_err(AgentError::from_store)?;
             attempt.requests.push(message);
             if let Err(error) = self.emit_result(
-                reserved.turn,
+                context.reserved.turn,
                 round_index,
                 round.calls.last().expect("admitted call record"),
             ) {
-                return Err(self.dead(store, reserved, "transcript", &error, &attempt.rounds));
+                return Err(self.dead(
+                    context.store,
+                    context.reserved,
+                    "transcript",
+                    &error,
+                    &attempt.rounds,
+                ));
             }
             self.update_profile_usage(&attempt.usage);
             // `output_bytes` is charged in LIVE bytes (#66), so the persisted
@@ -198,7 +211,18 @@ impl super::Turn<'_> {
             ToolCallFailure::Invalid(error) => {
                 self.dead(store, reserved, "invalid-tool-call", &error, rounds)
             }
-            ToolCallFailure::OutputCap => self.dead(
+            ToolCallFailure::OutputCap => self.dead_coded(
+                store,
+                reserved,
+                crate::envelope::Code::Turn,
+                "turn-budget",
+                &format!(
+                    "turn tool output reached the {} byte cap",
+                    self.output_caps.turn
+                ),
+                rounds,
+            ),
+            ToolCallFailure::OutputExhausted => self.dead(
                 store,
                 reserved,
                 "limit",
@@ -277,14 +301,19 @@ mod tests {
             assistant: "working".into(),
             calls: Vec::new(),
         };
+        let direct_executor = crate::tools::DirectExecutor::new(&config);
+        let context = ToolExecutionContext {
+            config: &config,
+            store: &store,
+            reserved: &reserved,
+            direct_executor: &direct_executor,
+        };
         let error = turn
             .execute_calls(
-                &config,
+                &context,
                 &mut attempt,
                 &mut round,
                 &[write.clone(), invalid, write.clone()],
-                &store,
-                &reserved,
             )
             .unwrap_err();
         // The driver owns the terminal append, including failure telemetry.

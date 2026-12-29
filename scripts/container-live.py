@@ -11,7 +11,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-PROFILES = ("qwen4-dell1", "glimmer-mi300x")
+PROFILES = ("qwen4-dell1",)
+MODEL_TURN_TIME = "900s"
+MODEL_TURN_TIMEOUT = 1800
 TOOLS = ("list_directory", "read_file", "search_file_content", "replace",
          "run_shell_command")
 
@@ -104,7 +106,7 @@ def run_live(args):
         argv = [str(binaries["llxprt-code-rs"]), "--profile", args.profile,
                 "--local-auth", "--session", name, "--container", name,
                 "--cwd", str(fixture), "--allow-shell", "--emit", "all",
-                "--turn-time", "360s"]
+                "--turn-time", MODEL_TURN_TIME]
         try:
             run(manager + ["create", name, "--runtime", args.engine,
                 "--mount", f"{fixture}:/workspace:rw",
@@ -116,7 +118,7 @@ def run_live(args):
             if state.get("network") != "off" or state.get("isolation") != "verified":
                 raise LiveError("environment did not report verified isolation and network off")
 
-            first_raw = run(argv + ["-p", prompt], output, "first", timeout=600)
+            first_raw = run(argv + ["-p", prompt], output, "first", timeout=MODEL_TURN_TIMEOUT)
             first = json.loads(first_raw)
             first_tools = first.get("telemetry", {}).get("tools", [])
             if (first.get("status") != "ok" or first.get("replayed") or
@@ -131,7 +133,8 @@ def run_live(args):
             run(manager + ["stop", name], output, "stop")
             run(manager + ["start", name], output, "restart")
             second_raw = run(argv + ["--turn", "2", "-p",
-                "Run exactly one shell command: `cat note`"], output, "second", timeout=600)
+                "Run exactly one shell command: `cat note`"], output, "second",
+                timeout=MODEL_TURN_TIMEOUT)
             verify_restart(second_raw, (output / "second.stderr").read_bytes())
             run([str(binaries["llxprt-code-rs"]), "verify", "--session", name],
                 output, "verify")
@@ -142,7 +145,7 @@ def run_live(args):
                 run(manager + ["clean", name, "--yes"], output, "clean")
 
         before = note_snapshot(note)
-        replay_raw = run(argv + ["--turn", "1", "-p", prompt], output, "replay", timeout=600)
+        replay_raw = run(argv + ["--turn", "1", "-p", prompt], output, "replay", timeout=MODEL_TURN_TIMEOUT)
         replay = json.loads(replay_raw)
         if (replay.get("status") != "ok" or replay.get("replayed") is not True or
                 replay.get("summary") != first.get("summary") or

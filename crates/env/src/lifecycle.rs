@@ -66,6 +66,262 @@ fn build_image(
     Ok(reference)
 }
 
+fn build_image_chain(
+    runtime: &dyn Runtime,
+    request: &CreateRequest,
+    worker: &Path,
+    worker_sha: &str,
+    build_root: &Path,
+) -> Result<(String, String), EnvError> {
+    let mut image_ref = build_image(
+        runtime,
+        &[],
+        &crate::layers::base_dockerfile(worker_sha),
+        worker,
+        &build_root.join("base"),
+    )?;
+    for (index, layer) in request.layers.iter().enumerate() {
+        image_ref = build_image(
+            runtime,
+            &request.layers[..=index],
+            &crate::layers::layer_dockerfile(layer, &image_ref)?,
+            worker,
+            &build_root.join(layer),
+        )?;
+    }
+    let inspect = runtime.inspect_image(&image_ref)?;
+    let stamped = worker_build_for(&inspect)?;
+    if stamped != worker_sha {
+        return Err(EnvError::Isolation(format!(
+            "image worker build {stamped} != built worker {worker_sha}"
+        )));
+    }
+    Ok((image_ref, image_id_for(&inspect)?))
+}
+struct CreateIdentity<'a> {
+    name: &'a str,
+    request: &'a CreateRequest,
+    generation: &'a str,
+    container_name: &'a str,
+    worker_sha: &'a str,
+}
+
+fn create_volumes(
+    runtime: &dyn Runtime,
+    request: &CreateRequest,
+    name: &str,
+    generation: &str,
+    gen8: &str,
+    image: &str,
+    created: &mut BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, EnvError> {
+    let mut names = BTreeMap::new();
+    for root in PRIVATE_ROOTS {
+        if !request.mounts.iter().any(|mount| mount.dest == *root) {
+            let volume = format!("llxprt-env-{name}-{gen8}-{}", root.trim_start_matches('/'));
+            let stamp = runtime.create_volume(&volume, generation, image)?;
+            created.insert(volume.clone(), stamp);
+            names.insert(root.to_string(), volume);
+        }
+    }
+    Ok(names)
+}
+
+fn mount_records(
+    request: &CreateRequest,
+    identities: &[(u64, u64)],
+    volume_names: &BTreeMap<String, String>,
+) -> Vec<MountRecord> {
+    let mut records: Vec<_> = request
+        .mounts
+        .iter()
+        .enumerate()
+        .map(|(index, mount)| crate::mounts::to_record(mount, Some(identities[index]), None))
+        .collect();
+    for root in PRIVATE_ROOTS {
+        if let Some(volume) = volume_names.get(*root) {
+            records.push(MountRecord {
+                source: volume.clone(),
+                dest: root.to_string(),
+                mode: "rw".into(),
+                kind: "volume".into(),
+                volume_id: Some(volume.clone()),
+                source_dev: None,
+                source_ino: None,
+            });
+        }
+    }
+    records.sort_by(|a, b| a.dest.cmp(&b.dest));
+    records
+}
+
+fn draft_record(
+    identity: &CreateIdentity<'_>,
+    runtime: &dyn Runtime,
+    image_ref: &str,
+    image_digest: &str,
+    mounts: &[MountRecord],
+    volume_stamps: &BTreeMap<String, String>,
+) -> Record {
+    let request = identity.request;
+    Record {
+        version: 1,
+        name: identity.name.to_string(),
+        generation: identity.generation.to_string(),
+        runtime: request.runtime.clone(),
+        endpoint: runtime.endpoint().to_string(),
+        container_id: String::new(),
+        container_name: identity.container_name.to_string(),
+        image_ref: image_ref.to_string(),
+        image_digest: image_digest.to_string(),
+        worker_build: identity.worker_sha.to_string(),
+        protocol: crate::PROTOCOL_VERSION,
+        layers: request.layers.clone(),
+        mounts: mounts.to_vec(),
+        grants: request.grants.clone(),
+        env: request.env.clone(),
+        network: request.network.clone(),
+        gpu: request.gpu.clone(),
+        limits: Limits::default(),
+        created_at: crate::registry::now_rfc3339(),
+        volume_stamps: volume_stamps.clone(),
+        partial: Vec::new(),
+    }
+}
+
+fn create_args(
+    runtime: &dyn Runtime,
+    draft: &Record,
+    volume_names: &BTreeMap<String, String>,
+    image_ref: &str,
+    identity: &CreateIdentity<'_>,
+) -> Vec<String> {
+    let request = identity.request;
+    let mut args = vec![
+        "create".into(),
+        "--name".into(),
+        identity.container_name.into(),
+    ];
+    args.extend(restriction_args(runtime).into_iter().map(String::from));
+    let network = if request.network == "off" {
+        "none"
+    } else {
+        "bridge"
+    };
+    for arg in [
+        "--network",
+        network,
+        "--cpus",
+        "2",
+        "--memory",
+        "4g",
+        "--memory-swap",
+        "4g",
+        "--pids-limit",
+        "256",
+        "--tmpfs",
+        "/tmp:size=256m,mode=1777,exec",
+    ] {
+        args.push(arg.into());
+    }
+    for label in [
+        format!("llxprt.env={}", identity.name),
+        format!("llxprt.generation={}", identity.generation),
+        format!("llxprt.worker_build={}", identity.worker_sha),
+    ] {
+        args.push("--label".into());
+        args.push(label);
+    }
+    for (key, value) in draft.guest_env() {
+        args.push("--env".into());
+        args.push(format!("{key}={value}"));
+    }
+    for mount in &request.mounts {
+        let readonly = if mount.mode == "ro" {
+            "readonly=true"
+        } else {
+            "readonly=false"
+        };
+        args.push("--mount".into());
+        args.push(format!(
+            "type=bind,source={},target={},{}",
+            mount.source.to_string_lossy(),
+            mount.dest,
+            readonly
+        ));
+    }
+    for root in PRIVATE_ROOTS {
+        if let Some(volume) = volume_names.get(*root) {
+            args.push("--mount".into());
+            args.push(format!("type=volume,source={volume},target={root}"));
+        }
+    }
+    if let Some(gpu) = &request.gpu {
+        args.push("--gpus".into());
+        args.push(format!("device={gpu}"));
+    }
+    args.extend([image_ref.into(), "sleep".into(), "infinity".into()]);
+    args
+}
+
+fn create_container_record(
+    runtime: &dyn Runtime,
+    args: Vec<String>,
+    mut record: Record,
+    build_root: &Path,
+    created_container: &mut Option<String>,
+) -> Result<(Record, String), EnvError> {
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = runtime.run(&arg_refs)?;
+    let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if container_id.is_empty() {
+        return Err(EnvError::Runtime("create returned no container id".into()));
+    }
+    record.container_id = container_id.clone();
+    *created_container = Some(container_id.clone());
+    let inspect = runtime.inspect_container(&record.container_id)?;
+    crate::isolation::verify_inspect(&record, &inspect)?;
+    if runtime.is_running(&record.container_id)? {
+        return Err(EnvError::Isolation(
+            "new container is running; expected stopped".into(),
+        ));
+    }
+    std::fs::remove_dir_all(build_root)?;
+    crate::registry::write_record(&record)?;
+    Ok((record, container_id))
+}
+
+fn rollback_create(
+    runtime: &dyn Runtime,
+    container: Option<&str>,
+    volumes: &BTreeMap<String, String>,
+    generation: &str,
+    image: &str,
+    build_root: &Path,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+    if let Some(id) = container {
+        if let Err(error) = runtime.remove_container(id) {
+            failures.push(format!("container {id}: {error}"));
+        }
+    }
+    for (volume, stamp) in volumes {
+        if let Err(error) = runtime.remove_volume(volume, generation, image, stamp) {
+            failures.push(format!("volume {volume}: {error}"));
+        }
+    }
+    if let Err(error) = std::fs::remove_dir_all(build_root) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            failures.push(format!("build directory {}: {error}", build_root.display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
 pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
     crate::registry::validate_name(name)?;
     req.validate()?;
@@ -93,184 +349,54 @@ pub fn create(name: &str, req: &CreateRequest) -> Result<Record, EnvError> {
     let mut volume_image = String::new();
     let mut created_container: Option<String> = None;
     let result = (|| -> Result<Record, EnvError> {
-        // Build base, then each layer in order.
-        let mut image_ref = build_image(
+        let (image_ref, image_digest) =
+            build_image_chain(&*rt, req, &worker, &worker_sha, &build_root)?;
+        volume_image = image_digest.clone();
+
+        let volume_names = create_volumes(
             &*rt,
-            &[],
-            &crate::layers::base_dockerfile(&worker_sha),
-            &worker,
-            &build_root.join("base"),
+            req,
+            name,
+            &generation,
+            &gen8,
+            &volume_image,
+            &mut created_volumes,
         )?;
-        for (idx, layer) in req.layers.iter().enumerate() {
-            image_ref = build_image(
-                &*rt,
-                &req.layers[..=idx],
-                &crate::layers::layer_dockerfile(layer, &image_ref)?,
-                &worker,
-                &build_root.join(layer),
-            )?;
-        }
-        let image_inspect = rt.inspect_image(&image_ref)?;
-        volume_image = image_id_for(&image_inspect)?;
-        // The final image must carry the same worker build stamp as
-        // the base; a mismatch means a stale or wrong image was
-        // selected, and create must fail rather than register it.
-        let stamped = worker_build_for(&image_inspect)?;
-        if stamped != worker_sha {
-            return Err(EnvError::Isolation(format!(
-                "image worker build {stamped} != built worker {worker_sha}"
-            )));
-        }
-
-        // Volumes for private roots not replaced by a bind.
-        let mut volume_names: BTreeMap<String, String> = BTreeMap::new();
-        for root in PRIVATE_ROOTS {
-            if !req.mounts.iter().any(|m| m.dest == *root) {
-                let vol = format!("llxprt-env-{name}-{gen8}-{}", root.trim_start_matches('/'));
-                let created_at = rt.create_volume(&vol, &generation, &volume_image)?;
-                created_volumes.insert(vol.clone(), created_at);
-                volume_names.insert(root.to_string(), vol);
-            }
-        }
-
-        let mut mount_records: Vec<MountRecord> = Vec::new();
-        for (i, m) in req.mounts.iter().enumerate() {
-            mount_records.push(crate::mounts::to_record(m, Some(identities[i]), None));
-        }
-        for root in PRIVATE_ROOTS {
-            if let Some(vol) = volume_names.get(*root) {
-                mount_records.push(MountRecord {
-                    source: vol.clone(),
-                    dest: root.to_string(),
-                    mode: "rw".into(),
-                    kind: "volume".into(),
-                    volume_id: Some(vol.clone()),
-                    source_dev: None,
-                    source_ino: None,
-                });
-            }
-        }
-        mount_records.sort_by(|a, b| a.dest.cmp(&b.dest));
-
-        let draft = Record {
-            version: 1,
-            name: name.to_string(),
-            generation: generation.clone(),
-            runtime: req.runtime.clone(),
-            endpoint: rt.endpoint().to_string(),
-            container_id: String::new(),
-            container_name: container_name.clone(),
-            image_ref: image_ref.clone(),
-            image_digest: volume_image.clone(),
-            worker_build: worker_sha.clone(),
-            protocol: crate::PROTOCOL_VERSION,
-            layers: req.layers.clone(),
-            mounts: mount_records.clone(),
-            grants: req.grants.clone(),
-            env: req.env.clone(),
-            network: req.network.clone(),
-            gpu: req.gpu.clone(),
-            limits: Limits::default(),
-            created_at: crate::registry::now_rfc3339(),
-            volume_stamps: created_volumes.clone(),
-            partial: Vec::new(),
+        let mount_records = mount_records(req, &identities, &volume_names);
+        let identity = CreateIdentity {
+            name,
+            request: req,
+            generation: &generation,
+            container_name: &container_name,
+            worker_sha: &worker_sha,
         };
-        let mut args: Vec<String> = vec!["create".into(), "--name".into()];
-        args.push(container_name.clone());
-        args.extend(restriction_args(&*rt).into_iter().map(String::from));
-        let network = if req.network == "off" {
-            "none"
-        } else {
-            "bridge"
-        };
-        for arg in [
-            "--network",
-            network,
-            "--cpus",
-            "2",
-            "--memory",
-            "4g",
-            "--memory-swap",
-            "4g",
-            "--pids-limit",
-            "256",
-            "--tmpfs",
-            // `exec`: Docker defaults to noexec, which breaks build
-            // tools that run what they write to TMPDIR.
-            "/tmp:size=256m,mode=1777,exec",
-        ] {
-            args.push(arg.into());
-        }
-        for label in [
-            format!("llxprt.env={name}"),
-            format!("llxprt.generation={generation}"),
-            format!("llxprt.worker_build={worker_sha}"),
-        ] {
-            args.push("--label".into());
-            args.push(label);
-        }
-        for (k, v) in draft.guest_env() {
-            args.push("--env".into());
-            args.push(format!("{k}={v}"));
-        }
-        for m in &req.mounts {
-            args.push("--mount".into());
-            args.push(format!(
-                "type=bind,source={},target={},{}",
-                m.source.to_string_lossy(),
-                m.dest,
-                if m.mode == "ro" {
-                    "readonly=true"
-                } else {
-                    "readonly=false"
-                }
-            ));
-        }
-        for root in PRIVATE_ROOTS {
-            if let Some(vol) = volume_names.get(*root) {
-                args.push("--mount".into());
-                args.push(format!("type=volume,source={vol},target={root}"));
-            }
-        }
-        if let Some(gpu) = &req.gpu {
-            args.push("--gpus".into());
-            args.push(format!("device={gpu}"));
-        }
-        args.push(image_ref.clone());
-        args.push("sleep".into());
-        args.push("infinity".into());
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = rt.run(&arg_refs)?;
-        let container_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if container_id.is_empty() {
-            return Err(EnvError::Runtime("create returned no container id".into()));
-        }
-        created_container = Some(container_id.clone());
-        let mut rec = draft;
-        rec.container_id = container_id;
-        let inspect = rt.inspect_container(&rec.container_id)?;
-        crate::isolation::verify_inspect(&rec, &inspect)?;
-        // Confirm the container is stopped (create never starts it).
-        if rt.is_running(&rec.container_id)? {
-            return Err(EnvError::Isolation(
-                "new container is running; expected stopped".into(),
-            ));
-        }
-        // Cleanup build dir; registry write last, under the lease.
-        std::fs::remove_dir_all(&build_root)?;
-        crate::registry::write_record(&rec)?;
-        Ok(rec)
+        let draft = draft_record(
+            &identity,
+            rt.as_ref(),
+            &image_ref,
+            &volume_image,
+            &mount_records,
+            &created_volumes,
+        );
+        let args = create_args(&*rt, &draft, &volume_names, &image_ref, &identity);
+        let (record, _) =
+            create_container_record(&*rt, args, draft, &build_root, &mut created_container)?;
+        Ok(record)
     })();
     if result.is_err() {
-        // Best-effort rollback of the container name and any volumes
-        // this attempt created, so a failed create leaves no orphans.
-        if let Some(id) = &created_container {
-            let _ = rt.remove_container(id);
+        let cleanup = rollback_create(
+            rt.as_ref(),
+            created_container.as_deref(),
+            &created_volumes,
+            &generation,
+            &volume_image,
+            &build_root,
+        );
+        if let (Err(primary), Err(cleanup)) = (&result, cleanup) {
+            return Err(EnvError::Runtime(format!(
+                "{primary}; create rollback also failed: {cleanup}"
+            )));
         }
-        for (vol, stamp) in &created_volumes {
-            let _ = rt.remove_volume(vol, &generation, &volume_image, stamp);
-        }
-        let _ = std::fs::remove_dir_all(&build_root);
     }
     result
 }
@@ -327,6 +453,7 @@ pub fn stop(name: &str) -> Result<Record, EnvError> {
     }
     let inspect = rt.inspect_container(&rec.container_id)?;
     crate::isolation::verify_stopped(&rec, &inspect)?;
+    crate::attach::child::verify_stopped_execs(&rec, &inspect).map_err(EnvError::Quarantined)?;
     crate::registry::clear_active_marker(name)?;
     Ok(rec)
 }
@@ -380,7 +507,14 @@ pub fn inspect(name: &str) -> Result<InspectReport, EnvError> {
             pids: host["PidsLimit"].as_u64(),
             tmpfs: host["Tmpfs"]["/tmp"].as_str().map(str::to_string),
         });
-        report.isolation = Some(match crate::isolation::verify_inspect(&rec, &inspect) {
+        let verified = crate::isolation::verify_inspect(&rec, &inspect).and_then(|()| {
+            if report.observed_running == Some(true) {
+                crate::isolation::verify_enforced(&*rt, &rec)
+            } else {
+                Ok(())
+            }
+        });
+        report.isolation = Some(match verified {
             Ok(()) => "verified".to_string(),
             Err(e) => e.to_string(),
         });
@@ -498,6 +632,7 @@ fn cleanup_plan(rec: &Record, rt: &dyn Runtime) -> Result<CleanPreview, EnvError
         }
         let inspect = rt.inspect_container(&rec.container_id)?;
         crate::isolation::verify_stopped(rec, &inspect)?;
+        crate::attach::child::verify_stopped_execs(rec, &inspect).map_err(EnvError::Quarantined)?;
     }
     let mut volumes = Vec::new();
     for mount in rec.mounts.iter().filter(|m| m.kind == "volume") {
@@ -536,6 +671,7 @@ fn cleanup_record(name: &str) -> Result<Record, EnvError> {
 }
 
 pub fn clean_preview(name: &str) -> Result<CleanPreview, EnvError> {
+    let _lease = crate::registry::acquire_lease(name)?;
     let rec = cleanup_record(name)?;
     let rt = adapter_for_record(&rec)?;
     cleanup_plan(&rec, &*rt)

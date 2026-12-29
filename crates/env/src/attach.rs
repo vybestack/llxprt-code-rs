@@ -23,7 +23,7 @@
 //! inherited FD named by `LLXPRT_ENV_CONTROL_FD`; the lease FD is named by
 //! `LLXPRT_ENV_LEASE_FD`. The helper only writes control frames.
 
-mod child;
+pub(crate) mod child;
 mod control;
 mod lease;
 mod pump;
@@ -31,12 +31,15 @@ mod pump;
 use crate::EnvError;
 use control::Control;
 use std::io::{self, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 const CONTROL_POLL: Duration = Duration::from_millis(50);
+const ENFORCEMENT_MARKER: &[u8] = b"LLXPRT-ENFORCED\n";
+const ENFORCEMENT_WAIT: Duration = Duration::from_secs(30);
 
 /// Map a manager error to the agent-facing code token used by
 /// `tmp/agent-api.md`. The returned string always starts with the
@@ -60,6 +63,34 @@ fn interrupted(message: impl Into<String>) -> String {
     format!("container-interrupted: {}", message.into())
 }
 
+fn verify_attach_target(
+    name: &str,
+    record: &crate::Record,
+    runtime: &dyn crate::runtime::Runtime,
+) -> Result<String, String> {
+    let inspect_json = runtime
+        .inspect_container(&record.container_id)
+        .map_err(|e| map_error(&e))?;
+    if !runtime
+        .is_running(&record.container_id)
+        .map_err(|e| map_error(&e))?
+    {
+        return Err(format!(
+            "container-attach: environment {name} is not running"
+        ));
+    }
+    crate::isolation::verify_inspect(record, &inspect_json).map_err(|e| map_error(&e))?;
+    crate::isolation::verify_mount_identities(record).map_err(|e| map_error(&e))?;
+    let registry = crate::registry::registry_dir().map_err(|e| map_error(&e))?;
+    let home = crate::registry::home_dir().map_err(|e| map_error(&e))?;
+    for mount in record.mounts.iter().filter(|mount| mount.kind == "bind") {
+        let source = std::path::Path::new(&mount.source);
+        crate::mounts::verify_protected(source, &registry, &home).map_err(|e| map_error(&e))?;
+        crate::mounts::scan_tree(source).map_err(|e| map_error(&e))?;
+    }
+    Ok(inspect_json)
+}
+
 pub fn run(name: &str) -> Result<(), String> {
     crate::registry::validate_name(name).map_err(|e| map_error(&e))?;
     // Claim both inherited descriptors first so no runtime client inherits them.
@@ -79,33 +110,12 @@ pub fn run(name: &str) -> Result<(), String> {
         .map_err(|e| map_error(&e))?;
 
     let runtime = crate::runtime::adapter_for_record(&record).map_err(|e| map_error(&e))?;
-    let inspect_json = runtime
-        .inspect_container(&record.container_id)
-        .map_err(|e| map_error(&e))?;
-    if !runtime
-        .is_running(&record.container_id)
-        .map_err(|e| map_error(&e))?
-    {
-        return Err(format!(
-            "container-attach: environment {name} is not running"
-        ));
-    }
-    crate::isolation::verify_inspect(&record, &inspect_json).map_err(|e| map_error(&e))?;
-    crate::isolation::verify_mount_identities(&record).map_err(|e| map_error(&e))?;
-    for mount in record.mounts.iter().filter(|mount| mount.kind == "bind") {
-        crate::mounts::verify_protected(
-            std::path::Path::new(&mount.source),
-            &crate::registry::registry_dir().map_err(|e| map_error(&e))?,
-            &crate::registry::home_dir().map_err(|e| map_error(&e))?,
-        )
-        .map_err(|e| map_error(&e))?;
-        crate::mounts::scan_tree(std::path::Path::new(&mount.source)).map_err(|e| map_error(&e))?;
-    }
-    crate::isolation::verify_enforced(runtime.as_ref(), &record).map_err(|e| map_error(&e))?;
+    let inspect_json = verify_attach_target(name, &record, runtime.as_ref())?;
     verify_identity(&record, &inspect_json).map_err(|e| map_error(&e))?;
 
     let invocation = format!("{}:{}", std::process::id(), record.generation);
     crate::registry::write_active_marker(name, &record, &invocation).map_err(|e| map_error(&e))?;
+    child::verify_no_pending_execs(runtime.as_ref(), &record, &inspect_json)?;
     let mut child: Child = match crate::runtime::exec_attach(runtime.as_ref(), &record) {
         Ok(child) => child,
         Err(e) => {
@@ -114,7 +124,13 @@ pub fn run(name: &str) -> Result<(), String> {
             return Err(map_error(&e));
         }
     };
-    let pump = match pump::Pump::start(
+    if let Err(e) = await_enforcement(&mut child) {
+        child::terminate(&mut child, TERMINATE_GRACE);
+        return Err(interrupted(format!(
+            "kernel enforcement was not confirmed; marker retained: {e}"
+        )));
+    }
+    let mut pump = match pump::Pump::start(
         &mut child,
         Box::new(io::stdin()) as Box<dyn Read + Send>,
         Box::new(io::stdout()) as Box<dyn Write + Send>,
@@ -136,7 +152,7 @@ pub fn run(name: &str) -> Result<(), String> {
     // Deliver the worker's final frames before reporting termination.
     let drained = pump.join_output(Duration::from_secs(10));
     let verified = child::verify_terminated(runtime.as_ref(), &record);
-    let clean = status.is_some_and(|status| status.success()) && drained;
+    let clean = status.is_some_and(|status| status.success()) && matches!(drained, Ok(true));
     match verified {
         Ok(()) if clean => {
             crate::registry::clear_active_marker(name).map_err(|e| map_error(&e))?;
@@ -176,6 +192,57 @@ fn wait_for_worker(child: &mut Child, control: &mut Control) -> Option<ExitStatu
             }
         }
     }
+}
+
+/// The exec preflight writes this only after its kernel checks pass and
+/// immediately before replacing itself with the worker.
+fn await_enforcement(child: &mut Child) -> io::Result<()> {
+    let stdout = child
+        .stdout
+        .as_mut()
+        .ok_or_else(|| io::Error::other("runtime exec stdout is not piped"))?;
+    let deadline = Instant::now() + ENFORCEMENT_WAIT;
+    let mut observed = [0; ENFORCEMENT_MARKER.len()];
+    let mut read = 0;
+    while read < observed.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut poll = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        // SAFETY: one initialized pollfd remains live for the call.
+        let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        let count = stdout.read(&mut observed[read..])?;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "runtime exec ended before enforcement was confirmed",
+            ));
+        }
+        read += count;
+    }
+    if observed != ENFORCEMENT_MARKER {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime exec enforcement marker did not match",
+        ));
+    }
+    Ok(())
 }
 
 /// The running container must be the recorded image and worker build.

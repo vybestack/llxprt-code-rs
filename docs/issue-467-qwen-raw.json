@@ -1,0 +1,1228 @@
+{
+  "source": "selected measured Qwen cases; content-free timing fields only",
+  "sample_count": 24,
+  "rows": [
+    {
+      "cohort": "paired-container",
+      "sample": 0,
+      "mode": "original-direct",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "4d99715c3551d73a9a403dd2b71493950f46076c02c710398b696e096c0b977c",
+      "turn_wall_ms": 5930,
+      "model_round_total_ms": 5925,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 0,
+      "mode": "extracted-direct",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 5938,
+      "model_round_total_ms": 5933,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 0,
+      "mode": "docker",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 10180,
+      "model_round_total_ms": 9889,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 0,
+      "mode": "docker",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 115036,
+      "model_round_total_ms": 114398,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 13
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 13
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 14
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 16
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 171
+        }
+      ],
+      "tool_wall_ms": 227
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 0,
+      "mode": "podman",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 7852,
+      "model_round_total_ms": 7077,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 0,
+      "mode": "podman",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 51223,
+      "model_round_total_ms": 50368,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 11
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 12
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 11
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 11
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 106
+        }
+      ],
+      "tool_wall_ms": 151
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 1,
+      "mode": "original-direct",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "4d99715c3551d73a9a403dd2b71493950f46076c02c710398b696e096c0b977c",
+      "turn_wall_ms": 5982,
+      "model_round_total_ms": 5976,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 1,
+      "mode": "extracted-direct",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 5747,
+      "model_round_total_ms": 5742,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 1,
+      "mode": "docker",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 6633,
+      "model_round_total_ms": 6312,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 1,
+      "mode": "docker",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 60696,
+      "model_round_total_ms": 59978,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 13
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 14
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 15
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 12
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 244
+        }
+      ],
+      "tool_wall_ms": 298
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 1,
+      "mode": "podman",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 7317,
+      "model_round_total_ms": 6429,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 1,
+      "mode": "podman",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 46315,
+      "model_round_total_ms": 45474,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 11
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 11
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 12
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 11
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 103
+        }
+      ],
+      "tool_wall_ms": 148
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 2,
+      "mode": "original-direct",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "4d99715c3551d73a9a403dd2b71493950f46076c02c710398b696e096c0b977c",
+      "turn_wall_ms": 5948,
+      "model_round_total_ms": 5942,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 2,
+      "mode": "extracted-direct",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 5743,
+      "model_round_total_ms": 5738,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 2,
+      "mode": "docker",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 6323,
+      "model_round_total_ms": 6008,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 2,
+      "mode": "docker",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 160659,
+      "model_round_total_ms": 160015,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 15
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 15
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 13
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 12
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 183
+        }
+      ],
+      "tool_wall_ms": 238
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 2,
+      "mode": "podman",
+      "workload": "no-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 6621,
+      "model_round_total_ms": 5961,
+      "per_tool": [],
+      "tool_wall_ms": 0
+    },
+    {
+      "cohort": "paired-container",
+      "sample": 2,
+      "mode": "podman",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": "cd5a97184ba53605b07ef8da060f1a4129b2815d30c7fd457cb00b17f801a12f",
+      "turn_wall_ms": 46858,
+      "model_round_total_ms": 45949,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 11
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 13
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 11
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 11
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 111
+        }
+      ],
+      "tool_wall_ms": 157
+    },
+    {
+      "cohort": "sandbox-real-warmups",
+      "sample": 0,
+      "mode": "sandbox-original",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": null,
+      "turn_wall_ms": 104640,
+      "model_round_total_ms": 85021,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 1919
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 94
+        }
+      ],
+      "tool_wall_ms": 2013
+    },
+    {
+      "cohort": "sandbox-real-warmups",
+      "sample": 0,
+      "mode": "sandbox-extracted",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": null,
+      "turn_wall_ms": 151284,
+      "model_round_total_ms": 136633,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 354
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 94
+        }
+      ],
+      "tool_wall_ms": 448
+    },
+    {
+      "cohort": "sandbox-real-warmups",
+      "sample": 1,
+      "mode": "sandbox-original",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": null,
+      "turn_wall_ms": 83095,
+      "model_round_total_ms": 55490,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 1216
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 12138
+        }
+      ],
+      "tool_wall_ms": 13354
+    },
+    {
+      "cohort": "sandbox-real-warmups",
+      "sample": 1,
+      "mode": "sandbox-extracted",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": null,
+      "turn_wall_ms": 79237,
+      "model_round_total_ms": 50452,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 909
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 9436
+        }
+      ],
+      "tool_wall_ms": 10345
+    },
+    {
+      "cohort": "sandbox-continuation",
+      "sample": 2,
+      "mode": "sandbox-original",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": null,
+      "turn_wall_ms": 127323,
+      "model_round_total_ms": 66349,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 7
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 8207
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 5,
+          "truncated": false,
+          "wall_ms": 95
+        }
+      ],
+      "tool_wall_ms": 8309
+    },
+    {
+      "cohort": "sandbox-continuation",
+      "sample": 2,
+      "mode": "sandbox-extracted",
+      "workload": "five-tool",
+      "exit_code": 0,
+      "verified_outcome": true,
+      "binary_id": null,
+      "turn_wall_ms": 79220,
+      "model_round_total_ms": 40333,
+      "per_tool": [
+        {
+          "exit_class": "ok",
+          "name": "list_directory",
+          "output_bytes": 35,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "read_file",
+          "output_bytes": 67,
+          "round": 1,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "search_file_content",
+          "output_bytes": 43,
+          "round": 2,
+          "truncated": false,
+          "wall_ms": 0
+        },
+        {
+          "exit_class": "ok",
+          "name": "replace",
+          "output_bytes": 43,
+          "round": 3,
+          "truncated": false,
+          "wall_ms": 615
+        },
+        {
+          "exit_class": "ok",
+          "name": "run_shell_command",
+          "output_bytes": 23,
+          "round": 4,
+          "truncated": false,
+          "wall_ms": 96
+        }
+      ],
+      "tool_wall_ms": 711
+    }
+  ],
+  "summary": [
+    {
+      "cohort": "paired-container",
+      "mode": "docker",
+      "workload": "five-tool",
+      "verified_count": 3,
+      "turn_wall_ms": {
+        "count": 3,
+        "median": 115036,
+        "range": [
+          60696,
+          160659
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 3,
+        "median": 114398,
+        "range": [
+          59978,
+          160015
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 3,
+        "median": 238,
+        "range": [
+          227,
+          298
+        ]
+      }
+    },
+    {
+      "cohort": "paired-container",
+      "mode": "docker",
+      "workload": "no-tool",
+      "verified_count": 3,
+      "turn_wall_ms": {
+        "count": 3,
+        "median": 6633,
+        "range": [
+          6323,
+          10180
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 3,
+        "median": 6312,
+        "range": [
+          6008,
+          9889
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 3,
+        "median": 0,
+        "range": [
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "cohort": "paired-container",
+      "mode": "extracted-direct",
+      "workload": "no-tool",
+      "verified_count": 3,
+      "turn_wall_ms": {
+        "count": 3,
+        "median": 5747,
+        "range": [
+          5743,
+          5938
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 3,
+        "median": 5742,
+        "range": [
+          5738,
+          5933
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 3,
+        "median": 0,
+        "range": [
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "cohort": "paired-container",
+      "mode": "original-direct",
+      "workload": "no-tool",
+      "verified_count": 3,
+      "turn_wall_ms": {
+        "count": 3,
+        "median": 5948,
+        "range": [
+          5930,
+          5982
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 3,
+        "median": 5942,
+        "range": [
+          5925,
+          5976
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 3,
+        "median": 0,
+        "range": [
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "cohort": "paired-container",
+      "mode": "podman",
+      "workload": "five-tool",
+      "verified_count": 3,
+      "turn_wall_ms": {
+        "count": 3,
+        "median": 46858,
+        "range": [
+          46315,
+          51223
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 3,
+        "median": 45949,
+        "range": [
+          45474,
+          50368
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 3,
+        "median": 151,
+        "range": [
+          148,
+          157
+        ]
+      }
+    },
+    {
+      "cohort": "paired-container",
+      "mode": "podman",
+      "workload": "no-tool",
+      "verified_count": 3,
+      "turn_wall_ms": {
+        "count": 3,
+        "median": 7317,
+        "range": [
+          6621,
+          7852
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 3,
+        "median": 6429,
+        "range": [
+          5961,
+          7077
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 3,
+        "median": 0,
+        "range": [
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "cohort": "sandbox-continuation",
+      "mode": "sandbox-extracted",
+      "workload": "five-tool",
+      "verified_count": 1,
+      "turn_wall_ms": {
+        "count": 1,
+        "median": 79220,
+        "range": [
+          79220,
+          79220
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 1,
+        "median": 40333,
+        "range": [
+          40333,
+          40333
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 1,
+        "median": 711,
+        "range": [
+          711,
+          711
+        ]
+      }
+    },
+    {
+      "cohort": "sandbox-continuation",
+      "mode": "sandbox-original",
+      "workload": "five-tool",
+      "verified_count": 1,
+      "turn_wall_ms": {
+        "count": 1,
+        "median": 127323,
+        "range": [
+          127323,
+          127323
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 1,
+        "median": 66349,
+        "range": [
+          66349,
+          66349
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 1,
+        "median": 8309,
+        "range": [
+          8309,
+          8309
+        ]
+      }
+    },
+    {
+      "cohort": "sandbox-real-warmups",
+      "mode": "sandbox-extracted",
+      "workload": "five-tool",
+      "verified_count": 2,
+      "turn_wall_ms": {
+        "count": 2,
+        "median": 115260.5,
+        "range": [
+          79237,
+          151284
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 2,
+        "median": 93542.5,
+        "range": [
+          50452,
+          136633
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 2,
+        "median": 5396.5,
+        "range": [
+          448,
+          10345
+        ]
+      }
+    },
+    {
+      "cohort": "sandbox-real-warmups",
+      "mode": "sandbox-original",
+      "workload": "five-tool",
+      "verified_count": 2,
+      "turn_wall_ms": {
+        "count": 2,
+        "median": 93867.5,
+        "range": [
+          83095,
+          104640
+        ]
+      },
+      "model_round_total_ms": {
+        "count": 2,
+        "median": 70255.5,
+        "range": [
+          55490,
+          85021
+        ]
+      },
+      "tool_wall_ms": {
+        "count": 2,
+        "median": 7683.5,
+        "range": [
+          2013,
+          13354
+        ]
+      }
+    }
+  ],
+  "lifecycle": {
+    "available": true,
+    "stages": [
+      {
+        "engine": "docker",
+        "stage": "create",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "docker",
+        "stage": "inspect-created",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "docker",
+        "stage": "start",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "docker",
+        "stage": "inspect-running",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "podman",
+        "stage": "create",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "podman",
+        "stage": "inspect-created",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "podman",
+        "stage": "start",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "podman",
+        "stage": "inspect-running",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "docker",
+        "stage": "stop",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "docker",
+        "stage": "clean",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "podman",
+        "stage": "stop",
+        "exit_code": 0,
+        "outcome": "ok"
+      },
+      {
+        "engine": "podman",
+        "stage": "clean",
+        "exit_code": 0,
+        "outcome": "ok"
+      }
+    ],
+    "cleanup": {
+      "attempt_count": 4,
+      "success_count": 4,
+      "outcomes": [
+        {
+          "engine": "docker",
+          "stage": "stop",
+          "exit_code": 0,
+          "outcome": "ok"
+        },
+        {
+          "engine": "docker",
+          "stage": "clean",
+          "exit_code": 0,
+          "outcome": "ok"
+        },
+        {
+          "engine": "podman",
+          "stage": "stop",
+          "exit_code": 0,
+          "outcome": "ok"
+        },
+        {
+          "engine": "podman",
+          "stage": "clean",
+          "exit_code": 0,
+          "outcome": "ok"
+        }
+      ]
+    }
+  },
+  "source_manifest": "issue-467-qwen-sources.json",
+  "unavailable": [
+    "host peak RSS",
+    "guest memory",
+    "attach/lease phase time",
+    "control-frame bytes",
+    "worker/helper launch counts"
+  ],
+  "interpretation": "Turn wall time includes model/provider wait and is not an isolated container-overhead measurement."
+}

@@ -295,8 +295,14 @@ fn naming_failures_obey_existing_round_and_time_limits() {
     let mut attempt = turn
         .begin_attempt(&store, &reserved, requests, &tools)
         .unwrap();
-    turn.execute_tool_round(&store, &reserved, &config, &mut attempt)
-        .unwrap();
+    turn.execute_tool_round(
+        &store,
+        &reserved,
+        &config,
+        &crate::tools::DirectExecutor::new(&config),
+        &mut attempt,
+    )
+    .unwrap();
     attempt.current = Some(reply(vec![call("two", "run_socket_command")]));
     assert_eq!(turn.started.elapsed(), std::time::Duration::ZERO);
     assert_eq!(attempt.usage.total_calls, 1);
@@ -304,9 +310,15 @@ fn naming_failures_obey_existing_round_and_time_limits() {
     runtime.block_on(tokio::time::advance(std::time::Duration::from_secs(1)));
     assert_eq!(tokio::time::Instant::now(), turn.deadline.unwrap());
     assert_eq!(
-        turn.execute_tool_round(&store, &reserved, &config, &mut attempt)
-            .unwrap_err()
-            .key,
+        turn.execute_tool_round(
+            &store,
+            &reserved,
+            &config,
+            &crate::tools::DirectExecutor::new(&config),
+            &mut attempt
+        )
+        .unwrap_err()
+        .key,
         "turn-time-exhausted"
     );
     assert_eq!(attempt.usage.total_calls, 1);

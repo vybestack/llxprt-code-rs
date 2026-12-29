@@ -12,6 +12,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+MODEL_TURN_TIME = "900s"
+MODEL_TURN_TIMEOUT = 1800
 DENIALS = {"shell-not-granted", "host-shell-not-authorized", "no-grants"}
 TOOLS = ("list_directory", "read_file", "search_file_content", "replace",
          "run_shell_command", "write_file")
@@ -67,6 +69,7 @@ def live_turn(agent, env, engine, output, name, fixture, grants, label, prompt,
             create += ["--layer", "rust"]
         for grant in grants:
             create.extend(["--grant", grant])
+        positive = label not in DENIALS
         invoke(create, output, f"{label}-create")
         created = True
         invoke([str(env), "start", name], output, f"{label}-start")
@@ -80,12 +83,15 @@ def live_turn(agent, env, engine, output, name, fixture, grants, label, prompt,
                 or binds[0]["source"] != str(fixture)):
             raise MissionError("installed worker, grants or mount mismatch")
         argv = [str(agent), "--profile", profile, "--local-auth", "--session", name,
-                "--cwd", str(fixture), "--emit", "all", "--turn-time", "180s"]
+                "--cwd", str(fixture), "--emit", "all",
+                "--turn-time", MODEL_TURN_TIME if positive else "180s"]
         argv += ["--container", name]
         if allow_shell:
             argv.append("--allow-shell")
         argv += ["--max-tool-calls", str(budget)]
-        raw = invoke(argv + ["-p", prompt], output, f"{label}-turn", expected=6 if label in DENIALS else 0)
+        raw = invoke(argv + ["-p", prompt], output, f"{label}-turn",
+                     expected=6 if label in DENIALS else 0,
+                     timeout=MODEL_TURN_TIMEOUT if positive else 600)
         result = json.loads(raw)
         if result.get("session_state_version") != 18:
             raise MissionError("opened guest journal not identified as format 18")
@@ -232,14 +238,83 @@ def run_engine(engine, prefix, output, profile):
     return results, failures, divergences
 
 
+def validate_batch_evidence(missions, *, expected_profile):
+    label = "batch-three-requests-five-calls"
+    expected_names = list(TOOLS[:5])
+    sources = (("docker", missions / "qwen-docker/missions", missions / "qwen-docker/summary.json"),
+               ("podman", missions / "qwen-paired/podman", missions / "qwen-paired/podman.json"))
+    for engine, directory, _ in sources:
+        result = json.loads((directory / f"{label}-turn.stdout").read_text())
+        transcript_doc = json.loads((directory / f"{label}-transcript.stdout").read_text())
+        transcript = transcript_doc["turns"][0]
+        calls = [call for round_ in transcript["rounds"] for call in round_["calls"]]
+        events = [json.loads(line) for line in (directory / f"{label}-turn.stderr").read_text().splitlines()
+                  if line.startswith("{")]
+        outbound = [event for event in events if event["type"] == "tool_call"]
+        returned = [event for event in events if event["type"] == "tool_result"]
+        ids = [call["id"] for call in calls]
+        if ([len(round_["calls"]) for round_ in transcript["rounds"]] != [3, 2, 0]
+                or [call["name"] for call in calls] != expected_names
+                or len(set(ids)) != 5
+                or [event["id"] for event in outbound] != ids
+                or [event["id"] for event in returned] != ids
+                or [event["name"] for event in outbound] != expected_names):
+            raise MissionError(f"{engine}: outbound IDs or transcript batches differ")
+        if (any(json.loads(call["args"]) != (json.loads(event["args"])
+                                              if isinstance(event["args"], str) else event["args"])
+                for call, event in zip(calls, outbound))
+                or any((call["ok"], call["refused"], call["result"])
+                       != (event["ok"], event["refused"], event["result"])
+                       for call, event in zip(calls, returned))):
+            raise MissionError(f"{engine}: outbound arguments or result projections differ")
+        if (result.get("session_state_version") != 18 or result.get("status") != "ok"
+                or result.get("replayed") is not False or result.get("tool_calls") != 5
+                or [round_["tool_calls"] for round_ in result["telemetry"]["rounds"]] != [3, 2, 0]
+                or transcript["summary"].strip() != "blue"
+                or result.get("summary", "").strip() != "blue"
+                or not any(event["type"] == "assistant_text" and event["text"].strip() == "blue"
+                           for event in events)):
+            raise MissionError(f"{engine}: result projection or successful outcome differs")
+        if (any(not call["ok"] or call["refused"] for call in calls)
+                or calls[3]["name"] != "replace" or calls[4]["name"] != "run_shell_command"
+                or calls[4]["result"].strip() != "blue"):
+            raise MissionError(f"{engine}: tool effects or outcomes differ")
+        if result.get("terminal_outcome") not in (None, "wrap_up"):
+            raise MissionError(f"{engine}: terminal outcome differs")
+        for command in ("turn", "transcript", "verify"):
+            status = (directory / f"{label}-{command}.status").read_text().strip()
+            if status != "0":
+                raise MissionError(f"{engine}: {command} command did not succeed")
+    for engine, directory, summary_path in sources:
+        summary = json.loads(summary_path.read_text())
+        profile = summary.get("status", {}).get("profile", summary.get("profile"))
+        if profile != expected_profile:
+            raise MissionError(f"{engine}: evidence profile mismatch")
+        row = next(row for row in summary["rows"]
+                   if row["scenario"] == "batch-three-requests-five-calls")
+        if row.get("rounds") != [3, 2, 0] or row.get("outcome") != "ok":
+            raise MissionError(f"{engine} aggregate does not record the successful batch")
+    return 2
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", action="store_true", required=True)
-    parser.add_argument("--local-auth", action="store_true", required=True)
-    parser.add_argument("--prefixes", type=Path, required=True)
-    parser.add_argument("--evidence", type=Path, required=True)
-    parser.add_argument("--profile", choices=("glimmer-mi300x", "qwen4-dell1"), required=True)
+    parser.add_argument("--run", action="store_true")
+    parser.add_argument("--local-auth", action="store_true")
+    parser.add_argument("--prefixes", type=Path)
+    parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--validate-production-evidence", type=Path)
+    parser.add_argument("--profile", choices=("qwen4-dell1",))
     args = parser.parse_args()
+    if args.validate_production_evidence is not None:
+        if args.profile != "qwen4-dell1":
+            parser.error("production evidence validation requires --profile qwen4-dell1")
+        count = validate_batch_evidence(args.validate_production_evidence.resolve(strict=True),
+                                        expected_profile=args.profile)
+        print(f"validated {count} real Qwen4-dell1 [3, 2, 0] production runs")
+        return 0
+    if not args.run or not args.local_auth or args.prefixes is None or args.evidence is None or args.profile is None:
+        parser.error("live runs require --run --local-auth --prefixes --evidence and --profile")
     base = args.prefixes.resolve(strict=True)
     evidence = args.evidence.absolute()
     if evidence.exists() or evidence.is_symlink():

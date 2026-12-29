@@ -11,7 +11,7 @@ use std::process::Command;
 
 pub(crate) struct Scope {
     pub(crate) pgid: i32,
-    writer: OwnedFd,
+    writer: Option<OwnedFd>,
 }
 
 fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
@@ -82,7 +82,10 @@ impl Scope {
         }
         drop(reader);
         drop(ready_write);
-        let scope = Self { pgid: pid, writer };
+        let scope = Self {
+            pgid: pid,
+            writer: Some(writer),
+        };
         let mut byte = [0_u8];
         loop {
             let n = unsafe { libc::read(ready_read.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
@@ -98,7 +101,11 @@ impl Scope {
 
     pub(crate) fn configure(&self, cmd: &mut Command) {
         let pgid = self.pgid;
-        let writer = self.writer.as_raw_fd();
+        let writer = self
+            .writer
+            .as_ref()
+            .expect("scope owner pipe is closed")
+            .as_raw_fd();
         unsafe {
             cmd.pre_exec(move || {
                 libc::close(writer);
@@ -117,8 +124,14 @@ impl Drop for Scope {
     fn drop(&mut self) {
         unsafe {
             libc::kill(-self.pgid, libc::SIGKILL);
-            // Also handles failure before setpgid. PID cannot be reused until reaped.
+            // Also handles failure before setpgid. The guardian remains an unreaped child,
+            // so its PID cannot be reused while these signals are sent.
             libc::kill(self.pgid, libc::SIGKILL);
+        }
+        // A denied signal cannot wake the guardian. Close only this scope's owner pipe
+        // before waiting; EOF asks the guardian to terminate its group if it can.
+        drop(self.writer.take());
+        unsafe {
             while libc::waitpid(self.pgid, std::ptr::null_mut(), 0) < 0 {
                 if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                     break;

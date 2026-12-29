@@ -26,7 +26,9 @@ use serde_json::Value as JsonValue;
 use serdes_ai::core::ModelRequest;
 
 mod compression;
+mod output;
 pub(crate) use compression::Summarizer;
+pub(crate) use output::bounded_tool_output;
 mod deadline;
 mod gateway;
 mod provider_recovery;
@@ -65,11 +67,14 @@ pub(crate) mod context_projection;
 pub(crate) mod malformed_tool_call;
 mod memory;
 mod one_command;
+mod replay;
 pub mod request_budget;
 mod summary;
+mod tool_call;
 mod tool_round;
 mod tool_validation;
 pub use crate::tools::known_tool;
+use tool_call::{is_context_limit_error, ToolCallFailure, ToolExecutionContext};
 use tool_validation::validate_calls;
 
 /// Stable error key and terminal outcome for malformed tool-call syntax (issue 146)
@@ -419,40 +424,6 @@ impl CodingAgent {
         Ok(requests)
     }
 
-    fn replayed_run(
-        &self,
-        store: &SessionStore,
-        reserved: &ReservedRequest,
-    ) -> Result<CompletedRun, AgentError> {
-        let mut tool_count = 0usize;
-        let mut zero_call_tail = 0u64;
-        for round in store.rounds(reserved).map_err(AgentError::from_store)? {
-            tool_count += round.calls.iter().filter(|call| !call.refused).count();
-            if round.calls.is_empty() {
-                zero_call_tail = zero_call_tail.saturating_add(1);
-            } else {
-                zero_call_tail = 0;
-            }
-        }
-        Ok(CompletedRun {
-            telemetry: None,
-            turn: reserved.turn,
-            attempt: reserved.attempt,
-            branch_id: reserved.branch_id.clone(),
-            summary: reserved.summary.clone(),
-            tool_count,
-            prompt_digest: prompt_digest(&reserved.prompt),
-            status: "ok".into(),
-            branch: reserved.attempt > 1,
-            declared_tool_calls: self.max_tool_calls,
-            budget_exhausted: false,
-            zero_call_tail,
-            replayed: true,
-            retry_attempts: 0,
-            terminal_outcome: None,
-        })
-    }
-
     /// Drive the reserved branch and persist the final result. A `replay` reservation
     /// never talks to the backend. A `retry` reservation re-runs a previously failed
     /// prompt as a fresh attempt; it never reports ok on its own.
@@ -518,7 +489,12 @@ impl CodingAgent {
         // No further append is legal on a poisoned log, even a failure close.
         let close = match &result {
             Ok(run) => store.finalize(reserved, &run.summary, &telemetry),
-            Err(e) if e.envelope_code == Some("session-append-durability-unknown") => Ok(()),
+            Err(e)
+                if e.envelope_code == Some("session-append-durability-unknown")
+                    || e.key == "container-interrupted" =>
+            {
+                Ok(())
+            }
             Err(e) => store.fail(
                 reserved,
                 &crate::redact::scrub_and_bound(&e.message, &self.secrets),
@@ -526,6 +502,10 @@ impl CodingAgent {
             ),
         };
         match close {
+            Err(_)
+                if result.as_ref().err().is_some_and(|error| {
+                    error.envelope_code == Some("session-append-durability-unknown")
+                }) => {}
             Err(e) => result = Err(AgentError::from_store(e)),
             Ok(()) if result.is_ok() => {
                 if let Err(error) =
@@ -575,24 +555,41 @@ impl Turn<'_> {
         // Attach once, before any model request. Failure ends the turn
         // before dispatch; there is no local fallback.
         if let Some(selection) = &self.container {
+            let deadline = self.deadline.map(std::time::Instant::from);
             let attachment =
-                container::WorkerAttachment::attach(&selection.lease, &selection.record)
-                    .map_err(|e| self.container_failure(store, reserved, e))?;
+                container::WorkerAttachment::attach(&selection.lease, &selection.record, deadline)
+                    .map_err(|error| {
+                        if self
+                            .deadline
+                            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                        {
+                            self.time_exhausted(store, reserved, &[])
+                        } else {
+                            self.container_failure(store, reserved, error)
+                        }
+                    })?;
             self.container_attachment.replace(Some(attachment));
         }
         let result = self.run_turn(store, reserved, mission);
         let Some(attachment) = self.container_attachment.take() else {
             return result;
         };
-        // A failed turn keeps its own error; an unconfirmed close still
-        // leaves the helper's quarantine marker behind.
-        match (attachment.close(), result) {
-            (Err(error), Ok(_)) => {
+        // An unconfirmed close interrupts the invocation even when a prior
+        // turn failure already exists.
+        match attachment.close() {
+            Err(_)
+                if result.as_ref().err().is_some_and(|error| {
+                    error.envelope_code == Some("session-append-durability-unknown")
+                }) =>
+            {
+                result
+            }
+            Err(error) => {
                 let active = self.active(store, reserved);
                 let (store, reserved) = active.pair();
                 Err(self.container_failure(store, reserved, error))
             }
-            (_, result) => result,
+            Ok(()) => result,
         }
     }
 
@@ -639,10 +636,25 @@ impl Turn<'_> {
         let mut attempt = self.resume_or_begin(store, reserved, requests, &tools)?;
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
+        let direct_executor = crate::tools::DirectExecutor::new(&config);
         if let Some(command) = mission {
-            return self.run_one_command(store, reserved, &command, &config, attempt);
+            return self.run_one_command(
+                store,
+                reserved,
+                &command,
+                &config,
+                &direct_executor,
+                attempt,
+            );
         }
-        self.run_tool_rounds(store, reserved, &tools, &config, &mut attempt)?;
+        self.run_tool_rounds(
+            store,
+            reserved,
+            &tools,
+            &config,
+            &direct_executor,
+            &mut attempt,
+        )?;
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
         self.check_time_limit(store, reserved, &attempt.rounds)?;
@@ -690,6 +702,7 @@ impl Turn<'_> {
         reserved: &ReservedRequest,
         tools: &[crate::tools::ToolSpec],
         config: &crate::tools::ToolConfig,
+        direct_executor: &crate::tools::DirectExecutor<'_>,
         attempt: &mut AttemptState,
     ) -> Result<(), AgentError> {
         while attempt
@@ -699,7 +712,7 @@ impl Turn<'_> {
         {
             let active = self.active(store, reserved);
             let (store, reserved) = active.pair();
-            if self.execute_tool_round(store, reserved, config, attempt)? {
+            if self.execute_tool_round(store, reserved, config, direct_executor, attempt)? {
                 // The budget truncated this round; no more exploration. The
                 // loop exit resolves the forced summary from here.
                 break;
@@ -714,23 +727,19 @@ impl Turn<'_> {
     /// Failures carry their kind so the caller keeps the right error code.
     fn execute_one_call(
         &self,
-        config: &crate::tools::ToolConfig,
-        store: &SessionStore,
+        context: &ToolExecutionContext<'_>,
         attempt: &mut AttemptState,
         round: &mut RoundRecord,
         call: &ToolCall,
         position: (usize, usize),
     ) -> Result<Option<crate::session::log_file::records::Admission>, ToolCallFailure> {
-        // `position` is `(index, total)` packed into one argument so the call site and
-        // the signature stay inside clippy's argument budget now that the session store
-        // handle is threaded in for pre-entry compaction.
         let (index, total) = position;
         let remaining_output = self
             .output_caps
             .turn
             .saturating_sub(attempt.usage.output_bytes);
         if remaining_output == 0 {
-            return Err(ToolCallFailure::OutputCap);
+            return Err(ToolCallFailure::OutputExhausted);
         }
         let parsed = parse_object_args(call).map_err(ToolCallFailure::Invalid)?;
         // The notice must survive truncation, so reserve its bytes (plus the blank
@@ -747,10 +756,20 @@ impl Turn<'_> {
         let body_budget = if notice.is_empty() {
             remaining_output
         } else {
-            remaining_output.saturating_sub(notice.len().saturating_add(2))
+            let notice_bytes = notice.len().saturating_add(2);
+            if notice_bytes > remaining_output {
+                return Err(ToolCallFailure::OutputCap);
+            }
+            remaining_output - notice_bytes
         };
         let tool_started = std::time::Instant::now();
-        let (ok, raw_text) = self.dispatch_recorded(config, call, parsed, body_budget)?;
+        let (ok, raw_text) = self.dispatch_recorded(
+            context.direct_executor,
+            context.config,
+            call,
+            parsed,
+            body_budget,
+        )?;
         self.observe_tool(
             attempt.rounds.len() + 1,
             call,
@@ -766,7 +785,8 @@ impl Turn<'_> {
         // record yields two projections (#66): the live sanitized admitted content
         // the provider sees and the turn budget charges, and the compact persisted
         // representation the round and checkpoint keep.
-        let (projection, admission) = store
+        let (projection, admission) = context
+            .store
             .compact_tool_result(&call.name, &text)
             .map_err(ToolCallFailure::Session)?;
         attempt.usage.output_bytes = attempt
@@ -859,25 +879,6 @@ impl Turn<'_> {
     }
 }
 
-/// The budget notice appended to the last tool result of a round so the model
-/// always knows what remains. `None` budget stays silent.
-/// The vendored model error's Display wording is the stable provider verdict.
-fn is_context_limit_error(message: &str) -> bool {
-    message.contains("context length exceeded")
-}
-
-/// Per-call failure kinds that keep the caller's error codes intact.
-enum ToolCallFailure {
-    Session(crate::session::StoreError),
-    Invalid(String),
-    OutputCap,
-    /// Container execution evidence was lost: fail the turn with
-    /// `container-interrupted`, never convert it into a tool result.
-    Interrupted(String),
-    /// The turn deadline cancelled a container call.
-    TurnTime,
-}
-
 enum RoundFailure {
     RequestBound {
         limit: u64,
@@ -912,21 +913,6 @@ impl RoundFailure {
             }
             _ => None,
         }
-    }
-}
-
-fn bounded_tool_output(
-    raw_text: &str,
-    secrets: &[String],
-    body_budget: usize,
-    notice: &str,
-) -> String {
-    let scrubbed = crate::redact::scrub_secrets(raw_text, secrets);
-    let text = crate::redact::truncate_utf8(scrubbed, body_budget);
-    if notice.is_empty() {
-        text
-    } else {
-        format!("{text}\n\n{notice}")
     }
 }
 

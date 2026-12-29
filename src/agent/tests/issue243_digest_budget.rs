@@ -145,40 +145,24 @@ fn an_exhausted_turn_budget_fails_with_the_typed_output_cap_refusal() {
     assert!(
         error
             .message
-            .contains("turn tool output would exceed the 1 byte cap"),
+            .contains("turn tool output reached the 1 byte cap"),
         "{}",
         error.message
     );
-    // The refusal did run, but its zero-byte body budget leaves only the independently
-    // reserved notice. The aggregate cap check then fails before another provider call,
-    // so this oversized accounting notice is recorded as failure evidence but is never
-    // sent back to the model.
+    // The accounting notice cannot fit in the remaining output budget, so the call
+    // must be refused before dispatch. No tool result or side effect is recorded.
     assert_eq!(
         turn.model_calls, 1,
         "the failed path must stop before a subsequent provider request"
     );
     let state = turn.store.snapshot().unwrap();
     let branch = &state.branches[0];
-    assert_eq!(branch.round_count, 1);
-    let recorded_round = turn
-        .store
-        .read_archived_round(&branch.branch_id, 0)
-        .unwrap();
-    assert_eq!(recorded_round.calls.len(), 1);
-    let recorded = &recorded_round.calls[0];
-    assert!(!recorded.ok, "the replace guard must refuse the edit");
-    assert!(
-        !recorded.refused,
-        "the registered tool ran; this is not a zero-execution budget refusal"
-    );
-    assert_eq!(recorded.result, "\n\n[budget: 15 of 16 tool calls left]");
-    assert!(recorded.result.len() > 1);
-    assert!(!recorded.result.contains(&digest));
+    assert_eq!(branch.round_count, 0);
     assert_eq!(branch.lifecycle, Lifecycle::Failed);
     assert!(
         branch
             .error
-            .contains("turn tool output would exceed the 1 byte cap"),
+            .contains("turn tool output reached the 1 byte cap"),
         "{}",
         branch.error
     );
