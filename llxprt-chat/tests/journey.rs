@@ -178,3 +178,18 @@ fn escape_closes_palette_before_cancelling_the_turn() {
     d.key(Key::plain(KeyKind::Escape));
     assert!(matches!(d.effects.last(),Some(Effect::CancelTurn{request_id}) if request_id == "r"));
 }
+
+#[test]
+fn palette_uses_all_available_command_rows() {
+    let mut d = driver(90, 60);
+    d.key(Key::ctrl('k'));
+    let n = llxprt_chat::chat::reducer::palette_actions(&d.registry, "").len();
+    for h in [60, 3, n as u16 + 2, 3, 60] {
+        d.resize(90, h);
+        d.key(Key::plain(KeyKind::End));
+        assert!(d.frame_text().contains("> Keyboard shortcuts"));
+        assert_eq!(d.state.chat.palette_page, if h == 3 { 1 } else { n });
+        d.key(Key::plain(KeyKind::Home));
+        assert!(d.frame_text().contains("> New chat"));
+    }
+}
