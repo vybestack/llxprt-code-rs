@@ -62,27 +62,27 @@ impl Turn<'_> {
             )));
         }
         let original = history.shape().total_bytes(tools);
-        let requests = history.requests().map_err(AgentError::from_store)?;
-        let Some(records) = self.compress(store, reserved, requests, rounds, tools, trigger)?
-        else {
+        let Some(seed) = self.compress(store, reserved, history, rounds, tools, trigger)? else {
             return Ok(false);
         };
-        let total = over_limit::request_total_bytes(&records, tools);
+        let total = seed.total_bytes(tools);
         if total >= original || total > materialization_budget(self.context_limit) {
             return Ok(false);
         }
         self.check_time_limit(store, reserved, rounds)?;
         let promoted = store
-            .promote(reserved, records.clone(), trigger)
+            .promote(reserved, seed, trigger)
             .map_err(AgentError::from_store)?;
-        *requests = records;
-        history.reindex();
+        let saved = store.pin_messages(&promoted);
         self.promoted.replace(Some(promoted));
         self.checkpoint_pending.set(Some(trigger));
         self.calibration.borrow_mut().clear();
         self.baseline.borrow_mut().take();
         self.baseline_restored.set(true);
         self.latest_usage.set(Default::default());
+        saved
+            .and_then(|saved| history.restart(saved))
+            .map_err(AgentError::from_store)?;
         Ok(true)
     }
 }

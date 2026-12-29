@@ -48,7 +48,7 @@ fn reply(ids: &[&str]) -> LlmResult {
     }
 }
 fn admit(s: &mut Store, r: &Request, id: &str, ids: &[&str]) -> Result<(), StoreError> {
-    let result = reply(ids);
+    let mut result = reply(ids);
     let calls = result
         .calls
         .iter()
@@ -60,7 +60,7 @@ fn admit(s: &mut Store, r: &Request, id: &str, ids: &[&str]) -> Result<(), Store
             completion: None,
         })
         .collect();
-    s.admit_reply(r, id, &result, calls)
+    s.admit_reply(r, id, &mut result, calls)
 }
 fn tool(id: &str) -> ToolCallRecord {
     ToolCallRecord {
@@ -438,6 +438,7 @@ fn invalid_turn_branch_prompt_and_workspace_do_not_append() {
 }
 mod continuation;
 mod policy;
+mod reply_memory;
 mod views;
 
 #[test]

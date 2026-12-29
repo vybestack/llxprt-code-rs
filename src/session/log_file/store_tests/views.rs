@@ -9,7 +9,7 @@ fn read(root: &Path) -> Store {
     Store::open_read_only(root, "chat", root).unwrap()
 }
 
-fn send(s: &mut Store, r: &Request, id: &str, result: &LlmResult) {
+fn send(s: &mut Store, r: &Request, id: &str, result: &mut LlmResult) {
     let mut send = intent(r, id);
     send.allowance = 65536;
     let _permit = s.send_intent(r, send).unwrap();
@@ -45,8 +45,8 @@ fn durable_rounds_include_reasoning_refusals_and_final_text_but_not_live_results
     let root = dir.path();
     let mut s = open(root);
     let r = start(&mut s, root);
-    let first = reasoning(&["a", "b"]);
-    send(&mut s, &r, "first", &first);
+    let mut first = reasoning(&["a", "b"]);
+    send(&mut s, &r, "first", &mut first);
     let mut refused = tool("b");
     refused.ok = false;
     refused.refused = true;
@@ -98,7 +98,7 @@ fn unfinished_batch_separates_completed_pairs_from_capped_unmatched_starts() {
     let r = start(&mut s, root);
     let mut first = reply(&["a", "b", "c"]);
     first.calls[1].args_json = serde_json::json!({"file": "日".repeat(3000)}).to_string();
-    send(&mut s, &r, "first", &first);
+    send(&mut s, &r, "first", &mut first);
     s.complete_tool(&r, &tool("a")).unwrap();
     drop(s);
     {
@@ -172,7 +172,7 @@ fn seed_rounds_survive_a_cut_but_are_not_recovered_twice() {
     let root = dir.path();
     let mut s = open(root);
     let r = start(&mut s, root);
-    send(&mut s, &r, "one", &reasoning(&["a"]));
+    send(&mut s, &r, "one", &mut reasoning(&["a"]));
     s.complete_tool(&r, &tool("a")).unwrap();
     let next = s
         .promote(
@@ -181,8 +181,8 @@ fn seed_rounds_survive_a_cut_but_are_not_recovered_twice() {
             SeedCarry::default(),
         )
         .unwrap();
-    let last = reply(&[]);
-    send(&mut s, &next, "last", &last);
+    let mut last = reply(&[]);
+    send(&mut s, &next, "last", &mut last);
     drop(s);
     let s = read(root);
     assert!(matches!(s.rounds(&r), Err(StoreError::Stale)));
@@ -205,7 +205,7 @@ fn admitted_answer_is_only_available_to_the_matching_reservation() {
     let original = start(&mut s, root);
     let mut answer = reply(&[]);
     answer.finish_reason = Some(serdes_ai::core::messages::FinishReason::Stop);
-    send(&mut s, &original, "answer", &answer);
+    send(&mut s, &original, "answer", &mut answer);
     drop(s);
     let mut s = open(root);
     let other = s.start_request(None, None, "different", root).unwrap();

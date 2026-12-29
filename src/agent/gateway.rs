@@ -109,7 +109,7 @@ impl Turn<'_> {
             .provider_intent(reserved, intent)
             .map_err(RoundFailure::RetryStore)?;
         let admitted = permit.consume();
-        let reply = match self.round_once(store, requests, tools, reattempt, &basis) {
+        let mut reply = match self.round_once(store, requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
                 self.reject_failure(store, reserved, &admitted, &error)?;
@@ -139,7 +139,7 @@ impl Turn<'_> {
                 return Ok(reply);
             }
         }
-        self.admit_reply(store, reserved, &admitted, &reply, requests.len())?;
+        self.admit_reply(store, reserved, &admitted, &mut reply, requests.len())?;
         self.accept_reply(&basis, requests.len());
         Ok(reply)
     }
@@ -209,7 +209,7 @@ impl Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
         send: &SendIntent,
-        reply: &LlmResult,
+        reply: &mut LlmResult,
         ordinal: usize,
     ) -> Result<(), RoundFailure> {
         let executions = reply
@@ -229,14 +229,22 @@ impl Turn<'_> {
                 completion: None,
             })
             .collect();
-        let mut message = assistant_request(reply);
-        if self.backend.streams_history() {
-            if reply.calls.is_empty() && !reply.text.trim().is_empty() {
-                send_projection::tag_parent(&mut message, &send.contract_hash);
-            } else if let Some(target) = self.backend.replay_target() {
-                send_projection::Origin::new(target, reserved).tag_batch(&mut message, ordinal);
+        // One timestamp for every build, so the resident message equals the saved one.
+        let empty = serdes_ai::core::messages::ModelResponse::new();
+        // Taken here because the message holds the reply's text while it is built.
+        let answers = reply.calls.is_empty() && !reply.text.trim().is_empty();
+        let project = |reply: &LlmResult, text: String| {
+            let mut message =
+                crate::session::conversation::assistant_request_in(empty.clone(), reply, text);
+            if self.backend.streams_history() {
+                if answers {
+                    send_projection::tag_parent(&mut message, &send.contract_hash);
+                } else if let Some(target) = self.backend.replay_target() {
+                    send_projection::Origin::new(target, reserved).tag_batch(&mut message, ordinal);
+                }
             }
-        }
+            message
+        };
         store
             .admit_provider_response(
                 reserved,
@@ -244,10 +252,11 @@ impl Turn<'_> {
                 reply,
                 executions,
                 self.latest_usage.get().input,
-                (&message, self.backend.buckets().map(|b| b.serving())),
+                (&project, self.backend.buckets().map(|b| b.serving())),
             )
             .map_err(RoundFailure::RetryStore)?;
-        if !reply.calls.is_empty() || reply.text.trim().is_empty() {
+        if !answers {
+            let message = reply.with_request(&project, Clone::clone);
             self.admitted_message.replace(Some(message));
         }
         Ok(())

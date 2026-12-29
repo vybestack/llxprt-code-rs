@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
-use security_framework::passwords::{generic_password, set_generic_password, PasswordOptions};
 use sha2::{Digest as _, Sha256};
 
 use super::credentials::{
@@ -15,9 +13,9 @@ use super::credentials::{
 };
 use super::local_oauth::store::open_locked;
 use super::oauth_store::{self, TokenStore};
+use crate::keychain::{self, Status, ERR_SEC_ITEM_NOT_FOUND};
 
 const CODEX_SERVICE: &str = "llxprt-code-rs-oauth";
-const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 const ERR_SEC_AUTH_FAILED: i32 = -25293;
 const ERR_SEC_USER_CANCELED: i32 = -128;
 const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
@@ -106,11 +104,10 @@ impl KeychainStore {
     fn read_item(&self, bucket: &str) -> Result<Option<Vec<u8>>, CredentialError> {
         let (service, name) = (self.service, bucket.to_owned());
         bounded(KEYCHAIN_BOUND, move || {
-            let options = PasswordOptions::new_generic_password(service, &account(&name));
-            match generic_password(options) {
+            match keychain::read(service, &account(&name)) {
                 Ok(bytes) => Ok(Some(bytes)),
-                Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-                Err(error) => Err(access_error(error.code(), service, &name)),
+                Err(Status(ERR_SEC_ITEM_NOT_FOUND)) => Ok(None),
+                Err(Status(code)) => Err(access_error(code, service, &name)),
             }
         })
     }
@@ -132,8 +129,8 @@ impl TokenStore for KeychainStore {
         bounded(KEYCHAIN_BOUND, move || {
             // An abandoned write can still land, so it keeps the lock until it ends.
             let _lock = lock;
-            set_generic_password(service, &account(&name), &bytes)
-                .map_err(|error| access_error(error.code(), service, &name))
+            keychain::save(service, &account(&name), &bytes)
+                .map_err(|Status(code)| access_error(code, service, &name))
         })
     }
 }
@@ -161,28 +158,11 @@ fn access_error(code: i32, service: &str, bucket: &str) -> CredentialError {
 }
 
 fn list_accounts(service: &str) -> Result<Vec<String>, CredentialError> {
-    let results = ItemSearchOptions::new()
-        .class(ItemClass::generic_password())
-        .service(service)
-        .load_attributes(true)
-        .load_data(false)
-        .limit(Limit::All)
-        .search();
-    let items = match results {
-        Ok(items) => items,
+    match keychain::accounts(service) {
         // Security reports an empty result as errSecItemNotFound.
-        Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => return Ok(Vec::new()),
-        Err(_) => return Err(CredentialError::ListingFailed),
-    };
-    items
-        .iter()
-        .map(|item| {
-            // The Security dictionary key for kSecAttrAccount is "acct".
-            item.simplify_dict()
-                .and_then(|mut attributes| attributes.remove("acct"))
-                .ok_or(CredentialError::ListingFailed)
-        })
-        .collect()
+        Err(Status(ERR_SEC_ITEM_NOT_FOUND)) => Ok(Vec::new()),
+        result => result.map_err(|_| CredentialError::ListingFailed),
+    }
 }
 
 fn bounded<T: Send + 'static>(

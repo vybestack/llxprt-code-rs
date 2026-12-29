@@ -795,7 +795,7 @@ impl Prepare for SessionStore {
             name: tool.into(),
             args_json: "{}".into(),
         });
-        self.admit(&r, &reply)?;
+        self.admit(&r, &mut reply)?;
         let (projection, admission) = self.compact_tool_result(tool, result)?;
         self.complete_provider_tool(
             &r,
@@ -810,7 +810,7 @@ impl Prepare for SessionStore {
             },
             admission,
         )?;
-        self.admit(&r, &super_reply())?;
+        self.admit(&r, &mut super_reply())?;
         self.finalize(&r, "done", &Default::default())?;
         Ok(projection)
     }

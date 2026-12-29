@@ -1,7 +1,10 @@
 //! Model-written compression of a session that is close to its context limit.
 mod plan;
 mod render;
+mod seed;
 mod summarize;
+pub(super) use plan::Kind;
+pub(super) use seed::Seed;
 #[cfg(test)]
 pub(super) use summarize::is_summary_call;
 
@@ -72,21 +75,19 @@ impl Turn<'_> {
 
     /// The compressed messages, or `None` when nothing can be left out or what must stay
     /// does not fit. The summary model is only called when its result can be used.
-    pub(super) fn compress(
+    pub(super) fn compress<'h>(
         &self,
         store: &SessionStore,
         reserved: &ReservedRequest,
-        requests: &[ModelRequest],
+        history: &'h History,
         rounds: &[RoundRecord],
         tools: &[crate::tools::ToolSpec],
         trigger: CutTrigger,
-    ) -> Result<Option<Vec<ModelRequest>>, AgentError> {
-        let sizes: Vec<usize> = requests
-            .iter()
-            .map(|request| {
-                request_budget::estimate_one_request(&send_projection::request_for_sizing(request))
-            })
-            .collect();
+    ) -> Result<Option<Seed<'h>>, AgentError> {
+        let shape = history.shape();
+        let all = 0..shape.len();
+        let sizes: Vec<usize> = all.clone().map(|at| shape.quoted_at(at)).collect();
+        let kinds: Vec<Kind> = all.clone().map(|at| shape.kind(at)).collect();
         let fixed =
             REQUEST_FIXED_OVERHEAD_BYTES + crate::adapter::estimate_tool_schema_bytes(tools);
         let mut limit = self.compression_ceiling().saturating_sub(fixed);
@@ -99,41 +100,37 @@ impl Turn<'_> {
             let whole = (current + fixed) as f64;
             limit = ((whole * self.compression.threshold) as usize).saturating_sub(fixed);
         }
-        let plan = plan::Plan::new(requests, &sizes, limit / 2, limit);
+        let plan = plan::Plan::new(&kinds, &sizes, limit / 2, limit);
         if refused_on_tokens && plan.as_ref().is_none_or(|plan| plan.kept(&sizes) > limit) {
             return Ok(None);
         }
-        let mut candidate: Vec<ModelRequest> = requests
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| plan.as_ref().is_none_or(|plan| plan.keep[*at]))
-            .map(|(_, request)| request.clone())
+        let kept: Vec<usize> = all
+            .filter(|&at| plan.as_ref().is_none_or(|plan| plan.keep[at]))
             .collect();
-        for part in candidate.iter_mut().flat_map(|request| &mut request.parts) {
-            if let ModelRequestPart::ModelResponse(response) = part {
-                send_projection::public_only(response).map_err(AgentError::from_store)?;
-            }
-        }
-        let shortened = self.shorten_latest_read(&mut candidate, rounds, &reserved.prompt, tools);
-        if round_budget_exceeded(&candidate, tools, self.context_limit) {
+        let mut seed =
+            Seed::new(history, &kept, &reserved.prompt).map_err(AgentError::from_store)?;
+        let shortened = self
+            .shorten_latest_read(&mut seed, rounds, tools)
+            .map_err(AgentError::from_store)?;
+        if seed.total_bytes(tools) > materialization_budget(self.context_limit) {
             return Ok(None);
         }
         let Some(plan) = plan else {
-            return Ok(shortened.then_some(candidate));
+            return Ok(shortened.then_some(seed));
         };
         let summary = self
-            .write_summary(store, requests, &plan.keep, rounds.len() + 1)
+            .write_summary(store, history, &plan.keep, rounds.len() + 1)
             .map_err(|failure| self.summary_failure(store, reserved, failure, rounds))?;
-        let head = candidate
+        let head = kept
             .iter()
-            .position(plan::is_user_turn)
+            .position(|&at| kinds[at].user_turn)
             .map_or(0, |first| first + 1);
         let summary = system_request(&format!(
             "{}\n\n{summary}",
             crate::agent::prompts::get("summary-intro")
         ));
-        candidate.insert(head, as_summary(summary));
-        Ok(Some(candidate))
+        seed.insert(head, as_summary(summary));
+        Ok(Some(seed))
     }
 
     fn summary_failure(

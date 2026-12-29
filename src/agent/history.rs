@@ -4,20 +4,21 @@
 //! Routes that write their body a record at a time never hold the history in memory. After
 //! the pending requests are sealed, the attempt keeps only a pin on the saved prefix, the
 //! per-record sizes the budget and admission checks need, and whatever has been added
-//! since. Everything else that needs the requests as a vector (compaction, routes that
-//! still serialize from memory) collects them under the bounded adapter limit first.
+//! since. Compaction reads the history a record at a time as well. What still needs the
+//! requests as a vector (routes that serialize from memory, a changed system prompt)
+//! collects them under the bounded adapter limit first.
 use super::*;
 use crate::context_gateway::{CallLedger, GatewayError, RequestHash};
 use crate::context_kernel::security::{legal_quotes_in, SecurityError};
 use crate::request_source::ReplayTarget;
 use crate::request_source::RequestSource;
-use crate::session::log_file::AdmittedCall;
+use crate::session::log_file::{self, AdmittedCall};
 use crate::session::messages::{collect_bounded, PinnedPrefix, COLLECT_BUDGET};
 use crate::session::StoreError;
 use serdes_ai::core::ModelRequestPart;
-use serdes_ai::models::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
+use serdes_ai::models::history::{Notes, RecordFeed, RecordSource, SharedHistory, SourceError};
 use std::borrow::Cow;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// What the budget and admission checks need to know about each request, kept so they do
 /// not read the saved prefix again.
@@ -30,6 +31,7 @@ struct Entry {
     /// How many model replies the request carries.
     replies: usize,
     tool_return: bool,
+    kind: compression::Kind,
 }
 
 #[derive(Clone, Default)]
@@ -79,6 +81,7 @@ impl Shape {
                 .parts
                 .iter()
                 .any(|part| matches!(part, ModelRequestPart::ToolReturn(_))),
+            kind: compression::Kind::of(request),
         });
     }
 
@@ -139,6 +142,10 @@ impl Shape {
         self.entries[index].quoted
     }
 
+    pub(super) fn kind(&self, index: usize) -> compression::Kind {
+        self.entries[index].kind
+    }
+
     /// Estimated bytes of the requests after `index`.
     pub(super) fn bytes_after(&self, index: usize) -> usize {
         self.entries[index + 1..]
@@ -160,22 +167,16 @@ pub(super) fn through_history<T>(
 ) -> T {
     let mut history = History::resident(std::mem::take(requests));
     let out = f(&mut history);
-    *requests = std::mem::take(
-        history
-            .requests()
-            .expect("a resident history has no prefix to read"),
-    );
+    *requests = std::mem::take(history.requests().expect("the saved prefix is readable"));
     out
 }
 
 pub(super) struct History {
     target: Arc<OnceLock<send_projection::Origin>>,
-    /// The prefix the attempt started from. A send reads it from disk and verifies it.
+    checked: Arc<Mutex<Option<Checked>>>,
+    /// The requests saved by the last seal. A send reads them from disk and verifies them.
     origin: Option<PinnedPrefix>,
-    /// Requests sealed since `origin`, kept as built. A saved record cannot say whether a
-    /// raw-text tool argument was text or a JSON string, so a send reads this attempt's own
-    /// requests from here, as the in-memory path did.
-    kept: Arc<Vec<ModelRequest>>,
+    /// Requests added since then.
     pending: Vec<ModelRequest>,
     shape: Shape,
 }
@@ -186,7 +187,7 @@ impl History {
         Self {
             origin: None,
             target: Arc::default(),
-            kept: Arc::default(),
+            checked: Arc::default(),
             pending: requests,
             shape,
         }
@@ -206,7 +207,7 @@ impl History {
         Ok(Self {
             origin: Some(base),
             target: Arc::default(),
-            kept: Arc::default(),
+            checked: Arc::default(),
             pending: tail,
             shape,
         })
@@ -289,15 +290,45 @@ impl History {
         request_budget::context_exceeded_total(estimate, context_limit)
     }
 
+    /// The request at `at`, read from disk when it is part of the saved prefix.
+    pub(super) fn record(&self, at: usize) -> Result<Cow<'_, ModelRequest>, StoreError> {
+        self.read(at, |origin| origin.message(at))
+    }
+
+    /// [`Self::record`] for a caller that already holds the store.
+    pub(super) fn record_in(
+        &self,
+        store: &log_file::Store,
+        at: usize,
+    ) -> Result<Cow<'_, ModelRequest>, log_file::StoreError> {
+        self.read(at, |origin| origin.message_in(store, at))
+    }
+
+    fn read<E>(
+        &self,
+        at: usize,
+        saved: impl FnOnce(&PinnedPrefix) -> Result<ModelRequest, E>,
+    ) -> Result<Cow<'_, ModelRequest>, E> {
+        match &self.origin {
+            Some(origin) if at < origin.len() => saved(origin).map(Cow::Owned),
+            Some(origin) => Ok(Cow::Borrowed(&self.pending[at - origin.len()])),
+            None => Ok(Cow::Borrowed(&self.pending[at])),
+        }
+    }
+
+    /// Continues from the messages a compaction published.
+    pub(super) fn restart(&mut self, base: PinnedPrefix) -> Result<(), StoreError> {
+        let target = Arc::clone(&self.target);
+        *self = Self::saved(base, Vec::new())?;
+        self.target = target;
+        Ok(())
+    }
+
     /// All requests as one vector, collected under the bounded adapter limit. The saved
     /// prefix is released: the history is resident from here on.
     pub(super) fn requests(&mut self) -> Result<&mut Vec<ModelRequest>, StoreError> {
-        if self.origin.is_some() || !self.kept.is_empty() {
-            let mut all = match self.origin.take() {
-                Some(origin) => collect_bounded(&origin, COLLECT_BUDGET)?,
-                None => Vec::new(),
-            };
-            all.extend(std::mem::take(&mut self.kept).iter().cloned());
+        if let Some(origin) = self.origin.take() {
+            let mut all = collect_bounded(&origin, COLLECT_BUDGET)?;
             all.append(&mut self.pending);
             self.pending = all;
         }
@@ -310,15 +341,16 @@ impl History {
         self.shape = Shape::of(&self.pending);
     }
 
-    /// Reply and result boundaries have already recorded every message. Keep the
-    /// live suffix for raw argument variants; retries borrow this same feed.
+    /// Reply and result boundaries have already recorded every message, so the pending
+    /// ones are released here and a send, or its retry, reads them back.
     pub(super) fn seal(
         &mut self,
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<u64, StoreError> {
         let epoch = store.seal_messages(reserved, self.shape.len())?;
-        Arc::make_mut(&mut self.kept).append(&mut self.pending);
+        self.origin = Some(store.pin_messages(reserved)?);
+        self.pending = Vec::new();
         Ok(epoch)
     }
 
@@ -326,6 +358,9 @@ impl History {
     pub(super) fn unsealed_feed(&self) -> Arc<SavedFeed> {
         Arc::new(SavedFeed {
             target: Arc::default(),
+            checked: Arc::default(),
+            notes: Arc::default(),
+            resume: None,
             plan: None,
             origin: self.origin.clone(),
             live: Arc::new(self.pending.clone()),
@@ -338,9 +373,12 @@ impl History {
         debug_assert!(self.pending.is_empty());
         Arc::new(SavedFeed {
             target: Arc::clone(&self.target),
+            checked: Arc::clone(&self.checked),
+            notes: Arc::default(),
+            resume: None,
             plan: None,
             origin: self.origin.clone(),
-            live: Arc::clone(&self.kept),
+            live: Arc::default(),
             shape: self.shape.clone(),
         })
     }
@@ -361,9 +399,10 @@ pub(super) struct QuotedSource {
 type DiskRead = Box<dyn FnMut() -> Result<Option<ModelRequest>, StoreError> + Send>;
 
 impl QuotedSource {
-    fn new(pinned: Option<&PinnedPrefix>, live: Arc<Vec<ModelRequest>>) -> Self {
+    /// Skips the first `from` saved requests.
+    fn new(pinned: Option<&PinnedPrefix>, live: Arc<Vec<ModelRequest>>, from: usize) -> Self {
         let disk = pinned.map(|pinned| {
-            let mut cursor = pinned.records();
+            let mut cursor = pinned.records_from(from);
             Box::new(move || {
                 Ok(if cursor.advance()? {
                     Some(cursor.take_current())
@@ -442,10 +481,27 @@ impl RecordSource for QuotedSource {
     }
 }
 
+/// The state of a send's checks after the last record of `pin`. The next send continues
+/// from here and reads only the records added since. It holds no message content; the
+/// upload still reads and authenticates every record it writes.
+struct Checked {
+    pin: PinnedPrefix,
+    pass: send_projection::Pass,
+    shape: Shape,
+    audit: AuditState,
+    notes: Arc<Notes>,
+}
+
 /// A pinned prefix that opens a fresh quoted pass each time, so a reissue regenerates its
 /// body from the same view.
 pub(super) struct SavedFeed {
     target: Arc<OnceLock<send_projection::Origin>>,
+    /// Where the last send's checks stopped, shared with the history's later feeds.
+    checked: Arc<Mutex<Option<Checked>>>,
+    /// Where the provider's own scan stopped, valid while the checks continue.
+    notes: Arc<Notes>,
+    /// The end of the last send's records and the projection state there.
+    resume: Option<(usize, send_projection::Pass)>,
     plan: Option<Arc<send_projection::Plan>>,
     origin: Option<PinnedPrefix>,
     live: Arc<Vec<ModelRequest>>,
@@ -454,7 +510,7 @@ pub(super) struct SavedFeed {
 
 impl SavedFeed {
     fn source(&self) -> QuotedSource {
-        let mut source = QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live));
+        let mut source = QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live), 0);
         source.pass = self.plan.as_ref().map(send_projection::Plan::pass);
         source
     }
@@ -479,18 +535,57 @@ impl SavedFeed {
         );
         let mut feed = Self {
             target: Arc::clone(&self.target),
+            checked: Arc::clone(&self.checked),
+            notes: Arc::default(),
+            resume: None,
             plan: Some(plan),
             origin: self.origin.clone(),
             live: Arc::clone(&self.live),
             shape: Shape::default(),
         };
         let mut source = feed.source();
+        if let Some(checked) = self.take_checked(feed.plan.as_deref(), audit) {
+            let from = checked.pin.len();
+            source = QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live), from);
+            feed.resume = Some((from, checked.pass.clone()));
+            feed.notes = checked.notes;
+            source.pass = Some(checked.pass);
+            feed.shape = checked.shape;
+            audit.resume(checked.audit);
+        }
         while let Some(request) = source.next_request()? {
             feed.shape
                 .push_sized(request, request_budget::estimate_one_request(request));
             audit.push(request);
         }
+        if let (true, Some(pin), Some(pass), Some(state)) = (
+            self.live.is_empty(),
+            &self.origin,
+            source.pass.take(),
+            audit.state(),
+        ) {
+            *self.checked.lock().expect("checked mutex poisoned") = Some(Checked {
+                pin: pin.clone(),
+                pass,
+                shape: feed.shape.clone(),
+                audit: state,
+                notes: Arc::clone(&feed.notes),
+            });
+        }
         Ok(Arc::new(feed))
+    }
+
+    /// The earlier checks, when this send would repeat them exactly.
+    fn take_checked(&self, plan: Option<&send_projection::Plan>, audit: &Audit) -> Option<Checked> {
+        let checked = self
+            .checked
+            .lock()
+            .expect("checked mutex poisoned")
+            .take()?;
+        let same = self.origin.as_ref()?.extends(&checked.pin)
+            && checked.pass.follows(plan?)
+            && audit.continues(&checked.audit);
+        same.then_some(checked)
     }
 
     /// Projects a feed for callers that already own its journal scope.
@@ -503,6 +598,9 @@ impl SavedFeed {
         let plan = send_projection::Plan::new(self.shape.reply_tags(), target, scope, contract);
         let mut feed = Self {
             target: Arc::clone(&self.target),
+            checked: Arc::clone(&self.checked),
+            notes: Arc::default(),
+            resume: None,
             plan: Some(plan),
             origin: self.origin.clone(),
             live: Arc::clone(&self.live),
@@ -536,13 +634,32 @@ impl RecordFeed for SavedFeed {
     fn open(&self) -> Result<Box<dyn RecordSource>, SourceError> {
         Ok(Box::new(self.source()))
     }
+
+    /// The replay projection depends on every earlier record, so a pass can start only
+    /// where its state was kept: after the last send's records, or at the end.
+    fn open_at(&self, at: usize) -> Result<Option<Box<dyn RecordSource>>, SourceError> {
+        if at >= self.shape.len() {
+            return Ok(Some(Box::new(QuotedSource::new(None, Arc::default(), 0))));
+        }
+        let Some((_, pass)) = self.resume.as_ref().filter(|(from, _)| *from == at) else {
+            return Ok(None);
+        };
+        let mut source = QuotedSource::new(self.origin.as_ref(), Arc::clone(&self.live), at);
+        source.pass = Some(pass.clone());
+        Ok(Some(Box::new(source)))
+    }
+
+    fn notes(&self) -> Option<&Notes> {
+        Some(&self.notes)
+    }
 }
 
 /// The checks and hashes a send needs over its quoted requests, gathered in one pass so a
 /// saved prefix is read once for all of them.
 pub(super) struct Audit {
+    contract: String,
     quotes: Result<(), SecurityError>,
-    calls: Result<CallLedger, GatewayError>,
+    calls: Result<Arc<CallLedger>, GatewayError>,
     hash: Result<RequestHash, GatewayError>,
     len: usize,
     epoch: u64,
@@ -552,15 +669,48 @@ pub(super) struct Audit {
     replayed: Option<(String, ModelRequest)>,
 }
 
+/// An [`Audit`] that has found nothing wrong so far.
+struct AuditState {
+    contract: String,
+    epoch: u64,
+    calls: Arc<CallLedger>,
+    hash: RequestHash,
+    len: usize,
+}
+
 impl Audit {
+    /// Whether `state` was built for the same hash. A resumed branch's reply has to be
+    /// found in the history itself, so that audit reads everything.
+    fn continues(&self, state: &AuditState) -> bool {
+        self.resumed.is_none() && self.epoch == state.epoch && self.contract == state.contract
+    }
+
+    fn resume(&mut self, state: AuditState) {
+        self.calls = Ok(state.calls);
+        self.hash = Ok(state.hash);
+        self.len = state.len;
+    }
+
+    fn state(&self) -> Option<AuditState> {
+        self.quotes.as_ref().ok()?;
+        Some(AuditState {
+            contract: self.contract.clone(),
+            epoch: self.epoch,
+            calls: Arc::clone(self.calls.as_ref().ok()?),
+            hash: self.hash.as_ref().ok()?.clone(),
+            len: self.len,
+        })
+    }
+
     pub(super) fn new(
         contract_hash: &str,
         epoch: u64,
         resumed: Option<(usize, AdmittedCall)>,
     ) -> Self {
         Self {
+            contract: contract_hash.to_owned(),
             quotes: Ok(()),
-            calls: Ok(CallLedger::default()),
+            calls: Ok(Arc::default()),
             hash: RequestHash::new(contract_hash, epoch),
             len: 0,
             epoch,
@@ -579,7 +729,11 @@ impl Audit {
         if self.quotes.is_ok() {
             self.quotes = legal_quotes_in(request);
         }
-        if let Err(error) = self.calls.as_mut().map_or(Ok(()), |c| c.push(request)) {
+        if let Err(error) = self
+            .calls
+            .as_mut()
+            .map_or(Ok(()), |c| Arc::make_mut(c).push(request))
+        {
             self.calls = Err(error);
         }
         if let Err(error) = self.hash.as_mut().map_or(Ok(()), |h| h.push(request)) {
@@ -653,129 +807,4 @@ impl SendView<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn prompts(count: usize) -> Vec<ModelRequest> {
-        (0..count)
-            .map(|index| {
-                crate::adapter::user_request(&format!("prompt {index} {}", "x".repeat(64)))
-            })
-            .collect()
-    }
-
-    fn tagged_reply(contract: &str) -> ModelRequest {
-        let mut response = serdes_ai::core::ModelResponse::text("answer");
-        response.vendor_details = Some(serde_json::json!({ "host_render_contract": contract }));
-        let mut request = ModelRequest::new();
-        request
-            .parts
-            .push(ModelRequestPart::ModelResponse(response.into()));
-        request
-    }
-
-    #[test]
-    fn a_shape_keeps_each_distinct_reply_tag_once_and_in_order() {
-        let mut requests = prompts(1);
-        requests.extend(["a", "a", "b", "a"].map(tagged_reply));
-        let mut shape = Shape::of(&requests);
-        let matches = |shape: &Shape, contracts: &[&str]| {
-            let wanted = contracts
-                .iter()
-                .map(|contract| Shape::of(&[tagged_reply(contract)]).tags.remove(0));
-            shape.reply_tags().cloned().eq(wanted)
-        };
-        assert_eq!(shape.tags.len(), 2);
-        assert!(!shape.is_reply(0));
-        assert!(shape.is_reply(4));
-        assert!(matches(&shape, &["a", "a", "b", "a"]));
-        shape.pop();
-        assert!(matches(&shape, &["a", "a", "b"]));
-    }
-
-    fn texts(source: &mut dyn RecordSource) -> Result<Vec<String>, SourceError> {
-        let mut seen = Vec::new();
-        while source.advance()? {
-            seen.push(serde_json::to_string(source.current()).unwrap());
-        }
-        Ok(seen)
-    }
-
-    #[test]
-    fn a_feed_regenerates_the_same_requests_and_stops_at_a_damaged_record() {
-        let (_cwd, store, reserved) = crate::agent::over_limit_tests::recovery_store("feed-damage");
-        use crate::log_fixture::Fixture;
-        store
-            .log()
-            .unwrap()
-            .bind_root_system(&reserved.request, || {
-                crate::adapter::system_request("instructions")
-            })
-            .unwrap();
-        // The third message alone exceeds the 256 KiB cache, so each pass reads it from disk.
-        let mut round = super::super::over_limit_tests::compactable_round();
-        round.assistant = "x".repeat(256 * 1024 + 1);
-        store.publish(&reserved, &[round]).unwrap();
-        let base = store.pin_messages(&reserved).unwrap();
-        let offsets = store
-            .log()
-            .unwrap()
-            .history(&reserved.request)
-            .unwrap()
-            .offsets()
-            .to_vec();
-        assert_eq!(offsets.len(), 3);
-        let mut history = History::saved(base, prompts(2)).unwrap();
-        Arc::make_mut(&mut history.kept).append(&mut history.pending);
-        let feed = history.feed();
-
-        let first = texts(feed.open().unwrap().as_mut()).unwrap();
-        let again = texts(feed.open().unwrap().as_mut()).unwrap();
-        assert_eq!(first.len(), 5);
-        assert_eq!(first, again, "a reissue reads the same pinned view");
-
-        let pack = store.session_dir.with_extension("0001.log");
-        let original = std::fs::read(&pack).unwrap();
-        let damage = |index: usize| {
-            let mut bytes = original.clone();
-            bytes[offsets[index].get() as usize + 28] ^= 0x40;
-            std::fs::write(&pack, bytes).unwrap();
-        };
-        damage(0);
-        let replay = texts(feed.open().unwrap().as_mut()).unwrap();
-        assert_eq!(
-            first, replay,
-            "the pinned message keeps its authenticated bytes"
-        );
-
-        damage(2);
-        // A failed record must not turn into a verified end when the pass is retried.
-        let mut limited = feed.source();
-        assert!(RequestSource::advance(&mut limited).unwrap());
-        assert!(RequestSource::advance(&mut limited).unwrap());
-        for _ in 0..2 {
-            assert!(matches!(
-                RequestSource::advance(&mut limited),
-                Err(StoreError::Corrupt(_))
-            ));
-        }
-
-        let mut source = feed.open().unwrap();
-        let mut released = 0;
-        let failure = loop {
-            match source.advance() {
-                Ok(true) => released += 1,
-                Ok(false) => panic!("a damaged record ended the pass as if it were complete"),
-                Err(error) => break error,
-            }
-        };
-        assert_eq!(
-            released, 2,
-            "nothing at or after the damaged record is yielded"
-        );
-        assert!(
-            source.advance().is_err(),
-            "the source stays failed: {failure}"
-        );
-    }
-}
+mod tests;

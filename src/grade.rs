@@ -819,6 +819,7 @@ fn run_verification(
         env_add,
         timeout: Some(std::time::Duration::from_secs(300)),
         max_output: 64 * 1024,
+        save_overflow: false,
     }) {
         Ok(o) => o,
         Err(e) => return (false, format!("could not run: {e}")),

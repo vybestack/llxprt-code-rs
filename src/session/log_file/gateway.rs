@@ -44,10 +44,10 @@ struct Anchor {
     prefix: InheritedPrefix,
 }
 impl Calls {
-    pub fn admit(
+    pub fn admit<R>(
         &mut self,
         send: &SendIntent,
-        reply: &Reply,
+        reply: &Reply<R>,
         pos: Offset,
         prefix: InheritedPrefix,
     ) {

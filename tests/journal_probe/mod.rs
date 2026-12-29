@@ -271,7 +271,7 @@ pub const DEPTHS: &[usize] = &[1, 40, 80, 161, 310, 640];
 
 pub fn check_files(home: &Path) -> u64 {
     let root = home.join("code-rs-sessions");
-    assert_eq!(llxprt_code_rs::session::STORE_VERSION, 18);
+    assert_eq!(llxprt_code_rs::session::STORE_VERSION, 19);
     let logs = llxprt_code_rs::session::log_file::discover(&root, "journal").unwrap();
     assert!(!logs.is_empty());
     assert!(root.join(".key").is_file());
@@ -491,8 +491,8 @@ fn check_pin(f: &Fixture, sample: &Sample) {
     let cwd = f.workspace.path().canonicalize().unwrap();
     let cwd = cwd.to_str().unwrap();
     for (post, pin) in sample.posts.iter().zip([
-        "538b89b5e38525e7e734538d56f41e905050eceff3ec62ece9bfdc2bc03f419c",
-        "0ad2bb01f3ce94ba9bd760a6cb2d96b0678250ef4c4b5ebbef3955efd55e12f5",
+        "ce5b8cba80dd18000341ef0aaabfc8da863862268c18a7df34df156a0b2e0683",
+        "a1cc211238b220999de6bdad9c4a8e13631a981c2d72a1b20ba0c4d68ef9f0db",
     ]) {
         let text = std::str::from_utf8(post).unwrap();
         assert_eq!(text.matches(cwd).count(), 1);

@@ -51,6 +51,8 @@ fn shell_clamp_disclosure_survives_capped_large_output() {
             let scrubbed = crate::redact::scrub_secrets(&output, &["secret-fixture".into()]);
             assert!(!scrubbed.contains("secret-fixture"), "{scrubbed}");
             assert!(scrubbed.contains(&disclosure), "{scrubbed}");
+            let saved = output.split("saved to ").nth(1).unwrap();
+            std::fs::remove_file(saved.split(';').next().unwrap()).unwrap();
         }
     }
 }

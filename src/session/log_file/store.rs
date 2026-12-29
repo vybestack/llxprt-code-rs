@@ -209,15 +209,25 @@ impl Store {
         Ok(turn)
     }
     pub(super) fn write(&mut self, batch: Batch, sync: bool) -> Result<()> {
+        self.write_after(|_| Ok(()), batch, sync)
+    }
+    /// `lead` appends the records the batch reserved room for, ahead of its own.
+    pub(super) fn write_after(
+        &mut self,
+        lead: impl FnOnce(&mut LogFile) -> Result<()>,
+        batch: Batch,
+        sync: bool,
+    ) -> Result<()> {
         self.log.check_writer()?;
         if self.poisoned {
             return Err(StoreError::Stale);
         }
         // A partial group must be resolved on reopen, never retried here.
         self.poisoned = true;
+        lead(&mut self.log)?;
         for frame in batch.frames {
             self.log
-                .append(frame.back, frame.kind, &frame.body)
+                .append(frame.back, frame.kind, frame.body)
                 .map_err(StoreError::AppendDurabilityUnknown)?;
         }
         if sync {
@@ -264,6 +274,12 @@ impl Batch {
         });
         self.back = Some(offset);
         Ok(offset)
+    }
+    /// Leaves room for a frame the caller writes itself.
+    pub fn reserve(&mut self, body: usize) -> Result<()> {
+        self.back = Some(Offset::new(self.next)?);
+        self.next += (body + OVERHEAD) as u64;
+        Ok(())
     }
     pub fn check_budget(&self, start: Offset) -> Result<()> {
         // Even a crash during the close must leave the preceding Head in scan range.

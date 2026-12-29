@@ -47,7 +47,7 @@ fn script(store: &SessionStore, cwd: &Path, synced: impl Fn(u8)) -> Result<(), S
     store.admit_reply(
         &r,
         &id,
-        &reply("Counting", vec![call.clone()]),
+        &mut reply("Counting", vec![call.clone()]),
         vec![intent],
     )?;
     synced(2);
@@ -69,7 +69,7 @@ fn script(store: &SessionStore, cwd: &Path, synced: impl Fn(u8)) -> Result<(), S
     synced(3);
     let id = store.send(&r)?;
     synced(4);
-    store.admit_reply(&r, &id, &reply("done", vec![]), vec![])?;
+    store.admit_reply(&r, &id, &mut reply("done", vec![]), vec![])?;
     store.finalize(&r, "done", &Default::default())?;
     synced(5);
     Ok(())
@@ -113,7 +113,7 @@ fn writer(limit: u64) -> ! {
     while pos < limit {
         let frame = source.read_at(Offset::new(pos).unwrap()).unwrap();
         let end = pos + 52 + frame.body.len() as u64;
-        let result = log.append(frame.back, frame.kind, &frame.body);
+        let result = log.append(frame.back, frame.kind, frame.body.as_slice());
         if end > limit {
             assert!(
                 matches!(result, Err(log_file::LogError::Io(ref e)) if e.raw_os_error() == Some(libc::EFBIG)),

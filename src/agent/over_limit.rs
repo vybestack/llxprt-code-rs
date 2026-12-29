@@ -4,14 +4,11 @@ mod diagnostics;
 
 use diagnostics::over_limit_message;
 
-/// Replace this turn's earlier results and its newest read with their stored projections.
-fn use_stored_results(
-    requests: &mut [serdes_ai::core::ModelRequest],
-    rounds: &[crate::session::RoundRecord],
-) -> bool {
-    use serdes_ai::core::ModelRequestPart;
-    let mut changed = false;
-    let calls: std::collections::HashMap<_, _> = rounds
+type StoredCalls<'a> = std::collections::HashMap<&'a str, &'a crate::session::ToolCallRecord>;
+
+/// This turn's earlier calls and its newest read, by call id.
+pub(super) fn stored_calls(rounds: &[RoundRecord]) -> StoredCalls<'_> {
+    rounds
         .iter()
         .enumerate()
         .flat_map(|(index, round)| {
@@ -20,16 +17,27 @@ fn use_stored_results(
                 .iter()
                 .filter(move |call| index + 1 < rounds.len() || call.name == "read_file")
         })
-        .filter(|call| call.result.len() < call.result_live.len())
         .map(|call| (call.id.as_str(), call))
-        .collect();
-    for part in requests.iter_mut().flat_map(|request| &mut request.parts) {
+        .collect()
+}
+
+/// Replace the results of `calls` in `request` with their stored projections.
+pub(super) fn use_stored_results(
+    request: &mut serdes_ai::core::ModelRequest,
+    calls: &StoredCalls<'_>,
+) -> bool {
+    use serdes_ai::core::ModelRequestPart;
+    let mut changed = false;
+    for part in &mut request.parts {
         let ModelRequestPart::ToolReturn(result) = part else {
             continue;
         };
         let Some(call) = result.tool_call_id.as_deref().and_then(|id| calls.get(id)) else {
             continue;
         };
+        if text_len(&result.content).is_none_or(|sent| call.result.len() >= sent) {
+            continue;
+        }
         let replacement = if call.ok {
             serdes_ai::core::ToolReturnPart::success(&call.name, &call.result).content
         } else {
@@ -43,20 +51,24 @@ fn use_stored_results(
     changed
 }
 
-/// Locate this turn's prompt in the actual resumed request projection.
-fn current_prompt_start(requests: &[serdes_ai::core::ModelRequest], prompt: &str) -> usize {
-    requests
-        .iter()
-        .rposition(|request| {
-            request.parts.iter().any(|part| {
-                if let serdes_ai::core::ModelRequestPart::UserPrompt(p) = part {
-                    p.content.as_text() == Some(prompt)
-                } else {
-                    false
-                }
-            })
-        })
-        .map_or(0, |index| index + 1)
+fn text_len(content: &serdes_ai::core::messages::ToolReturnContent) -> Option<usize> {
+    use serdes_ai::core::messages::ToolReturnContent;
+    match content {
+        ToolReturnContent::Text { content } => Some(content.len()),
+        ToolReturnContent::Error { error } => Some(error.message.len()),
+        _ => None,
+    }
+}
+
+/// Whether `request` carries `prompt`, which marks where the current turn starts.
+pub(super) fn is_prompt(request: &serdes_ai::core::ModelRequest, prompt: &str) -> bool {
+    request.parts.iter().any(|part| {
+        if let serdes_ai::core::ModelRequestPart::UserPrompt(p) = part {
+            p.content.as_text() == Some(prompt)
+        } else {
+            false
+        }
+    })
 }
 
 /// Total estimated bytes including serialized tool schemas.
@@ -131,12 +143,8 @@ impl super::Turn<'_> {
         let original = history.shape().total_bytes(&tools);
         self.pressure(store, reserved, &mut history, &[], &tools)?;
         if history.over_budget(&tools, self.context_limit) {
-            let message = over_limit_message(
-                original,
-                history.requests().map_err(AgentError::from_store)?,
-                &tools,
-                self.context_limit,
-            );
+            let message = over_limit_message(original, &history, &tools, self.context_limit)
+                .map_err(AgentError::from_store)?;
             return Err(self.dead(store, reserved, "context-limit", &message, &[]));
         }
         Ok(history)
@@ -219,19 +227,17 @@ impl super::Turn<'_> {
     /// A single newest read that does not fit on its own is replaced by its stored handle.
     pub(super) fn shorten_latest_read(
         &self,
-        candidate: &mut [serdes_ai::core::ModelRequest],
+        seed: &mut super::compression::Seed<'_>,
         rounds: &[RoundRecord],
-        prompt: &str,
         tools: &[crate::tools::ToolSpec],
-    ) -> bool {
+    ) -> Result<bool, crate::session::StoreError> {
         if !self.backend.supports_context_handles()
             || rounds.last().is_none_or(|round| round.calls.len() != 1)
-            || !crate::agent::round_budget_exceeded(candidate, tools, self.context_limit)
+            || seed.total_bytes(tools) <= super::materialization_budget(self.context_limit)
         {
-            return false;
+            return Ok(false);
         }
-        let current = current_prompt_start(candidate, prompt);
-        use_stored_results(&mut candidate[current..], rounds)
+        seed.use_stored_results(rounds)
     }
 
     pub(super) fn bound_unchanged_dead(
@@ -281,12 +287,8 @@ impl super::Turn<'_> {
         let original = requests.shape().total_bytes(tools);
         self.pressure(store, reserved, requests, rounds, tools)?;
         if requests.over_budget(tools, self.context_limit) {
-            let message = over_limit_message(
-                original,
-                requests.requests().map_err(AgentError::from_store)?,
-                tools,
-                self.context_limit,
-            );
+            let message = over_limit_message(original, requests, tools, self.context_limit)
+                .map_err(AgentError::from_store)?;
             return Err(self.dead(store, reserved, "context-limit", &message, rounds));
         }
         Ok(())

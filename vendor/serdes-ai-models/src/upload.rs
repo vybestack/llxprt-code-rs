@@ -142,7 +142,7 @@ pub struct BodyWriter {
 /// Check cancellation at the same boundary even when no chunk is queued yet.
 mod records {
     use super::*;
-    use crate::history::{RecordFeed, RecordSource, SourceError};
+    use crate::history::{Notes, RecordFeed, RecordSource, SourceError};
     struct Feed(Arc<dyn RecordFeed>, Arc<Shared>);
     struct Pass(Box<dyn RecordSource>, Arc<Shared>);
 
@@ -155,6 +155,15 @@ mod records {
     impl RecordFeed for Feed {
         fn open(&self) -> Result<Box<dyn RecordSource>, SourceError> {
             Ok(Box::new(Pass(self.0.open()?, Arc::clone(&self.1))))
+        }
+        fn open_at(&self, at: usize) -> Result<Option<Box<dyn RecordSource>>, SourceError> {
+            Ok(match self.0.open_at(at)? {
+                Some(source) => Some(Box::new(Pass(source, Arc::clone(&self.1)))),
+                None => None,
+            })
+        }
+        fn notes(&self) -> Option<&Notes> {
+            self.0.notes()
         }
     }
     impl RecordSource for Pass {

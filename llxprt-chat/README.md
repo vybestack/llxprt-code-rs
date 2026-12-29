@@ -211,7 +211,7 @@ was replaced, use **New chat** instead. List saved IDs with:
 ui '{"v":1,"id":"s1","op":"sessions.list","limit":50}'
 ```
 
-This build reads and writes **session format 18** only. Earlier sessions are
+This build reads and writes **session format 19** only. Earlier sessions are
 refused and there is no migration. See
 [session storage](../docs/session-storage.md).
 

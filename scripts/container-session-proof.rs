@@ -87,10 +87,9 @@ fn old_local_replays_and_guest_is_not_a_local_session() {
     );
     assert_eq!(
         run(&candidate, &root, &versions, 0),
-        json!({"session_state_versions": [18]})
+        json!({"session_state_versions": [19]})
     );
     assert!(matches!(STORE_VERSION, 17 | 18));
-    let same_format = STORE_VERSION == 18;
 
     let replay_args = [
         "--profile",
@@ -107,24 +106,17 @@ fn old_local_replays_and_guest_is_not_a_local_session() {
     assert_eq!(replay["summary"], "saved");
     assert_eq!(replay["session_state_version"], STORE_VERSION);
 
-    if same_format {
-        let replay = run(&candidate, &root, &replay_args, 0);
-        assert_eq!(replay["replayed"], true);
-        assert_eq!(replay["summary"], "saved");
-        assert_eq!(replay["session_state_version"], STORE_VERSION);
-    } else {
-        let declined = run(&candidate, &root, &replay_args, 4);
-        assert_eq!(declined["status"], "error");
-        assert_eq!(declined["session_state_version"], STORE_VERSION);
-        assert!(declined["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("No files were changed"));
-        assert_eq!(tree(&root), before);
-        let replay = run(old, &root, &replay_args, 0);
-        assert_eq!(replay["replayed"], true);
-        assert_eq!(replay["summary"], "saved");
-    }
+    let declined = run(&candidate, &root, &replay_args, 4);
+    assert_eq!(declined["status"], "error");
+    assert_eq!(declined["session_state_version"], STORE_VERSION);
+    assert!(declined["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("No files were changed"));
+    assert_eq!(tree(&root), before);
+    let replay = run(old, &root, &replay_args, 0);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["summary"], "saved");
     assert_eq!(tree(&root), before);
 
     // Absent runtime identity: fail after reservation but before any provider call.
@@ -154,22 +146,5 @@ fn old_local_replays_and_guest_is_not_a_local_session() {
         run(&candidate, &root, &args, 4)["error"]["code"],
         "container-mismatch"
     );
-    if !same_format {
-        assert_eq!(tree(&root), before);
-        return;
-    }
-    for name in ["local", "guest"] {
-        let transcript = run(
-            &candidate,
-            &root,
-            &["transcript", "--session", name, "--json"],
-            0,
-        );
-        assert_eq!(transcript["turns"][0]["prompt"], "hello");
-        assert_eq!(
-            run(&candidate, &root, &["verify", "--session", name], 0)["status"],
-            "ok"
-        );
-    }
     assert_eq!(tree(&root), before);
 }

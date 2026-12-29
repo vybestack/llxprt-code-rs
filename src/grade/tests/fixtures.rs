@@ -201,6 +201,7 @@ fn nested_cargo_diagnostics_include_bounded_stream_tails_and_failure_metadata() 
         stdout_truncated: true,
         stderr_truncated: false,
         combined_truncated: true,
+        saved: None,
     };
     let text = cargo_fixture::diagnostic(Path::new("fixture/consumer"), &outcome);
     for expected in [

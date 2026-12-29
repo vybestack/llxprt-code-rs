@@ -10,7 +10,7 @@
 //! - Different output format with `ResponseOutputItem` variants
 
 use crate::error::ModelError;
-use crate::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
+use crate::history::{scan, RecordFeed, RecordSource, SharedHistory, SourceError};
 use crate::model::{Model, ModelRequestParameters, StreamedResponse};
 use crate::profile::{openai_o1_profile, ModelProfile};
 use crate::upload::{self, Upload};
@@ -609,47 +609,10 @@ pub enum ResponseOutputItem {
         arguments: String,
         status: Option<String>,
     },
-    /// Function tool call output.
-    #[serde(rename = "function_call_output")]
-    FunctionCallOutput { call_id: String, output: String },
-    /// Web search tool call.
-    #[serde(rename = "web_search_call")]
-    WebSearchCall { id: String, status: Option<String> },
-    /// Code interpreter tool call.
-    #[serde(rename = "code_interpreter_call")]
-    CodeInterpreterCall {
-        id: String,
-        code: Option<String>,
-        #[serde(default)]
-        results: Vec<CodeInterpreterResult>,
-        status: Option<String>,
-    },
-    /// File search tool call.
-    #[serde(rename = "file_search_call")]
-    FileSearchCall {
-        id: String,
-        #[serde(default)]
-        results: Vec<FileSearchResult>,
-        status: Option<String>,
-    },
-    /// Image generation tool call.
-    #[serde(rename = "image_generation_call")]
-    ImageGenerationCall {
-        id: String,
-        result: Option<ImageGenerationResult>,
-        status: Option<String>,
-    },
-    /// MCP tool call.
-    #[serde(rename = "mcp_call")]
-    McpCall {
-        id: String,
-        server_label: String,
-        tool_name: String,
-        arguments: String,
-        output: Option<String>,
-        error: Option<String>,
-        status: Option<String>,
-    },
+    /// Any other item, such as a hosted tool call. The client rejects these, so their
+    /// fields are not parsed.
+    #[serde(other)]
+    Unsupported,
 }
 
 /// Reasoning summary item.
@@ -678,37 +641,6 @@ pub enum MessageContentItem {
     },
     #[serde(rename = "refusal")]
     Refusal { refusal: String },
-}
-
-/// Code interpreter result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-#[allow(missing_docs)]
-pub enum CodeInterpreterResult {
-    #[serde(rename = "logs")]
-    Logs { logs: String },
-    #[serde(rename = "image")]
-    Image { image_url: String },
-    #[serde(rename = "file")]
-    File { file_id: String, filename: String },
-}
-
-/// File search result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs)]
-pub struct FileSearchResult {
-    pub file_id: String,
-    pub filename: String,
-    pub score: Option<f64>,
-    pub text: Option<String>,
-}
-
-/// Image generation result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs)]
-pub struct ImageGenerationResult {
-    pub image: Option<String>, // base64 or URL
-    pub revised_prompt: Option<String>,
 }
 
 /// Token usage for Responses API.
@@ -776,6 +708,14 @@ impl std::fmt::Debug for OpenAIResponsesModel {
             .field("api_key", &"[redacted]")
             .finish_non_exhaustive()
     }
+}
+
+/// What validating the requests of a history has found so far.
+#[derive(Clone, Default)]
+struct Transcript {
+    instructions: Option<String>,
+    calls: BTreeSet<String>,
+    completed: BTreeSet<String>,
 }
 
 impl OpenAIResponsesModel {
@@ -872,77 +812,74 @@ impl OpenAIResponsesModel {
         }
     }
 
-    fn validate_history(messages: &mut dyn RecordSource) -> Result<Option<String>, ModelError> {
-        let mut instructions = None;
-        let mut calls = BTreeSet::new();
-        let mut completed = BTreeSet::new();
-        while messages.advance()? {
-            for part in &messages.current().parts {
-                match part {
-                    ModelRequestPart::SystemPrompt(system) => {
-                        instructions = Some(system.content.clone())
-                    }
-                    ModelRequestPart::UserPrompt(user) => {
-                        if let UserContent::Parts(parts) = &user.content {
-                            if parts.iter().any(|part| {
-                                !matches!(
-                                    part,
-                                    UserContentPart::Text { .. } | UserContentPart::Image { .. }
-                                )
-                            }) {
-                                return Err(ModelError::api(
-                                    "unsupported user content in Responses request",
-                                ));
-                            }
-                        }
-                    }
-                    ModelRequestPart::ToolReturn(ret) => {
-                        let id = required_call_id(ret.tool_call_id.as_deref())?;
-                        if !calls.contains(id) {
+    fn validate_request(
+        transcript: &mut Transcript,
+        request: &ModelRequest,
+    ) -> Result<(), ModelError> {
+        for part in &request.parts {
+            match part {
+                ModelRequestPart::SystemPrompt(system) => {
+                    transcript.instructions = Some(system.content.clone())
+                }
+                ModelRequestPart::UserPrompt(user) => {
+                    if let UserContent::Parts(parts) = &user.content {
+                        if parts.iter().any(|part| {
+                            !matches!(
+                                part,
+                                UserContentPart::Text { .. } | UserContentPart::Image { .. }
+                            )
+                        }) {
                             return Err(ModelError::api(
-                                "tool output does not match a prior function call",
+                                "unsupported user content in Responses request",
                             ));
                         }
-                        if !completed.insert(id.to_owned()) {
-                            return Err(ModelError::api("duplicate function call output"));
-                        }
                     }
-                    ModelRequestPart::RetryPrompt(_) => {}
-                    ModelRequestPart::BuiltinToolReturn(_) => {
+                }
+                ModelRequestPart::ToolReturn(ret) => {
+                    let id = required_call_id(ret.tool_call_id.as_deref())?;
+                    if !transcript.calls.contains(id) {
                         return Err(ModelError::api(
-                            "built-in tool output is unsupported by this Responses transport",
+                            "tool output does not match a prior function call",
                         ));
                     }
-                    ModelRequestPart::ModelResponse(response) => {
-                        for part in &response.parts {
-                            match part {
-                                ModelResponsePart::Text(_) => {}
-                                ModelResponsePart::ToolCall(call) => {
-                                    let id = required_call_id(call.tool_call_id.as_deref())?;
-                                    if !calls.insert(id.to_owned()) {
-                                        return Err(ModelError::api(
-                                            "duplicate function call identifier",
-                                        ));
-                                    }
-                                }
-                                ModelResponsePart::Thinking(thinking) => {
-                                    reasoning_item(thinking).ok_or_else(|| {
-                                        ModelError::api("missing original Responses reasoning item")
-                                    })?;
-                                }
-                                ModelResponsePart::File(_)
-                                | ModelResponsePart::BuiltinToolCall(_) => {
+                    if !transcript.completed.insert(id.to_owned()) {
+                        return Err(ModelError::api("duplicate function call output"));
+                    }
+                }
+                ModelRequestPart::RetryPrompt(_) => {}
+                ModelRequestPart::BuiltinToolReturn(_) => {
+                    return Err(ModelError::api(
+                        "built-in tool output is unsupported by this Responses transport",
+                    ));
+                }
+                ModelRequestPart::ModelResponse(response) => {
+                    for part in &response.parts {
+                        match part {
+                            ModelResponsePart::Text(_) => {}
+                            ModelResponsePart::ToolCall(call) => {
+                                let id = required_call_id(call.tool_call_id.as_deref())?;
+                                if !transcript.calls.insert(id.to_owned()) {
                                     return Err(ModelError::api(
-                                        "unsupported assistant output in Responses transcript",
+                                        "duplicate function call identifier",
                                     ));
                                 }
+                            }
+                            ModelResponsePart::Thinking(thinking) => {
+                                reasoning_item(thinking).ok_or_else(|| {
+                                    ModelError::api("missing original Responses reasoning item")
+                                })?;
+                            }
+                            ModelResponsePart::File(_) | ModelResponsePart::BuiltinToolCall(_) => {
+                                return Err(ModelError::api(
+                                    "unsupported assistant output in Responses transcript",
+                                ));
                             }
                         }
                     }
                 }
             }
         }
-        Ok(instructions)
+        Ok(())
     }
 
     fn convert_content_part(part: &UserContentPart) -> ResponseInputPart {
@@ -994,7 +931,7 @@ impl OpenAIResponsesModel {
         params: &ModelRequestParameters,
         stream: bool,
     ) -> Result<ResponsesApiRequest<ResponsesInputs>, ModelError> {
-        let instructions = Self::validate_history(messages.open()?.as_mut())?;
+        let transcript = scan(messages, Self::validate_request)?;
         let input = ResponsesInputs {
             source: RefCell::new(messages.open()?),
             failure: RefCell::default(),
@@ -1026,7 +963,7 @@ impl OpenAIResponsesModel {
             include: vec!["reasoning.encrypted_content".into()],
             model: self.model_name.clone(),
             input,
-            instructions,
+            instructions: transcript.instructions.clone(),
             tools,
             reasoning,
             max_output_tokens: settings.max_tokens,
@@ -1169,12 +1106,7 @@ impl OpenAIResponsesModel {
                             .with_tool_call_id(call_id),
                     ));
                 }
-                ResponseOutputItem::WebSearchCall { .. }
-                | ResponseOutputItem::CodeInterpreterCall { .. }
-                | ResponseOutputItem::FileSearchCall { .. }
-                | ResponseOutputItem::ImageGenerationCall { .. }
-                | ResponseOutputItem::McpCall { .. }
-                | ResponseOutputItem::FunctionCallOutput { .. } => {
+                ResponseOutputItem::Unsupported => {
                     return Err(ModelError::api(
                         "provider returned an unsupported output item",
                     ));
@@ -1693,6 +1625,45 @@ mod tests {
                 if call.args == ToolCallArgs::String("<not-json>".to_string())
         ));
         assert_eq!(result.finish_reason, Some(FinishReason::ToolCall));
+    }
+
+    #[test]
+    fn unsupported_output_items_are_rejected() {
+        for item in [
+            serde_json::json!({"type": "function_call_output", "call_id": "c", "output": "o"}),
+            serde_json::json!({"type": "web_search_call", "id": "i", "status": "completed"}),
+            serde_json::json!({"type": "code_interpreter_call", "id": "i", "code": "1",
+                "results": [{"type": "logs", "logs": "1"}], "status": "completed"}),
+            serde_json::json!({"type": "file_search_call", "id": "i", "results": [],
+                "status": "completed"}),
+            serde_json::json!({"type": "image_generation_call", "id": "i",
+                "result": {"image": "x"}, "status": "completed"}),
+            serde_json::json!({"type": "mcp_call", "id": "i", "server_label": "s",
+                "tool_name": "t", "arguments": "{}", "status": "completed"}),
+        ] {
+            let response: ResponsesApiResponse = serde_json::from_value(serde_json::json!({
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1,
+                "model": "o3-mini",
+                "output": [
+                    {"type": "message", "id": "msg_1", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "done"}],
+                        "status": "completed"},
+                    item
+                ],
+                "status": "completed"
+            }))
+            .unwrap();
+            let error = OpenAIResponsesModel::new("o3-mini", "key")
+                .process_response(response)
+                .unwrap_err();
+            assert!(
+                matches!(&error, ModelError::Api { message, .. }
+                    if message == "provider returned an unsupported output item"),
+                "{item}: {error:?}"
+            );
+        }
     }
 
     #[test]

@@ -27,8 +27,10 @@ impl super::Turn<'_> {
         attempt
             .requests
             .push(self.admitted_message.take().expect("admitted tool reply"));
+        // The calls can run for a long time, and the reply is already saved.
+        drop(current);
         if self.tools_disabled {
-            self.refuse_disabled_round(store, reserved, attempt, current, &calls)?;
+            self.refuse_disabled_round(store, reserved, attempt, &calls)?;
             return Ok(false);
         }
         // Enforce the tool-call budget by executing only what fits: the model
@@ -39,12 +41,7 @@ impl super::Turn<'_> {
         if truncated {
             attempt.budget_exhausted = true;
         }
-        let mut round = RoundRecord {
-            thinking: current.thinking,
-            continuation: current.continuation,
-            assistant: current.text,
-            calls: Vec::new(),
-        };
+        let mut round = RoundRecord::saved_reply();
         let context = ToolExecutionContext {
             config,
             store,
@@ -79,15 +76,9 @@ impl super::Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
         attempt: &mut AttemptState,
-        current: crate::adapter::LlmResult,
         calls: &[ToolCall],
     ) -> Result<(), AgentError> {
-        let mut round = RoundRecord {
-            thinking: current.thinking,
-            continuation: current.continuation,
-            assistant: current.text,
-            calls: Vec::new(),
-        };
+        let mut round = RoundRecord::saved_reply();
         for call in calls {
             self.observations
                 .borrow_mut()
@@ -353,7 +344,7 @@ mod tests {
         use crate::log_fixture::Fixture;
         let mut reply = fixture_reply();
         reply.calls = vec![write.clone()];
-        store.admit(reserved, &reply).unwrap();
+        store.admit(reserved, &mut reply).unwrap();
     }
     fn fixture_attempt() -> AttemptState {
         AttemptState {

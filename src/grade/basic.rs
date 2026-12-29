@@ -71,6 +71,7 @@ pub(super) fn run_python_probe(ws: &crate::tools::WorkspaceCap, code: &str) -> b
         env_add: Vec::new(),
         timeout: Some(Duration::from_secs(120)),
         max_output: 64 * 1024,
+        save_overflow: false,
     }) {
         Ok(o) => o,
         Err(_) => return false,

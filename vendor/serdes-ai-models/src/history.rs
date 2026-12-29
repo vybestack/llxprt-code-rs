@@ -5,6 +5,7 @@
 //! until it exits. The host takes the history back with [`SharedHistory::into_vec`], which
 //! waits for every lease, so the vector is never reused while a producer can still read it.
 use serdes_ai_core::ModelRequest;
+use std::any::Any;
 use std::ops::Deref;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -103,6 +104,65 @@ pub trait RecordSource: Send {
 pub trait RecordFeed: Send + Sync {
     /// Start a pass at the first request.
     fn open(&self) -> Result<Box<dyn RecordSource>, SourceError>;
+
+    /// Start a pass after the first `at` requests without reading them, when the feed can.
+    fn open_at(&self, _at: usize) -> Result<Option<Box<dyn RecordSource>>, SourceError> {
+        Ok(None)
+    }
+
+    /// Start a pass after the first `skip` requests, reading past them if it has to. A
+    /// shorter history gives a source at its end.
+    fn open_from(&self, skip: usize) -> Result<Box<dyn RecordSource>, SourceError> {
+        if let Some(source) = self.open_at(skip)? {
+            return Ok(source);
+        }
+        let mut source = self.open()?;
+        for _ in 0..skip {
+            if !source.advance()? {
+                break;
+            }
+        }
+        Ok(source)
+    }
+
+    /// Where a provider's scan stopped on an earlier send. Feeds share notes only when
+    /// each one extends the requests of the one before it.
+    fn notes(&self) -> Option<&Notes> {
+        None
+    }
+}
+
+/// What a provider's scan learned from the first requests of a history, and how many it
+/// read. Scans keep counts, ids and instructions here, not messages.
+#[derive(Default)]
+pub struct Notes(Mutex<Option<(usize, Arc<dyn Any + Send + Sync>)>>);
+
+/// Fold every request of `feed` into a `T`, continuing from the feed's notes when an
+/// earlier send left some. After a failed scan the next one starts over.
+pub fn scan<T, E>(
+    feed: &dyn RecordFeed,
+    mut push: impl FnMut(&mut T, &ModelRequest) -> Result<(), E>,
+) -> Result<Arc<T>, E>
+where
+    T: Clone + Default + Send + Sync + 'static,
+    E: From<SourceError>,
+{
+    let earlier = feed
+        .notes()
+        .and_then(|notes| notes.0.lock().expect("notes mutex").take());
+    let (mut len, mut state) = earlier
+        .and_then(|(len, state)| Some((len, state.downcast::<T>().ok()?)))
+        .unwrap_or_default();
+    let mut source = feed.open_from(len)?;
+    while source.advance()? {
+        push(Arc::make_mut(&mut state), source.current())?;
+        len += 1;
+    }
+    if let Some(notes) = feed.notes() {
+        let state: Arc<dyn Any + Send + Sync> = state.clone();
+        *notes.0.lock().expect("notes mutex") = Some((len, state));
+    }
+    Ok(state)
 }
 
 impl Clone for HistoryLease {

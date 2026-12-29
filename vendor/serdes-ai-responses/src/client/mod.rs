@@ -8,7 +8,6 @@
 mod assembler;
 mod lifecycle;
 mod sse;
-mod sse_json;
 
 use crate::convert::{
     emit_request, tool_choice_to_wire, tool_to_wire, validate_user_part, WireInputs,
@@ -24,7 +23,7 @@ use serde::{Serialize, Serializer};
 use serdes_ai_core::messages::{ModelRequest, ModelRequestPart, ModelResponseStreamEvent};
 use serdes_ai_core::FinishReason;
 use serdes_ai_core::{ModelResponse, ModelSettings, RequestUsage};
-use serdes_ai_models::history::{HistoryLease, RecordFeed, RecordSource, SharedHistory};
+use serdes_ai_models::history::{scan, HistoryLease, RecordFeed, RecordSource, SharedHistory};
 use serdes_ai_models::model::{Model, ModelRequestParameters, StreamedResponse};
 use serdes_ai_models::profile::{openai_gpt4o_profile, ModelProfile};
 use serdes_ai_models::upload::{self, Canceller, Upload};
@@ -485,11 +484,9 @@ fn reply_in_history(
     sent: usize,
     previous: &PreviousResponse,
 ) -> Result<bool, ModelError> {
-    let mut source = feed.open().map_err(history_error)?;
-    for _ in 0..=sent {
-        if !source.advance().map_err(history_error)? {
-            return Ok(false);
-        }
+    let mut source = feed.open_from(sent).map_err(history_error)?;
+    if !source.advance().map_err(history_error)? {
+        return Ok(false);
     }
     let request = source.current();
     Ok(is_assistant_echo(request)
@@ -1154,17 +1151,17 @@ impl RecordState {
         self.failure.replace(Some(error));
         message
     }
+}
 
-    fn add_instructions(&self, request: &ModelRequest) {
-        let mut instructions = self.instructions.borrow_mut();
-        for prompt in request.system_prompts() {
-            if let Some(text) = instructions.as_mut() {
-                text.push_str("\n\n");
-            }
-            instructions
-                .get_or_insert_with(String::new)
-                .push_str(&prompt.content);
+/// Join the system prompts of `request` to the instructions of the requests before it.
+fn add_instructions(instructions: &mut Option<String>, request: &ModelRequest) {
+    for prompt in request.system_prompts() {
+        if let Some(text) = instructions.as_mut() {
+            text.push_str("\n\n");
         }
+        instructions
+            .get_or_insert_with(String::new)
+            .push_str(&prompt.content);
     }
 }
 
@@ -1191,7 +1188,7 @@ impl Serialize for RecordInputs<'_> {
             let request = source.current();
             count += 1;
             if self.collect_instructions {
-                self.state.add_instructions(request);
+                add_instructions(&mut self.state.instructions.borrow_mut(), request);
             }
             if count <= self.skip {
                 continue;
@@ -1227,11 +1224,8 @@ fn history_error(error: impl std::fmt::Display) -> ModelError {
 /// One pass over the records before any connection: the instructions the request carries and
 /// the input checks `WireInputs::new` makes for a slice.
 fn records_preflight(feed: &dyn RecordFeed) -> Result<Option<String>, ModelError> {
-    let mut source = feed.open().map_err(history_error)?;
-    let mut system = Vec::new();
-    while source.advance().map_err(history_error)? {
-        let request = source.current();
-        system.extend(request.system_prompts().map(|part| part.content.clone()));
+    let instructions = scan(feed, |instructions: &mut Option<String>, request| {
+        add_instructions(instructions, request);
         for prompt in request.user_prompts() {
             if let serdes_ai_core::messages::UserContent::Parts(parts) = &prompt.content {
                 for part in parts {
@@ -1239,8 +1233,9 @@ fn records_preflight(feed: &dyn RecordFeed) -> Result<Option<String>, ModelError
                 }
             }
         }
-    }
-    Ok((!system.is_empty()).then(|| system.join("\n\n")))
+        Ok::<_, ModelError>(())
+    })?;
+    Ok(instructions.as_ref().clone())
 }
 
 /// Validate `messages` and select the request for one HTTP attempt. Conversion happens

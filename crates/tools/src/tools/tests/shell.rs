@@ -209,3 +209,69 @@ fn shell_omitted_timeout_enforces_default_and_cleans_up_group() {
         "default timeout must clean up descendants"
     );
 }
+
+fn overflow_config(dir: &std::path::Path) -> ToolConfig {
+    ToolConfig {
+        ws: WorkspaceCap::open(dir).unwrap(),
+        max_output_bytes: 16 * 1024,
+        digest_size_floor: crate::limits::DEFAULT_DIGEST_SIZE_FLOOR,
+        shell: ShellConfig {
+            timeouts: ShellTimeoutPolicy {
+                default: Some(Duration::from_secs(60)),
+                maximum: Some(Duration::from_secs(60)),
+            },
+            max_shell_output: 2048,
+            allow_shell: true,
+            guest_env: Vec::new(),
+        },
+    }
+}
+
+/// Output past the cap is saved whole, and the bounded result names the file.
+#[test]
+fn shell_overflow_is_saved_and_named_on_success_and_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let config = overflow_config(d.path());
+    for (exit, expected_ok) in [(0, true), (3, false)] {
+        let command = format!("seq 1 5000; exit {exit}");
+        let (ok, output) = execute_tool(
+            d.path(),
+            "run_shell_command",
+            json!({"command": command}),
+            &config,
+        );
+        assert_eq!(ok, expected_ok, "{output}");
+        assert!(output.len() <= 2048, "{}", output.len());
+        let path = output
+            .split("saved to ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap_or_else(|| panic!("no saved path: {output}"));
+        let saved = std::fs::read_to_string(path).unwrap();
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::remove_file(path).unwrap();
+        let whole: String = (1..=5000).map(|line| format!("{line}\n")).collect();
+        assert_eq!(saved, whole);
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(
+            output.contains(&format!("all {} bytes", whole.len())),
+            "{output}"
+        );
+    }
+}
+
+/// Output that fits is returned unchanged, with no file and no notice.
+#[test]
+fn shell_output_within_the_cap_is_not_saved() {
+    let d = tempfile::tempdir().unwrap();
+    let (ok, output) = execute_tool(
+        d.path(),
+        "run_shell_command",
+        json!({"command": "seq 1 100"}),
+        &overflow_config(d.path()),
+    );
+    assert!(ok, "{output}");
+    let whole: String = (1..=100).map(|line| format!("{line}\n")).collect();
+    assert_eq!(output, whole.trim_end());
+}

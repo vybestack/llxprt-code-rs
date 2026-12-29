@@ -400,6 +400,10 @@ fn assert_codex_request_history(requests: &[CapturedRequest]) {
     assert_replayed_reasoning(&restarted, 0);
     assert_replayed_reasoning(&restarted, 1);
     let restarted_input = restarted["input"].as_array().unwrap();
+    assert!(
+        restarted_input.starts_with(followup_input),
+        "a restart resends the earlier turn exactly as it was first sent"
+    );
     let replayed_output = restarted_input
         .iter()
         .any(|item| item["type"] == "function_call_output" && item["call_id"] == "wire-call-0");

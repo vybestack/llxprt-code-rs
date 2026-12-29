@@ -988,7 +988,7 @@ fn later_round_context_overflow_stops_before_next_call() {
         calls: vec![ToolCall {
             id: "c0".into(),
             name: "read_file".into(),
-            args_json: r#"{"path":"big.txt"}"#.into(),
+            args_json: r#"{"path":"big.txt","max_output_bytes":2097152}"#.into(),
         }],
         finish_reason: Some(FinishReason::ToolCall),
     };
@@ -1954,7 +1954,8 @@ fn oversized_search_output_is_bounded_before_retention() {
         calls: vec![ToolCall {
             id: "search-1".into(),
             name: "search_file_content".into(),
-            args_json: r#"{"pattern":"needle","max_results":2000}"#.into(),
+            args_json: r#"{"pattern":"needle","max_results":2000,"max_output_bytes":16777216}"#
+                .into(),
         }],
         finish_reason: Some(FinishReason::ToolCall),
     };

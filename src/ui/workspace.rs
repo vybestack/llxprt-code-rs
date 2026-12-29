@@ -1,4 +1,4 @@
-//! Workspace-aware UI projections. The format-18 store still enforces the pin.
+//! Workspace-aware UI projections. The format-19 store still enforces the pin.
 use crate::session::{
     log_file,
     read_view::ReadView,

@@ -276,6 +276,7 @@ impl PortableBatch {
 
 /// One pass over a pinned view. Drop the pass on any error. Only the current
 /// parallel batch and bounded collision fingerprints survive between records.
+#[derive(Clone)]
 pub struct Projection {
     target: ReplayTarget,
     pending: BTreeMap<String, (String, String)>,

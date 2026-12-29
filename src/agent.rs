@@ -712,7 +712,18 @@ impl Turn<'_> {
         {
             let active = self.active(store, reserved);
             let (store, reserved) = active.pair();
-            if self.execute_tool_round(store, reserved, config, direct_executor, attempt)? {
+            let truncated =
+                self.execute_tool_round(store, reserved, config, direct_executor, attempt)?;
+            // The request history owns the sent text now; the record keeps the stored form.
+            for call in attempt
+                .rounds
+                .last_mut()
+                .into_iter()
+                .flat_map(|r| &mut r.calls)
+            {
+                call.result_live = String::new();
+            }
+            if truncated {
                 // The budget truncated this round; no more exploration. The
                 // loop exit resolves the forced summary from here.
                 break;
@@ -845,16 +856,7 @@ impl Turn<'_> {
         mut attempt: AttemptState,
     ) -> Result<CompletedRun, AgentError> {
         self.check_time_limit(store, reserved, &attempt.rounds)?;
-        attempt.rounds.push(RoundRecord {
-            thinking: attempt
-                .current
-                .as_ref()
-                .map(|r| r.thinking.clone())
-                .unwrap_or_default(),
-            continuation: attempt.current.take().and_then(|r| r.continuation),
-            assistant: summary.clone(),
-            calls: Vec::new(),
-        });
+        attempt.rounds.push(RoundRecord::saved_reply());
         self.update_profile_usage(&attempt.usage);
         Ok(CompletedRun {
             telemetry: None,

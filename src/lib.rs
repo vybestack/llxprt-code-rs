@@ -25,6 +25,8 @@ pub mod envelope;
 pub mod grade;
 pub mod harness;
 mod jsonl_sink;
+#[cfg(target_os = "macos")]
+mod keychain;
 pub mod limits;
 pub mod memory_profile;
 pub mod model;

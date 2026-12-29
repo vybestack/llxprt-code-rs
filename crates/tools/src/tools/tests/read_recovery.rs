@@ -405,3 +405,59 @@ fn recipe_escapes_a_path_containing_a_quote_and_backslash() {
         "the exact name round-trips through the escaped recipe: {line}"
     );
 }
+
+/// A read or search that names no size gets one default page; following the hints
+/// returns the whole file, and an explicit size still returns more in one call.
+#[test]
+fn unsized_reads_page_through_the_file_and_explicit_sizes_are_honoured() {
+    use crate::output_limits::DEFAULT_PAGE_BYTES;
+    let d = tempfile::tempdir().unwrap();
+    let whole: String = (0..30_000).map(|n| format!("needle {n}\n")).collect();
+    std::fs::write(d.path().join("big.txt"), &whole).unwrap();
+    let mut config = cfg_floor(d.path(), 1024);
+    config.max_output_bytes = 1024 * 1024;
+    let call = |name: &str, args| {
+        let (ok, out) = execute_tool(d.path(), name, args, &config);
+        assert!(ok, "{out}");
+        out
+    };
+
+    let mut seen = String::new();
+    let mut args = json!({"path": "big.txt"});
+    let mut calls = 0;
+    loop {
+        let out = call("read_file", args);
+        calls += 1;
+        assert!(out.len() <= DEFAULT_PAGE_BYTES);
+        let (header, rest) = out.split_once('\n').unwrap();
+        if !header.contains("**truncated**") {
+            seen.push_str(rest);
+            break;
+        }
+        assert!(header.contains("at default max_output_bytes"), "{header}");
+        let (body, _) = rest.rsplit_once('\n').unwrap();
+        seen.push_str(body.strip_suffix("...").unwrap());
+        args = recipe_args(&out).1;
+        assert_eq!(args.as_object().unwrap().len(), 2, "path and offset only");
+    }
+    assert_eq!(seen, whole);
+    assert_eq!(calls, whole.len().div_ceil(DEFAULT_PAGE_BYTES - 1024));
+
+    for sized in [
+        json!({"path": "big.txt", "max_output_bytes": 1024 * 1024}),
+        json!({"path": "big.txt", "limit": 1024 * 1024}),
+    ] {
+        assert!(call("read_file", sized).ends_with(&whole));
+    }
+
+    let query = json!({"pattern": "needle", "max_results": 2000});
+    assert!(!call("search_file_content", query).contains("truncated reasons: result_bytes"));
+    let long = format!("needle {}\n", "x".repeat(2000)).repeat(200);
+    std::fs::write(d.path().join("big.txt"), long).unwrap();
+    let out = call("search_file_content", json!({"pattern": "needle"}));
+    assert!(out.len() <= DEFAULT_PAGE_BYTES);
+    assert!(out.contains("result_bytes"));
+    assert!(!out.contains("output budget"));
+    let sized = json!({"pattern": "needle", "max_output_bytes": 1024 * 1024});
+    assert!(call("search_file_content", sized).len() > 200 * 2000);
+}

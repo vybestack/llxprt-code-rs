@@ -56,6 +56,43 @@ impl LlmResult {
             .saturating_add(self.thinking.len())
             .saturating_add(self.continuation.as_ref().map_or(0, |s| s.bytes()))
     }
+
+    /// Runs `use_request` on the history message of this reply. The message borrows the
+    /// reply's text by moving it, so a large text is not held twice.
+    pub(crate) fn with_request<R>(
+        &mut self,
+        project: Project<'_>,
+        use_request: impl FnOnce(&ModelRequest) -> R,
+    ) -> R {
+        // A continuation carries its own text, and the message is built from that.
+        let lent = self.continuation.is_none() && !self.text.is_empty();
+        let text = if lent {
+            std::mem::take(&mut self.text)
+        } else {
+            String::new()
+        };
+        let mut request = project(self, text);
+        let result = use_request(&request);
+        if lent {
+            self.text = take_text(&mut request).expect("the message holds the reply's text");
+        }
+        result
+    }
+}
+
+/// Builds the history message of a reply around the given text, which the reply itself may
+/// no longer hold.
+pub(crate) type Project<'a> = &'a dyn Fn(&LlmResult, String) -> ModelRequest;
+
+fn take_text(request: &mut ModelRequest) -> Option<String> {
+    let serdes_ai::core::ModelRequestPart::ModelResponse(response) = request.parts.first_mut()?
+    else {
+        return None;
+    };
+    match response.parts.first_mut()? {
+        ModelResponsePart::Text(text) => Some(std::mem::take(&mut text.content)),
+        _ => None,
+    }
 }
 /// Build the system-prompt request that starts every model call.
 pub fn system_request(prompt: &str) -> ModelRequest {
@@ -138,14 +175,27 @@ pub fn tool_return_request(
 /// Wrap the assistant's previous [`LlmResult`] back into a request part so the provider
 /// re-emits it as a real `assistant` message with preserved call ids before tool returns.
 pub fn assistant_request(result: &LlmResult) -> ModelRequest {
-    let mut resp = ModelResponse::new();
+    let text = match result.continuation {
+        Some(_) => String::new(),
+        None => result.text.clone(),
+    };
+    assistant_request_in(ModelResponse::new(), result, text)
+}
+
+/// Fills an empty response, whose timestamp the message keeps. A message built more than
+/// once from clones of the same response is identical each time.
+pub(crate) fn assistant_request_in(
+    mut resp: ModelResponse,
+    result: &LlmResult,
+    text: String,
+) -> ModelRequest {
     if let Some(state) = &result.continuation {
         resp = state.response();
     }
-    if result.continuation.is_none() && !result.text.is_empty() {
+    if result.continuation.is_none() && !text.is_empty() {
         resp.parts
             .push(ModelResponsePart::Text(serdes_ai::core::TextPart::new(
-                result.text.clone(),
+                text,
             )));
     }
     for call in result

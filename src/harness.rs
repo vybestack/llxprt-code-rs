@@ -273,6 +273,7 @@ pub fn cli_command(spec: &InvocationSpec) -> Result<CmdOutcome, String> {
         env_add: config_env_add(),
         timeout: Some(Duration::from_secs(900)),
         max_output: 32 * 1024 * 1024,
+        save_overflow: false,
     })
 }
 

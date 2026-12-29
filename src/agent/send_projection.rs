@@ -279,6 +279,7 @@ fn coordinates(response: &mut ModelResponse) -> Result<Option<(String, u64, u64)
 
 /// The saved prefix stores whole records. Determine the uninterrupted suffix
 /// once, so returning to a previous model cannot revive an older continuation.
+#[derive(PartialEq, Eq)]
 pub(super) struct Plan {
     target: ReplayTarget,
     journal: String,
@@ -317,6 +318,7 @@ impl Plan {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Pass {
     plan: Arc<Plan>,
     ids: Projection,
@@ -325,6 +327,10 @@ pub(super) struct Pass {
 }
 
 impl Pass {
+    pub(super) fn follows(&self, plan: &Plan) -> bool {
+        *self.plan == *plan
+    }
+
     pub(super) fn apply(&mut self, request: &mut ModelRequest) -> Result<(), StoreError> {
         for part in &mut request.parts {
             match part {

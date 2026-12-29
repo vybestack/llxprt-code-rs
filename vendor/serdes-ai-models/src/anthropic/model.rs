@@ -3,7 +3,7 @@
 use super::stream::AnthropicStreamParser;
 use super::types::*;
 use crate::error::ModelError;
-use crate::history::{RecordFeed, RecordSource, SharedHistory, SourceError};
+use crate::history::{scan, RecordFeed, RecordSource, SharedHistory, SourceError};
 use crate::model::{Model, ModelRequestParameters, StreamedResponse, ToolChoice};
 use crate::profile::{anthropic_claude_profile, ModelProfile};
 use crate::upload::{self, Upload};
@@ -459,7 +459,7 @@ impl AnthropicModel {
     ) -> MessagesRequest<AnthropicMessages<'a>> {
         let lease = SharedHistory::copied_from(messages).lease();
         self.fields(
-            AnthropicMessages::open(self, &lease).unwrap(),
+            AnthropicMessages::open(self, &lease, Outline::of(&lease).unwrap()).unwrap(),
             self.system_content(messages),
             settings,
             params,
@@ -589,18 +589,74 @@ impl AnthropicModel {
     }
 }
 
+/// The shape of the messages array, learned before the body is written.
+#[derive(Clone, Default)]
+struct Outline {
+    systems: usize,
+    checkpoint: bool,
+    runs: Vec<Run>,
+}
+
+/// One element of the messages array.
+#[derive(Clone, Copy)]
+enum Run {
+    Assistant,
+    /// Leading text prompts, then the parts from the first one that is not text. Any such
+    /// part puts the entire run in array form.
+    User {
+        leading: usize,
+        blocks: usize,
+    },
+}
+
+impl Outline {
+    fn of(feed: &dyn RecordFeed) -> Result<Arc<Self>, SourceError> {
+        scan(feed, |outline: &mut Self, request| {
+            request.parts.iter().for_each(|part| outline.push(part));
+            Ok(())
+        })
+    }
+
+    fn push(&mut self, part: &ModelRequestPart) {
+        if let ModelRequestPart::SystemPrompt(system) = part {
+            self.systems += 1;
+            self.checkpoint |= system.dynamic_ref.as_deref() == Some("context-checkpoint");
+        }
+        if !emits_message(part) {
+            return;
+        }
+        if matches!(part, ModelRequestPart::ModelResponse(_)) {
+            self.runs.push(Run::Assistant);
+            return;
+        }
+        let text = user_text(part).is_some();
+        match self.runs.last_mut() {
+            Some(Run::User { leading, blocks: 0 }) if text => *leading += 1,
+            Some(Run::User { blocks, .. }) => *blocks += 1,
+            _ => self.runs.push(Run::User {
+                leading: usize::from(text),
+                blocks: usize::from(!text),
+            }),
+        }
+    }
+}
+
 struct AnthropicMessages<'a> {
     model: &'a AnthropicModel,
-    lookahead: RefCell<Parts>,
+    outline: Arc<Outline>,
     output: RefCell<Parts>,
     failure: RefCell<Option<SourceError>>,
 }
 
 impl<'a> AnthropicMessages<'a> {
-    fn open(model: &'a AnthropicModel, feed: &dyn RecordFeed) -> Result<Self, SourceError> {
+    fn open(
+        model: &'a AnthropicModel,
+        feed: &dyn RecordFeed,
+        outline: Arc<Outline>,
+    ) -> Result<Self, SourceError> {
         Ok(Self {
             model,
-            lookahead: Parts::open(feed)?,
+            outline,
             output: Parts::open(feed)?,
             failure: RefCell::default(),
         })
@@ -675,47 +731,31 @@ impl Serialize for AnthropicMessages<'_> {
             self.failure.replace(Some(error));
             S::Error::custom("history read failed")
         };
-        let mut ahead = self.lookahead.borrow_mut();
         let mut output = self.output.borrow_mut();
-        let mut next = ahead.next(false).map_err(failed)?;
-        while let Some(first) = next {
-            if matches!(first, ModelRequestPart::ModelResponse(_)) {
-                let Some(ModelRequestPart::ModelResponse(response)) =
-                    output.next(false).map_err(failed)?
-                else {
-                    return Err(S::Error::custom("inconsistent assistant history"));
-                };
-                seq.serialize_element(&AnthropicMessage {
-                    role: "assistant".into(),
-                    content: AssistantBlocks(response),
-                })?;
-                next = ahead.next(false).map_err(failed)?;
-                continue;
-            }
-            // The first non-text part determines whether the entire run needs array form.
-            let mut leading = 0;
-            let mut blocks = 0;
-            while let Some(part) = next {
-                if matches!(part, ModelRequestPart::ModelResponse(_)) {
-                    break;
+        for run in &self.outline.runs {
+            match *run {
+                Run::Assistant => {
+                    let Some(ModelRequestPart::ModelResponse(response)) =
+                        output.next(false).map_err(failed)?
+                    else {
+                        return Err(S::Error::custom("inconsistent assistant history"));
+                    };
+                    seq.serialize_element(&AnthropicMessage {
+                        role: "assistant".into(),
+                        content: AssistantBlocks(response),
+                    })?;
                 }
-                if blocks == 0 && user_text(part).is_some() {
-                    leading += 1;
-                } else {
-                    blocks += 1;
-                }
-                next = ahead.next(false).map_err(failed)?;
+                Run::User { leading, blocks } => seq.serialize_element(&AnthropicMessage {
+                    role: "user".into(),
+                    content: UserRun {
+                        model: self.model,
+                        leading,
+                        blocks,
+                        output: RefCell::new(&mut *output),
+                        failure: &self.failure,
+                    },
+                })?,
             }
-            seq.serialize_element(&AnthropicMessage {
-                role: "user".into(),
-                content: UserRun {
-                    model: self.model,
-                    leading,
-                    blocks,
-                    output: RefCell::new(&mut *output),
-                    failure: &self.failure,
-                },
-            })?;
         }
         if output.next(false).map_err(failed)?.is_some() {
             return Err(S::Error::custom("inconsistent history length"));
@@ -980,30 +1020,22 @@ impl AnthropicModel {
             let params = params.clone();
             Upload::start(move |writer| {
                 let feed = writer.records(feed);
-                let mut count = 0;
-                let mut checkpoint = false;
-                let mut scan = feed.open()?;
-                while scan.advance()? {
-                    for system in scan.current().system_prompts() {
-                        count += 1;
-                        checkpoint |= system.dynamic_ref.as_deref() == Some("context-checkpoint");
-                    }
-                }
-                drop(scan);
-                let messages = AnthropicMessages::open(&model, &feed)?;
+                let outline = Outline::of(&feed)?;
+                let messages = AnthropicMessages::open(&model, &feed, Arc::clone(&outline))?;
                 let failure = RefCell::default();
                 let mut parts;
-                let system = if count == 0 {
+                let system = if outline.systems == 0 {
                     None
                 } else {
                     parts = Parts::open(&feed)?.into_inner();
                     let text = JoinedText {
                         output: RefCell::new(&mut parts),
-                        count,
+                        count: outline.systems,
                         system: true,
                         failure: &failure,
                     };
-                    Some(if model.enable_caching && (count == 1 || checkpoint) {
+                    let one_block = outline.systems == 1 || outline.checkpoint;
+                    Some(if model.enable_caching && one_block {
                         SystemRun::Cached([ContentBlock::Text {
                             text,
                             cache_control: Some(CacheControl::ephemeral()),

@@ -548,7 +548,7 @@ pub fn tool_specs(allow_shell: bool) -> Vec<ToolSpec> {
     let mut specs = vec![
         ToolSpec {
             name: "read_file".into(),
-            description: "Read a file inside the project. Returns content (bounded and truncated on a character boundary) or an error.".into(),
+            description: "Read a file inside the project. Returns content (bounded and truncated on a character boundary) or an error. Without limit or max_output_bytes one call returns at most 100 KiB; continue with offset, or pass a larger max_output_bytes.".into(),
             properties: vec![
                 ("path".into(), json!({"type": "string"}), true),
                 ("offset".into(), json!({"type": "integer"}), false),
@@ -590,7 +590,7 @@ pub fn tool_specs(allow_shell: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "search_file_content".into(),
-            description: "Search files inside the project for a regular-expression pattern, returning matching lines up to a bound. The recursive walk is hard-capped (depth, entries visited, aggregate source bytes, aggregate result bytes, and result count); when a cap is reached the walk stops at that point and the result carries an explicit truncation note with its reasons.".into(),
+            description: "Search files inside the project for a regular-expression pattern, returning matching lines up to a bound. The recursive walk is hard-capped (depth, entries visited, aggregate source bytes, aggregate result bytes, and result count); when a cap is reached the walk stops at that point and the result carries an explicit truncation note with its reasons. Without max_output_bytes the result is at most 100 KiB.".into(),
             properties: vec![
                 ("pattern".into(), json!({"type": "string"}), true),
                 ("max_results".into(), json!({"type": "integer"}), false),
@@ -926,9 +926,20 @@ pub fn execute_tool_with_limit(
             )
         }
     };
+    let mut default_page = false;
     let output_limit = if matches!(name, "read_file" | "search_file_content") {
         match arg_u64(&map, "max_output_bytes") {
-            Ok(value) => bounded(value, output_limit, output_limit),
+            Ok(value) => {
+                default_page = value.is_none()
+                    && !map.contains_key("limit")
+                    && output_limit > crate::output_limits::DEFAULT_PAGE_BYTES;
+                let default = if default_page {
+                    crate::output_limits::DEFAULT_PAGE_BYTES
+                } else {
+                    output_limit
+                };
+                bounded(value, default, output_limit)
+            }
             Err(error) => return (false, truncate(&error, output_limit)),
         }
     } else {
@@ -940,7 +951,8 @@ pub fn execute_tool_with_limit(
     // Only the search path needs the clamp flag: the read path derives its header cause
     // from `body_cut` and the requested window, so the flag is not passed on (issue 125
     // cycle 2).
-    let budget_clamped = output_limit < config.max_output_bytes
+    let budget_clamped = !default_page
+        && output_limit < config.max_output_bytes
         && requested
             .is_none_or(|value| usize::try_from(value).unwrap_or(usize::MAX) > output_limit);
     let result = match name {
@@ -950,6 +962,7 @@ pub fn execute_tool_with_limit(
             output_limit,
             config.digest_size_floor,
             config.max_output_bytes,
+            default_page,
         ),
         "write_file" => with_workspace_write_lock(&config.ws, || write_file_tool(&config.ws, &map)),
         "replace" => with_workspace_write_lock(&config.ws, || replace_tool(&config.ws, &map)),
@@ -974,19 +987,22 @@ pub fn execute_tool_with_limit(
         }
         _ => Err(format!("unknown tool {name}")),
     };
+    finish_tool_result(name, result, output_limit, budget_clamped)
+}
+
+fn finish_tool_result(
+    name: &str,
+    result: Result<String, String>,
+    output_limit: usize,
+    budget_clamped: bool,
+) -> (bool, String) {
     let result = match result {
-        Ok(text) => {
-            if name == "search_file_content" {
-                Ok(read_window::append_search_clamp(
-                    text,
-                    output_limit,
-                    budget_clamped,
-                ))
-            } else {
-                Ok(text)
-            }
-        }
-        Err(text) => Err(text),
+        Ok(text) if name == "search_file_content" => Ok(read_window::append_search_clamp(
+            text,
+            output_limit,
+            budget_clamped,
+        )),
+        other => other,
     };
     match result {
         Ok(s) => (true, truncate(&s, output_limit)),

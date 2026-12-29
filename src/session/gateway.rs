@@ -15,7 +15,7 @@ impl SessionStore {
         &self,
         r: &ReservedRequest,
         identity: &str,
-        reply: &crate::session::conversation::LlmResult,
+        reply: &mut crate::session::conversation::LlmResult,
         executions: Vec<ExecutionIntent>,
     ) -> Result<(), StoreError> {
         Ok(self
@@ -53,11 +53,11 @@ impl SessionStore {
         &self,
         r: &ReservedRequest,
         identity: &str,
-        reply: &crate::session::conversation::LlmResult,
+        reply: &mut crate::session::conversation::LlmResult,
         executions: Vec<ExecutionIntent>,
         input: Option<u64>,
         projection: (
-            &log_file::records::Message,
+            crate::session::conversation::Project<'_>,
             Option<crate::session::buckets::ServingBucket>,
         ),
     ) -> Result<(), StoreError> {

@@ -142,8 +142,9 @@ impl LogFile {
         &mut self,
         back: Option<Offset>,
         kind: RecordKind,
-        body: &[u8],
+        body: impl Into<Vec<u8>>,
     ) -> Result<Offset, LogError> {
+        let body = body.into();
         self.check_writer()?;
         let at = Offset::new(self.end)?;
         if back.is_some_and(|pos| pos >= at) {

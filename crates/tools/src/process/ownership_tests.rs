@@ -94,6 +94,7 @@ fn native_spec(args: Vec<String>, env: Vec<(String, String)>, timeout: Duration)
         env_add: env,
         timeout: Some(timeout),
         max_output: 4096,
+        save_overflow: false,
     }
 }
 

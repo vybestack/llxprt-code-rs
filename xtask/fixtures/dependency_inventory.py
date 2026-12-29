@@ -13,15 +13,15 @@ def main():
     subprocess.run(["python3", verifier], cwd=ROOT, check=True)
     source = (ROOT / "THIRD_PARTY_LICENSES/DEPENDENCIES.md").read_text()
     base = "| sha2                          | 0.10.9      | runtime       | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |"
-    mac = "| security-framework (macOS)    | 3.7.0      | runtime (macos-tgt) | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |"
+    unix = "| libc (Unix)                   | 0.2.189    | runtime (unix-tgt) + xtask runtime | MIT OR Apache-2.0 | registry (locked in `Cargo.lock`) |"
     mutations = [
         ("name", base, base.replace("sha2", "sha3")),
         ("version", base, base.replace("0.10.9", "0.10.8")),
         ("kind", base, base.replace("runtime", "dev-only")),
         ("license", base, base.replace("MIT OR Apache-2.0", "MIT")),
         ("source", base, base.replace("registry (locked in `Cargo.lock`)", "vendored `vendor/sha2`")),
-        ("macos-kind-label", mac, mac.replace("runtime (macos-tgt)", "runtime (macos)")),
-        ("macos-wrong-kind", mac, mac.replace("runtime (macos-tgt)", "runtime (unix-tgt)")),
+        ("target-kind-label", unix, unix.replace("runtime (unix-tgt)", "runtime (unix)")),
+        ("target-wrong-kind", unix, unix.replace("runtime (unix-tgt)", "runtime (macos-tgt)")),
     ]
     with tempfile.TemporaryDirectory(prefix="llxprt-dependency-inventory-test.") as temporary:
         for label, old, replacement in mutations:

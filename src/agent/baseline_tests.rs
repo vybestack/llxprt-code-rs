@@ -317,8 +317,8 @@ fn an_association_that_cannot_be_proven_estimates_from_neutral_content() {
     let f = fixture("baseline-unproven");
     let first = f.reserve(None, "first prompt");
     use crate::log_fixture::Fixture;
-    let reply = stop("answer", usage(Some(20_000), Some(7)));
-    f.store.admit(&first, &reply).unwrap();
+    let mut reply = stop("answer", usage(Some(20_000), Some(7)));
+    f.store.admit(&first, &mut reply).unwrap();
     let telemetry = crate::telemetry::Telemetry {
         model_calls: 2,
         rounds: vec![Default::default(), Default::default()],

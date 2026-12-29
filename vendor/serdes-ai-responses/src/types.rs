@@ -723,7 +723,7 @@ pub struct ResponseUsage {
 // ============================================================================
 
 /// An output item in a response.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutputItem {
     /// An assistant message.
@@ -781,7 +781,7 @@ impl OutputItem {
 }
 
 /// A content part of an assistant message.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutputContent {
     /// Text content.
@@ -832,7 +832,7 @@ impl SummaryTextItem {
 ///
 /// Every event carries a `sequence_number` that increases by one within a
 /// single response, starting at 0 for `response.created`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     /// The response was created.
@@ -1117,6 +1117,210 @@ impl StreamEvent {
     }
 }
 
+// ============================================================================
+// Decoding of tagged output types
+// ============================================================================
+
+/// The fields of one tagged object, taken by name. The derived decoder for a tagged enum
+/// builds a separate parser for every variant; these types have many variants with the
+/// same few field types, so they share one parser per field type instead.
+struct Fields(serde_json::Map<String, Value>);
+
+impl Fields {
+    /// Read an object and its `type`.
+    fn tagged<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<(String, Self), D::Error> {
+        let crate::unique_json::Unique(value) = Deserialize::deserialize(deserializer)?;
+        let Value::Object(fields) = value else {
+            return Err(serde::de::Error::custom("expected an object"));
+        };
+        let mut fields = Self(fields);
+        let kind = fields.take("type")?;
+        Ok((kind, fields))
+    }
+
+    /// Take a required field. A missing field is an error, as is a null one unless its
+    /// type accepts null.
+    fn take<T: serde::de::DeserializeOwned, E: serde::de::Error>(
+        &mut self,
+        name: &'static str,
+    ) -> Result<T, E> {
+        let value = self.0.remove(name).ok_or_else(|| E::missing_field(name))?;
+        serde_json::from_value(value).map_err(E::custom)
+    }
+
+    /// Take a field that may be missing or null.
+    fn take_optional<T: serde::de::DeserializeOwned, E: serde::de::Error>(
+        &mut self,
+        name: &'static str,
+    ) -> Result<Option<T>, E> {
+        self.0.remove(name).map_or(Ok(None), |value| {
+            serde_json::from_value(value).map_err(E::custom)
+        })
+    }
+}
+
+fn unknown_type<E: serde::de::Error>(kind: &str) -> E {
+    E::custom(format_args!("unknown type {kind:?}"))
+}
+
+impl<'de> Deserialize<'de> for OutputItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (kind, mut fields) = Fields::tagged(deserializer)?;
+        Ok(match kind.as_str() {
+            "message" => Self::Message {
+                id: fields.take("id")?,
+                role: fields.take("role")?,
+                status: fields.take("status")?,
+                content: fields.take("content")?,
+                phase: fields.take_optional("phase")?,
+            },
+            "reasoning" => Self::Reasoning {
+                id: fields.take("id")?,
+                summary: fields.take("summary")?,
+                encrypted_content: fields.take_optional("encrypted_content")?,
+                extra: fields.0,
+            },
+            "function_call" => Self::FunctionCall {
+                id: fields.take("id")?,
+                call_id: fields.take("call_id")?,
+                name: fields.take("name")?,
+                arguments: fields.take("arguments")?,
+                status: fields.take("status")?,
+            },
+            kind => return Err(unknown_type(kind)),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for OutputContent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (kind, mut fields) = Fields::tagged(deserializer)?;
+        Ok(match kind.as_str() {
+            "output_text" => Self::OutputText {
+                text: fields.take("text")?,
+                annotations: if fields.0.contains_key("annotations") {
+                    fields.take("annotations")?
+                } else {
+                    Vec::new()
+                },
+            },
+            "refusal" => Self::Refusal {
+                refusal: fields.take("refusal")?,
+            },
+            kind => return Err(unknown_type(kind)),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (kind, mut fields) = Fields::tagged(deserializer)?;
+        Ok(match kind.as_str() {
+            "response.created" => Self::ResponseCreated {
+                sequence_number: fields.take("sequence_number")?,
+                response: fields.take("response")?,
+            },
+            "response.in_progress" => Self::ResponseInProgress {
+                sequence_number: fields.take("sequence_number")?,
+                response: fields.take("response")?,
+            },
+            "response.output_item.added" => Self::OutputItemAdded {
+                sequence_number: fields.take("sequence_number")?,
+                output_index: fields.take("output_index")?,
+                item: fields.take("item")?,
+            },
+            "response.output_item.done" => Self::OutputItemDone {
+                sequence_number: fields.take("sequence_number")?,
+                output_index: fields.take("output_index")?,
+                item: fields.take("item")?,
+            },
+            "response.content_part.added" => Self::ContentPartAdded {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                content_index: fields.take("content_index")?,
+                part: fields.take("part")?,
+            },
+            "response.content_part.done" => Self::ContentPartDone {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                content_index: fields.take("content_index")?,
+                part: fields.take("part")?,
+            },
+            "response.output_text.delta" => Self::OutputTextDelta {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                content_index: fields.take("content_index")?,
+                delta: fields.take("delta")?,
+            },
+            "response.output_text.done" => Self::OutputTextDone {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                content_index: fields.take("content_index")?,
+                text: fields.take("text")?,
+            },
+            "response.reasoning_summary_part.added" => Self::ReasoningSummaryPartAdded {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                summary_index: fields.take("summary_index")?,
+                part: fields.take("part")?,
+            },
+            "response.reasoning_summary_part.done" => Self::ReasoningSummaryPartDone {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                summary_index: fields.take("summary_index")?,
+                part: fields.take("part")?,
+            },
+            "response.reasoning_summary_text.delta" => Self::ReasoningSummaryTextDelta {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                summary_index: fields.take("summary_index")?,
+                delta: fields.take("delta")?,
+            },
+            "response.reasoning_summary_text.done" => Self::ReasoningSummaryTextDone {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                summary_index: fields.take("summary_index")?,
+                text: fields.take("text")?,
+            },
+            "response.function_call_arguments.delta" => Self::FunctionCallArgumentsDelta {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                delta: fields.take("delta")?,
+            },
+            "response.function_call_arguments.done" => Self::FunctionCallArgumentsDone {
+                sequence_number: fields.take("sequence_number")?,
+                item_id: fields.take("item_id")?,
+                output_index: fields.take("output_index")?,
+                arguments: fields.take("arguments")?,
+            },
+            "response.completed" => Self::ResponseCompleted {
+                sequence_number: fields.take("sequence_number")?,
+                response: fields.take("response")?,
+            },
+            "response.failed" => Self::ResponseFailed {
+                sequence_number: fields.take("sequence_number")?,
+                response: fields.take("response")?,
+            },
+            "response.incomplete" => Self::ResponseIncomplete {
+                sequence_number: fields.take("sequence_number")?,
+                response: fields.take("response")?,
+            },
+            kind => return Err(unknown_type(kind)),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1225,6 +1429,116 @@ mod tests {
         assert_eq!(json["sequence_number"], 0);
         assert_eq!(json["response"]["object"], "response");
         assert_eq!(event.kind(), "response.created");
+    }
+
+    /// One value of every tagged output type, as wire JSON.
+    fn tagged_samples() -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+        use serde_json::json;
+        let content = vec![
+            json!({"type": "output_text", "text": "t", "annotations": [{"a": 1}]}),
+            json!({"type": "refusal", "refusal": "no"}),
+        ];
+        let items = vec![
+            json!({"type": "message", "id": "m", "role": "assistant", "status": "completed",
+                "content": content, "phase": "final"}),
+            json!({"type": "reasoning", "id": "r", "encrypted_content": "e", "later": {"x": [1]},
+                "summary": [{"type": "summary_text", "text": "s", "more": 2}]}),
+            json!({"type": "function_call", "id": "f", "call_id": "c", "name": "n",
+                "arguments": "{ }", "status": "in_progress"}),
+        ];
+        let response = json!({"id": "resp", "object": "response", "created_at": 1,
+            "status": "completed", "model": "m", "output": items,
+            "usage": {"input_tokens": 3, "output_tokens": 4}});
+        let mut events = Vec::new();
+        for kind in [
+            "created",
+            "in_progress",
+            "completed",
+            "failed",
+            "incomplete",
+        ] {
+            events.push(
+                json!({"type": format!("response.{kind}"), "sequence_number": 1,
+                "response": response}),
+            );
+        }
+        for kind in ["added", "done"] {
+            events.push(json!({"type": format!("response.output_item.{kind}"),
+                "sequence_number": 1, "output_index": 2, "item": items[1]}));
+            events.push(json!({"type": format!("response.content_part.{kind}"),
+                "sequence_number": 1, "item_id": "i", "output_index": 2, "content_index": 3,
+                "part": content[0]}));
+            events.push(
+                json!({"type": format!("response.reasoning_summary_part.{kind}"),
+                "sequence_number": 1, "item_id": "i", "output_index": 2, "summary_index": 3,
+                "part": {"type": "summary_text", "text": "s"}}),
+            );
+        }
+        for (kind, field) in [("delta", "delta"), ("done", "text")] {
+            events.push(json!({"type": format!("response.output_text.{kind}"),
+                "sequence_number": 1, "item_id": "i", "output_index": 2, "content_index": 3,
+                field: "x"}));
+            events.push(
+                json!({"type": format!("response.reasoning_summary_text.{kind}"),
+                "sequence_number": 1, "item_id": "i", "output_index": 2, "summary_index": 3,
+                field: "x"}),
+            );
+        }
+        for (kind, field) in [("delta", "delta"), ("done", "arguments")] {
+            events.push(
+                json!({"type": format!("response.function_call_arguments.{kind}"),
+                "sequence_number": 1, "item_id": "i", "output_index": 2, field: "x"}),
+            );
+        }
+        (content, items, events)
+    }
+
+    fn check_tagged<T: Serialize + serde::de::DeserializeOwned>(sample: &Value, optional: &[&str]) {
+        let decoded: T = serde_json::from_value(sample.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), *sample);
+        for key in sample.as_object().unwrap().keys() {
+            let accepted = |change: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+                let mut changed = sample.clone();
+                change(changed.as_object_mut().unwrap());
+                serde_json::from_value::<T>(changed).is_ok()
+            };
+            let optional = optional.contains(&key.as_str());
+            let missing = accepted(&|fields| drop(fields.remove(key)));
+            assert_eq!(missing, optional, "missing {key} in {sample}");
+            let null = accepted(&|fields| drop(fields.insert(key.clone(), Value::Null)));
+            assert_eq!(
+                null,
+                optional && key != "annotations",
+                "null {key} in {sample}"
+            );
+            let wrong = accepted(&|fields| drop(fields.insert(key.clone(), Value::Bool(true))));
+            assert_eq!(wrong, key == "later", "wrong type of {key} in {sample}");
+        }
+        let text = sample.to_string();
+        let key = text.split('"').nth(1).unwrap();
+        let duplicate = format!("{{\"{key}\":{},{}", sample[key], &text[1..]);
+        assert!(
+            serde_json::from_str::<T>(&duplicate).is_err(),
+            "{duplicate}"
+        );
+        let mut unknown = sample.clone();
+        unknown["type"] = "response.other".into();
+        assert!(serde_json::from_value::<T>(unknown).is_err());
+    }
+
+    #[test]
+    fn tagged_types_round_trip_and_reject_missing_null_and_mistyped_fields() {
+        let (content, items, events) = tagged_samples();
+        assert_eq!(events.len(), 17);
+        for sample in &content {
+            check_tagged::<OutputContent>(sample, &["annotations"]);
+        }
+        for sample in &items {
+            check_tagged::<OutputItem>(sample, &["phase", "encrypted_content", "later"]);
+        }
+        for sample in &events {
+            check_tagged::<StreamEvent>(sample, &[]);
+        }
     }
 
     #[test]

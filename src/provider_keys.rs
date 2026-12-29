@@ -45,10 +45,8 @@ pub fn from_env(name: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 pub fn from_keychain(name: &str) -> Option<String> {
-    use security_framework::passwords::{generic_password, PasswordOptions};
-
     const SERVICE: &str = "llxprt-code-provider-keys";
-    let bytes = generic_password(PasswordOptions::new_generic_password(SERVICE, name)).ok()?;
+    let bytes = crate::keychain::read(SERVICE, name).ok()?;
     let value = String::from_utf8(bytes).ok()?;
     let value = value.trim().to_string();
     (!value.is_empty()).then_some(value)

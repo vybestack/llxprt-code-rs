@@ -93,8 +93,8 @@ def live_turn(agent, env, engine, output, name, fixture, grants, label, prompt,
                      expected=6 if label in DENIALS else 0,
                      timeout=MODEL_TURN_TIMEOUT if positive else 600)
         result = json.loads(raw)
-        if result.get("session_state_version") != 18:
-            raise MissionError("opened guest journal not identified as format 18")
+        if result.get("session_state_version") != 19:
+            raise MissionError("opened guest journal not identified as format 19")
         transcript = invoke([str(agent), "transcript", "--session", name,
                              "--turn", "1", "--json"], output, f"{label}-transcript")
         turn = json.loads(transcript)["turns"][0]

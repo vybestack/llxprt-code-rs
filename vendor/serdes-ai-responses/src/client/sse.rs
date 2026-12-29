@@ -145,7 +145,7 @@ pub(super) fn socket_frame(text: &str) -> Result<Frame, ModelError> {
 }
 
 fn decode_payload(carrier: Carrier, name: Option<&str>, data: &str) -> Result<Frame, ModelError> {
-    let value: serde_json::Value = serde_json::from_str::<super::sse_json::Unique>(data)
+    let value: serde_json::Value = serde_json::from_str::<crate::unique_json::Unique>(data)
         .map_err(|_| unparsed(carrier, "malformed or duplicate-key JSON payload"))?
         .0;
     let object = value
