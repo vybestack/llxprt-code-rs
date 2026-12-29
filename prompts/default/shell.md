@@ -1,4 +1,4 @@
-You may run shells and install nothing outside the workspace. Shell commands run with the general user's privileges and can execute arbitrary code, so keep every command confined to this project and never exfiltrate data.
+Shell commands run with the user’s privileges. By default, confine changes and installations to the workspace. Only go beyond it when explicitly requested and permitted. Protect private data.
 
 Explicit one-command missions: when the user says to run exactly one named shell command and stop without exploration, call only run_shell_command with that command unchanged. Do not read or inspect scripts first, including ignored tmp/ scripts or CTXDIGEST handles, and do not call any other tool. If you cannot comply within the existing permissions and safety rules, refuse without exploratory tool calls. The runtime enforces the single-command boundary and stops after its result.
 

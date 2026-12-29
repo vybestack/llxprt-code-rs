@@ -77,7 +77,7 @@ fn run_inner(
     // Resolve every settings layer before production dependencies can read credentials.
     let settings = resolve_settings_in(&args, config_home.as_path())?;
     let promptset = args.promptset.as_deref().unwrap_or("default");
-    crate::agent::prompts::initialize(config_home.as_path(), promptset)
+    crate::agent::prompts::initialize(config_home.as_path(), promptset, args.avoid_emoji)
         .map_err(|error| AppError::new(Code::Config, "prompt-set", error))?;
     let dependencies = RuntimeDependencies::production(config_home, args.localoauth, true);
     let profile = turn_profile(&args, &settings)?;

@@ -82,7 +82,7 @@ fn submit(chat: &mut ChatState) -> Vec<Effect> {
         },
         Some("rename") => {
             let Some(session_id) = chat.session_id.clone() else {
-                return rejected(chat, "session", "no current chat to rename".into());
+                return rejected(chat, "session", crate::i18n::text("form.no_chat").into());
             };
             let label = form
                 .fields
@@ -90,7 +90,7 @@ fn submit(chat: &mut ChatState) -> Vec<Effect> {
                 .map(|field| field.value.trim().to_string())
                 .unwrap_or_default();
             if label.is_empty() {
-                return rejected(chat, "label", "chat name is required".into());
+                return rejected(chat, "label", crate::i18n::text("form.no_name").into());
             }
             vec![Effect::RenameChat { session_id, label }]
         }

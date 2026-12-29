@@ -59,7 +59,7 @@ pub(crate) fn agent_prompt(
 /// (`max_rounds`); a profile override lowers that cap, so the diagnostic names the
 /// effective cap, never a hardcoded constant.
 pub fn round_limit_message(max_rounds: usize) -> String {
-    format!("turn would exceed the {max_rounds} round cap; give a final summary instead")
+    format!("turn would exceed the {max_rounds} round cap")
 }
 
 impl super::CodingAgent {
@@ -196,9 +196,6 @@ mod tests {
 
     #[test]
     fn round_limit_message_names_the_effective_cap() {
-        assert_eq!(
-            round_limit_message(7),
-            "turn would exceed the 7 round cap; give a final summary instead"
-        );
+        assert_eq!(round_limit_message(7), "turn would exceed the 7 round cap");
     }
 }

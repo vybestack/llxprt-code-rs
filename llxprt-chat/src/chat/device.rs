@@ -41,7 +41,11 @@ pub(super) fn available(localoauth: bool) -> bool {
 }
 
 pub fn choice(id: &str) -> Row {
-    row(&format!("device:start:{id}"), "Sign in to Codex", true)
+    row(
+        &format!("device:start:{id}"),
+        crate::i18n::text("device.start"),
+        true,
+    )
 }
 
 fn show(chat: &mut ChatState, rows: Vec<Row>) {
@@ -72,16 +76,20 @@ pub fn confirm(chat: &mut ChatState, id: &str) -> Vec<Effect> {
         };
         chat.device = Phase::Confirm(target);
         let warning = if chat.localoauth {
-            "Replace shared Codex login on disk?"
+            crate::i18n::text("device.disk")
         } else {
-            "Replace shared Codex login in Keychain (default bucket)?"
+            crate::i18n::text("device.key")
         };
         show(
             chat,
             vec![
                 row("scope", warning, false),
-                row("device:cancel", "Cancel", true),
-                row("device:continue", "Continue", true),
+                row("device:cancel", crate::i18n::text("device.cancel"), true),
+                row(
+                    "device:continue",
+                    crate::i18n::text("device.continue"),
+                    true,
+                ),
             ],
         );
         chat.picker.selected_id = Some("device:cancel".into());
@@ -96,7 +104,7 @@ pub fn confirm(chat: &mut ChatState, id: &str) -> Vec<Effect> {
             vec![Effect::RestoreFocus]
         }
         "device:continue" if chat.running.is_some() => {
-            chat.picker.error = Some("Wait for the current turn to end.".into());
+            chat.picker.error = Some(crate::i18n::text("device.wait").into());
             vec![]
         }
         "device:continue" => match target.clone() {
@@ -119,11 +127,7 @@ pub fn start(chat: &mut ChatState) -> Vec<Effect> {
     chat.device = Phase::Waiting(None);
     show(
         chat,
-        vec![row(
-            "pending",
-            "Requesting device code. Esc cancels.",
-            false,
-        )],
+        vec![row("pending", crate::i18n::text("device.pending"), false)],
     );
     vec![Effect::StartDeviceLogin {
         generation: chat.picker_generation,
@@ -136,7 +140,7 @@ pub fn failure(chat: &mut ChatState, message: &str) {
         chat,
         vec![
             row("failed", message, false),
-            row("dismiss", "Esc to return to your draft.", false),
+            row("dismiss", crate::i18n::text("device.back"), false),
         ],
     );
 }
@@ -153,9 +157,9 @@ pub fn finish(
         Ok(()) => {
             pop_panel(chat);
             chat.notice = Some(if chat.localoauth {
-                "Signed in to Codex (disk).".into()
+                crate::i18n::text("device.success_disk").into()
             } else {
-                "Signed in to Codex (Keychain).".into()
+                crate::i18n::text("device.success_key").into()
             });
             vec![Effect::RestoreFocus]
         }

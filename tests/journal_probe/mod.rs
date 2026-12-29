@@ -491,8 +491,8 @@ fn check_pin(f: &Fixture, sample: &Sample) {
     let cwd = f.workspace.path().canonicalize().unwrap();
     let cwd = cwd.to_str().unwrap();
     for (post, pin) in sample.posts.iter().zip([
-        "d25c6d69605c88249a68d9181d4286c05b1b8198949530170847380c5088f1a1",
-        "86dee7e748306201e4da0c6cf00e48db42892376869a0cca70c5261897ecb2f9",
+        "538b89b5e38525e7e734538d56f41e905050eceff3ec62ece9bfdc2bc03f419c",
+        "0ad2bb01f3ce94ba9bd760a6cb2d96b0678250ef4c4b5ebbef3955efd55e12f5",
     ]) {
         let text = std::str::from_utf8(post).unwrap();
         assert_eq!(text.matches(cwd).count(), 1);

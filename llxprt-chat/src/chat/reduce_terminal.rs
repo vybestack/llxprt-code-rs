@@ -42,13 +42,13 @@ pub fn reduce(state: &mut AppState, action: TerminalAction) -> Vec<Effect> {
         TerminalAction::ViewSource => match state.chat.reader.source() {
             Some(source) => {
                 let note = if source.partial {
-                    "Only the loaded part is shown."
+                    crate::i18n::text("copy.partial")
                 } else {
                     ""
                 };
                 view(state, plain_text(&source.text), note.to_string())
             }
-            None => notice(state, "Nothing to show yet."),
+            None => notice(state, crate::i18n::text("copy.empty")),
         },
         TerminalAction::ViewText { text, note } => view(state, text, note),
         TerminalAction::ScrollView(rows) => scroll_view(state, rows),
@@ -64,9 +64,9 @@ pub fn reduce(state: &mut AppState, action: TerminalAction) -> Vec<Effect> {
         TerminalAction::ToggleMouse => {
             state.chat.mouse_capture = !state.chat.mouse_capture;
             let said = if state.chat.mouse_capture {
-                "Mouse captured: drag will not select"
+                crate::i18n::text("mouse.captured")
             } else {
-                "Mouse released: drag selects again"
+                crate::i18n::text("mouse.released")
             };
             notice(state, said)
         }
@@ -96,7 +96,7 @@ fn view(state: &mut AppState, text: String, note: String) -> Vec<Effect> {
 fn copy(state: &mut AppState, source: &str, partial: bool) -> Vec<Effect> {
     let text = plain_text(source);
     if text.is_empty() {
-        return notice(state, "Nothing to copy.");
+        return notice(state, crate::i18n::text("copy.none"));
     }
     let note = match state.copy_route {
         CopyRoute::Select => String::new(),

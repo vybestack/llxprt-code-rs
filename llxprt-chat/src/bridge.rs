@@ -59,6 +59,8 @@ pub struct TurnRequest {
     pub prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promptset: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub avoid_emoji: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,6 +107,7 @@ impl TurnRequest {
             profile,
             cwd,
             prompt,
+            avoid_emoji: false,
             promptset: None,
             session,
             branch,

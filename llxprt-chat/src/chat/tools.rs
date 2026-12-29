@@ -9,17 +9,21 @@ pub(super) const TITLE: &str = "Tools";
 impl ToolsPolicy {
     fn choice(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::None => ("none", "Off", "No tools"),
-            Self::Native => ("native", "Native", "Read and edit files, no shell"),
-            Self::Yolo => ("yolo", "YOLO", "File tools and shell commands"),
+            Self::None => (
+                "none",
+                crate::i18n::text("tools.off"),
+                crate::i18n::text("tools.none"),
+            ),
+            Self::Native => ("native", "Native", crate::i18n::text("tools.read")),
+            Self::Yolo => ("yolo", "YOLO", crate::i18n::text("tools.shell")),
         }
     }
 
     pub fn status(self) -> &'static str {
         match self {
-            Self::None => "tools off",
-            Self::Native => "tools native (no shell)",
-            Self::Yolo => "tools YOLO (shell)",
+            Self::None => crate::i18n::text("tools.status.off"),
+            Self::Native => crate::i18n::text("tools.status.native"),
+            Self::Yolo => crate::i18n::text("tools.status.yolo"),
         }
     }
 }
@@ -39,13 +43,13 @@ pub(super) fn choices(chat: &mut ChatState) {
         let (id, label, hint) = policy.choice();
         let mut item = row(id, label, hint);
         if policy == chat.tools {
-            item.label.push_str(" (current)");
+            item.label.push_str(crate::i18n::text("tools.current"));
             chat.picker.selected_id = Some(id.into());
         }
         rows.push(item);
     }
     if rows.len() == 1 {
-        rows[0].hint = "This worker only supports Off".into();
+        rows[0].hint = crate::i18n::text("tools.unsupported").into();
     }
     chat.picker.load = LoadState::Ready;
     chat.picker.refresh(rows);
@@ -59,11 +63,15 @@ pub(super) fn confirm(chat: &mut ChatState, id: &str) -> Vec<Effect> {
     if id == "yolo" && chat.tools != ToolsPolicy::Yolo {
         chat.picker.query.clear();
         chat.picker.refresh(vec![
-            row("cancel", "Cancel", "Keep current permissions"),
+            row(
+                "cancel",
+                crate::i18n::text("tools.cancel"),
+                crate::i18n::text("tools.keep"),
+            ),
             row(
                 "allow-shell",
-                "Enable YOLO",
-                "Allow shell commands on this host without further prompts",
+                crate::i18n::text("tools.enable"),
+                crate::i18n::text("tools.allow"),
             ),
         ]);
         return vec![];
@@ -82,7 +90,7 @@ pub(super) fn confirm(chat: &mut ChatState, id: &str) -> Vec<Effect> {
         {
             item.tools = item.tools.min(mode);
         }
-        chat.notice = Some(format!("Next prompts: {}", mode.status()));
+        chat.notice = Some(crate::i18n::render("tools.next", &[mode.status()]));
     }
     pop_panel(chat);
     vec![Effect::RestoreFocus]

@@ -1,0 +1,1 @@
+Avoid using emojis unless the user explicitly asks for them.

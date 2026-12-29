@@ -14,6 +14,8 @@ pub struct Prefs {
     #[serde(default)]
     pub language: String,
     #[serde(default)]
+    pub hide_emoji: bool,
+    #[serde(default)]
     pub field_order: Vec<String>,
 }
 

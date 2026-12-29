@@ -209,16 +209,19 @@ impl Bindings {
     /// Every binding, with the fixed keys of the composer.
     pub fn help(&self) -> String {
         let fixed = [
-            "Keyboard shortcuts",
-            "Enter  Submit",
-            "Ctrl+C  Quit when idle",
-            "Up (empty)  Recall last prompt",
-            "Tab  Read the transcript",
-            "Esc  Close panel",
+            crate::i18n::text("help.title"),
+            crate::i18n::text("help.submit"),
+            crate::i18n::text("help.quit"),
+            crate::i18n::text("help.recall"),
+            crate::i18n::text("help.read"),
+            crate::i18n::text("help.close"),
         ];
         let bound = self.0.iter().map(|b| {
             let keys = self.keys(b.id).unwrap_or_default();
-            format!("{keys}  {}", b.label)
+            format!(
+                "{keys}  {}",
+                crate::i18n::label(&format!("help.{}", b.id), b.label)
+            )
         });
         let rows = fixed.iter().map(ToString::to_string).chain(bound);
         rows.collect::<Vec<_>>().join("\n")

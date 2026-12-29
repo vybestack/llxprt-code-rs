@@ -115,6 +115,15 @@ trait Polled {
 impl<T: Send + 'static> Polled for Subscription<T> {
     fn poll(&mut self, now: Instant, scope: &Scope) {
         self.invalidate(now, scope);
+        if let Some(reason) = self.source.deferred(scope) {
+            self.flight = None;
+            match &mut self.sample {
+                Sample::Stale(_, _, why) if why != reason => *why = reason.into(),
+                Sample::Pending => self.sample = Sample::Unknown(reason.into()),
+                _ => {}
+            }
+            return;
+        }
         self.collect(now);
         if self.flight.is_none() && now >= self.due {
             self.start(scope);
@@ -161,7 +170,10 @@ fn present<T>(sample: &Sample<T>, field: &Field<T>, now: Instant) -> Cell {
     let cell = |text: String, detail: String| Cell { text, detail };
     let short = field.short;
     match sample {
-        Sample::Pending => cell(format!("{short} …"), "reading".into()),
+        Sample::Pending => cell(
+            format!("{short} …"),
+            crate::i18n::text("status.loading").into(),
+        ),
         Sample::Fresh(value, _) => cell((field.show)(value), (field.detail)(value)),
         Sample::Stale(value, at, why) => {
             let age = now.saturating_duration_since(*at).as_secs();
@@ -170,9 +182,18 @@ fn present<T>(sample: &Sample<T>, field: &Field<T>, now: Instant) -> Cell {
                 format!("stale: {why}; {}", (field.detail)(value)),
             )
         }
-        Sample::Unknown(why) => cell(format!("{short} ?"), format!("unknown: {why}")),
-        Sample::Denied => cell(format!("{short} denied"), "permission denied".into()),
-        Sample::Failed(why) => cell(format!("{short} failed"), format!("failed: {why}")),
+        Sample::Unknown(why) => cell(
+            format!("{short} ?"),
+            crate::i18n::render("status.unknown", &[&why.to_string()]),
+        ),
+        Sample::Denied => cell(
+            crate::i18n::render("status.permission", &[short]),
+            crate::i18n::text("status.denied").into(),
+        ),
+        Sample::Failed(why) => cell(
+            crate::i18n::render("status.failed", &[short]),
+            crate::i18n::render("status.err", &[&why.to_string()]),
+        ),
     }
 }
 
@@ -222,12 +243,12 @@ impl Catalog {
         let short = id.to_string();
         let render: Render = Box::new(move |_, state, _| match show(state) {
             Some(text) => Cell {
-                detail: "from this chat".into(),
+                detail: crate::i18n::text("status.chat").into(),
                 text,
             },
             None => Cell {
                 text: format!("{short} ?"),
-                detail: "unknown: not reported yet".into(),
+                detail: crate::i18n::text("status.unreported").into(),
             },
         });
         self.fields.push(Bound {
@@ -316,5 +337,55 @@ impl Monitor {
                 (id.clone(), cell)
             })
             .collect()
+    }
+}
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use crate::status::{Context, ContextSource};
+    #[test]
+    fn busy_context_keeps_only_same_route_and_refreshes_on_idle() {
+        let now = Instant::now();
+        let mut scope = Scope::default();
+        let mut sub = Subscription {
+            source: Arc::new(ContextSource::new("unused".into())),
+            sample: Sample::Pending,
+            key: None,
+            flight: None,
+            due: now,
+        };
+        sub.invalidate(now, &scope);
+        let value: Context = serde_json::from_str(
+            r#"{"basis":"draft","estimated_input":42,"includes_draft":false}"#,
+        )
+        .unwrap();
+        assert_eq!(value.summary(), "ctx est 42/? tok");
+        sub.sample = Sample::Fresh(value.clone(), now);
+        for n in 1..=2 {
+            scope.running = true;
+            scope.turn_mark = n.to_string();
+            scope.draft.push('a');
+            sub.poll(now + std::time::Duration::from_secs(n), &scope);
+            assert!(sub.flight.is_none());
+            assert!(
+                matches!(&sub.sample,Sample::Stale(v,_,why) if v==&value && why=="turn running")
+            );
+        }
+        scope.running = false;
+        sub.invalidate(now, &scope);
+        assert!(sub.due <= now + std::time::Duration::from_secs(1));
+        for change in 0..5 {
+            sub.sample = Sample::Fresh(value.clone(), now);
+            scope.running = true;
+            match change {
+                0 => scope.session = Some("b".into()),
+                1 => scope.branch = Some("c".into()),
+                2 => scope.localoauth = true,
+                3 => scope.context_route = "different".into(),
+                _ => scope.profile = "other".into(),
+            };
+            sub.poll(now, &scope);
+            assert!(matches!(sub.sample, Sample::Unknown(_)));
+        }
     }
 }

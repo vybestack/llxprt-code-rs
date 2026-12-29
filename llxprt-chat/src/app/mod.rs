@@ -4,6 +4,13 @@
 mod args;
 mod authentication;
 mod catalog;
+pub(crate) fn initialize_language() {
+    if let Ok(store) = catalog::prefs_store() {
+        if let Ok((prefs, _)) = store.read() {
+            llxprt_chat::i18n::initialize(&prefs.language);
+        }
+    }
+}
 mod device;
 mod history;
 mod probes;
@@ -62,6 +69,7 @@ impl App {
     ) -> Self {
         if let Ok(store) = catalog::prefs_store() {
             if let Ok((prefs, _)) = store.read() {
+                state.hide_emoji = prefs.hide_emoji;
                 llxprt_chat::i18n::select(&prefs.language, &mut registry);
             }
         }
@@ -116,7 +124,7 @@ impl App {
                 reply["id"]
                     .as_str()
                     .filter(|id| llxprt_chat::bridge::valid_session_id(id))
-                    .ok_or("Invalid resolved session ID")?
+                    .ok_or(llxprt_chat::i18n::text("session.invalid"))?
                     .to_owned()
             } else {
                 session
@@ -128,7 +136,7 @@ impl App {
         } else {
             self.reduce(Action::NewChat);
             if self.launch.resume {
-                self.state.chat.notice = Some("No session here. Started a new chat.".into());
+                self.state.chat.notice = Some(llxprt_chat::i18n::text("session.none").into());
             }
         }
         Ok(())
@@ -201,6 +209,20 @@ impl App {
             Effect::LoadPage(request) => self.load_page(request),
             Effect::OpenLink(link) => self.open_link(&link),
             Effect::LoadSessions { generation } => self.load_sessions(generation),
+            Effect::ToggleEmoji => {
+                let hide = !self.state.hide_emoji;
+                let result = catalog::prefs_store().and_then(|store| {
+                    let (mut prefs, revision) = store.read().map_err(|e| e.to_string())?;
+                    prefs.hide_emoji = hide;
+                    store.write(prefs, revision).map_err(|e| e.to_string())
+                });
+                match result {
+                    Ok(_) => self.state.hide_emoji = hide,
+                    Err(e) => {
+                        self.reduce(Action::SetError(e));
+                    }
+                }
+            }
             Effect::Language(code) => {
                 let result = catalog::prefs_store().and_then(|store| {
                     let (mut prefs, revision) = store.read().map_err(|e| e.to_string())?;
@@ -266,7 +288,7 @@ impl App {
     fn history_failed(&mut self, error: OpError) {
         let message = match &error {
             OpError::Rejected { code, .. } if code == "stale_cursor" => {
-                "History changed. Ctrl+Home or Ctrl+End reloads the saved view.".to_owned()
+                llxprt_chat::i18n::text("session.changed").to_owned()
             }
             _ => format!("history: {error}"),
         };
@@ -336,10 +358,10 @@ impl App {
             CopyRoute::Osc52 => clipboard::osc52(&text).map(|sequence| {
                 self.terminal_requests
                     .push(TerminalRequest::Write(sequence));
-                format!("Copy of {bytes} bytes sent to the terminal, which may refuse it.")
+                llxprt_chat::i18n::render("copy.done", &[&bytes.to_string()])
             }),
             CopyRoute::Tmux => clipboard::tmux_buffer(&text)
-                .map(|()| format!("Copied {bytes} bytes to the tmux buffer (prefix ] pastes).")),
+                .map(|()| llxprt_chat::i18n::render("copy.tmux", &[&bytes.to_string()])),
             // The reducer shows the text instead of asking for this.
             CopyRoute::Select => return,
         };

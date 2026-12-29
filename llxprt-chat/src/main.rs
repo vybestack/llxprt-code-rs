@@ -36,6 +36,7 @@ fn main() -> ExitCode {
 }
 
 fn run(argv: &[String]) -> Result<u8, Failure> {
+    app::initialize_language();
     let launch = parse_args(argv)?;
     let registry = chat_registry().map_err(|e| -> Failure { e.into() })?;
     let mut state = build_app_state(&registry, launch.profile.clone());

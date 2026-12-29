@@ -369,3 +369,30 @@ fn submitting_while_reading_old_history_loads_the_tail() {
         "{effects:?}"
     );
 }
+#[test]
+fn emoji_toggle_preserves_source_and_code_in_live_and_saved_views() {
+    let text = "Á👩🏽‍💻界 🇧🇷 `😀`\n```\n😺\n```";
+    for saved in [false, true] {
+        let mut d = driver(32, 24);
+        d.state.hide_emoji = true;
+        if saved {
+            let h = head(1);
+            let turn = turn_from_page(&h, &page(&h, text.into())).unwrap();
+            d.state.chat.reader.load(turn, Side::Replace);
+        } else {
+            start(&mut d, "r", "😃");
+            say(&mut d, "r", text);
+            assert!(d.frame_text().contains("😃"));
+        }
+        let shown = d.frame_text();
+        assert!(
+            shown.contains("Á界")
+                && shown.contains("😀")
+                && shown.contains("😺")
+                && !shown.contains("🇧🇷"),
+            "{shown}"
+        );
+        d.state.hide_emoji = false;
+        assert!(d.frame_text().contains("👩🏽‍💻"));
+    }
+}

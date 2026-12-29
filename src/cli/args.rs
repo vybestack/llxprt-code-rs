@@ -74,6 +74,8 @@ pub struct Args {
     /// Select a named prompt directory under prompts/ (default: default).
     #[arg(long, value_name = "NAME")]
     pub promptset: Option<String>,
+    #[arg(skip)]
+    pub avoid_emoji: bool,
 
     /// Use filesystem OAuth storage (0700 directory, 0600 files), never Keychain.
     #[arg(long, alias = "local-auth")]

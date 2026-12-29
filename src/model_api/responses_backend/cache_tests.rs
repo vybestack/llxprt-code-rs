@@ -220,7 +220,7 @@ fn assert_policy(index: usize, instructions: &str, tool_names: &[&str]) {
             assert!(!tool_names.contains(&"run_shell_command"));
         }
         2 => {
-            assert!(instructions.contains("You may run shells"));
+            assert!(instructions.contains("Shell commands run with the user’s privileges"));
             assert!(instructions.contains("Tool budget: no fixed tool-call limit"));
             assert!(tool_names.contains(&"read_file"));
             assert!(tool_names.contains(&"run_shell_command"));
