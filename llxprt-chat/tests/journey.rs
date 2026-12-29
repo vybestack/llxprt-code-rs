@@ -178,3 +178,23 @@ fn escape_closes_palette_before_cancelling_the_turn() {
     d.key(Key::plain(KeyKind::Escape));
     assert!(matches!(d.effects.last(),Some(Effect::CancelTurn{request_id}) if request_id == "r"));
 }
+#[test]
+fn language_picker_returns_to_search_or_commits_once() {
+    let mut d = driver(90, 25);
+    d.key(Key::ctrl('k'));
+    for c in "language".chars() {
+        d.key(Key::char(c));
+    }
+    d.key(Key::plain(KeyKind::Enter));
+    let text = d.frame_text();
+    assert!(text.contains("✓ English") && text.contains("Español") && text.contains("Português"));
+    d.key(Key::plain(KeyKind::Escape));
+    assert!(d.frame_text().contains("> Language"));
+    d.key(Key::plain(KeyKind::Enter));
+    d.key(Key::plain(KeyKind::Down));
+    let effects =
+        llxprt_chat::chat::keys::handle_key(&mut d.state, &d.registry, Key::plain(KeyKind::Enter));
+    assert!(
+        matches!(effects.as_slice(),[llxprt_chat::chat::state::Effect::Language(code)] if code=="es")
+    );
+}

@@ -20,6 +20,9 @@ pub fn text(key: &str) -> &'static str {
         .unwrap_or("?")
 }
 
+pub(crate) fn current() -> &'static str {
+    ["en", "es", "pt"][CURRENT.get()]
+}
 pub fn select(code: &str, registry: &mut Registry) {
     CURRENT.set(match code {
         "es" => 1,
