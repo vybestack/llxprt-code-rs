@@ -145,7 +145,7 @@ fn an_exhausted_turn_budget_fails_with_the_typed_output_cap_refusal() {
     assert!(
         error
             .message
-            .contains("turn tool output reached the 1 byte cap"),
+            .contains("turn tool output would exceed the 1 byte cap"),
         "{}",
         error.message
     );
@@ -162,7 +162,7 @@ fn an_exhausted_turn_budget_fails_with_the_typed_output_cap_refusal() {
     assert!(
         branch
             .error
-            .contains("turn tool output reached the 1 byte cap"),
+            .contains("turn tool output would exceed the 1 byte cap"),
         "{}",
         branch.error
     );
