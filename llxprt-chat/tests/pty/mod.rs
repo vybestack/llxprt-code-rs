@@ -304,12 +304,19 @@ impl Pty {
     }
 
     pub fn turn_fields(&self, field: &str) -> Vec<String> {
+        self.turn_values(field)
+            .iter()
+            .map(|v| v.as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    pub fn turn_values(&self, field: &str) -> Vec<serde_json::Value> {
         let log =
             std::fs::read_to_string(self.dir.path().join("requests.jsonl")).unwrap_or_default();
         log.lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|request| request["op"] == "turn.run")
-            .map(|request| request[field].as_str().unwrap_or_default().to_string())
+            .map(|request| request[field].clone())
             .collect()
     }
 

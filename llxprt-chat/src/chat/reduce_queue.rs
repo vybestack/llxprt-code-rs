@@ -218,6 +218,9 @@ pub fn submit(state: &mut AppState) -> Vec<Effect> {
     if text.trim().is_empty() {
         return vec![];
     }
+    if state.bench.stale(&state.chat.binding) {
+        return vec![Effect::ShowError(crate::i18n::text("bench.stale").into())];
+    }
     let binding = state.chat.binding.clone();
     if state.chat.running.is_some() {
         let lineage = if state.chat.queue.is_empty() {
@@ -291,6 +294,17 @@ pub fn toggle_pause(state: &mut AppState) -> Vec<Effect> {
 pub fn drain_after_completion(state: &mut AppState) -> Vec<Effect> {
     if state.chat.running.is_some() || state.chat.queue_paused {
         return vec![];
+    }
+    if state
+        .chat
+        .queue
+        .first()
+        .is_some_and(|head| state.bench.stale(&head.binding))
+    {
+        pause_queue_on_failure(&mut state.chat);
+        return vec![Effect::ShowError(
+            crate::i18n::text("bench.stalequeue").into(),
+        )];
     }
     let Some(item) = crate::chat::queue::take_head(&mut state.chat.queue, state.chat.queue_paused)
     else {

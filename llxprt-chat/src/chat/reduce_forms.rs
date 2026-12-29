@@ -38,6 +38,12 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             vec![Effect::RestoreFocus]
         }
         Action::ProfileSaved(row) => {
+            if state.bench.loaded {
+                state
+                    .bench
+                    .models
+                    .insert(row.name.clone(), (row.revision, row.model.clone()));
+            }
             chat.binding = FrozenBinding {
                 profile: row.name.clone(),
                 profile_revision: Some(row.revision),

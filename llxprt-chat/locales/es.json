@@ -17,6 +17,8 @@
   "bench.return": "Tab Proyectos",
   "bench.treehint": "Enter abrir · Tab chat",
   "bench.listhint": "Enter abrir · Esc Proyectos · Tab chat",
+  "bench.stale": "Perfil modificado o ausente. Elige de nuevo en Perfiles.",
+  "bench.stalequeue": "Cola pausada: perfil modificado o ausente. Elimina y vuelve a enviar los elementos afectados.",
   "bench.model": "Modelo no disponible (model_not_found). {0} → Perfiles y recuperar mensaje.",
   "bench.actions": "{0} acciones",
   "bench.saved": "Predeterminado: {0}",

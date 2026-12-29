@@ -17,6 +17,8 @@
   "bench.return": "Tab Projects",
   "bench.treehint": "Enter open · Tab chat",
   "bench.listhint": "Enter open · Esc Projects · Tab chat",
+  "bench.stale": "Profile changed or missing. Reselect in Profiles.",
+  "bench.stalequeue": "Queue paused: profile changed or missing. Remove and resubmit affected items.",
   "bench.model": "model_not_found. {0} → Profiles, then Recover failed prompt.",
   "bench.actions": "{0} actions",
   "bench.saved": "Default: {0}",

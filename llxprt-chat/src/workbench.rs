@@ -55,7 +55,8 @@ pub struct Model {
     home: String,
     others: BTreeMap<String, Project>,
     collapsed: bool,
-    // Display metadata only. Never substitute a different revision for a saved binding.
+    // Worker summaries are a preflight check; the worker still enforces the revision.
+    pub profiles_loaded: bool,
     pub models: BTreeMap<String, (u64, String)>,
     pub labels: BTreeMap<String, String>,
     pub available: BTreeMap<String, Option<String>>,
@@ -71,6 +72,23 @@ fn row(id: &str, label: impl Into<String>) -> Row {
     }
 }
 impl Model {
+    pub fn update_profiles(&mut self, rows: &[crate::chat::providers::ProfileRow]) {
+        self.models = rows
+            .iter()
+            .filter(|row| row.invalid.is_none())
+            .map(|row| (row.name.clone(), (row.revision, row.model.clone())))
+            .collect();
+        self.profiles_loaded = true;
+    }
+    pub fn stale(&self, binding: &FrozenBinding) -> bool {
+        self.loaded
+            && self.profiles_loaded
+            && binding.profile_revision.is_some_and(|expected| {
+                self.models
+                    .get(&binding.profile)
+                    .is_none_or(|(revision, _)| *revision != expected)
+            })
+    }
     pub fn destination(&self, c: &ChatState) -> String {
         let id = c.session_id.as_deref().unwrap_or("");
         if self.project.coordinator.as_deref() == Some(id) {

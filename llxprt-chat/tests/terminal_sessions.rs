@@ -271,6 +271,10 @@ fn distinct_profile_targets_are_visible_after_a_restart() {
     t.shows("short reply");
     let targets = t.turn_sessions();
     assert_eq!(t.turn_fields("profile"), ["fixture", "developer"]);
+    assert_eq!(
+        t.turn_values("profile_revision"),
+        [serde_json::json!(1), serde_json::json!(5)]
+    );
     t.quit();
     let mut t = Pty::spawn(launch());
     t.shows("Tab chat");
@@ -288,5 +292,16 @@ fn distinct_profile_targets_are_visible_after_a_restart() {
     t.shows("short reply");
     assert_eq!(t.turn_fields("profile"), ["developer"]);
     assert_eq!(t.turn_sessions()[0], targets[1]);
+    assert_eq!(t.turn_values("profile_revision"), [serde_json::json!(5)]);
+    t.send(b"\t\r");
+    t.shows("fixture / first-model");
+    t.send(b"more planning\r");
+    t.wait_prompts(2);
+    assert_eq!(t.turn_sessions(), [targets[1].clone(), targets[0].clone()]);
+    assert_eq!(
+        t.turn_values("profile_revision"),
+        [serde_json::json!(5), serde_json::json!(1)]
+    );
+    t.settle();
     t.quit();
 }

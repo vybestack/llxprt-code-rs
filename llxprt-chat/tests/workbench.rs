@@ -201,7 +201,11 @@ fn new_project_gets_its_own_coordinator_and_does_not_move_the_first_one() {
     for c in "llxprt".chars() {
         d.key(Key::char(c));
     }
+    d.key(Key::plain(KeyKind::Right));
+    assert_eq!(d.state.chat.session_id, second);
     d.key(Key::plain(KeyKind::Enter));
+    assert!(d.frame_text().contains("▸ Release"));
+    assert!(d.frame_text().contains("+ New project"));
     assert_eq!(d.state.chat.session_id, original);
     assert_eq!(d.state.chat.editor.text, "first draft");
     assert!(!d
@@ -210,4 +214,56 @@ fn new_project_gets_its_own_coordinator_and_does_not_move_the_first_one() {
         .project
         .members
         .contains_key(second.as_ref().unwrap()));
+}
+
+#[test]
+fn changed_or_missing_profile_does_not_send_a_draft_or_drain_a_frozen_queue() {
+    use llxprt_chat::chat::state::Effect;
+    let mut d = workbench();
+    let (s, r) = (&mut d.state, &d.registry);
+    s.bench.loaded = true;
+    s.bench.profiles_loaded = true;
+    s.chat.binding.profile = "review".into();
+    s.chat.binding.profile_revision = Some(2);
+    s.bench
+        .models
+        .insert("review".into(), (2, "original".into()));
+    reduce(
+        s,
+        r,
+        Action::TurnStarted {
+            request_id: "test".into(),
+            prompt: "one".into(),
+        },
+    );
+    s.chat.editor.insert("queued");
+    reduce(s, r, Action::Submit);
+    s.bench
+        .models
+        .insert("review".into(), (3, "replacement".into()));
+    let effects = reduce(
+        s,
+        r,
+        Action::TurnCompleted {
+            request_id: "test".into(),
+            summary: "ok".into(),
+            session_id: None,
+            branch_id: None,
+            turn: None,
+            attempt: None,
+            replayed: false,
+        },
+    );
+    assert!(!effects
+        .iter()
+        .any(|e| matches!(e, Effect::DispatchTurn { .. })));
+    assert!(s.chat.queue_paused);
+    assert_eq!(s.chat.queue[0].binding.profile_revision, Some(2));
+    s.chat.editor.insert("unsent");
+    for _ in 0..2 {
+        let effects = reduce(s, r, Action::Submit);
+        assert!(matches!(effects.as_slice(), [Effect::ShowError(_)]));
+        assert_eq!(s.chat.editor.text, "unsent");
+        s.bench.models.remove("review");
+    }
 }

@@ -244,6 +244,9 @@ fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
                 .map(|line| (line, state.theme.error())),
         );
     }
+    if state.bench.enabled && state.chat.error.is_none() && state.bench.stale(&state.chat.binding) {
+        notices.push((crate::i18n::text("bench.stale").into(), state.theme.error()));
+    }
     if state.chat.binding.profile.is_empty() {
         let palette = state.bindings.keys("palette").unwrap_or_default();
         notices.push((

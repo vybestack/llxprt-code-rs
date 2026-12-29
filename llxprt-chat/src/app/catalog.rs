@@ -108,6 +108,9 @@ impl App {
         match bridge::call_op(&self.launch.worker, "profiles", "profiles.list", None) {
             Ok(data) => match bridge::decode_profile_rows(&data) {
                 Ok(rows) => {
+                    if self.state.bench.loaded {
+                        self.state.bench.update_profiles(&rows);
+                    }
                     self.reduce(Action::CompletePicker {
                         generation,
                         rows: rows.iter().map(|r| r.picker_row()).collect(),
@@ -401,9 +404,7 @@ impl App {
             chat.branch_id = b.available.get(&id).cloned().flatten();
             chat.chat_label = b.labels.get(&id).cloned();
             let profile = &b.project.members[&id];
-            if !profile.name.is_empty() {
-                chat.binding = profile.binding();
-            }
+            chat.binding = profile.binding();
             if b.available.contains_key(&id) {
                 self.open_history(&id);
             }
@@ -434,11 +435,7 @@ impl App {
                 None,
             ) {
                 if let Ok(rows) = bridge::decode_profile_rows(&data) {
-                    b.models = rows
-                        .into_iter()
-                        .filter(|row| row.invalid.is_none())
-                        .map(|row| (row.name, (row.revision, row.model)))
-                        .collect();
+                    b.update_profiles(&rows);
                 }
             }
             let fallback = self
@@ -465,7 +462,7 @@ impl App {
                 .as_ref()
                 .and_then(|id| b.project.members.get(id))
             {
-                if !p.name.is_empty() && chat.binding.overrides.is_null() {
+                if chat.binding.overrides.is_null() && chat.binding.model.is_none() {
                     chat.binding = p.binding();
                 }
             }
