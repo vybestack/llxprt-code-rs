@@ -11,7 +11,23 @@ use crate::terminal::CopyRoute;
 use crate::ui::keys::{InputEvent, Key, KeyKind, Mod};
 
 pub fn handle_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effect> {
+    let previous = state.draft_escape.take();
     state.chat.notice = None;
+    if key.is_plain(KeyKind::Escape)
+        && state.chat.running.is_none()
+        && state.chat.panel_stack.is_empty()
+        && !state.chat.reader.view.focused
+        && !state.chat.editor.text.is_empty()
+    {
+        let now = std::time::Instant::now();
+        if previous.is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(400))
+        {
+            state.chat.editor = TextEditor::new();
+        } else {
+            state.draft_escape = Some(now);
+        }
+        return vec![];
+    }
     if let Some(top) = state.chat.panel_stack.last().map(|p| p.kind.clone()) {
         return handle_panel_key(state, registry, key, &top);
     }
@@ -367,6 +383,9 @@ fn form_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effect> 
 }
 
 pub fn handle_event(state: &mut AppState, registry: &Registry, event: InputEvent) -> Vec<Effect> {
+    if !matches!(event, InputEvent::Tick | InputEvent::Key(_)) {
+        state.draft_escape = None;
+    }
     match event {
         InputEvent::Key(k) => handle_key(state, registry, k),
         InputEvent::Paste(text) => paste(state, text),

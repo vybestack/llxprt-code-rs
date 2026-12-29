@@ -290,6 +290,7 @@ pub enum Effect {
 
 #[derive(Debug, Clone)]
 pub struct AppState {
+    pub(crate) draft_escape: Option<std::time::Instant>,
     pub hide_emoji: bool,
     pub chat: ChatState,
     pub theme: Theme,
@@ -367,6 +368,7 @@ impl AppState {
         let mut chat = ChatState::default();
         chat.binding.profile = profile.clone();
         Self {
+            draft_escape: None,
             hide_emoji: false,
             chat,
             theme,

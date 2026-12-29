@@ -165,6 +165,16 @@ pub enum Action {
 }
 
 pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<Effect> {
+    if matches!(
+        action,
+        Action::TurnStarted { .. }
+            | Action::TurnCompleted { .. }
+            | Action::TurnFailed { .. }
+            | Action::FocusReader
+            | Action::OpenPalette
+    ) {
+        state.draft_escape = None;
+    }
     match action {
         Action::CodexStatus {
             generation,
