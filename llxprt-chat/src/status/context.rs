@@ -32,7 +32,7 @@ impl Context {
     pub fn summary(&self) -> String {
         match self.estimated_input {
             Some(tokens) => format!("ctx est {tokens}/{} tok", term(self.configured_limit)),
-            None => "ctx ?".to_string(),
+            None => "ctx unavailable".to_string(),
         }
     }
 
@@ -93,21 +93,26 @@ fn request(scope: &Scope) -> serde_json::Value {
 }
 
 impl Source<Context> for ContextSource {
+    fn deferred(&self, scope: &Scope) -> Option<&'static str> {
+        scope.running.then_some("turn running")
+    }
     fn key(&self, scope: &Scope) -> Key {
         let mut draft = DefaultHasher::new();
         scope.draft.hash(&mut draft);
         Key {
             identity: format!(
-                "{:?}{:?}{}{:?}{:?}{:?}{}",
+                "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{}:{:?}",
                 scope.cwd,
                 scope.identity,
                 scope.profile,
                 scope.profile_revision,
                 scope.session,
                 scope.branch,
-                scope.target
+                scope.target,
+                scope.localoauth,
+                scope.context_route
             ),
-            revision: format!("{}:{:x}", scope.turn_mark, draft.finish()),
+            revision: format!("{}:{}:{:x}", scope.running, scope.turn_mark, draft.finish()),
         }
     }
 

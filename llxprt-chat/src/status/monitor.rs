@@ -115,6 +115,15 @@ trait Polled {
 impl<T: Send + 'static> Polled for Subscription<T> {
     fn poll(&mut self, now: Instant, scope: &Scope) {
         self.invalidate(now, scope);
+        if let Some(reason) = self.source.deferred(scope) {
+            self.flight = None;
+            match &mut self.sample {
+                Sample::Stale(_, _, why) if why != reason => *why = reason.into(),
+                Sample::Pending => self.sample = Sample::Unknown(reason.into()),
+                _ => {}
+            }
+            return;
+        }
         self.collect(now);
         if self.flight.is_none() && now >= self.due {
             self.start(scope);
@@ -316,5 +325,55 @@ impl Monitor {
                 (id.clone(), cell)
             })
             .collect()
+    }
+}
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use crate::status::{Context, ContextSource};
+    #[test]
+    fn busy_context_keeps_only_same_route_and_refreshes_on_idle() {
+        let now = Instant::now();
+        let mut scope = Scope::default();
+        let mut sub = Subscription {
+            source: Arc::new(ContextSource::new("unused".into())),
+            sample: Sample::Pending,
+            key: None,
+            flight: None,
+            due: now,
+        };
+        sub.invalidate(now, &scope);
+        let value: Context = serde_json::from_str(
+            r#"{"basis":"draft","estimated_input":42,"includes_draft":false}"#,
+        )
+        .unwrap();
+        assert_eq!(value.summary(), "ctx est 42/? tok");
+        sub.sample = Sample::Fresh(value.clone(), now);
+        for n in 1..=2 {
+            scope.running = true;
+            scope.turn_mark = n.to_string();
+            scope.draft.push('a');
+            sub.poll(now + std::time::Duration::from_secs(n), &scope);
+            assert!(sub.flight.is_none());
+            assert!(
+                matches!(&sub.sample,Sample::Stale(v,_,why) if v==&value && why=="turn running")
+            );
+        }
+        scope.running = false;
+        sub.invalidate(now, &scope);
+        assert!(sub.due <= now + std::time::Duration::from_secs(1));
+        for change in 0..5 {
+            sub.sample = Sample::Fresh(value.clone(), now);
+            scope.running = true;
+            match change {
+                0 => scope.session = Some("b".into()),
+                1 => scope.branch = Some("c".into()),
+                2 => scope.localoauth = true,
+                3 => scope.context_route = "different".into(),
+                _ => scope.profile = "other".into(),
+            };
+            sub.poll(now, &scope);
+            assert!(matches!(sub.sample, Sample::Unknown(_)));
+        }
     }
 }

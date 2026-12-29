@@ -28,6 +28,7 @@ pub struct Scope {
     /// Device and inode of the workspace verified at launch.
     pub identity: Option<(u64, u64)>,
     /// Changes when a turn starts or ends.
+    pub context_route: String,
     pub turn_mark: String,
     pub running: bool,
     pub profile: String,
@@ -86,6 +87,9 @@ pub struct Key {
 }
 
 pub trait Source<T>: Send + Sync {
+    fn deferred(&self, _scope: &Scope) -> Option<&'static str> {
+        None
+    }
     fn key(&self, scope: &Scope) -> Key;
     fn policy(&self) -> Policy;
     fn read(&self, scope: &Scope, cancel: &Cancel) -> Reading<T>;
