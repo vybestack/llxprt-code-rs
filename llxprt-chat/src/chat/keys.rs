@@ -32,6 +32,13 @@ fn composer_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effe
         KeyKind::Tab => Action::FocusReader,
         KeyKind::Enter if key.mods == Mod::NONE => Action::Submit,
         KeyKind::Up if editor.text.is_empty() => Action::RecallLastPrompt,
+        KeyKind::Up | KeyKind::Down => {
+            editor.vertical(
+                state.chat.reader.width.saturating_sub(2),
+                key.kind == KeyKind::Down,
+            );
+            return vec![];
+        }
         KeyKind::PageUp => Action::ScrollUp,
         KeyKind::PageDown => Action::ScrollDown,
         _ => {
@@ -43,6 +50,7 @@ fn composer_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effe
 }
 
 fn edit(editor: &mut TextEditor, key: Key) {
+    editor.goal = None;
     // Moving the caret drops the selection.
     if matches!(
         key.kind,

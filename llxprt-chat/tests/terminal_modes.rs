@@ -432,3 +432,10 @@ fn every_shortcut_can_be_read_at_each_size() {
         t.quit();
     }
 }
+#[test]
+fn multiline_right_up_and_down_edit_before_submit() {
+    let mut t = Pty::start(Launch::default());
+    t.send(b"ab\ncd\x1b[D\x1b[C\x1b[AX\x1b[BY\r");
+    assert_eq!(t.wait_prompts(1), ["abX\ncdY"]);
+    t.quit();
+}
