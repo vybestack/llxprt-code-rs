@@ -476,7 +476,10 @@ mod tests {
             },
         ];
         let error = validate_mounts(&mounts, &registry, &home).unwrap_err();
-        assert!(matches!(error, EnvError::Usage(message) if message.contains("overlap")));
+        let EnvError::Usage(message) = error else {
+            panic!("expected a mount overlap error, got {error:?}");
+        };
+        assert!(message.contains("overlap"));
 
         let mounts = [
             Mount {
