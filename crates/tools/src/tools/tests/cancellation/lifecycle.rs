@@ -64,8 +64,7 @@ fn launch_helper_lifecycle_leaves_no_owned_processes() {
                 .args(["--exact", VERIFIER_TEST, "--nocapture"])
                 .env(VERIFIER_ROOT, root.path())
                 .env(VERIFIER_MODE, mode)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null()),
+                .stdout(Stdio::null()),
         );
         // The ready witness is published last, after collecting every owned ID.
         read_pid(&root.path().join("ready"), deadline);
