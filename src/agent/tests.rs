@@ -503,10 +503,7 @@ fn normal_summary_after_maximum_tool_round_exceeds_cap() {
     assert_eq!(error.key, "turn-budget");
     assert_eq!(error.code, crate::envelope::Code::Turn);
     assert_eq!(error.code as i32, 6);
-    assert_eq!(
-        error.message,
-        "turn would exceed the 1 round cap; give a final summary instead"
-    );
+    assert_eq!(error.message, "turn would exceed the 1 round cap");
     assert_eq!(agent.model_calls(), 2);
 }
 

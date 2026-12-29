@@ -142,16 +142,20 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let original = load(home, "default").unwrap();
+        assert!(original["system"].contains("user can override"));
+        assert!(original["shell"].contains("By default"));
         assert!(!home.join("prompts").exists());
         seed_defaults(home).unwrap();
         assert_eq!(load(home, "default").unwrap(), original);
         let dir = home.join("prompts/default");
+        fs::write(dir.join("system.md"), "My instructions").unwrap();
         fs::write(dir.join("shell.md"), "custom").unwrap();
         seed_defaults(home).unwrap();
         assert_eq!(load(home, "default").unwrap()["shell"], "custom");
         fs::rename(dir, home.join("prompts/bob")).unwrap();
         assert_eq!(load(home, "default").unwrap(), original);
         assert_eq!(load(home, "bob").unwrap()["shell"], "custom");
+        assert_eq!(load(home, "bob").unwrap()["system"], "My instructions");
         assert!(load(home, "../bob").is_err());
         assert!(load(home, "missing").is_err());
     }

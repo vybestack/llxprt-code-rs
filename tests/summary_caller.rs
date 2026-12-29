@@ -494,7 +494,7 @@ fn round_cap_is_a_turn_failure_in_the_cli() {
     assert_eq!(run.output["error"]["code"], "turn-budget");
     assert_eq!(
         run.output["error"]["message"],
-        "turn would exceed the 1 round cap; give a final summary instead"
+        "turn would exceed the 1 round cap"
     );
     assert_eq!(run.requests.len(), 2);
     assert_eq!(run.state["branches"][0]["lifecycle"], "failed");
