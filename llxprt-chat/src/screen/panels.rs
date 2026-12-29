@@ -99,6 +99,11 @@ fn palette(grid: &mut Grid, area: Rect, state: &mut AppState, registry: &Registr
         }
         rows.push(Row::Command(i));
     }
+    // Keep every command visible when only headings would force scrolling.
+    if rows.len() > capacity && count <= capacity {
+        rows.retain(|r| matches!(r, Row::Command(_)));
+        focus = selected;
+    }
     let start = focus
         .saturating_sub(capacity / 2)
         .min(rows.len().saturating_sub(capacity));
@@ -497,14 +502,13 @@ fn open_link(grid: &mut Grid, area: Rect, state: &AppState, link: &Link, open_fo
 }
 
 fn area(grid: &Grid, kind: &PanelKind) -> Rect {
-    if matches!(kind, PanelKind::SelectView { .. }) {
+    if matches!(kind, PanelKind::SelectView { .. } | PanelKind::Palette) {
         return Rect::full(grid.width, grid.height);
     }
     // Lists and workspace views use everything below the title.
     if matches!(
         kind,
-        PanelKind::Palette
-            | PanelKind::Picker(_)
+        PanelKind::Picker(_)
             | PanelKind::Worktrees
             | PanelKind::RemovalDryRun
             | PanelKind::StatusEditor
