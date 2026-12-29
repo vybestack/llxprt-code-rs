@@ -1,6 +1,6 @@
 # Project chat: a local workbench for llxprt-chat
 
-Proposed for review. Scope: one local UI, compiled Rust plugins, existing worker CLI and native session store. Start with a real checkout and real conversations. No daemon, sandbox dependency, remote transport, automatic directory creation, tool framework or agent scheduler in the first release. See the [roadmap](project-chat-roadmap.md) for later horizons.
+**Trial checkpoint: P4 (#556).** Development already happens in individual chat windows with the user coordinating. Consolidate those conversations, then pause for feedback before P5–P10. The default screen is a preset, not a host contract. Compiled plugins contribute panels; ordered configuration can replace, remove, resize and reposition them, including replacing the main view. Scope: one local UI, compiled Rust plugins, existing worker CLI and native session store. Start with a real checkout and real conversations. No daemon, sandbox dependency, remote transport, automatic directory creation, tool framework or agent scheduler in the first release. See the [roadmap](project-chat-roadmap.md) for later horizons.
 
 ## User journey and first usable cut
 
@@ -49,9 +49,9 @@ Keep a versioned local catalog beside UI preferences, not inside the checkout. U
 
 **First:** no extra tools or automatic context. A human can create, name and launch a member via the same command handlers used by Projects. **Next:** offer an explicit preview of a bounded, time-stamped project summary (member labels, state, approved directory aliases, selected excerpts). Share only on request. No hidden sibling transcripts, raw credentials or implied permission to act.
 
-**Then:** the coordinator proposes a named assignment with a goal, approved workspace alias, profile preference and tool ceiling. Show a structured review; editing, declining or cancellation cannot dispatch. On confirmation the application service records a unique operation ID, creates a member, applies its label through existing preferences, and invokes the normal CLI turn through the bridge with the new session ID and binding. Return a receipt immediately; completion updates the child, not the coordinator transcript. Deduplicate the operation across retries, reconcile uncertain outcomes before retrying and prevent recursive delegation by default. Human and coordinator paths share the same service. A suggested command in prose is never executable authority. This is local, user-approved delegation, not unattended orchestration.
+**Later:** A coordinator calls the same structured start-session command as a human, with a name, goal, workspace and profile. Within existing authority it starts immediately. No assignment dialog or human relay. If per-tool confirmation becomes available, users may opt into it through normal tool policy. Never elevate authority to make a launch succeed.
 
-Do not give a model general shell access just to launch a chat, or spawn a nested CLI that bypasses admission, ownership and cancellation. Start with a human-reviewed proposal form; if real tool calling becomes necessary, add only a narrowly scoped adapter to these commands after reviewing the worker/tool boundary. A future daemon or sandbox can replace the execution adapter without changing panels.
+The application service records an operation ID, creates and names the member, dispatches via the normal CLI bridge and returns a tracking receipt immediately. Route completion to the child. Deduplicate retries, reconcile uncertain outcomes and limit recursive delegation. Expose a narrow command adapter, not general shell access or execution of prose. A future service or sandbox can replace the execution adapter without changing panels.
 
 ## Review gates
 
@@ -113,11 +113,11 @@ Add an explicit preview/share action for selected project metadata and user-sele
 - Show source, freshness, omissions and target; cancel leaves the draft untouched. Bound size, exclude secrets and unselected data and invalidate preview if the target changes.
 - Test that sharing is distinct from sending and from permission to launch work.
 
-### P9 — Launch a named child session from a reviewed coordinator assignment
+### P9 — Launch a named child session directly from the coordinator
 
-Use one application-level command for manual and coordinator-proposed assignments. Review goal, destination, profile and permissions. On confirmation create a named member, dispatch via the existing CLI bridge and return a tracking receipt without blocking the coordinator. No arbitrary shell execution or new general-purpose worker subsystem.
+Start named sessions directly within granted capabilities. No mandatory assignment review or wizard. Use the shared application command and existing CLI bridge. Confirmation is opt-in via future per-tool policy, not special UI. Return an immediate tracking receipt.
 
-- Test rejection, editing, duplicate confirmation, uncertain completion, child failure, cancellation and recursive delegation denial. Never duplicate work or promote permissions.
+- Test direct launch, denied authority, duplicate requests, uncertain completion, failure, cancellation and recursive delegation limits. Never duplicate work or escalate privileges.
 - Continue chatting with the coordinator while the child runs. Verify ownership, naming, status and recovery of the operation record without automatic replay.
 
 ### P10 — Prove extensibility and run the local adoption trial
