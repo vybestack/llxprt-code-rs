@@ -16,14 +16,21 @@ scripts/container-five-calls.py \
   --measure-output "$PRIVATE_EVIDENCE/five-calls.json"
 ```
 
-The record includes observed `llxprt-env` manage invocations, actual attach helper
-process launches and seven worker calls: the initial shell fixture setup, five named
-tool calls, and the reconnect shell verification. Framed bytes in both helper protocol
-directions and the control socket; attach handshake and teardown wall times; and
-create/start/stop/clean setup timings. Host helper RSS is sampled from the real helper
-PID using `ps`. Guest memory is captured from the engine's real `stats --no-stream`
-output if available. Unavailable measurements are marked with a reason rather than
-filled with estimates.
+The record includes observed `llxprt-env` manage invocations, attach helper process
+launches and seven worker calls: the initial shell fixture setup, five named tool
+calls, and the reconnect shell verification. While each attachment is live, the
+harness also asks the engine for its process inventory and records unique PIDs whose
+command identifies `llxprt-code-rs-tools`. If the engine cannot provide that inventory
+or the worker is not present, that attachment records an unavailable reason. Framed
+bytes in both helper protocol directions and the control socket; attach handshake and
+teardown wall times; and create/start/stop/clean setup timings. Host helper RSS is
+sampled from the real helper PID using `ps`. Guest memory is captured from the engine's
+real `stats --no-stream` output if available. Unavailable measurements are marked
+with a reason rather than filled with estimates.
+
+A measurement file write failure is reported on stderr and makes the harness exit
+nonzero. Environment cleanup still runs, and an earlier harness failure remains
+reported alongside any measurement write failure.
 
 These are harness-level measurements, not production telemetry. RSS sampling is
 periodic and can miss brief peaks. The host RSS value covers the helper PID, not all
