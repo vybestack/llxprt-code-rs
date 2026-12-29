@@ -37,23 +37,25 @@ impl Context {
     }
 
     pub fn detail(&self) -> String {
-        format!(
-            "estimate, not provider usage; basis {}{}; draft {}; limit {}; reserves: output {}, \
-             terminal {}; margin {}",
-            self.basis,
-            self.reason
-                .as_ref()
-                .map(|r| format!(" ({r})"))
-                .unwrap_or_default(),
-            if self.includes_draft {
-                "included"
-            } else {
-                "not included"
-            },
-            term(self.configured_limit),
-            term(self.output_reserve),
-            term(self.terminal_reserve),
-            term(self.margin),
+        crate::i18n::render(
+            "ctx.detail",
+            &[
+                &self.basis,
+                &self
+                    .reason
+                    .as_ref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default(),
+                crate::i18n::text(if self.includes_draft {
+                    "ctx.in"
+                } else {
+                    "ctx.out"
+                }),
+                &term(self.configured_limit),
+                &term(self.output_reserve),
+                &term(self.terminal_reserve),
+                &term(self.margin),
+            ],
         )
     }
 }

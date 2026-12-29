@@ -16,13 +16,14 @@ impl View<ChatState> for QueueDrawerView {
     fn render(&self, data: &ChatState, area: Rect, theme: &Theme) -> Node {
         let mut nodes = Vec::new();
         let header = format!(
-            "{} queue ({}) · {}",
+            "{} {} ({}) · {}",
             if data.queue_open { "▾" } else { "▸" },
+            crate::i18n::text("queue.label"),
             data.queue.len(),
             if data.queue_paused {
-                "paused"
+                crate::i18n::text("queue.paused")
             } else {
-                "running"
+                crate::i18n::text("queue.running")
             }
         );
         nodes.push(Node::text(
@@ -38,13 +39,7 @@ impl View<ChatState> for QueueDrawerView {
                 if y >= area.bottom() {
                     break;
                 }
-                let status = match item.status {
-                    QueueStatus::Waiting => "waiting",
-                    QueueStatus::Ready => "ready",
-                    QueueStatus::Running => "running",
-                    QueueStatus::Paused => "paused",
-                    QueueStatus::Checking => "checking",
-                };
+                let status = status_label(&item.status);
                 let preview = item.text.lines().next().unwrap_or("");
                 let row = format!("{}  {}  [{}] {}", i + 1, item.id, status, preview);
                 let style = if i == 0 && !data.queue_paused {
@@ -59,7 +54,11 @@ impl View<ChatState> for QueueDrawerView {
     }
 
     fn measured_rows(&self, data: &ChatState, _area: Rect, _theme: &Theme) -> Vec<String> {
-        let mut rows = vec![format!("queue ({})", data.queue.len())];
+        let mut rows = vec![format!(
+            "{} ({})",
+            crate::i18n::text("queue.label"),
+            data.queue.len()
+        )];
         if data.queue_open {
             rows.extend(data.queue.iter().map(|i| i.id.clone()));
         }
@@ -69,4 +68,14 @@ impl View<ChatState> for QueueDrawerView {
 
 pub fn queue_slot() -> Slot<ChatState> {
     Slot::new("queue")
+}
+
+pub(super) fn status_label(status: &QueueStatus) -> &'static str {
+    match status {
+        QueueStatus::Waiting => crate::i18n::text("queue.wait"),
+        QueueStatus::Ready => crate::i18n::text("queue.ready"),
+        QueueStatus::Running => crate::i18n::text("queue.running"),
+        QueueStatus::Paused => crate::i18n::text("queue.paused"),
+        QueueStatus::Checking => crate::i18n::text("queue.check"),
+    }
 }

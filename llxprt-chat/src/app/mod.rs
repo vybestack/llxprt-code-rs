@@ -4,6 +4,13 @@
 mod args;
 mod authentication;
 mod catalog;
+pub(crate) fn initialize_language() {
+    if let Ok(store) = catalog::prefs_store() {
+        if let Ok((prefs, _)) = store.read() {
+            llxprt_chat::i18n::initialize(&prefs.language);
+        }
+    }
+}
 mod device;
 mod history;
 mod probes;
@@ -117,7 +124,7 @@ impl App {
                 reply["id"]
                     .as_str()
                     .filter(|id| llxprt_chat::bridge::valid_session_id(id))
-                    .ok_or("Invalid resolved session ID")?
+                    .ok_or(llxprt_chat::i18n::text("session.invalid"))?
                     .to_owned()
             } else {
                 session
@@ -129,7 +136,7 @@ impl App {
         } else {
             self.reduce(Action::NewChat);
             if self.launch.resume {
-                self.state.chat.notice = Some("No session here. Started a new chat.".into());
+                self.state.chat.notice = Some(llxprt_chat::i18n::text("session.none").into());
             }
         }
         Ok(())
@@ -281,7 +288,7 @@ impl App {
     fn history_failed(&mut self, error: OpError) {
         let message = match &error {
             OpError::Rejected { code, .. } if code == "stale_cursor" => {
-                "History changed. Ctrl+Home or Ctrl+End reloads the saved view.".to_owned()
+                llxprt_chat::i18n::text("session.changed").to_owned()
             }
             _ => format!("history: {error}"),
         };
@@ -351,10 +358,10 @@ impl App {
             CopyRoute::Osc52 => clipboard::osc52(&text).map(|sequence| {
                 self.terminal_requests
                     .push(TerminalRequest::Write(sequence));
-                format!("Copy of {bytes} bytes sent to the terminal, which may refuse it.")
+                llxprt_chat::i18n::render("copy.done", &[&bytes.to_string()])
             }),
             CopyRoute::Tmux => clipboard::tmux_buffer(&text)
-                .map(|()| format!("Copied {bytes} bytes to the tmux buffer (prefix ] pastes).")),
+                .map(|()| llxprt_chat::i18n::render("copy.tmux", &[&bytes.to_string()])),
             // The reducer shows the text instead of asking for this.
             CopyRoute::Select => return,
         };
