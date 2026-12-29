@@ -3,6 +3,7 @@ pub mod compose;
 pub mod controls;
 pub mod device;
 pub mod keys;
+mod navigation;
 pub mod plugins;
 pub mod providers;
 pub mod queue;

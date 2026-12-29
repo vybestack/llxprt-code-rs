@@ -102,6 +102,18 @@ fn chat_bindings() -> Vec<Binding> {
             Action::InspectPastes,
         ),
         entry(
+            "previous-prompt",
+            "Previous prompt",
+            &[with(KeyKind::Char('p'), Mod::ALT)],
+            Action::BrowsePrompt { newer: false },
+        ),
+        entry(
+            "next-prompt",
+            "Next prompt / restore draft",
+            &[with(KeyKind::Char('n'), Mod::ALT)],
+            Action::BrowsePrompt { newer: true },
+        ),
+        entry(
             "inspect-recall",
             "Inspect last prompt",
             &[

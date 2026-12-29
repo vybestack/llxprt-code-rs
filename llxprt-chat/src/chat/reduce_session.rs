@@ -113,6 +113,7 @@ fn reset_chat(chat: &mut ChatState) {
     chat.reader = Reader::default();
     chat.queue.clear();
     chat.queue_paused = false;
+    chat.prompts = Default::default();
     chat.last_prompt = None;
     chat.failed_prompt = None;
 }

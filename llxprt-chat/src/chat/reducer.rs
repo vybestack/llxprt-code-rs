@@ -36,6 +36,9 @@ pub enum Action {
     QueueFocus,
     InspectPastes,
     RecallLastPrompt,
+    BrowsePrompt {
+        newer: bool,
+    },
     RecoverFailedPrompt,
     InspectRecall,
     RecallUse,
@@ -248,6 +251,7 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
         | Action::InspectPastes
         | Action::PasteBlockRemove(_)
         | Action::PasteBlockExpand(_)
+        | Action::BrowsePrompt { .. }
         | Action::RecallLastPrompt
         | Action::RecoverFailedPrompt
         | Action::InspectRecall
