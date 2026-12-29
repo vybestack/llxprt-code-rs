@@ -99,6 +99,11 @@ fn palette(grid: &mut Grid, area: Rect, state: &mut AppState, registry: &Registr
         }
         rows.push(Row::Command(i));
     }
+    // Keep every command visible when only headings would force scrolling.
+    if rows.len() > capacity && count <= capacity {
+        rows.retain(|r| matches!(r, Row::Command(_)));
+        focus = selected;
+    }
     let start = focus
         .saturating_sub(capacity / 2)
         .min(rows.len().saturating_sub(capacity));
@@ -122,7 +127,15 @@ fn palette(grid: &mut Grid, area: Rect, state: &mut AppState, registry: &Registr
         } else {
             ("  ", theme.text())
         };
-        let label = format!("{marker}{}", a.label);
+        let label = if a.id == "emojis" {
+            format!(
+                "{marker}{}: {}",
+                a.label,
+                if state.hide_emoji { "OFF" } else { "ON" }
+            )
+        } else {
+            format!("{marker}{}", a.label)
+        };
         let detail = if a.available {
             state.bindings.keys(&a.id).unwrap_or_else(|| a.hint.clone())
         } else {
@@ -177,10 +190,16 @@ fn wrap_picker_row(text: &str, width: u16) -> Vec<String> {
 fn localized_title(title: &str) -> &str {
     use crate::i18n::text;
     match title {
+        "Language" => text("action.language"),
         "Sessions" => text("action.sessions"),
         "Profiles" => text("action.profiles"),
         "Authentication" => text("action.authentication"),
         "Providers" => text("providers"),
+        "Connection" => text("form.connection"),
+        "Configure model" => text("form.configure"),
+        "Queue: move up" => text("action.queue-move-up"),
+        "Queue: move down" => text("action.queue-move-down"),
+        "Queue: remove" => text("action.queue-remove"),
         "Rename chat" => text("action.rename-chat"),
         _ => title,
     }
@@ -202,7 +221,10 @@ fn picker_header(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
         area.width,
     );
     grid.cursor = (
-        area.x + (prompt.len() + picker.query.len()) as u16,
+        area.x
+            + text_width(prompt)
+                .saturating_add(text_width(&picker.query))
+                .min(area.width.saturating_sub(1)),
         area.y + 1,
     );
     grid.cursor_visible = true;
@@ -220,7 +242,7 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
         .map(|row| match &state.chat.device {
             crate::chat::device::Phase::Waiting(Some(code)) => [
                 "https://auth.openai.com/codex/device",
-                &format!("enter code {}", code.0),
+                &crate::i18n::render("auth.enter", &[&code.0]),
                 crate::i18n::text("timer"),
             ]
             .iter()
@@ -297,7 +319,7 @@ fn picker(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
         grid.draw_text(
             area.x,
             area.bottom() - 1,
-            format!("Error: {err}"),
+            crate::i18n::render("notice.error", &[err]),
             theme.error(),
             area.width,
         );
@@ -345,7 +367,21 @@ fn form(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
             grid.draw_text(
                 area.x,
                 y,
-                format!("{}: {}", f.label, f.value),
+                format!(
+                    "{}: {}",
+                    crate::i18n::label(
+                        &format!(
+                            "form.{}",
+                            if f.id == "name" && title == "Configure model" {
+                                "profile"
+                            } else {
+                                &f.id
+                            }
+                        ),
+                        &f.label
+                    ),
+                    f.value
+                ),
                 theme.text(),
                 area.width,
             );
@@ -372,7 +408,7 @@ fn select_view(grid: &mut Grid, state: &AppState, text: &str, note: &str, offset
     for (y, row) in shown.iter().enumerate() {
         grid.draw_text(0, y as u16, &text[row.clone()], theme.text(), grid.width);
     }
-    let mut hint = "Esc closes \u{b7} Up/Down scroll".to_string();
+    let mut hint = crate::i18n::text("panel.close").to_string();
     if !note.is_empty() {
         hint = format!("{note} \u{b7} {hint}");
     }
@@ -491,20 +527,19 @@ fn open_link(grid: &mut Grid, area: Rect, state: &AppState, link: &Link, open_fo
         };
         x = grid.draw_text(x, y + 1, label, style, area.width) + 2;
     }
-    let hint = "Tab: choose  Enter: confirm  c: copy  Esc: cancel";
+    let hint = crate::i18n::text("panel.link");
     grid.draw_text(area.x, y + 2, hint, theme.dim(), area.width);
     grid.cursor_visible = false;
 }
 
 fn area(grid: &Grid, kind: &PanelKind) -> Rect {
-    if matches!(kind, PanelKind::SelectView { .. }) {
+    if matches!(kind, PanelKind::SelectView { .. } | PanelKind::Palette) {
         return Rect::full(grid.width, grid.height);
     }
     // Lists and workspace views use everything below the title.
     if matches!(
         kind,
-        PanelKind::Palette
-            | PanelKind::Picker(_)
+        PanelKind::Picker(_)
             | PanelKind::Worktrees
             | PanelKind::RemovalDryRun
             | PanelKind::StatusEditor

@@ -14,13 +14,14 @@ pub struct Pos {
 
 pub struct Rows<'f, 'a> {
     pub items: &'f [Item<'a>],
+    pub hide_emoji: bool,
     pub width: u16,
     pub format: Option<&'f RegisteredFormat>,
 }
 
 impl Rows<'_, '_> {
     fn of(&self, item: usize) -> Vec<Row> {
-        layout(&self.items[item], self.width, self.format)
+        layout(&self.items[item], self.width, self.format, self.hide_emoji)
     }
 
     pub fn end(&self) -> Pos {

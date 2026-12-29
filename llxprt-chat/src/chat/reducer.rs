@@ -36,6 +36,9 @@ pub enum Action {
     QueueFocus,
     InspectPastes,
     RecallLastPrompt,
+    BrowsePrompt {
+        newer: bool,
+    },
     RecoverFailedPrompt,
     InspectRecall,
     RecallUse,
@@ -162,6 +165,16 @@ pub enum Action {
 }
 
 pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<Effect> {
+    if matches!(
+        action,
+        Action::TurnStarted { .. }
+            | Action::TurnCompleted { .. }
+            | Action::TurnFailed { .. }
+            | Action::FocusReader
+            | Action::OpenPalette
+    ) {
+        state.draft_escape = None;
+    }
     match action {
         Action::CodexStatus {
             generation,
@@ -175,11 +188,10 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
             let store = if chat.localoauth { "disk" } else { "system" };
             let message = format!("Codex ({store}): {status}");
             if after_login {
-                if chat
-                    .notice
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("Signed in to Codex"))
-                {
+                if chat.notice.as_deref().is_some_and(|s| {
+                    s == crate::i18n::text("device.success_disk")
+                        || s == crate::i18n::text("device.success_key")
+                }) {
                     chat.notice = Some(message);
                 }
             } else if matches!(chat.device, super::device::Phase::Idle)
@@ -248,6 +260,7 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
         | Action::InspectPastes
         | Action::PasteBlockRemove(_)
         | Action::PasteBlockExpand(_)
+        | Action::BrowsePrompt { .. }
         | Action::RecallLastPrompt
         | Action::RecoverFailedPrompt
         | Action::InspectRecall

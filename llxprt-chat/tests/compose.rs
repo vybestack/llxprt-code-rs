@@ -451,3 +451,70 @@ fn queued_followups_advance_on_success_even_across_pause() {
         assert!(s.chat.queue.is_empty());
     }
 }
+#[test]
+fn editor_cluster_word_wrap_and_goal_after_resize() {
+    let mut e = TextEditor::new();
+    e.insert("a\u{301}界");
+    e.left();
+    e.left();
+    assert_eq!(e.caret, 0);
+    e.right();
+    assert_eq!(e.caret, 3);
+    let mut e = TextEditor::new();
+    e.insert("one two three");
+    assert_eq!(e.wrapped_lines(6)[0].0, "one ");
+    assert_eq!(e.wrapped_lines(20).len(), 1);
+    e.vertical(6, false);
+    assert_eq!(e.caret_position(6).1, 1);
+    let mut e = TextEditor::new();
+    e.insert("abcd\nx\n1234");
+    e.up();
+    assert_eq!(e.caret, 6);
+    e.up();
+    assert_eq!(e.caret, 4);
+    e.down();
+    e.down();
+    assert_eq!(e.caret, e.text.len());
+}
+#[test]
+fn history_returns_to_mid_paste_draft_while_running() {
+    let (mut s, r) = state();
+    bind(&mut s, "demo");
+    reduce(
+        &mut s,
+        &r,
+        Action::TurnStarted {
+            request_id: "r".into(),
+            prompt: "busy".into(),
+        },
+    );
+    for prompt in ["one", "two"] {
+        s.chat.editor.insert(prompt);
+        reduce(&mut s, &r, Action::Submit);
+    }
+    let mut id = 1;
+    insert_paste(&mut s.chat.editor, &mut id, "a\nb\nc\nd", false).unwrap();
+    s.chat.editor.insert("end");
+    s.chat.editor.left();
+    let caret = s.chat.editor.caret;
+    for (key, expected) in [
+        ('p', "two"),
+        ('p', "one"),
+        ('p', "one"),
+        ('n', "two"),
+        ('n', "a\nb\nc\ndend"),
+        ('n', "a\nb\nc\ndend"),
+    ] {
+        assert!(handle_event(
+            &mut s,
+            &r,
+            InputEvent::Key(Key::with_mods(KeyKind::Char(key), Mod::ALT))
+        )
+        .is_empty());
+        assert_eq!(s.chat.editor.expand().unwrap(), expected);
+    }
+    assert_eq!(s.chat.editor.caret, caret);
+    assert_eq!(s.chat.editor.paste_blocks.len(), 1);
+    assert_eq!(s.chat.queue.len(), 2);
+    assert!(s.chat.running.is_some());
+}

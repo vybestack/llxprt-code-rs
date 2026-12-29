@@ -29,10 +29,10 @@ pub struct AuthenticationStatus {
 impl AuthenticationStatus {
     pub fn label(&self) -> String {
         let credential = match (self.kind.as_str(), self.credential_present) {
-            ("none", _) => "no credential required",
-            (_, Some(true)) => "credential present",
-            (_, Some(false)) => "credential absent",
-            (_, None) => "credential status unknown",
+            ("none", _) => crate::i18n::text("auth.none"),
+            (_, Some(true)) => crate::i18n::text("auth.present"),
+            (_, Some(false)) => crate::i18n::text("auth.absent"),
+            (_, None) => crate::i18n::text("auth.unknown"),
         };
         format!("Method: {} · {credential} · not verified", self.kind)
     }
@@ -260,15 +260,18 @@ impl ProfileDraft {
         };
         let name = get("name");
         if name.is_empty() {
-            return Err(("name".into(), "profile name is required".into()));
+            return Err(("name".into(), crate::i18n::text("valid.profile").into()));
         }
         let connection = get("connection");
         if connection.is_empty() {
-            return Err(("connection".into(), "connection is required".into()));
+            return Err((
+                "connection".into(),
+                crate::i18n::text("valid.connection").into(),
+            ));
         }
         let model = get("model");
         if model.is_empty() {
-            return Err(("model".into(), "model is required".into()));
+            return Err(("model".into(), crate::i18n::text("valid.model").into()));
         }
         let num = |id: &str,
                    label: &str,
@@ -278,11 +281,14 @@ impl ProfileDraft {
             if raw.is_empty() {
                 return Ok(None);
             }
-            let v: f64 = raw
-                .parse()
-                .map_err(|_| (id.to_string(), format!("{label} must be a number")))?;
+            let v: f64 = raw.parse().map_err(|_| {
+                (
+                    id.to_string(),
+                    crate::i18n::render("valid.number", &[label]),
+                )
+            })?;
             if !v.is_finite() || !range.contains(&v) {
-                return Err((id.to_string(), format!("{label} is out of range")));
+                return Err((id.to_string(), crate::i18n::render("valid.range", &[label])));
             }
             Ok(Some(v))
         };
@@ -293,14 +299,14 @@ impl ProfileDraft {
             if raw.is_empty() {
                 return Ok(None);
             }
-            let v: u64 = raw.parse().map_err(|_| {
-                (
-                    id.to_string(),
-                    format!("{label} must be a positive integer"),
-                )
-            })?;
+            let v: u64 = raw
+                .parse()
+                .map_err(|_| (id.to_string(), crate::i18n::render("valid.int", &[label])))?;
             if v == 0 {
-                return Err((id.to_string(), format!("{label} must be positive")));
+                return Err((
+                    id.to_string(),
+                    crate::i18n::render("valid.positive", &[label]),
+                ));
             }
             Ok(Some(v))
         };
@@ -314,7 +320,7 @@ impl ProfileDraft {
         } else {
             return Err((
                 "thinking_effort".into(),
-                "thinking effort must be off, low, medium, or high".into(),
+                crate::i18n::text("valid.thinking").into(),
             ));
         };
         let streaming_raw = get("streaming");
@@ -325,7 +331,7 @@ impl ProfileDraft {
         } else if streaming_raw == "false" {
             Some(false)
         } else {
-            return Err(("streaming".into(), "streaming must be true or false".into()));
+            return Err(("streaming".into(), crate::i18n::text("valid.stream").into()));
         };
         Ok(Self {
             base_revision,
@@ -404,21 +410,21 @@ impl ConnectionDraft {
         };
         let name = get("name");
         if name.is_empty() {
-            return Err(("name".into(), "name is required".into()));
+            return Err(("name".into(), crate::i18n::text("valid.name").into()));
         }
         let endpoint = get("endpoint");
         if endpoint.is_empty() {
-            return Err(("endpoint".into(), "endpoint is required".into()));
+            return Err((
+                "endpoint".into(),
+                crate::i18n::text("valid.endpoint").into(),
+            ));
         }
         let auth_kind = get("auth_kind");
         if !matches!(
             auth_kind.as_str(),
             "none" | "named-key" | "local-oauth" | "keychain"
         ) {
-            return Err((
-                "auth_kind".into(),
-                "auth source must be none, named-key, local-oauth, or keychain".into(),
-            ));
+            return Err(("auth_kind".into(), crate::i18n::text("valid.source").into()));
         }
         let auth_ref_raw = get("auth_ref");
         let auth_ref = if auth_ref_raw.is_empty() {
@@ -427,16 +433,10 @@ impl ConnectionDraft {
             Some(auth_ref_raw)
         };
         if matches!(auth_kind.as_str(), "named-key" | "keychain") && auth_ref.is_none() {
-            return Err((
-                "auth_ref".into(),
-                "auth ref is required for this auth source".into(),
-            ));
+            return Err(("auth_ref".into(), crate::i18n::text("valid.ref").into()));
         }
         if matches!(auth_kind.as_str(), "none" | "local-oauth") && auth_ref.is_some() {
-            return Err((
-                "auth_ref".into(),
-                "auth ref must be empty for this auth source".into(),
-            ));
+            return Err(("auth_ref".into(), crate::i18n::text("valid.blank").into()));
         }
         Ok(Self {
             id: existing.map(|c| c.id.clone()),

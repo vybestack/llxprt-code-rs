@@ -32,28 +32,30 @@ impl Context {
     pub fn summary(&self) -> String {
         match self.estimated_input {
             Some(tokens) => format!("ctx est {tokens}/{} tok", term(self.configured_limit)),
-            None => "ctx ?".to_string(),
+            None => "ctx unavailable".to_string(),
         }
     }
 
     pub fn detail(&self) -> String {
-        format!(
-            "estimate, not provider usage; basis {}{}; draft {}; limit {}; reserves: output {}, \
-             terminal {}; margin {}",
-            self.basis,
-            self.reason
-                .as_ref()
-                .map(|r| format!(" ({r})"))
-                .unwrap_or_default(),
-            if self.includes_draft {
-                "included"
-            } else {
-                "not included"
-            },
-            term(self.configured_limit),
-            term(self.output_reserve),
-            term(self.terminal_reserve),
-            term(self.margin),
+        crate::i18n::render(
+            "ctx.detail",
+            &[
+                &self.basis,
+                &self
+                    .reason
+                    .as_ref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default(),
+                crate::i18n::text(if self.includes_draft {
+                    "ctx.in"
+                } else {
+                    "ctx.out"
+                }),
+                &term(self.configured_limit),
+                &term(self.output_reserve),
+                &term(self.terminal_reserve),
+                &term(self.margin),
+            ],
         )
     }
 }
@@ -93,21 +95,26 @@ fn request(scope: &Scope) -> serde_json::Value {
 }
 
 impl Source<Context> for ContextSource {
+    fn deferred(&self, scope: &Scope) -> Option<&'static str> {
+        scope.running.then_some("turn running")
+    }
     fn key(&self, scope: &Scope) -> Key {
         let mut draft = DefaultHasher::new();
         scope.draft.hash(&mut draft);
         Key {
             identity: format!(
-                "{:?}{:?}{}{:?}{:?}{:?}{}",
+                "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{}:{:?}",
                 scope.cwd,
                 scope.identity,
                 scope.profile,
                 scope.profile_revision,
                 scope.session,
                 scope.branch,
-                scope.target
+                scope.target,
+                scope.localoauth,
+                scope.context_route
             ),
-            revision: format!("{}:{:x}", scope.turn_mark, draft.finish()),
+            revision: format!("{}:{}:{:x}", scope.running, scope.turn_mark, draft.finish()),
         }
     }
 

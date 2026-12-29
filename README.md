@@ -796,6 +796,8 @@ must be outside the session store; existing files and symlinks are refused.
 The first worker turn seeds `<config>/prompts/default/` from `prompts/default/`.
 Only missing defaults are written. Edit the UTF-8 Markdown files in place, or
 copy the complete set to a sibling directory such as `prompts/bob/`.
+The default templates are also the fallback for missing default files. They keep work in the workspace by default and allow explicit user requests to override prompt guidance, not executable permission checks or limits. Existing files (including empty files) take precedence. Named sets must be complete.
+
 Launch `llxprt-chat --promptset bob` or pass `--promptset bob` to
 `llxprt-code-rs`. Omit the switch to use `default`.
 Names are single safe directory components,

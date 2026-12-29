@@ -240,18 +240,18 @@ impl App {
                     id: format!("unavailable:{}", state.id),
                     label: format!("{} ({})", state.id, state.status),
                     hint: format!(
-                            "Unavailable: {}",
-                            state
-                                .reason
-                                .unwrap_or_else(|| "stored state cannot be read".into())
-                        ),
+                        "Unavailable: {}",
+                        state.reason.unwrap_or_else(|| {
+                            llxprt_chat::i18n::text("sessions.unreadable").into()
+                        })
+                    ),
                     enabled: true,
                 }));
                 if rows.iter().any(|r| r.hint.starts_with("Unavailable:")) {
                     let label = if rows.iter().all(|r| r.hint.starts_with("Unavailable:")) {
-                        "None here · Show other sessions"
+                        llxprt_chat::i18n::text("sessions.none")
                     } else {
-                        "Show other sessions"
+                        llxprt_chat::i18n::text("sessions.others")
                     };
                     rows.push(Row {
                         id: ":others".into(),

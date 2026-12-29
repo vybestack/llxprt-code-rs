@@ -12,6 +12,12 @@ static BOOKS: LazyLock<[Catalog; 3]> = LazyLock::new(|| {
 });
 thread_local! {static CURRENT:Cell<usize>=const {Cell::new(0)};}
 
+pub fn label<'a>(key: &str, fallback: &'a str) -> &'a str {
+    BOOKS[CURRENT.get()]
+        .get(key)
+        .map(String::as_str)
+        .unwrap_or(fallback)
+}
 pub fn text(key: &str) -> &'static str {
     BOOKS[CURRENT.get()]
         .get(key)
@@ -20,12 +26,38 @@ pub fn text(key: &str) -> &'static str {
         .unwrap_or("?")
 }
 
-pub fn select(code: &str, registry: &mut Registry) {
+pub(crate) fn current() -> &'static str {
+    ["en", "es", "pt"][CURRENT.get()]
+}
+
+/// Expand indexed placeholders once. Values are never interpreted as templates.
+pub fn render(key: &str, values: &[&str]) -> String {
+    let mut out = String::new();
+    let mut rest = text(key);
+    while let Some((prefix, tail)) = rest.split_once('{') {
+        out.push_str(prefix);
+        if let Some((index, suffix)) = tail.split_once('}') {
+            if let Some(value) = index.parse::<usize>().ok().and_then(|n| values.get(n)) {
+                out.push_str(value);
+                rest = suffix;
+                continue;
+            }
+        }
+        out.push('{');
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+pub fn initialize(code: &str) {
     CURRENT.set(match code {
         "es" => 1,
         "pt" => 2,
         _ => 0,
     });
+}
+pub fn select(code: &str, registry: &mut Registry) {
+    initialize(code);
     for a in &mut registry.actions {
         if a.contributor != "chat" {
             continue;

@@ -20,6 +20,10 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
         Action::InspectPastes => inspect_pastes(state),
         Action::PasteBlockRemove(id) => paste_block_remove(state, id),
         Action::PasteBlockExpand(id) => paste_block_expand(state, id),
+        Action::BrowsePrompt { newer } => {
+            state.chat.prompts.browse(&mut state.chat.editor, newer);
+            vec![]
+        }
         Action::RecallLastPrompt => recall_last_prompt(state),
         Action::RecoverFailedPrompt => recover_failed_prompt(state),
         Action::InspectRecall => inspect_recall(state),
@@ -76,7 +80,7 @@ fn open_queue_editor(state: &mut AppState, edit: QueueEdit) -> Vec<Effect> {
             .map(|(index, item)| Row {
                 id: item.id.clone(),
                 label: format!("{}  {}", index + 1, item.text.lines().next().unwrap_or("")),
-                hint: format!("{:?}", item.status),
+                hint: super::queue_render::status_label(&item.status).into(),
                 enabled: true,
             })
             .collect(),
@@ -200,7 +204,7 @@ pub fn submit(state: &mut AppState) -> Vec<Effect> {
         return vec![];
     }
     let Ok(text) = state.chat.editor.expand() else {
-        let err = "expanded prompt exceeds 512 KiB; draft kept".to_string();
+        let err = crate::i18n::text("queue.limit").to_string();
         state.chat.error = Some(err.clone());
         return vec![Effect::ShowError(err)];
     };
@@ -241,6 +245,7 @@ pub fn submit(state: &mut AppState) -> Vec<Effect> {
                     state.chat.error = Some(e.to_string());
                     return vec![Effect::ShowError(e.to_string())];
                 }
+                state.chat.prompts.record(&text);
                 state.chat.last_prompt = Some(text);
                 state.chat.editor = crate::chat::controls::TextEditor::new();
                 vec![]
@@ -251,6 +256,7 @@ pub fn submit(state: &mut AppState) -> Vec<Effect> {
             }
         }
     } else {
+        state.chat.prompts.record(&text);
         state.chat.last_prompt = Some(text.clone());
         state.chat.editor = crate::chat::controls::TextEditor::new();
         let request_id = format!("r{}", state.chat.next_request);

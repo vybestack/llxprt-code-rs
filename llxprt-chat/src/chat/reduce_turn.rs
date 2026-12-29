@@ -51,12 +51,14 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             };
             let error = if super::device::available(chat.localoauth) && message.contains(login_hint)
             {
-                "Ctrl+K → Authentication → Sign in to Codex. Recover the failed prompt to retry."
-                    .into()
+                crate::i18n::text("auth.retry").into()
             } else if code == "auth_required" {
-                "Check the connection credentials in Ctrl+K → Authentication. Recover the failed prompt to retry.".into()
+                crate::i18n::text("auth.check").into()
             } else {
-                format!("turn failed ({code}, exit {exit}): {message}")
+                crate::i18n::render(
+                    "turn.failure",
+                    &[&code.to_string(), &exit.to_string(), &message.to_string()],
+                )
             };
             failed(chat, &request_id, error)
         }

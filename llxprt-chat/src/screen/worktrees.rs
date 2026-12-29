@@ -11,7 +11,10 @@ pub(super) fn list(grid: &mut Grid, area: Rect, state: &AppState) {
     let theme = &state.theme;
     let picker = &state.chat.picker;
     let shown = picker.filtered();
-    let title = format!("Worktrees  {} of {}", shown.len(), picker.rows.len());
+    let title = crate::i18n::render(
+        "trees.count",
+        &[&shown.len().to_string(), &picker.rows.len().to_string()],
+    );
     grid.draw_text(area.x, area.y, title, theme.accent(), area.width);
     let query = format!("> {}", picker.query);
     let caret = grid.draw_text(area.x, area.y + 1, query, theme.text(), area.width);
@@ -31,7 +34,7 @@ pub(super) fn list(grid: &mut Grid, area: Rect, state: &AppState) {
         grid.draw_text(area.x, body + offset as u16, text, style, area.width);
     }
     if let Some(error) = &picker.error {
-        for (i, line) in wrap(&format!("Error: {error}"), area.width)
+        for (i, line) in wrap(&crate::i18n::render("notice.error", &[error]), area.width)
             .iter()
             .take(page)
             .enumerate()
@@ -40,9 +43,9 @@ pub(super) fn list(grid: &mut Grid, area: Rect, state: &AppState) {
         }
     }
     let footer = if picker.load == LoadState::Loading {
-        "inspecting…"
+        crate::i18n::text("trees.busy")
     } else {
-        "Enter: removal dry run · Esc: close"
+        crate::i18n::text("trees.help")
     };
     grid.draw_text(area.x, area.bottom() - 1, footer, theme.dim(), area.width);
     grid.cursor = (caret, area.y + 1);
@@ -51,26 +54,26 @@ pub(super) fn list(grid: &mut Grid, area: Rect, state: &AppState) {
 
 fn verdict(preview: &Preview) -> Vec<String> {
     if preview.checking {
-        return vec!["Rechecking…".into()];
+        return vec![crate::i18n::text("trees.recheck").into()];
     }
     match &preview.outcome {
         Some(Outcome::Passed) => vec![
-            "Dry run passed.".into(),
-            "Nothing was removed.".into(),
-            "Removal would delete this directory and keep the branch.".into(),
+            crate::i18n::text("trees.ok").into(),
+            crate::i18n::text("trees.safe").into(),
+            crate::i18n::text("trees.explain").into(),
         ],
-        Some(Outcome::Refused(reasons)) => ["Refused. Nothing was removed.".to_string()]
+        Some(Outcome::Refused(reasons)) => [crate::i18n::text("trees.refused").to_string()]
             .into_iter()
             .chain(reasons.iter().map(|r| format!("· {r}")))
             .collect(),
         None => {
             let blockers = preview.facts.blockers();
             if blockers.is_empty() {
-                vec!["no blocking reasons".into()]
+                vec![crate::i18n::text("trees.clear").into()]
             } else {
                 blockers
                     .into_iter()
-                    .map(|r| format!("blocked: {r}"))
+                    .map(|r| crate::i18n::render("trees.block", &[&r.to_string()]))
                     .collect()
             }
         }
@@ -82,8 +85,12 @@ pub(super) fn dry_run(grid: &mut Grid, area: Rect, state: &AppState) {
         return;
     };
     let theme = &state.theme;
-    let branch = preview.facts.branch.as_deref().unwrap_or("detached");
-    let title = format!("Removal dry run · {branch}");
+    let branch = preview
+        .facts
+        .branch
+        .as_deref()
+        .unwrap_or(crate::i18n::text("trees.detached"));
+    let title = crate::i18n::render("trees.dry", &[branch]);
     grid.draw_text(area.x, area.y, title, theme.accent(), area.width);
     let repository = state.trees.inventory.as_ref().map(|i| &i.repository);
     let lines: Vec<String> = verdict(preview)
@@ -106,8 +113,8 @@ pub(super) fn dry_run(grid: &mut Grid, area: Rect, state: &AppState) {
     let buttons = area.bottom().saturating_sub(2);
     let mut x = area.x;
     for (label, focused) in [
-        ("Cancel", !preview.check_focused),
-        ("Check removal", preview.check_focused),
+        (crate::i18n::text("trees.cancel"), !preview.check_focused),
+        (crate::i18n::text("trees.check"), preview.check_focused),
     ] {
         let (label, style) = if focused {
             (format!("[{label}]"), theme.selection_text())
@@ -117,9 +124,9 @@ pub(super) fn dry_run(grid: &mut Grid, area: Rect, state: &AppState) {
         x = grid.draw_text(x, buttons, label, style, area.width) + 2;
     }
     let hint = if lines.len() > page {
-        "Tab choose · Enter · ↑↓ more · Esc back"
+        crate::i18n::text("trees.long")
     } else {
-        "Tab choose · Enter · Esc back"
+        crate::i18n::text("trees.keys")
     };
     grid.draw_text(area.x, area.bottom() - 1, hint, theme.dim(), area.width);
     grid.cursor_visible = false;

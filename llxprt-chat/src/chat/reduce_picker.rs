@@ -122,7 +122,7 @@ fn connections(chat: &mut ChatState, result: Result<Vec<super::providers::Connec
             }
             chat.picker.refresh(choices);
             if chat.picker.rows.is_empty() {
-                chat.picker.error = Some("No saved connections".into());
+                chat.picker.error = Some(crate::i18n::text("auth.no_connections").into());
             }
         }
         Err(error) => chat.picker.error = Some(error),
@@ -171,7 +171,7 @@ fn authentication(chat: &mut ChatState, action: Action) -> Vec<Effect> {
                         if status.kind == "local-oauth" {
                             chat.picker.rows.push(crate::chat::controls::Row {
                                 id: format!("login:{id}"),
-                                label: "Sign-in instructions".into(),
+                                label: crate::i18n::text("auth.instructions").into(),
                                 hint: "worker CLI".into(),
                                 enabled: true,
                             });
@@ -180,10 +180,7 @@ fn authentication(chat: &mut ChatState, action: Action) -> Vec<Effect> {
                             }
                         }
                     }
-                    Ok(_) => {
-                        chat.picker.error =
-                            Some("Authentication status did not match the saved connection.".into())
-                    }
+                    Ok(_) => chat.picker.error = Some(crate::i18n::text("auth.mismatch").into()),
                     Err(message) => chat.picker.error = Some(message),
                 }
             }
@@ -217,7 +214,7 @@ fn instructions(
         return match result {
             Ok(_) => device::start(chat),
             Err(_) => {
-                device::failure(chat, "Cannot verify the saved connection.");
+                device::failure(chat, crate::i18n::text("auth.failed"));
                 vec![]
             }
         };
@@ -269,6 +266,11 @@ fn confirm(state: &mut AppState) -> Vec<Effect> {
         return vec![];
     };
     let title = chat.picker.title.clone();
+    if title == "Language" {
+        crate::chat::reducer::pop_panel(chat);
+        crate::chat::reducer::pop_panel(chat);
+        return vec![Effect::Language(row.id)];
+    }
     if let Some(operation) = title.strip_prefix("Queue: ") {
         crate::chat::reduce_queue::apply_queue_edit(state, operation);
         crate::chat::reducer::pop_panel(&mut state.chat);
@@ -291,9 +293,9 @@ fn confirm(state: &mut AppState) -> Vec<Effect> {
             picker.show_other_sessions = !picker.show_other_sessions;
             if let Some(toggle) = picker.rows.iter_mut().find(|r| r.id == ":others") {
                 toggle.label = if picker.show_other_sessions {
-                    "Back to workspace"
+                    crate::i18n::text("sessions.back")
                 } else {
-                    "Show other sessions"
+                    crate::i18n::text("sessions.others")
                 }
                 .into();
             }
@@ -304,7 +306,7 @@ fn confirm(state: &mut AppState) -> Vec<Effect> {
             return vec![];
         }
         if row.hint.starts_with("Unavailable: ") {
-            chat.picker.error = Some("Cannot open this session here. See the selected row.".into());
+            chat.picker.error = Some(crate::i18n::text("session.unavailable").into());
             return vec![];
         }
         chat.pending_switch = Some(row.id.clone());
@@ -388,14 +390,10 @@ fn confirm_authentication(chat: &mut ChatState, row: crate::chat::controls::Row)
         .iter()
         .find(|connection| connection.id == row.id)
     else {
-        return vec![Effect::ShowError(
-            "saved connection is no longer available".into(),
-        )];
+        return vec![Effect::ShowError(crate::i18n::text("auth.gone").into())];
     };
     let Some(kind) = connection.auth_kind.clone() else {
-        return vec![Effect::ShowError(
-            "saved connection auth method unavailable".into(),
-        )];
+        return vec![Effect::ShowError(crate::i18n::text("auth.method").into())];
     };
     chat.picker.load = LoadState::Loading;
     vec![Effect::CheckAuthentication {

@@ -108,11 +108,10 @@ fn register_actions(registry: &mut Registry) {
         "select-draft",
         "inspect-pastes",
         "safe-paste",
+        "emojis",
         "mouse",
         "suspend",
-        "language-en",
-        "language-es",
-        "language-pt",
+        "language",
         "shortcuts",
     ] {
         let key = format!("action.{id}");

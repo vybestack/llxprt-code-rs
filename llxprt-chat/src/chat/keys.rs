@@ -11,7 +11,23 @@ use crate::terminal::CopyRoute;
 use crate::ui::keys::{InputEvent, Key, KeyKind, Mod};
 
 pub fn handle_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effect> {
+    let previous = state.draft_escape.take();
     state.chat.notice = None;
+    if key.is_plain(KeyKind::Escape)
+        && state.chat.running.is_none()
+        && state.chat.panel_stack.is_empty()
+        && !state.chat.reader.view.focused
+        && !state.chat.editor.text.is_empty()
+    {
+        let now = std::time::Instant::now();
+        if previous.is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(400))
+        {
+            state.chat.editor = TextEditor::new();
+        } else {
+            state.draft_escape = Some(now);
+        }
+        return vec![];
+    }
     if let Some(top) = state.chat.panel_stack.last().map(|p| p.kind.clone()) {
         return handle_panel_key(state, registry, key, &top);
     }
@@ -32,6 +48,13 @@ fn composer_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effe
         KeyKind::Tab => Action::FocusReader,
         KeyKind::Enter if key.mods == Mod::NONE => Action::Submit,
         KeyKind::Up if editor.text.is_empty() => Action::RecallLastPrompt,
+        KeyKind::Up | KeyKind::Down => {
+            editor.vertical(
+                state.chat.reader.width.saturating_sub(2),
+                key.kind == KeyKind::Down,
+            );
+            return vec![];
+        }
         KeyKind::PageUp => Action::ScrollUp,
         KeyKind::PageDown => Action::ScrollDown,
         _ => {
@@ -43,6 +66,7 @@ fn composer_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effe
 }
 
 fn edit(editor: &mut TextEditor, key: Key) {
+    editor.goal = None;
     // Moving the caret drops the selection.
     if matches!(
         key.kind,
@@ -359,6 +383,9 @@ fn form_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effect> 
 }
 
 pub fn handle_event(state: &mut AppState, registry: &Registry, event: InputEvent) -> Vec<Effect> {
+    if !matches!(event, InputEvent::Tick | InputEvent::Key(_)) {
+        state.draft_escape = None;
+    }
     match event {
         InputEvent::Key(k) => handle_key(state, registry, k),
         InputEvent::Paste(text) => paste(state, text),

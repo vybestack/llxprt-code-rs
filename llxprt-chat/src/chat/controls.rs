@@ -217,10 +217,11 @@ impl View<PickerData> for PickerView {
 }
 
 /// Multiline text editor state. Caret is a byte offset into the text;
-/// movement is by char, wrapping handled at render. `paste_blocks`
+/// movement is by grapheme, wrapping handled at render. `paste_blocks`
 /// records the inline markers in `text`; see `chat::compose`.
 #[derive(Debug, Clone)]
 pub struct TextEditor {
+    pub(crate) goal: Option<(u16, usize, u16)>,
     pub text: String,
     pub caret: usize,
     pub selection: Option<(usize, usize)>,
@@ -233,6 +234,7 @@ impl TextEditor {
             text: String::new(),
             caret: 0,
             selection: None,
+            goal: None,
             paste_blocks: Vec::new(),
         }
     }
@@ -244,11 +246,16 @@ impl TextEditor {
         i
     }
     fn char_boundary_after(&self, pos: usize) -> usize {
-        let mut i = pos.min(self.text.len());
-        while i < self.text.len() && !self.text.is_char_boundary(i) {
-            i += 1;
-        }
-        i
+        crate::ui::text::glyphs(&self.text)
+            .map(|g| g.offset + g.source.len())
+            .find(|end| *end > pos)
+            .unwrap_or(self.text.len())
+    }
+    fn previous_cluster(&self) -> usize {
+        crate::ui::text::glyphs(&self.text)
+            .take_while(|g| g.offset < self.caret)
+            .last()
+            .map_or(0, |g| g.offset)
     }
     /// Drop blocks whose marker intersects the edited range and shift
     /// the rest. Deleting a marker deletes its body by construction:
@@ -332,14 +339,14 @@ impl TextEditor {
             self.caret = b.marker_start;
             return;
         }
-        let prev = self.char_boundary_before(self.caret.saturating_sub(1));
+        let prev = self.previous_cluster();
         let cur = self.char_boundary_before(self.caret);
         self.drop_intersecting(prev, cur, 0);
         self.text.replace_range(prev..cur, "");
         self.caret = prev;
     }
     pub fn left(&mut self) {
-        self.caret = self.char_boundary_before(self.caret.saturating_sub(1));
+        self.caret = self.previous_cluster();
         self.selection = None;
     }
     pub fn right(&mut self) {
@@ -347,27 +354,10 @@ impl TextEditor {
         self.selection = None;
     }
     pub fn up(&mut self) {
-        let before = &self.text[..self.char_boundary_before(self.caret)];
-        if let Some(idx) = before.rfind('\n') {
-            let col = self.caret - idx - 1;
-            let prev_start = before[..idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            let target = (prev_start + col).min(idx);
-            self.caret = self.char_boundary_before(target);
-        }
+        self.vertical(u16::MAX, false);
     }
     pub fn down(&mut self) {
-        let after = &self.text[self.char_boundary_before(self.caret)..];
-        if let Some(idx) = after.find('\n') {
-            let next_line = &after[idx + 1..];
-            let line_len = next_line.find('\n').unwrap_or(next_line.len());
-            let cur_col = self.caret
-                - self.text[..self.caret]
-                    .rfind('\n')
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
-            let target = self.caret - cur_col + idx + 1 + cur_col.min(line_len);
-            self.caret = self.char_boundary_before(target.min(self.text.len()));
-        }
+        self.vertical(u16::MAX, true);
     }
     pub fn home(&mut self) {
         self.caret = self.text[..self.caret]
@@ -382,55 +372,6 @@ impl TextEditor {
     pub fn select_all(&mut self) {
         self.selection = Some((0, self.text.len()));
         self.caret = self.text.len();
-    }
-    /// Visual lines after wrapping at `width`. Returns (line_text, byte_start).
-    pub fn wrapped_lines(&self, width: u16) -> Vec<(String, usize)> {
-        let mut out = Vec::new();
-        for (seg_start, segment) in self.text.split_inclusive('\n').scan(0usize, |off, seg| {
-            let start = *off;
-            *off += seg.len();
-            Some((start, seg.trim_end_matches('\n')))
-        }) {
-            if segment.is_empty() && seg_start == self.text.len() {
-                out.push((String::new(), seg_start));
-                continue;
-            }
-            let mut cur = String::new();
-            let mut cur_start = seg_start;
-            let mut cur_len: u16 = 0;
-            for glyph in crate::ui::text::glyphs(segment) {
-                let (bi, w) = (glyph.offset, glyph.width);
-                if cur_len > 0 && cur_len + w > width {
-                    out.push((std::mem::take(&mut cur), cur_start));
-                    cur_start = seg_start + bi;
-                    cur_len = 0;
-                }
-                cur.push_str(glyph.source);
-                cur_len += w;
-            }
-            if !cur.is_empty() || out.is_empty() {
-                out.push((cur, cur_start));
-            }
-        }
-        if self.text.ends_with('\n') {
-            out.push((String::new(), self.text.len()));
-        }
-        out
-    }
-    pub fn caret_position(&self, width: u16) -> (u16, u16) {
-        let mut row: u16 = 0;
-        let mut col: u16 = 0;
-        for (line, start) in self.wrapped_lines(width) {
-            let end = start + line.len();
-            if self.caret <= end {
-                col = crate::ui::grid::text_width(
-                    &line[..self.caret.saturating_sub(start).min(line.len())],
-                );
-                return (col, row);
-            }
-            row += 1;
-        }
-        (col, row)
     }
 }
 

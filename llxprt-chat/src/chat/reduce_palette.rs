@@ -23,6 +23,35 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
             reason.unwrap_or_else(|| "unavailable".to_string()),
         )];
     }
+    if chosen.id == "language" {
+        use super::controls::{LoadState, PickerData, Row};
+        let mut picker = PickerData::new("Language");
+        picker.load = LoadState::Ready;
+        let active = crate::i18n::current();
+        picker.refresh(
+            ["en", "es", "pt"]
+                .into_iter()
+                .map(|code| Row {
+                    id: code.into(),
+                    enabled: true,
+                    hint: String::new(),
+                    label: format!(
+                        "{}{}",
+                        if active == code { "✓ " } else { "" },
+                        crate::i18n::text(&format!("action.language-{code}"))
+                    ),
+                })
+                .collect(),
+        );
+        picker.selected_id = Some(active.into());
+        state.chat.picker_generation += 1;
+        state.chat.picker = picker;
+        super::reducer::push_panel(
+            &mut state.chat,
+            super::state::PanelKind::Picker("Language".into()),
+        );
+        return vec![];
+    }
     pop_panel(&mut state.chat);
     match command(&chosen.id) {
         Some(next) => dispatch(state, registry, next),
@@ -74,7 +103,7 @@ fn command(id: &str) -> Option<Action> {
 
 fn local(state: &mut AppState, id: &str) -> Vec<Effect> {
     match id {
-        "language-en" | "language-es" | "language-pt" => vec![Effect::Language(id[9..].into())],
+        "emojis" => vec![Effect::ToggleEmoji],
         "shortcuts" => {
             let text = state.bindings.help();
             let view = TerminalAction::ViewText {
@@ -100,7 +129,9 @@ fn local(state: &mut AppState, id: &str) -> Vec<Effect> {
                 );
                 vec![]
             }
-            None => vec![Effect::ShowError("no current chat to rename".to_string())],
+            None => vec![Effect::ShowError(
+                crate::i18n::text("form.no_chat").to_string(),
+            )],
         },
         _ => vec![Effect::Activate(id.to_string())],
     }

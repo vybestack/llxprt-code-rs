@@ -92,8 +92,11 @@ impl Wrap {
         self.break_row(byte, carry, true);
     }
 
-    fn push(&mut self, span: &Span, base: u64) {
+    fn push(&mut self, span: &Span, base: u64, hide: bool) {
         for glyph in glyphs(&span.text) {
+            if hide && is_emoji(glyph.source) {
+                continue;
+            }
             let byte = base + (span.offset + glyph.offset) as u64;
             let (text, width) = if glyph.source == "\t" {
                 let width = TAB_STOP - self.used % TAB_STOP;
@@ -124,12 +127,17 @@ impl Wrap {
     }
 }
 
-pub fn layout(item: &Item<'_>, width: u16, format: Option<&RegisteredFormat>) -> Vec<Row> {
+pub fn layout(
+    item: &Item<'_>,
+    width: u16,
+    format: Option<&RegisteredFormat>,
+    hide: bool,
+) -> Vec<Row> {
     match &item.body {
         Body::Header { label, fold } => {
             let mut wrap = Wrap::new(item, true, width);
             wrap.row.fold = fold.clone();
-            wrap.push(&Span::new(0, label.as_str(), item.tone), item.byte);
+            wrap.push(&Span::new(0, label.as_str(), item.tone), item.byte, false);
             wrap.rows.push(wrap.row);
             wrap.rows
         }
@@ -144,6 +152,7 @@ pub fn layout(item: &Item<'_>, width: u16, format: Option<&RegisteredFormat>) ->
             (*checkpoint, *continues),
             format.filter(|_| *formatted),
             width,
+            hide && item.key.field == super::doc::Field::Assistant,
         ),
     }
 }
@@ -154,6 +163,7 @@ fn layout_chunk(
     (mut checkpoint, continues): (Checkpoint, bool),
     format: Option<&RegisteredFormat>,
     width: u16,
+    hide: bool,
 ) -> Vec<Row> {
     let mut wrap = Wrap::new(item, false, width);
     wrap.row.continues = continues;
@@ -169,10 +179,31 @@ fn layout_chunk(
             if span.tone == Tone::Text {
                 span.tone = item.tone;
             }
-            wrap.push(&span, item.byte + offset);
+            wrap.push(
+                &span,
+                item.byte + offset,
+                hide && !matches!(span.tone, Tone::Code | Tone::Link) && span.link.is_none(),
+            );
         }
         offset += raw.len() as u64;
         wrap.end_line(item.byte + offset);
     }
     wrap.rows
+}
+
+// Discard whole clusters before wrapping, never rewrite the source bytes.
+fn is_emoji(s: &str) -> bool {
+    if s.contains('\u{fe0e}') {
+        return false;
+    }
+    s.contains(['\u{fe0f}','\u{20e3}']) || s.chars().any(|c|matches!(c as u32,0x1f1e6..=0x1f1ff|0x1f300..=0x1f6ff|0x1f900..=0x1faff|0x1f004|0x1f0cf|0x1f18e|0x1f191..=0x1f19a|0x1f201|0x1f21a|0x1f22f|0x1f232..=0x1f236|0x1f238..=0x1f23a|0x1f250..=0x1f251|0x231a..=0x231b|0x23e9..=0x23ec|0x23f0|0x23f3|0x25fd..=0x25fe|0x2614..=0x2615|0x2648..=0x2653|0x267f|0x2693|0x26a1|0x26aa..=0x26ab|0x26bd..=0x26be|0x26c4..=0x26c5|0x26ce|0x26d4|0x26ea|0x26f2..=0x26f3|0x26f5|0x26fa|0x26fd|0x2705|0x270a..=0x270b|0x2728|0x274c|0x274e|0x2753..=0x2755|0x2757|0x2795..=0x2797|0x27b0|0x27bf|0x2b1b..=0x2b1c|0x2b50|0x2b55))
+}
+#[test]
+fn emoji_clusters() {
+    for s in ["👩🏽‍💻", "🇦🇷", "❤️", "1️⃣", "👍🏿"] {
+        assert!(is_emoji(s));
+    }
+    for s in ["界", "ñ", "a\u{301}", "1", "©", "♥︎"] {
+        assert!(!is_emoji(s));
+    }
 }

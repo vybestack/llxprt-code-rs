@@ -39,6 +39,7 @@ pub fn render(
     let body = Rect::new(0, 1, width, bottom.saturating_sub(1));
     let reader = &mut state.chat.reader;
     reader.formatter = registry.formatters.get(reader.view.format).cloned();
+    reader.hide_emoji = state.hide_emoji;
     reader.width = body.width;
     reader.height = body.height;
     reader.hits.clear();
@@ -69,6 +70,14 @@ pub fn render(
             grid.draw_text(0, row.y, notice, state.theme.selection_text(), width);
         }
     }
+    if grid.cursor_visible && grid.cursor.0 < width && grid.cursor.1 < height && grid.flow.is_none()
+    {
+        let mut style = state.theme.role(crate::ui::theme::Role::Cursor);
+        if style.bg == state.theme.background().bg {
+            std::mem::swap(&mut style.fg, &mut style.bg);
+        }
+        grid.cursor_style = Some(style);
+    }
     grid
 }
 
@@ -76,10 +85,9 @@ fn title(state: &AppState) -> String {
     let mut title = "llxprt".to_owned();
     if let Some(turn) = &state.chat.running {
         if turn.tools != state.chat.tools {
-            title.push_str(&format!(
-                " · running {} · next {}",
-                turn.tools.status(),
-                state.chat.tools.status()
+            title.push_str(&crate::i18n::render(
+                "title.next",
+                &[turn.tools.status(), state.chat.tools.status()],
             ));
         } else {
             title.push_str(&format!(" · {}", turn.tools.status()));
@@ -96,14 +104,14 @@ fn title(state: &AppState) -> String {
         title.push_str(&format!(" · {name}"));
     }
     if state.chat.mouse_capture {
-        title.push_str(" · mouse captured");
+        title.push_str(crate::i18n::text("title.mouse"));
     }
     if state.chat.running.is_some() {
         let cancel = state.bindings.keys("cancel-turn").unwrap_or_default();
-        title.push_str(&format!(" · running · {cancel} cancel"));
+        title.push_str(&crate::i18n::render("title.run", &[&cancel.to_string()]));
     } else {
         let palette = state.bindings.keys("palette").unwrap_or_default();
-        title.push_str(&format!(" · {palette} · Ctrl+C quit"));
+        title.push_str(&crate::i18n::render("title.quit", &[&palette.to_string()]));
     }
     title
 }
@@ -111,10 +119,10 @@ fn title(state: &AppState) -> String {
 fn paste_progress(paste: Collecting) -> String {
     // The instruction comes first: a narrow screen cuts the count.
     let lead = match (paste.safe, paste.discarding) {
-        (true, false) => "Safe paste: paste, then Ctrl+D twice",
-        (true, true) => "Oversized paste: Ctrl+D twice discards",
-        (false, false) => "Receiving paste: Ctrl+D twice if stuck",
-        (false, true) => "Oversized paste: it will be discarded",
+        (true, false) => crate::i18n::text("paste.safe"),
+        (true, true) => crate::i18n::text("paste.large"),
+        (false, false) => crate::i18n::text("paste.receiving"),
+        (false, true) => crate::i18n::text("paste.discard"),
     };
     format!("{lead} ({} B)", paste.bytes)
 }
@@ -124,7 +132,7 @@ fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
     let view = &state.chat.reader.view;
     if view.new_output && view.anchor.is_some() {
         notices.push((
-            "New output [Ctrl+End]".to_owned(),
+            crate::i18n::text("reader.new").to_owned(),
             state.theme.selection_text(),
         ));
     }
@@ -140,10 +148,16 @@ fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
         notices.push((crate::i18n::text("waiting").to_string(), state.theme.dim()));
     }
     if let Some(warning) = state.chat.live_warnings.last() {
-        notices.push((format!("warning: {warning}"), state.theme.error()));
+        notices.push((
+            crate::i18n::render("notice.warning", &[&warning.to_string()]),
+            state.theme.error(),
+        ));
     }
     if let Some(error) = &state.chat.error {
-        let lines = crate::ui::text::wrap(&format!("Error: {error}"), width.max(1));
+        let lines = crate::ui::text::wrap(
+            &crate::i18n::render("notice.error", &[&error.to_string()]),
+            width.max(1),
+        );
         notices.extend(
             lines
                 .into_iter()
