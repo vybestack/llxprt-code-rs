@@ -76,6 +76,10 @@ pub fn scope(state: &AppState, base: &Scope) -> Scope {
     // An over-cap draft cannot be sent, so it is not estimated.
     let draft = chat.editor.expand().unwrap_or_default();
     Scope {
+        context_route: format!(
+            "{:?}:{:?}:{:?}",
+            chat.binding.connection, chat.binding.model, chat.tools
+        ),
         turn_mark: format!("{}:{}", chat.next_request, chat.running.is_some()),
         running: chat.running.is_some(),
         profile: chat.binding.profile.clone(),
