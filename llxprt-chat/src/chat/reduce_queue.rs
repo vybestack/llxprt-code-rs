@@ -80,7 +80,7 @@ fn open_queue_editor(state: &mut AppState, edit: QueueEdit) -> Vec<Effect> {
             .map(|(index, item)| Row {
                 id: item.id.clone(),
                 label: format!("{}  {}", index + 1, item.text.lines().next().unwrap_or("")),
-                hint: format!("{:?}", item.status),
+                hint: super::queue_render::status_label(&item.status).into(),
                 enabled: true,
             })
             .collect(),
@@ -204,7 +204,7 @@ pub fn submit(state: &mut AppState) -> Vec<Effect> {
         return vec![];
     }
     let Ok(text) = state.chat.editor.expand() else {
-        let err = "expanded prompt exceeds 512 KiB; draft kept".to_string();
+        let err = crate::i18n::text("queue.limit").to_string();
         state.chat.error = Some(err.clone());
         return vec![Effect::ShowError(err)];
     };

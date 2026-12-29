@@ -178,11 +178,10 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
             let store = if chat.localoauth { "disk" } else { "system" };
             let message = format!("Codex ({store}): {status}");
             if after_login {
-                if chat
-                    .notice
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("Signed in to Codex"))
-                {
+                if chat.notice.as_deref().is_some_and(|s| {
+                    s == crate::i18n::text("device.success_disk")
+                        || s == crate::i18n::text("device.success_key")
+                }) {
                     chat.notice = Some(message);
                 }
             } else if matches!(chat.device, super::device::Phase::Idle)

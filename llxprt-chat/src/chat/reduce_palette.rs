@@ -100,7 +100,9 @@ fn local(state: &mut AppState, id: &str) -> Vec<Effect> {
                 );
                 vec![]
             }
-            None => vec![Effect::ShowError("no current chat to rename".to_string())],
+            None => vec![Effect::ShowError(
+                crate::i18n::text("form.no_chat").to_string(),
+            )],
         },
         _ => vec![Effect::Activate(id.to_string())],
     }

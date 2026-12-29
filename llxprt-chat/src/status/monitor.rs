@@ -161,7 +161,10 @@ fn present<T>(sample: &Sample<T>, field: &Field<T>, now: Instant) -> Cell {
     let cell = |text: String, detail: String| Cell { text, detail };
     let short = field.short;
     match sample {
-        Sample::Pending => cell(format!("{short} …"), "reading".into()),
+        Sample::Pending => cell(
+            format!("{short} …"),
+            crate::i18n::text("status.loading").into(),
+        ),
         Sample::Fresh(value, _) => cell((field.show)(value), (field.detail)(value)),
         Sample::Stale(value, at, why) => {
             let age = now.saturating_duration_since(*at).as_secs();
@@ -170,9 +173,18 @@ fn present<T>(sample: &Sample<T>, field: &Field<T>, now: Instant) -> Cell {
                 format!("stale: {why}; {}", (field.detail)(value)),
             )
         }
-        Sample::Unknown(why) => cell(format!("{short} ?"), format!("unknown: {why}")),
-        Sample::Denied => cell(format!("{short} denied"), "permission denied".into()),
-        Sample::Failed(why) => cell(format!("{short} failed"), format!("failed: {why}")),
+        Sample::Unknown(why) => cell(
+            format!("{short} ?"),
+            crate::i18n::render("status.unknown", &[&why.to_string()]),
+        ),
+        Sample::Denied => cell(
+            crate::i18n::render("status.permission", &[short]),
+            crate::i18n::text("status.denied").into(),
+        ),
+        Sample::Failed(why) => cell(
+            crate::i18n::render("status.failed", &[short]),
+            crate::i18n::render("status.err", &[&why.to_string()]),
+        ),
     }
 }
 
@@ -222,12 +234,12 @@ impl Catalog {
         let short = id.to_string();
         let render: Render = Box::new(move |_, state, _| match show(state) {
             Some(text) => Cell {
-                detail: "from this chat".into(),
+                detail: crate::i18n::text("status.chat").into(),
                 text,
             },
             None => Cell {
                 text: format!("{short} ?"),
-                detail: "unknown: not reported yet".into(),
+                detail: crate::i18n::text("status.unreported").into(),
             },
         });
         self.fields.push(Bound {

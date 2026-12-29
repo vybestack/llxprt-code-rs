@@ -59,14 +59,28 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
             *i += 1;
             argv.get(*i)
                 .cloned()
-                .ok_or_else(|| format!("missing value for {key}"))
+                .ok_or_else(|| llxprt_chat::i18n::render("cli.missing", &[&key.to_string()]))
         };
         match key.as_str() {
-            "--profile" => {let name=next(&mut i)?; if name.trim().is_empty() || name.starts_with("--") {return Err("missing value for --profile".into());} args.profile=name;},
+            "--profile" => {
+                let name = next(&mut i)?;
+                if name.trim().is_empty() || name.starts_with("--") {
+                    return Err("missing value for --profile".into());
+                }
+                args.profile = name;
+            }
             "--promptset" => {
-                let name=next(&mut i)?;
-                if name.starts_with('-') || name.is_empty() || name.len()>64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_')) {return Err("expected a directory name for --promptset".into());}
-                args.promptset=Some(name);
+                let name = next(&mut i)?;
+                if name.starts_with('-')
+                    || name.is_empty()
+                    || name.len() > 64
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    return Err(llxprt_chat::i18n::text("cli.set").into());
+                }
+                args.promptset = Some(name);
             }
             "--cwd" => args.cwd = PathBuf::from(next(&mut i)?),
             "--continue" if inline.is_none() => args.resume = true,
@@ -81,26 +95,21 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
             "--copy" => args.copy_route = next(&mut i)?.parse()?,
             "--no-hyperlinks" => args.hyperlinks = false,
             "--bind" => overrides.push(next(&mut i)?),
-            "--help" | "-h" => {
-                return Err(
-                    "usage: llxprt-chat [--profile NAME] [--promptset NAME] [--cwd PATH] [--session ID | --continue] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]..."
-                        .to_string(),
-                )
-            }
-            other => return Err(format!("unknown argument {other}")),
+            "--help" | "-h" => return Err(llxprt_chat::i18n::text("cli.usage").to_string()),
+            other => return Err(llxprt_chat::i18n::render("cli.unknown", &[other])),
         }
         i += 1;
     }
     args.bindings.remap(&overrides).map_err(|e| e.to_string())?;
     if args.cwd.as_os_str().is_empty() || !args.cwd.is_dir() {
-        return Err("--cwd must be an existing directory".to_string());
+        return Err(llxprt_chat::i18n::text("cli.cwd").to_string());
     }
     if let Some(session) = &args.session {
         if args.resume {
-            return Err("--continue cannot be combined with --session".into());
+            return Err(llxprt_chat::i18n::text("cli.exclusive").into());
         }
         if session.trim().is_empty() {
-            return Err("--session requires an ID or name".into());
+            return Err(llxprt_chat::i18n::text("cli.session").into());
         }
     }
     if args.worker.as_os_str().is_empty() {

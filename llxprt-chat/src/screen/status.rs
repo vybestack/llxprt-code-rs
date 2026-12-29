@@ -6,8 +6,6 @@ use crate::ui::grid::{text_width, Grid, Rect};
 use crate::ui::text::wrap;
 
 const SEPARATOR: &str = " · ";
-const EDITOR_HINT: &str =
-    "Space show · Ctrl/Shift+↑↓ move · d defaults · r reset · Enter save · Esc discard";
 
 /// Pack whole spans into at most `max_rows` rows, counting any that
 /// do not fit.
@@ -28,11 +26,11 @@ pub(super) fn pack(spans: &[String], width: u16, max_rows: usize) -> Vec<String>
         }
         let mut hidden = spans.len() - i;
         if let Some(row) = rows.last_mut() {
-            let mut more = format!("+{hidden} more");
+            let mut more = crate::i18n::render("status.more", &[&hidden.to_string()]);
             while !row.is_empty() && !fits(&[&row[..], &[more.as_str()]].concat()) {
                 row.pop();
                 hidden += 1;
-                more = format!("+{hidden} more");
+                more = crate::i18n::render("status.more", &[&hidden.to_string()]);
             }
             let mut text = row.join(SEPARATOR);
             if !text.is_empty() {
@@ -67,13 +65,11 @@ fn spans(state: &AppState, order: &[String]) -> Vec<String> {
 /// off screen.
 pub(super) fn bar(state: &AppState, width: u16, height: u16) -> Vec<String> {
     if state.chat.reader.view.focused {
-        return vec![
-            "reading · Tab target · Enter open · e/c all · m format · End latest · Esc back".into(),
-        ];
+        return vec![crate::i18n::text("reader.guide").into()];
     }
     let mut spans = spans(state, &state.status.layout);
     if state.chat.reader.view.anchor.is_some() {
-        spans.insert(0, "Ctrl+End latest".into());
+        spans.insert(0, crate::i18n::text("reader.last").into());
     }
     let rows = pack(&spans, width, usize::from(height / 4));
     if rows.is_empty() {
@@ -105,7 +101,7 @@ fn list(grid: &mut Grid, area: Rect, state: &AppState, editor: &LayoutEditor) {
             "{} [{}] {}",
             if selected { ">" } else { " " },
             if *shown { "x" } else { " " },
-            state.status.label(id)
+            crate::i18n::label(&format!("status.{id}"), &state.status.label(id))
         );
         grid.draw_text(area.x, area.y + offset as u16, text, style, area.width);
     }
@@ -118,14 +114,14 @@ fn footer(state: &AppState, editor: &LayoutEditor, width: u16, room: u16) -> Vec
     let detail = selected
         .and_then(|row| state.status.cells.get(&row.0))
         .map(|cell| cell.detail.as_str())
-        .unwrap_or("no reading");
+        .unwrap_or(crate::i18n::text("status.empty"));
     let preview = pack(&spans(state, &editor.order()), width, usize::from(room / 4));
     let mut lines = wrap(detail, width);
     lines.truncate(usize::from(room / 6).max(1));
     if let Some(error) = &editor.error {
-        lines.extend(wrap(&format!("Error: {error}"), width));
+        lines.extend(wrap(&crate::i18n::render("notice.error", &[error]), width));
     }
-    lines.push("Preview".into());
+    lines.push(crate::i18n::text("status.preview").into());
     lines.extend(preview);
     lines
 }
@@ -135,10 +131,10 @@ pub(super) fn editor(grid: &mut Grid, area: Rect, state: &AppState) {
         return;
     };
     let theme = &state.theme;
-    let title = "Configure status bar";
+    let title = crate::i18n::text("status.title");
     grid.draw_text(area.x, area.y, title, theme.accent(), area.width);
     let mut y = area.y + 1;
-    for line in wrap(EDITOR_HINT, area.width) {
+    for line in wrap(crate::i18n::text("status.help"), area.width) {
         grid.draw_text(area.x, y, line, theme.dim(), area.width);
         y += 1;
     }
