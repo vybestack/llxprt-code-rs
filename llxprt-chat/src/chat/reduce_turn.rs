@@ -49,8 +49,14 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             } else {
                 "run --oauth-login"
             };
-            let error = if super::device::available(chat.localoauth) && message.contains(login_hint)
+            let error = if message.contains("provider_code=model_not_found")
+                && !message.contains("completion uncertain")
             {
+                crate::i18n::render(
+                    "bench.model",
+                    &[&state.bindings.keys("palette").unwrap_or_default()],
+                )
+            } else if super::device::available(chat.localoauth) && message.contains(login_hint) {
                 crate::i18n::text("auth.retry").into()
             } else if code == "auth_required" {
                 crate::i18n::text("auth.check").into()

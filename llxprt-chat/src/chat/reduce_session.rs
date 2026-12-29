@@ -21,6 +21,9 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
             branch_id,
             label,
         } => {
+            if state.bench.loaded && state.bench.belongs_elsewhere(&session_id) {
+                return vec![Effect::ShowError(crate::i18n::text("bench.other").into())];
+            }
             if state.bench.loaded || state.bench.enabled {
                 state.bench.remember(chat);
             }

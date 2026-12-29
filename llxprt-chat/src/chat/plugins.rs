@@ -114,6 +114,12 @@ fn register_actions(registry: &mut Registry) {
         "suspend",
         "language",
         "projects",
+        "bench-assign",
+        "bench-default",
+        "bench-lead-default",
+        "bench-successor",
+        "bench-hide",
+        "bench-reader",
         "shortcuts",
     ] {
         let key = format!("action.{id}");

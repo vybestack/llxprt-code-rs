@@ -72,14 +72,27 @@ pub(crate) fn paint_chat(
     state: &mut AppState,
     _id: &str,
     _theme: &crate::ui::Theme,
-    _focused: bool,
+    focused: bool,
     grid: &mut Grid,
 ) {
     let (width, height) = (grid.width, grid.height);
     let area = Rect::full(width, height);
     let bar = status::bar(state, width, height);
     let (_, composer, status) = shell_split(area, COMPOSER_ROWS, bar.len() as u16);
-    grid.draw_text(0, 0, title(state), state.theme.accent(), width);
+    let hint = if state.bench.enabled && focused {
+        crate::i18n::text("bench.return")
+    } else {
+        ""
+    };
+    let end = width.saturating_sub(crate::ui::grid::text_width(hint));
+    grid.draw_text(
+        0,
+        0,
+        title(state),
+        state.theme.accent(),
+        end.saturating_sub(u16::from(!hint.is_empty())),
+    );
+    grid.draw_text(end, 0, hint, state.theme.selection_text(), width);
 
     let notices = notices(state, width, composer.y);
     let queue_rows = queue_rows(state);
@@ -113,7 +126,11 @@ pub(crate) fn paint_chat(
 }
 fn title(state: &AppState) -> String {
     let mut title = if state.bench.enabled {
-        state.bench.destination(&state.chat)
+        format!(
+            "{} · {}",
+            state.bench.name,
+            state.bench.destination(&state.chat)
+        )
     } else {
         "llxprt".to_owned()
     };
@@ -129,12 +146,33 @@ fn title(state: &AppState) -> String {
     } else if state.chat.tools != crate::bridge::ToolsPolicy::None {
         title.push_str(&format!(" · {}", state.chat.tools.status()));
     }
-    title.push_str(&format!(
-        "  {} · {}",
-        state.chat.binding.profile, state.theme.id
-    ));
+    if state.bench.enabled {
+        let binding = &state.chat.binding;
+        let name = if binding.profile.is_empty() {
+            crate::i18n::text("bench.unbound")
+        } else {
+            &binding.profile
+        };
+        title.push_str(&format!(" · {name}"));
+        let cached = state
+            .bench
+            .models
+            .get(&binding.profile)
+            .filter(|(rev, _)| {
+                binding.profile_revision == Some(*rev) && binding.overrides.is_null()
+            })
+            .map(|(_, name)| name);
+        if let Some(model) = binding.model.as_ref().or(cached) {
+            title.push_str(&format!(" / {model}"));
+        }
+    } else {
+        title.push_str(&format!(
+            "  {} · {}",
+            state.chat.binding.profile, state.theme.id
+        ));
+    }
     if let Some(session) = &state.chat.session_id {
-        if !state.bench.enabled || state.bench.project.coordinator.as_ref() == Some(session) {
+        if !state.bench.enabled {
             let name = crate::chat::state::display_name(session, state.chat.chat_label.as_deref());
             title.push_str(&format!(" · {name}"));
         }
@@ -147,7 +185,12 @@ fn title(state: &AppState) -> String {
         title.push_str(&crate::i18n::render("title.run", &[&cancel.to_string()]));
     } else {
         let palette = state.bindings.keys("palette").unwrap_or_default();
-        title.push_str(&crate::i18n::render("title.quit", &[&palette.to_string()]));
+        if state.bench.enabled {
+            title.push_str(" · ");
+            title.push_str(&crate::i18n::render("bench.actions", &[&palette]));
+        } else {
+            title.push_str(&crate::i18n::render("title.quit", &[&palette.to_string()]));
+        }
     }
     title
 }
@@ -220,7 +263,7 @@ fn notices(state: &AppState, width: u16, rows: u16) -> Vec<(String, Style)> {
 /// A paused queue stays indicated even when folded.
 fn queue_rows(state: &AppState) -> u16 {
     let chat = &state.chat;
-    if chat.queue.is_empty() && !chat.queue_paused {
+    if chat.queue.is_empty() && (!chat.queue_paused || state.bench.enabled) {
         0
     } else if chat.queue_open {
         (chat.queue.len() + 1).min(4) as u16

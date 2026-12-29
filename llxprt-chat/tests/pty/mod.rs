@@ -25,6 +25,8 @@ with open(os.path.join(base, "requests.jsonl"), "a") as log:
 op = request["op"]
 if op == "capabilities":
     data = {"ops": ["capabilities", "turn.run"]}
+elif op == "profiles.list" and "TEST_PROFILES" in os.environ:
+    data = {"items": json.loads(os.environ["TEST_PROFILES"])}
 elif op == "sessions.list":
     data = {"items": json.loads(os.environ.get("TEST_SESSIONS", "[]")),
             "states": json.loads(os.environ.get("TEST_SESSION_STATES", "[]"))}
@@ -301,7 +303,7 @@ impl Pty {
         self.turn_fields("prompt")
     }
 
-    fn turn_fields(&self, field: &str) -> Vec<String> {
+    pub fn turn_fields(&self, field: &str) -> Vec<String> {
         let log =
             std::fs::read_to_string(self.dir.path().join("requests.jsonl")).unwrap_or_default();
         log.lines()

@@ -320,26 +320,38 @@ repository root, with the release binaries built:
 ./workbench.sh
 ```
 
-Append your normal `--profile NAME`, `--localoauth` or `--session ID` options.
-One local project per launch directory for this trial. The `--project NAME` argument (default `llxprt-code-rs` in the script)
-is a display label, not a way to change the workspace. No worktree is created.
+Append your normal `--profile NAME` or `--localoauth` options. The launcher
+uses `--project llxprt-code-rs`. The first launch names the home project and
+opens its coordinator. Subsequent launches reopen that coordinator without
+creating another session. Explicit `--session ID` or `--continue` takes
+precedence. Opening Projects from standalone chat keeps your current chat.
 
-1. **Coordinator** adopts the current chat the first time. To adopt another,
-   open **Sessions**, filter by name or ID, press Enter, then reopen Projects
-   and choose **Use as coordinator**. Browsing alone does not change the target.
-2. **Choose profile** sets the current chat. **Set project default** uses its
-   saved profile for future **+ New** sessions. **Set lead default** applies to
-   **+ Coordinator** (a new successor); otherwise it uses the project default.
-   New chats fall back to the launch profile. Choose a profile before sending
-   if unbound. Reselect a changed or deleted profile via the picker. Tools
-   start off in new sessions. Use **Rename chat** in the palette for labels.
-3. Return via **Projects → Coordinator**. Drafts survive switching, not quitting.
-   The coordinator ID, named bindings and defaults persist in private chat
-   preferences. Relaunch in the same directory and select Coordinator again.
-   Wait for the current turn to finish before switching. The coordinator is a
-   designated conversation, not an automatic dispatcher in this trial.
+- **Tab** moves between Projects and the composer. Arrows and typing move or
+  filter the selection; **Enter** opens it. **Esc** backs out of Sessions to
+  Projects, then back to chat. On a small screen the focused browser takes
+  the whole screen. In the workbench, use **Ctrl+K → Focus reader** to read.
+- **Coordinator** opens the project's designated chat at full height. **Sessions**
+  opens a searchable list above chat. The heading over the composer shows the
+  actual destination. **+ New session** creates a conversation in this project;
+  **Import** identifies unassigned sessions from the same checkout. Rename a
+  conversation with **Ctrl+K → Rename chat**.
+- **+ New project** asks for a name and starts a separate coordinator. All
+  projects in this trial use the **same launch directory**; this does not
+  create a worktree or isolate filesystem edits. Selecting a different project
+  returns to its coordinator. Wait for a running turn to finish before switching.
+- **Ctrl+K → Profiles** changes the current conversation. **Set project default**
+  uses its saved profile for new sessions, otherwise they use the launch profile.
+  **Set coordinator default** overrides the project default for a new successor
+  created with **New coordinator**. **Use as coordinator** designates the current
+  chat instead. New sessions start with tools off. A coordinator is a chat, not
+  an automatic dispatcher in this trial.
+- Project membership, coordinator and saved profile references persist in private
+  chat preferences. Unsent drafts survive switching, **not quitting**. If the
+  provider reports `model_not_found`, select a working saved profile in
+  **Ctrl+K → Profiles**. Then use **Ctrl+K → Recover failed prompt** before
+  quitting. This restores text to the editor without sending it.
 
-**Hide projects** hides the panels. To change the preset, pass an ordered JSON
+**Ctrl+K → Hide projects** hides the panels. To change the preset, pass an ordered JSON
 array in `LLXPRT_CHAT_LAYOUT` on launch. For example, to swap sides and move
 Sessions below Chat, prefix the launch command with this assignment:
 

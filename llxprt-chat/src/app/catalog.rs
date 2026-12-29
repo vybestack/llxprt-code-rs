@@ -291,6 +291,15 @@ impl App {
             Ok(_) => {
                 if self.state.chat.session_id.as_deref() == Some(session_id) {
                     self.state.chat.chat_label = Some(label.to_string());
+                    if self.state.bench.loaded {
+                        self.state
+                            .bench
+                            .labels
+                            .insert(session_id.into(), label.into());
+                        for id in self.registry.panels.instances("sessions") {
+                            self.state.bench.sessions(id);
+                        }
+                    }
                     self.state.chat.form = None;
                     self.state.chat.form_kind = None;
                     self.reduce(Action::ClosePanel);
@@ -366,9 +375,9 @@ pub(super) fn session_rows(state: &AppState) -> Vec<Row> {
 }
 
 use llxprt_chat::history::store::PrivateStore;
-use llxprt_chat::workbench::Project;
+use llxprt_chat::workbench::Catalog;
 impl App {
-    fn project_store(&self) -> Result<PrivateStore<Project>, String> {
+    fn project_store(&self) -> Result<PrivateStore<Catalog>, String> {
         use std::os::unix::fs::MetadataExt;
         self.probes.verify_workspace().map_err(|e| e.to_string())?;
         let meta = self.launch.cwd.metadata().map_err(|e| e.to_string())?;
@@ -377,6 +386,39 @@ impl App {
             .join(format!("{}-{}", meta.dev(), meta.ino()));
         Ok(PrivateStore::new(dir))
     }
+    pub(super) fn open_project_home(&mut self) -> Result<(), String> {
+        self.refresh_project()?;
+        let b = &self.state.bench;
+        if let Some(id) = b.project.coordinator.clone() {
+            if !bridge::valid_session_id(&id)
+                || b.unavailable.contains(&id)
+                || !b.project.members.contains_key(&id)
+            {
+                return Err(llxprt_chat::i18n::text("bench.unavailable").into());
+            }
+            let chat = &mut self.state.chat;
+            chat.session_id = Some(id.clone());
+            chat.branch_id = b.available.get(&id).cloned().flatten();
+            chat.chat_label = b.labels.get(&id).cloned();
+            let profile = &b.project.members[&id];
+            if !profile.name.is_empty() {
+                chat.binding = profile.binding();
+            }
+            if b.available.contains_key(&id) {
+                self.open_history(&id);
+            }
+        } else {
+            let tools = self.state.chat.tools;
+            self.reduce(Action::NewChat);
+            let b = &mut self.state.bench;
+            b.project.coordinator = self.state.chat.session_id.clone();
+            if let Some(p) = &b.project.lead {
+                self.state.chat.binding = p.binding();
+            }
+            self.state.chat.tools = tools;
+        }
+        Ok(())
+    }
     pub(super) fn refresh_project(&mut self) -> Result<(), String> {
         let page = self.sessions(50)?;
         let labels = prefs_store()?.read().map_err(|e| e.to_string())?.0.labels;
@@ -384,7 +426,22 @@ impl App {
             let (project, revision) = self.project_store()?.read().map_err(|e| e.to_string())?;
             let cwd = self.launch.cwd.canonicalize().map_err(|e| e.to_string())?;
             let b = &mut self.state.bench;
-            b.name = self
+            // Older workers may not list profiles. Don't prevent browsing local chats.
+            if let Ok(data) = bridge::call_op(
+                &self.launch.worker,
+                "project-profiles",
+                "profiles.list",
+                None,
+            ) {
+                if let Ok(rows) = bridge::decode_profile_rows(&data) {
+                    b.models = rows
+                        .into_iter()
+                        .filter(|row| row.invalid.is_none())
+                        .map(|row| (row.name, (row.revision, row.model)))
+                        .collect();
+                }
+            }
+            let fallback = self
                 .launch
                 .project
                 .clone()
@@ -395,8 +452,11 @@ impl App {
                         .to_string_lossy()
                         .into_owned()
                 });
-            b.persisted = project.clone();
-            b.project = project;
+            b.restore(
+                project,
+                fallback,
+                self.state.chat.session_id.as_deref().unwrap_or_default(),
+            );
             b.revision = revision;
             b.loaded = true;
             let chat = &mut self.state.chat;
@@ -405,13 +465,9 @@ impl App {
                 .as_ref()
                 .and_then(|id| b.project.members.get(id))
             {
-                chat.binding = llxprt_chat::chat::state::FrozenBinding {
-                    profile: p.name.clone(),
-                    profile_revision: p.revision,
-                    model: None,
-                    connection: None,
-                    overrides: serde_json::Value::Null,
-                };
+                if !p.name.is_empty() && chat.binding.overrides.is_null() {
+                    chat.binding = p.binding();
+                }
             }
             b.remember(chat);
         }
@@ -437,16 +493,26 @@ impl App {
     }
     pub(super) fn save_project(&mut self) -> Result<(), String> {
         let b = &mut self.state.bench;
+        let binding = &mut self.state.chat.binding;
+        if binding.profile_revision.is_none()
+            && binding.overrides.is_null()
+            && binding.model.is_none()
+        {
+            if let Some((revision, _)) = b.models.get(&binding.profile) {
+                binding.profile_revision = Some(*revision);
+            }
+        }
         b.remember(&self.state.chat);
-        if b.project == b.persisted {
+        if !b.changed() {
             return Ok(());
         }
         let store = self.project_store()?;
         let b = &mut self.state.bench;
+        let catalog = b.catalog();
         b.revision = store
-            .write(b.project.clone(), b.revision)
+            .write(catalog.clone(), b.revision)
             .map_err(|e| format!("Project not saved: {e}"))?;
-        b.persisted = b.project.clone();
+        b.persisted = catalog;
         for id in self.registry.panels.instances("sessions") {
             b.sessions(id);
         }

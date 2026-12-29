@@ -107,6 +107,11 @@ impl App {
 
     /// Resolve the ID once, before the first prompt or queued turn.
     pub fn open_launch_session(&mut self) -> Result<(), String> {
+        // A project-only launch resumes its coordinator, not a new anonymous
+        // conversation. Explicit session selection still takes precedence.
+        if self.launch.project.is_some() && self.launch.session.is_none() && !self.launch.resume {
+            return self.open_project_home();
+        }
         let selected = if self.launch.resume {
             self.latest_session()?
         } else {

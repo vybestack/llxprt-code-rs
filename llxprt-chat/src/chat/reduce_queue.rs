@@ -161,6 +161,9 @@ pub fn recall_last_prompt(state: &mut AppState) -> Vec<Effect> {
 
 pub fn recover_failed_prompt(state: &mut AppState) -> Vec<Effect> {
     if let Some(prompt) = state.chat.failed_prompt.take() {
+        if state.bench.enabled {
+            state.chat.error = None;
+        }
         if !state.chat.editor.text.is_empty() {
             state.chat.editor.insert("\n");
         }

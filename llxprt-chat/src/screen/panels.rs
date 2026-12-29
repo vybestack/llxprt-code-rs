@@ -392,7 +392,11 @@ fn form(grid: &mut Grid, area: Rect, state: &AppState, title: &str) {
     grid.draw_text(
         area.x,
         hint_y,
-        crate::i18n::text("save"),
+        crate::i18n::text(if state.chat.form_kind.as_deref() == Some("project") {
+            "bench.createhint"
+        } else {
+            "save"
+        }),
         theme.dim(),
         area.width,
     );

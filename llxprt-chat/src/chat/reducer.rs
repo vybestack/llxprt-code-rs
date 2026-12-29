@@ -178,6 +178,14 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
         state.draft_escape = None;
     }
     match action {
+        Action::FormSubmit if state.chat.form_kind.as_deref() == Some("project") => {
+            crate::workbench::create(state, registry)
+        }
+        Action::OpenSessionsPicker
+            if state.bench.enabled && registry.panels.instance("sessions").is_some() =>
+        {
+            crate::workbench::activate(state, registry, "sessions")
+        }
         Action::Projects => crate::workbench::open(state, registry),
         Action::ProjectCommand(id) => crate::workbench::activate(state, registry, &id),
         Action::CodexStatus {

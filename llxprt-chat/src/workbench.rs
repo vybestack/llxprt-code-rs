@@ -1,5 +1,6 @@
 //! Local project trial. Membership and profile references are independent of
 //! the mount tree. Neither drafts nor credentials are serialized.
+mod catalog;
 use crate::chat::{
     reducer::{reduce, Action},
     state::{AppState, ChatState, Effect, FrozenBinding},
@@ -8,10 +9,12 @@ use crate::host::{
     panels::{Edge, Mount, Panel, Panels},
     Registry,
 };
+use crate::i18n::text;
 use crate::ui::{
     collection::{PickerData, PickerView, Row},
     Grid, InputEvent, KeyKind, Rect, Theme, View,
 };
+pub use catalog::{create, Catalog};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,7 +25,7 @@ pub struct Profile {
     pub revision: Option<u64>,
 }
 impl Profile {
-    pub(crate) fn binding(&self) -> FrozenBinding {
+    pub fn binding(&self) -> FrozenBinding {
         FrozenBinding {
             profile: self.name.clone(),
             profile_revision: self.revision,
@@ -46,8 +49,14 @@ pub struct Model {
     pub browsing: bool,
     pub project: Project,
     pub loaded: bool,
+    launch_profile: String,
     pub revision: u64,
-    pub persisted: Project,
+    pub persisted: Catalog,
+    home: String,
+    others: BTreeMap<String, Project>,
+    collapsed: bool,
+    // Display metadata only. Never substitute a different revision for a saved binding.
+    pub models: BTreeMap<String, (u64, String)>,
     pub labels: BTreeMap<String, String>,
     pub available: BTreeMap<String, Option<String>>,
     pub unavailable: std::collections::BTreeSet<String>,
@@ -65,7 +74,7 @@ impl Model {
     pub fn destination(&self, c: &ChatState) -> String {
         let id = c.session_id.as_deref().unwrap_or("");
         if self.project.coordinator.as_deref() == Some(id) {
-            "Coordinator".into()
+            text("bench.coordinator").into()
         } else {
             crate::chat::state::display_name(id, c.chat_label.as_deref()).to_owned()
         }
@@ -76,27 +85,19 @@ impl Model {
             .or_insert_with(|| PickerData::new(""))
     }
     fn projects(&mut self, id: &str) {
-        let p = &self.project;
-        let name =
-            |v: &Option<Profile>| v.as_ref().map_or("launch".to_string(), |v| v.name.clone());
-        let rows = vec![
-            row("lead", "Coordinator"),
-            row("sessions", "Sessions"),
-            row("new", format!("+ New · {}", name(&p.default))),
-            row("assign", "Use as coordinator"),
-            row("profile", "Choose profile"),
-            row("default", "Set project default"),
-            row("lead-default", "Set lead default"),
-            row(
-                "successor",
-                format!(
-                    "+ Coordinator · {}",
-                    name(&p.lead.as_ref().or(p.default.as_ref()).cloned())
-                ),
-            ),
-            row("hide", "Hide projects"),
-        ];
-        let title = format!("Projects · {}", self.name);
+        let mut rows = vec![row(
+            "current",
+            format!("{} {}", if self.collapsed { "▸" } else { "▾" }, self.name),
+        )];
+        if !self.collapsed {
+            rows.push(row("lead", format!("  {}", text("bench.coordinator"))));
+            rows.push(row("sessions", format!("  {}", text("action.sessions"))));
+        }
+        for name in self.others.keys() {
+            rows.push(row(&format!("project:{name}"), format!("▸ {name}")));
+        }
+        rows.push(row("create", format!("+ {}", text("bench.newproject"))));
+        let title = text("action.projects").to_string();
         let list = self.list(id);
         list.title = title;
         list.refresh(rows);
@@ -104,6 +105,7 @@ impl Model {
     pub fn sessions(&mut self, id: &str) {
         let mut rows = vec![];
         let mut names = self.available.clone();
+        names.retain(|id, _| !self.belongs_elsewhere(id));
         for member in self.project.members.keys() {
             names.entry(member.clone()).or_default();
         }
@@ -114,13 +116,19 @@ impl Model {
                 .members
                 .get(sid)
                 .filter(|p| !p.name.is_empty())
-                .map_or("choose profile", |p| p.name.as_str());
+                .map_or(text("bench.unbound"), |p| p.name.as_str());
             let label = self.labels.get(sid).unwrap_or(sid);
-            let role = if lead { "Coordinator · " } else { "" };
+            let role = if lead {
+                format!("{} · ", text("bench.coordinator"))
+            } else if !self.project.members.contains_key(sid) {
+                format!("{} · ", text("bench.attach"))
+            } else {
+                String::new()
+            };
             let mut r = row(sid, format!("{role}{label} · {profile}"));
             if self.unavailable.contains(sid) {
                 r.enabled = false;
-                r.label = format!("Unavailable · {label}");
+                r.label = format!("{} · {label}", text("bench.missing"));
             }
             if lead {
                 rows.insert(0, r)
@@ -128,7 +136,22 @@ impl Model {
                 rows.push(r)
             }
         }
-        let title = format!("Sessions · {}", self.name);
+        let preset = self
+            .project
+            .default
+            .as_ref()
+            .map(|p| p.name.as_str())
+            .unwrap_or(&self.launch_profile);
+        let preset = if preset.is_empty() {
+            text("bench.unbound")
+        } else {
+            preset
+        };
+        rows.insert(
+            0,
+            row(":new", format!("+ {} · {preset}", text("bench.newsession"))),
+        );
+        let title = format!("{} · {}", text("action.sessions"), self.name);
         let list = self.list(id);
         list.title = title;
         list.search_ids = true;
@@ -136,6 +159,9 @@ impl Model {
     }
     pub fn remember(&mut self, c: &ChatState) {
         let Some(id) = &c.session_id else { return };
+        if self.belongs_elsewhere(id) {
+            return;
+        }
         if let Some(label) = &c.chat_label {
             self.labels.insert(id.clone(), label.clone());
         }
@@ -155,17 +181,42 @@ impl Model {
         );
     }
 }
-fn paint(list: &mut PickerData, theme: &Theme, focus: bool, grid: &mut Grid) {
-    list.page_size = grid.height.saturating_sub(2).max(1) as usize;
+fn paint(list: &mut PickerData, theme: &Theme, focus: bool, grid: &mut Grid, hint: &str) {
+    let h = grid.height;
+    let w = grid.width;
+    let footer = u16::from(h >= 5);
+    list.page_size = h.saturating_sub(2 + footer).max(1) as usize;
     PickerView
-        .render(list, Rect::full(grid.width, grid.height), theme)
+        .render(list, Rect::full(w, h - footer), theme)
         .paint(grid, theme);
-    if focus && grid.height > 1 && grid.width > 0 {
-        grid.cursor_visible = true;
-        grid.cursor = (
-            (2 + crate::ui::grid::text_width(&list.query)).min(grid.width - 1),
-            1,
-        );
+    if w == 0 || h == 0 {
+        return;
+    }
+    if focus {
+        grid.fill(Rect::new(0, 0, w, 1), theme.selection_text());
+        grid.draw_text(0, 0, &list.title, theme.selection_text(), w);
+    }
+    if h > 1 {
+        let prefix = format!("{}: ", text("bench.filter"));
+        grid.fill(Rect::new(0, 1, w, 1), theme.background());
+        let x = grid.draw_text(0, 1, &prefix, theme.dim(), w);
+        let end = grid.draw_text(x, 1, &list.query, theme.text(), w);
+        if focus {
+            grid.cursor_visible = true;
+            grid.cursor = (end.min(w - 1), 1);
+        }
+    }
+    if !focus && list.selected_id.is_some() {
+        if let Some(i) = list.selected_index() {
+            let y = 2 + (i - list.first_row()) as u16;
+            grid.set(0, y, ' ', theme.text());
+        }
+    }
+    if list.selected_id.is_none() {
+        grid.draw_text(0, 2, text("bench.empty"), theme.dim(), w);
+    }
+    if footer > 0 {
+        grid.draw_text(0, h - 1, hint, theme.dim(), w);
     }
 }
 fn selection(list: &mut PickerData, event: InputEvent) -> Option<String> {
@@ -177,7 +228,13 @@ fn selection(list: &mut PickerData, event: InputEvent) -> Option<String> {
         }
         InputEvent::Pointer {
             y, pressed: true, ..
-        } if y >= 2 => list.point((y - 2) as usize),
+        } if y >= 2 && usize::from(y - 2) < list.page_size => list.point((y - 2) as usize),
+        InputEvent::Paste(query) => {
+            for c in query.chars().take(256) {
+                list.navigate(crate::ui::Key::char(c));
+            }
+            false
+        }
         InputEvent::Wheel { up } => {
             if up {
                 list.move_up()
@@ -208,7 +265,13 @@ pub fn install(layout: &mut Layout) -> Result<(), String> {
             visible: |_, _| true,
             paint: |s, id, t, f, g| {
                 s.bench.projects(id);
-                paint(s.bench.list(id), t, f, g)
+                paint(
+                    s.bench.list(id),
+                    t,
+                    f,
+                    g,
+                    if f { text("bench.treehint") } else { "" },
+                )
             },
             input: |s, id, event| selection(s.bench.list(id), event).map(Action::ProjectCommand),
         },
@@ -217,10 +280,15 @@ pub fn install(layout: &mut Layout) -> Result<(), String> {
         "sessions",
         Panel {
             visible: |s, _| s.bench.browsing,
-            paint: |s, id, t, f, g| paint(s.bench.list(id), t, f, g),
+            paint: |s, id, t, f, g| paint(s.bench.list(id), t, f, g, text("bench.listhint")),
             input: |s, id, event| {
-                selection(s.bench.list(id), event)
-                    .map(|id| Action::ProjectCommand(format!("member:{id}")))
+                selection(s.bench.list(id), event).map(|id| {
+                    Action::ProjectCommand(if id == ":new" {
+                        "new".into()
+                    } else {
+                        format!("member:{id}")
+                    })
+                })
             },
         },
     )?;
@@ -231,6 +299,9 @@ pub fn install(layout: &mut Layout) -> Result<(), String> {
     ])
 }
 pub fn open(s: &mut AppState, r: &Registry) -> Vec<Effect> {
+    s.bench.launch_profile.clone_from(&s.profile);
+    s.bench.collapsed = false;
+    s.draft_escape = None;
     let Some(id) = r.panels.instance("projects") else {
         s.bench.enabled = true;
         s.bench.browsing = r.panels.instance("sessions").is_some();
@@ -260,12 +331,27 @@ pub fn open(s: &mut AppState, r: &Registry) -> Vec<Effect> {
         vec![Effect::RefreshProject]
     }
 }
-pub fn activate(s: &mut AppState, r: &Registry, key: &str) -> Vec<Effect> {
+pub(crate) fn focus_chat(s: &mut AppState, r: &Registry) {
     s.surface.focus = r
         .panels
         .instance("chat")
         .filter(|id| Some(*id) != r.panels.fill())
         .map(String::from);
+    s.draft_escape = None;
+}
+pub fn activate(s: &mut AppState, r: &Registry, key: &str) -> Vec<Effect> {
+    for id in r.panels.instances("projects") {
+        let list = s.bench.list(id);
+        list.query.clear();
+        list.sync_selection();
+    }
+    if key == "create" {
+        return catalog::form(s);
+    }
+    if let Some(name) = key.strip_prefix("project:") {
+        return catalog::change(s, r, name);
+    }
+    focus_chat(s, r);
     let Some(current) = s.chat.session_id.clone() else {
         return vec![];
     };
@@ -295,6 +381,10 @@ pub fn activate(s: &mut AppState, r: &Registry, key: &str) -> Vec<Effect> {
                 .get(&current)
                 .cloned()
                 .filter(|p| !p.name.is_empty());
+            let Some(ref profile) = p else {
+                return reduce(s, r, Action::OpenProfilesPicker);
+            };
+            s.chat.notice = Some(crate::i18n::render("bench.saved", &[&profile.name]));
             if key == "default" {
                 s.bench.project.default = p
             } else {
@@ -310,9 +400,20 @@ pub fn activate(s: &mut AppState, r: &Registry, key: &str) -> Vec<Effect> {
                 }
                 s.bench.remember(&s.chat);
             }
+            if current != s.chat.session_id.clone().unwrap_or_default() {
+                s.bench.browsing = key == "new";
+                for id in r.panels.instances("sessions") {
+                    s.bench.sessions(id);
+                    let list = s.bench.list(id);
+                    list.query.clear();
+                    list.selected_id = s.chat.session_id.clone();
+                    list.sync_selection();
+                }
+            }
             return effects;
         }
-        "lead" | "assign" => {
+        "current" | "lead" | "assign" => {
+            s.bench.collapsed = false;
             s.bench.browsing = false;
             if key == "assign" || s.bench.project.coordinator.is_none() {
                 s.bench.project.coordinator = Some(current);
@@ -378,19 +479,34 @@ pub fn route(s: &mut AppState, r: &Registry, event: InputEvent) -> Result<InputE
         ) {
             return Ok(event);
         }
-        if k.is_plain(KeyKind::Escape)
-            && s.surface
-                .focus
-                .as_deref()
-                .is_some_and(|id| r.panels.plugin(id) != Some("chat"))
-        {
-            s.surface.focus = r
-                .panels
-                .instance("chat")
-                .filter(|id| Some(*id) != r.panels.fill())
-                .map(String::from);
-            s.bench.browsing = false;
+        let active = s.surface.focus.as_deref().or_else(|| r.panels.fill());
+        let plugin = active.and_then(|id| r.panels.plugin(id));
+        if k.is_plain(KeyKind::Tab) && (plugin != Some("chat") || !s.chat.reader.view.focused) {
+            if plugin == Some("chat") {
+                return Err(open(s, r));
+            }
+            focus_chat(s, r);
             return Err(vec![]);
+        }
+        if k.is_plain(KeyKind::Escape) && plugin != Some("chat") {
+            s.bench.browsing = false;
+            if plugin == Some("sessions") && r.panels.instance("projects").is_some() {
+                return Err(open(s, r));
+            }
+            focus_chat(s, r);
+            return Err(vec![]);
+        }
+        if let Some(id) = active.filter(|_| plugin == Some("projects")) {
+            if k.is_plain(KeyKind::Left) || k.is_plain(KeyKind::Right) {
+                let selected = s.bench.list(id).selected_id.clone();
+                if matches!(selected.as_deref(), Some("current" | "lead" | "sessions")) {
+                    s.bench.collapsed = k.is_plain(KeyKind::Left);
+                    s.bench.projects(id);
+                    s.bench.list(id).selected_id =
+                        Some(if s.bench.collapsed { "current" } else { "lead" }.into());
+                }
+                return Err(vec![]);
+            }
         }
     }
     let Some(id) = s

@@ -1,50 +1,78 @@
 use llxprt_chat::{
     chat::{
         plugins::chat_registry,
-        reducer::{handle_event, reduce, Action},
+        reducer::{reduce, Action},
     },
     driver::Driver,
-    ui::{InputEvent, Key, KeyKind},
+    ui::{Key, KeyKind},
 };
-fn key(d: &mut Driver, k: Key) {
-    let effects = handle_event(&mut d.state, &d.registry, InputEvent::Key(k));
-    d.effects.extend(effects);
-}
-#[test]
-fn projects_browse_without_retargeting_and_return_to_coordinator() {
+fn workbench() -> Driver {
     let mut d = Driver::new(chat_registry().unwrap(), 112, 30);
     reduce(&mut d.state, &d.registry, Action::NewChat);
-    let original = d.state.chat.session_id.clone();
-    d.state.chat.editor.insert("my draft");
-    key(&mut d, Key::ctrl('b'));
-    let first = llxprt_chat::screen::render(&mut d.state, &d.registry, 112, 30, 1).text();
+    d.state.bench.name = "llxprt-code-rs".into();
+    d.key(Key::ctrl('b'));
+    d
+}
+
+#[test]
+fn projects_browse_without_retargeting_and_return_to_coordinator() {
+    let mut d = workbench();
+    let text = d.frame_text();
     assert!(
-        first.contains("Projects") && first.contains("Coordinator"),
-        "{first}"
+        text.contains("▾ llxprt-code-rs")
+            && text.contains("Coordinator")
+            && text.contains("Sessions"),
+        "{text}"
     );
-    key(&mut d, Key::plain(KeyKind::Enter));
-    key(&mut d, Key::ctrl('b'));
-    key(&mut d, Key::char('n'));
-    key(&mut d, Key::char('e'));
-    key(&mut d, Key::char('w'));
-    key(&mut d, Key::plain(KeyKind::Enter));
-    assert_ne!(d.state.chat.session_id, original);
-    key(&mut d, Key::ctrl('b'));
-    key(&mut d, Key::char('s'));
-    key(&mut d, Key::char('e'));
-    key(&mut d, Key::char('s'));
-    key(&mut d, Key::plain(KeyKind::Enter));
-    let view = llxprt_chat::screen::render(&mut d.state, &d.registry, 112, 30, 2).text();
     assert!(
-        view.contains("Sessions") && view.contains("Coordinator"),
+        !text.contains("Set project default")
+            && text.contains("+ New project")
+            && !text.contains("+ New session")
+            && !text.contains("+ New ·")
+    );
+    let original = d.state.chat.session_id.clone();
+    d.key(Key::plain(KeyKind::Enter));
+    d.paste("my draft");
+    assert!(d.frame_text().contains("Tab Projects"));
+    d.key(Key::plain(KeyKind::Tab));
+    d.key(Key::plain(KeyKind::Down));
+    d.key(Key::plain(KeyKind::Enter));
+    let view = d.frame_text();
+    assert!(
+        view.contains("Sessions · llxprt-code-rs") && view.contains("+ New session"),
         "{view}"
     );
+    assert_eq!(d.state.chat.session_id, original);
+    d.key(Key::plain(KeyKind::Home));
+    d.key(Key::plain(KeyKind::Enter));
     assert_ne!(d.state.chat.session_id, original);
-    key(&mut d, Key::plain(KeyKind::Escape));
-    key(&mut d, Key::ctrl('b'));
-    key(&mut d, Key::plain(KeyKind::Enter));
+    assert!(d.state.chat.editor.text.is_empty());
+    d.paste("other draft");
+    d.key(Key::plain(KeyKind::Tab));
+    d.key(Key::plain(KeyKind::Enter));
     assert_eq!(d.state.chat.session_id, original);
     assert_eq!(d.state.chat.editor.text, "my draft");
+    assert!(!d.frame_text().contains("+ New session"));
+}
+
+#[test]
+fn empty_session_search_can_back_out_through_rail_even_on_narrow_terminal() {
+    let mut d = workbench();
+    d.key(Key::plain(KeyKind::Enter));
+    d.resize(48, 12);
+    d.paste("keep");
+    d.key(Key::plain(KeyKind::Tab));
+    d.key(Key::plain(KeyKind::Down));
+    d.key(Key::plain(KeyKind::Enter));
+    for c in "nothinghere".chars() {
+        d.key(Key::char(c));
+    }
+    assert!(d.frame_text().contains("No matches"));
+    d.key(Key::plain(KeyKind::Escape));
+    assert!(d.frame_text().contains("▾ llxprt-code-rs"));
+    d.key(Key::plain(KeyKind::Escape));
+    assert_eq!(d.state.chat.editor.text, "keep");
+    assert!(d.frame_text().contains("Tab Projects"));
 }
 
 #[test]
@@ -81,7 +109,7 @@ fn configurable_replacement_multiple_instances_and_hit_offsets() {
     let mut g = Grid::new(96, 22, 1);
     layout.layout(&(), &mut surface, Rect::full(96, 22));
     layout.paint(&mut (), &surface, &greenscreen(), &mut g);
-    assert_eq!(surface.hit(13, 19), Some(("below", 1, 1)));
+    assert_eq!(surface.hit(13, 20), Some(("below", 1, 1)));
     for id in ["left", "right", "below", "body"] {
         assert!(g.text().contains(id));
     }
@@ -149,4 +177,37 @@ fn unbound_member_can_return_to_coordinator_without_losing_a_draft() {
     assert_eq!(s.chat.session_id, id);
     assert_eq!(s.chat.editor.text, "unsent");
     assert!(s.chat.binding.profile.is_empty());
+}
+
+#[test]
+fn new_project_gets_its_own_coordinator_and_does_not_move_the_first_one() {
+    let mut d = workbench();
+    d.key(Key::plain(KeyKind::Enter));
+    let original = d.state.chat.session_id.clone();
+    d.paste("first draft");
+    d.key(Key::plain(KeyKind::Tab));
+    d.key(Key::plain(KeyKind::End));
+    d.key(Key::plain(KeyKind::Enter));
+    assert!(d.frame_text().contains("Project name"));
+    for c in "Release".chars() {
+        d.key(Key::char(c));
+    }
+    d.key(Key::plain(KeyKind::Enter));
+    let second = d.state.chat.session_id.clone();
+    assert_ne!(second, original);
+    assert_eq!(d.state.bench.project.coordinator, second);
+    assert!(d.frame_text().contains("▾ Release"));
+    d.key(Key::plain(KeyKind::Tab));
+    for c in "llxprt".chars() {
+        d.key(Key::char(c));
+    }
+    d.key(Key::plain(KeyKind::Enter));
+    assert_eq!(d.state.chat.session_id, original);
+    assert_eq!(d.state.chat.editor.text, "first draft");
+    assert!(!d
+        .state
+        .bench
+        .project
+        .members
+        .contains_key(second.as_ref().unwrap()));
 }

@@ -53,6 +53,27 @@ pub fn reduce(state: &mut AppState, registry: &Registry, action: Action) -> Vec<
         return vec![];
     }
     pop_panel(&mut state.chat);
+    if let Some(key) = chosen.id.strip_prefix("bench-") {
+        if key == "reader" {
+            crate::workbench::focus_chat(state, registry);
+            return dispatch(state, registry, Action::FocusReader);
+        }
+        if !state.bench.enabled {
+            return dispatch(state, registry, Action::Projects);
+        }
+        return dispatch(state, registry, Action::ProjectCommand(key.into()));
+    }
+    if state.bench.enabled
+        && matches!(
+            chosen.id.as_str(),
+            "profiles" | "recover-failed-prompt" | "recall-last-prompt"
+        )
+    {
+        crate::workbench::focus_chat(state, registry);
+    }
+    if state.bench.enabled && chosen.id == "new-chat" {
+        return dispatch(state, registry, Action::ProjectCommand("new".into()));
+    }
     match command(&chosen.id) {
         Some(next) => dispatch(state, registry, next),
         None => local(state, &chosen.id),

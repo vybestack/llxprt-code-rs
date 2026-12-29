@@ -153,6 +153,22 @@ impl<M, I> Panels<M, I> {
                     a.y += rest.height
                 }
             }
+            // Leave a gutter for the shared dock separator, outside the local hit map.
+            if m.size > 3 {
+                match m.edge {
+                    Edge::Left => a.width -= 1,
+                    Edge::Right => {
+                        a.x += 1;
+                        a.width -= 1
+                    }
+                    Edge::Top => a.height -= 1,
+                    Edge::Bottom => {
+                        a.y += 1;
+                        a.height -= 1
+                    }
+                    Edge::Fill => {}
+                }
+            }
             surface.areas.insert(m.id.clone(), a);
         }
         if let Some(m) = self.mounts.iter().find(|m| m.edge == Edge::Fill) {
@@ -179,6 +195,32 @@ impl<M, I> Panels<M, I> {
             tile.fill(Rect::full(area.width, area.height), theme.background());
             (self.plugins[&m.plugin].paint)(model, &m.id, theme, focused, &mut tile);
             grid.place(area, tile, focused);
+            if m.size > 3 && surface.areas.len() > 1 {
+                let style = theme.role(crate::ui::Role::Border);
+                match m.edge {
+                    Edge::Left | Edge::Right => {
+                        let x = if m.edge == Edge::Left {
+                            area.right()
+                        } else {
+                            area.x.saturating_sub(1)
+                        };
+                        for y in area.y..area.bottom() {
+                            grid.set(x, y, '│', style);
+                        }
+                    }
+                    Edge::Top | Edge::Bottom => {
+                        let y = if m.edge == Edge::Top {
+                            area.bottom()
+                        } else {
+                            area.y.saturating_sub(1)
+                        };
+                        for x in area.x..area.right() {
+                            grid.set(x, y, '─', style);
+                        }
+                    }
+                    Edge::Fill => {}
+                }
+            }
         }
     }
 }

@@ -311,7 +311,7 @@ fn form_key(state: &mut AppState, registry: &Registry, key: Key) -> Vec<Effect> 
     if key.is_ctrl('m') {
         return reduce(state, registry, Action::FormSubmit);
     }
-    if key.is_ctrl('t') {
+    if key.is_ctrl('t') && state.chat.form_kind.as_deref() != Some("project") {
         return reduce(state, registry, Action::FormUseLocally);
     }
     if key.is_plain(KeyKind::Enter) {
