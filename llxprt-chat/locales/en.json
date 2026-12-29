@@ -154,7 +154,7 @@
   "cli.set": "expected a directory name for --promptset",
   "cli.unknown": "unknown argument {0}",
   "cli.missing": "missing value for {0}",
-  "cli.usage": "usage: llxprt-chat [--profile NAME] [--promptset NAME] [--cwd PATH] [--session ID | --continue] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]...",
+  "cli.usage": "usage: llxprt-chat [--project NAME] [--profile NAME] [--promptset NAME] [--cwd PATH] [--session ID | --continue] [--localoauth] [--yolo] [--worker PATH] [--opener PATH] [--mouse] [--copy select|osc52|tmux] [--no-hyperlinks] [--bind ID=KEY]...",
   "queue.wait": "waiting",
   "queue.ready": "ready",
   "queue.running": "running",

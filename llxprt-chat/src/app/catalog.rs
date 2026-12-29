@@ -384,8 +384,10 @@ impl App {
             let (project, revision) = self.project_store()?.read().map_err(|e| e.to_string())?;
             let cwd = self.launch.cwd.canonicalize().map_err(|e| e.to_string())?;
             let b = &mut self.state.bench;
-            b.name = std::env::var("LLXPRT_CHAT_PROJECTS")
-                .ok()
+            b.name = self
+                .launch
+                .project
+                .clone()
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| {
                     cwd.file_name()

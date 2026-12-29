@@ -64,11 +64,10 @@ fn run(argv: &[String]) -> Result<u8, Failure> {
         ..Scope::default()
     };
     let hyperlinks = launch.hyperlinks;
+    let open_projects = launch.project.is_some();
     let mut app = App::new(launch, registry, state, Probes::new(monitor, workspace));
     app.open_launch_session()?;
-    if std::env::var_os("LLXPRT_CHAT_PROJECTS").is_some()
-        || std::env::var_os("LLXPRT_CHAT_LAYOUT").is_some()
-    {
+    if open_projects || std::env::var_os("LLXPRT_CHAT_LAYOUT").is_some() {
         let effects = app.reduce(Action::Projects);
         app.handle_effects(effects);
     }

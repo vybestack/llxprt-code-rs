@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct LaunchArgs {
+    pub project: Option<String>,
     pub profile: String,
     pub cwd: PathBuf,
     pub resume: bool,
@@ -26,6 +27,7 @@ pub struct LaunchArgs {
 
 pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
     let mut args = LaunchArgs {
+        project: std::env::var("LLXPRT_CHAT_PROJECTS").ok(),
         profile: String::new(),
         cwd: PathBuf::from("."),
         session: None,
@@ -62,6 +64,16 @@ pub fn parse_args(argv: &[String]) -> Result<LaunchArgs, String> {
                 .ok_or_else(|| llxprt_chat::i18n::render("cli.missing", &[&key.to_string()]))
         };
         match key.as_str() {
+            "--project" => {
+                let name = next(&mut i)?;
+                if name.trim().is_empty()
+                    || name.starts_with("--")
+                    || name.chars().any(char::is_control)
+                {
+                    return Err("expected a project name after --project".into());
+                }
+                args.project = Some(name);
+            }
             "--profile" => {
                 let name = next(&mut i)?;
                 if name.trim().is_empty() || name.starts_with("--") {

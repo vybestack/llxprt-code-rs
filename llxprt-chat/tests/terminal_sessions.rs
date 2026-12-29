@@ -120,3 +120,15 @@ fn workbench_switches_real_dispatch_targets_and_keeps_drafts_private() {
     t.settle();
     t.quit();
 }
+
+#[test]
+fn project_flag_opens_named_navigation_without_environment_settings() {
+    let mut t = Pty::spawn(Launch {
+        args: vec!["--project".into(), "Demo Name".into()],
+        size: (112, 30),
+        ..Launch::default()
+    });
+    t.shows("Projects · Demo Name");
+    t.shows("Use as coordinator");
+    t.quit();
+}

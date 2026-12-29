@@ -317,12 +317,11 @@ Open **Ctrl+K → Projects** (or Ctrl+B outside tmux). To open directly from the
 repository root, with the release binaries built:
 
 ```sh
-LLXPRT_CHAT_PROJECTS=llxprt-code-rs ./llxprt-chat/target/release/llxprt-chat \
-  --worker "$PWD/target/release/llxprt-code-rs" --cwd "$PWD"
+./workbench.sh
 ```
 
 Append your normal `--profile NAME`, `--localoauth` or `--session ID` options.
-One local project per launch directory for this trial. The environment value
+One local project per launch directory for this trial. The `--project NAME` argument (default `llxprt-code-rs` in the script)
 is a display label, not a way to change the workspace. No worktree is created.
 
 1. **Coordinator** adopts the current chat the first time. To adopt another,
