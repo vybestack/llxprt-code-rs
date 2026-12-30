@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>llxprt / Project runtime · V1 technical proposal</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--base:#0b141c;--surface:#14212d;--tone:#101b25;--rule:#324552;--ink:#f1f6fa;--sub:#b5c7d5;--accent:#80eac4;--blue:#9ed1ff;--gold:#ffd08b;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box}html{scroll-padding-top:18px}body{margin:0;background:var(--base);color:var(--ink);font:16px/1.55 system-ui,-apple-system,sans-serif}main{max-width:1280px;padding:0 32px 46px;margin:auto}a{color:var(--blue);text-decoration-thickness:1px;text-underline-offset:4px}a:hover{color:var(--accent)}a:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid var(--gold);outline-offset:3px}button,summary{cursor:pointer}button{font:550 13px system-ui;border:1px solid var(--rule);border-radius:7px;color:var(--ink);padding:8px 13px;background:var(--tone)}button:hover{border-color:var(--accent)}.bar,header,footer,.actions{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}header{padding:18px 0;border-bottom:1px solid var(--rule)}.brand{font:600 16px var(--mono);display:flex;gap:12px;align-items:center}.brand b{color:var(--accent);font-size:24px}.dim,footer{color:var(--sub)}.small,small{color:var(--sub);font-size:13px}.over,.tag,caption{font:600 12px/1.5 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}.tag{color:var(--gold)}.body{display:grid;grid-template-columns:218px minmax(0,1fr);gap:42px;padding:28px 0}nav{align-self:start;position:sticky;top:20px;display:grid;gap:5px}nav a{font-size:14px;text-decoration:none;padding:10px 12px;border-radius:7px;display:flex;align-items:baseline;gap:10px;color:var(--sub)}nav a b{font:12px var(--mono);color:var(--accent)}nav a[aria-current=page]{color:var(--ink);background:#203540;box-shadow:inset 3px 0 0 var(--accent)}nav .small{margin:19px 12px 0;line-height:1.65}section{min-width:0}section+section{margin-top:44px}body.ready section{margin-top:0}h1,h2,h3{letter-spacing:-.033em;line-height:1.2;margin:0}h1,h2{font-weight:650;font-size:clamp(28px,3vw,39px);margin:6px 0 12px}h3{font-weight:620;font-size:20px;margin:24px 0 8px}p,li{color:var(--sub);max-width:83ch}p{margin:8px 0 14px}strong{color:var(--ink);font-weight:620}.lead{font-size:18px;line-height:1.48;margin-bottom:22px}code,pre{font-family:var(--mono);font-size:14px}code{color:var(--accent);overflow-wrap:anywhere}pre{padding:16px;background:#081016;line-height:1.55;color:#c8e3f6;border:1px solid var(--rule);border-radius:9px;overflow:auto;tab-size:2}pre code{color:inherit;overflow-wrap:normal}.box,details,.lane{background:var(--surface);border:1px solid var(--rule);border-radius:12px;padding:16px 18px}.box h3,.lane h3{margin:0 0 6px}.box p,.lane p{font-size:15px;margin-bottom:0}.duo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.lane{display:flex;flex-direction:column;justify-content:center}.lane strong{font:600 16px var(--mono);color:var(--blue)}.lane.owner{background:#112c29;border-color:#439477}.owner strong{color:var(--accent)}.env strong{color:var(--gold)}.between{display:flex;align-items:center;justify-content:center;gap:10px;font:12px var(--mono);color:var(--sub);min-height:36px;text-align:center}.between b{font-size:20px;color:var(--accent)}.flow{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}.span{grid-column:1/-1}.callout{border-left:3px solid var(--gold);padding:4px 14px;margin:20px 0 0;background:var(--tone);font-size:15px}.callout p{margin:7px 0}ul,ol{padding-left:22px}li{margin-bottom:10px}li::marker{color:var(--accent)}.steps{list-style:none;padding:0;counter-reset:steps}.steps li{counter-increment:steps;position:relative;padding:0 0 14px 44px;margin:0}.steps li:before{content:counter(steps);display:grid;place-items:center;position:absolute;left:0;top:1px;width:28px;height:28px;border-radius:8px;background:#193d37;color:var(--accent);font:600 14px var(--mono)}details{margin-top:15px;padding:0 15px;background:var(--tone)}summary{padding:13px 0;font-weight:590}summary::marker{color:var(--accent)}.table{overflow:auto;margin:12px 0 20px}table{border-collapse:collapse;font-size:15px;width:100%;line-height:1.5}td,th{padding:11px 12px;vertical-align:top;text-align:left;border-bottom:1px solid var(--rule)}th{font:550 12px var(--mono);letter-spacing:.05em;text-transform:uppercase;color:var(--blue);background:var(--surface)}td{color:var(--sub)}td:first-child{color:var(--ink);font-weight:550;width:24%}.pills{display:flex;gap:8px;flex-wrap:wrap;margin:15px 0}.pills button[aria-pressed=true]{color:#0b141c;background:var(--accent);border-color:var(--accent)}.demo{background:#112c29;border-color:#439477}.demo p{font-size:16px}.demo h3{margin-top:6px}.next{margin:25px 0 0;display:inline-flex;text-decoration:none;color:var(--accent);font-weight:600}footer{border-top:1px solid var(--rule);padding:15px 0;font-size:13px}section[hidden]{display:none}
+@media(max-width:920px){main{padding:0 18px 25px}.body{grid-template-columns:minmax(0,1fr);gap:24px;padding:16px 0}nav{position:static;display:flex;flex-wrap:wrap;gap:3px}nav .small,.brand .dim{display:none}nav a{padding:7px 9px;font-size:13px;gap:5px}.lead{font-size:17px}}
+@media(max-width:560px){.duo,.flow{display:flex;flex-direction:column;gap:10px}.between{min-height:0;justify-content:flex-start}.between:nth-child(5){display:none}.lane{padding:12px}main{padding:0 13px 16px}.actions{gap:6px}th,td{padding:9px 6px;font-size:13px}td code{font-size:12px}pre{font-size:12px}nav a b{display:none}h3{font-size:18px}}
+@media print{*{color:#111!important;background:#fff!important;box-shadow:none!important;border-color:#aaa!important}main{padding:0}header,footer,.next,nav,button,.pills,.demo{display:none}.body{display:block}section[hidden],section{display:block!important}section+section{break-before:page}body,td,.lead,.box p,li{font-size:11pt}pre,code{font-size:9pt}pre{white-space:pre-wrap}tr,.lane,h3,.box{break-inside:avoid}h3{break-after:avoid}h1,h2{font-size:23pt}.table{overflow:visible}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand"><b>≋</b> llxprt <span class="dim">/ project runtime</span></div><div class="actions"><span class="tag">V1 · technical proposal</span><button id="print">Print all / PDF</button></div></header>
+<div class="body">
+<nav aria-label="Chapters">
+<a href="#map"><b>01</b> System map</a>
+<a href="#start"><b>02</b> One delegation</a>
+<a href="#data"><b>03</b> Storage &amp; IDs</a>
+<a href="#runner"><b>04</b> Runner lifecycle</a>
+<a href="#wire"><b>05</b> Prompt boundaries</a>
+<a href="#live"><b>06</b> How nudges arrive</a>
+<a href="#resources"><b>07</b> Resources &amp; GPU</a>
+<a href="#faults"><b>08</b> Failure recovery</a>
+<a href="#tools"><b>09</b> CLI tool plugins</a>
+<a href="#ship"><b>10</b> Delivery gates</a>
+<div class="small">One user · one host<br>macOS &amp; Linux<br>Local filesystem only<br>Source baseline: 71d4f982</div>
+</nav>
+<div id="chapters">
+<section id="map">
+<div class="over">01 / Architecture decision</div>
+<h1>One runner while there’s work. None at rest.</h1>
+<p class="lead">The project library owns organization. A temporary runner owns execution. An environment manager owns resources. Closing a view changes none of them.</p>
+<div class="flow" aria-label="Component and data flow">
+ <div class="lane"><strong>llxprt-chat</strong><p>Translate human input, hold drafts, render snapshots. No managed child processes owned by the UI.</p></div>
+ <div class="lane"><strong>Scripts / project CLI</strong><p>Use the same typed commands without a terminal. Standalone worker calls still bypass projects.</p></div>
+ <div class="between span"><b>↓</b> commands by ID <b>↑</b> receipts, revisions &amp; events</div>
+ <div class="lane span owner"><strong>llxprt-project · Rust library + CLI</strong><p><b>Always available:</b> local SQLite catalog, queues and operation receipts. <b>Only while active:</b> one detached runner per OS user on this host, shared across projects and clients.</p></div>
+ <div class="between"><b>↕</b> one turn · optional JSON Lines</div><div class="between"><b>↕</b> reserve / validate / release</div>
+ <div class="lane"><strong>llxprt-code-cli</strong><p>One turn per process. Owns the tool registry (including MCP), model calls, native journal and result. No SQL, project or UI dependency.</p></div>
+ <div class="lane env"><strong>llxprt-env</strong><p>Inventory and leased capacity: checkout, sandbox, compute, disk, GPU and VRAM. No knowledge of prompts.</p></div>
+</div>
+<div class="callout"><p><strong>Key boundary:</strong> the catalog records intent; the native journal records what happened. A row saying “running” is never proof of execution or completion.</p></div>
+<p class="small">Proposed executable name: <a href="https://github.com/vybestack/llxprt-code-rs/issues/566">llxprt-code-cli · #566</a>. Today’s binary is llxprt-code-rs. Jump to <a href="#live">a nudge in flight</a>, <a href="#resources">GPU allocation</a> or <a href="#tools">tool reload</a>.</p>
+<details><summary>Why this shape rather than a daemon or a worker per session?</summary><p>One owner can enforce caps across windows and reap children. It costs one process during work, not one per saved chat. A local database gives short-lived clients durable admission and reconnect without a listening service. A single owner also creates a failure domain: its loss stops owned work and forces reconciliation. V1 accepts that tradeoff.</p><p>V1 covers UI exit and ordinary terminal disconnect where the OS allows detached jobs. It does not guarantee survival of machine shutdown, account logout policies or a killed owner. Remote scheduling, autonomous follow-up, resident coordinators and a custom network RPC service are out. A future ACP adapter is a client, not a worker dependency.</p></details>
+</section>
+<section id="start">
+<div class="over">02 / End-to-end request</div><h2>Start a child without waiting for its answer.</h2>
+<p class="lead">“Fix the Ctrl+K layout. Meanwhile, let’s keep talking.” The model requests a capability. It never constructs a shell command or allocates a tree.</p>
+<ol class="steps">
+<li><strong>Grant.</strong> At coordinator dispatch, the runner grants a typed <code>session.start</code> host operation. The model sees a short schema: name, instruction, allowed profile alias and resource class. No working path, arbitrary flags, credentials or project selector. Parent identity comes from the bound channel.</li>
+<li><strong>Register.</strong> Validate parent generation, project authority, child count and cumulative budget. In one transaction insert the child session, queue head, run ID and operation receipt. New membership is visible immediately, even if the environment is busy.</li>
+<li><strong>Reply.</strong> Return the receipt as the coordinator’s tool result after commit. The coordinator can finish its own turn. A child never inherits delegation rights. It may wait for capacity without holding an OS process or blocking its parent.</li>
+<li><strong>Execute.</strong> The runner admits the child, acquires the lease set and starts a one-turn worker. The worker verifies the frozen destination before sending anything. Events carry the child’s run ID. Nobody changes the current view.</li>
+<li><strong>Finish.</strong> Confirm the result and exit status, capture journal position, settle the leases and only then consider the next queued prompt. The coordinator can request the bounded result later. Completion does not wake another model.</li>
+</ol>
+<h3>Proposed machine interface</h3>
+<p>CLI reads one request from stdin, emits one JSON result and exits. Chat calls the same library function directly. A receipt is not a claim that a turn has started.</p>
+<pre><code class="json">{"v":1,"op":"session.start","key":"op_94","project":"p_7",
+ "name":"Fix Ctrl+K","class":"rust-write","profile":"developer",
+ "instruction":"Keep headings visible and test a fixed 50-row terminal."}</code></pre>
+<pre><code class="json">{"v":1,"ok":true,"op":"op_94","session":"s_24","run":"r_80",
+ "state":"queued","catalog_rev":118}</code></pre>
+<details><summary>Command surface, retries and access checks</summary>
+<p>Use <code>llxprt-project request --json</code> for one-shot calls. Queries: <code>project.list</code>, <code>session.list</code>, <code>run.get</code>, <code>run.events</code>. Changes: <code>project.move</code>, <code>session.start</code>, <code>session.submit</code>, <code>run.nudge</code>, <code>run.cancel</code>, <code>queue.resume</code>. Successful requests exit 0. A malformed/denied request, stale revision and unavailable runtime return distinct typed nonzero results. Unknown protocol versions fail before mutation.</p>
+<p>Clients persist the operation key before sending. The same scoped key plus the same normalized payload returns the original receipt, even after completion. Different payload → <code>operation_conflict</code>. For delegation, the owner derives the key from parent run, committed model round and tool-call ordinal, not from model text. Never turn an ambiguous response into another child. Check an existing receipt before revalidating the remaining budget.</p>
+<p>Host clients run as the local user. The database is not an authorization boundary against arbitrary code running as that user. A guest does not receive the host CLI, catalog directory or control descriptors. Host operations are allowlisted, checked on every call and counted as tools, not interpreted from progress text.</p>
+</details>
+</section>
+<section id="data">
+<div class="over">03 / Durable model</div><h2>Store the work order, not another transcript.</h2>
+<p class="lead">Stable IDs survive rename and reordering. A run identifies one attempt at one queued instruction. Retrying a failed turn requires a new deliberate operation.</p>
+<div class="table"><table><thead><tr><th>Record</th><th>Authority and invariant</th></tr></thead><tbody>
+<tr><td>Project</td><td>Stable ID, manual rank, display name, pool, default profiles, permitted roots. Reorder with expected catalog revision. No activity-based sorting.</td></tr>
+<tr><td>Session</td><td>Worker-compatible ID with exactly one project membership. The coordinator is a role on one member. Current/archive, attention and execution state are separate. Directory and environment identities pin on first use.</td></tr>
+<tr><td>Run / queue</td><td>One row per accepted instruction. Frozen profile revision, tools ceiling, prompt reference, predecessor, expected branch and head, resource class, budget and deadline. Claim only the first eligible row. A partial unique index excludes concurrent writers.</td></tr>
+<tr><td>Operation</td><td>Caller-scoped key, keyed request fingerprint and original receipt. Keep compact deduplication records through project lifetime. Do not deduplicate by matching prompt text.</td></tr>
+<tr><td>Resource</td><td>Environment inventory is authoritative. The catalog stores reservation IDs, generations and cleanup state, not another copy of device availability.</td></tr>
+<tr><td>Progress</td><td>Bounded, protected snapshot and numbered live window keyed by run. Terminal summaries point at the native session, branch, turn and attempt. Never infer success from the last event.</td></tr>
+</tbody></table></div>
+<details><summary>SQL sketch · executable core constraints</summary>
+<p>Abbreviated catalog DDL. The sealed fields below hold versioned records. Secondary tables for pending controls, budget counters, revision change feed and protected event windows follow the same run key. The control table below shows the minimum nudge fields. Enforce the role and member creation together in the library transaction.</p>
+<pre><code id="ddl">PRAGMA foreign_keys = ON;
+CREATE TABLE project (
+  id TEXT PRIMARY KEY NOT NULL, rank INTEGER NOT NULL,
+  rev INTEGER NOT NULL, config BLOB NOT NULL
+);
+CREATE TABLE session (
+  id TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  coordinator INTEGER NOT NULL CHECK(coordinator IN (0,1)),
+  archived INTEGER NOT NULL DEFAULT 0, binding BLOB NOT NULL
+);
+CREATE UNIQUE INDEX one_coordinator ON session(project_id)
+  WHERE coordinator=1;
+CREATE TABLE run (
+  id TEXT PRIMARY KEY NOT NULL,
+  session_id TEXT NOT NULL REFERENCES session(id),
+  seq INTEGER NOT NULL, predecessor TEXT,
+  state TEXT NOT NULL CHECK(state IN
+    ('queued','blocked','claiming','running','stopping','settling',
+     'succeeded','failed','cancelled','interrupted')),
+  owner_epoch INTEGER, spec BLOB NOT NULL, result BLOB,
+  UNIQUE(session_id,seq), UNIQUE(session_id,id),
+  FOREIGN KEY(session_id,predecessor) REFERENCES run(session_id,id)
+);
+CREATE UNIQUE INDEX one_writer ON run(session_id)
+  WHERE state IN ('claiming','running','stopping','settling');
+CREATE TABLE receipt (
+  scope TEXT NOT NULL, op_key TEXT NOT NULL,
+  fingerprint BLOB NOT NULL, value BLOB NOT NULL,
+  PRIMARY KEY(scope,op_key)
+);
+CREATE TABLE reservation (
+  run_id TEXT NOT NULL REFERENCES run(id),
+  handle TEXT NOT NULL UNIQUE, generation INTEGER NOT NULL,
+  cleanup TEXT NOT NULL, PRIMARY KEY(run_id,handle)
+);
+CREATE TABLE control (
+  run_id TEXT NOT NULL REFERENCES run(id), epoch INTEGER NOT NULL,
+  id TEXT NOT NULL, ordinal INTEGER NOT NULL, sealed_input BLOB,
+  status TEXT NOT NULL CHECK(status IN
+    ('pending','received','incorporated','sent','unsent','unknown')),
+  PRIMARY KEY(run_id,id), UNIQUE(run_id,ordinal)
+);</code></pre>
+</details>
+<details><summary>Profile resolution and the UI plugin boundary</summary>
+<p>Resolve new sessions in order: explicit selection, coordinator default for a new coordinator, project default, named launch profile, otherwise unbound. Resolve only permitted aliases for delegated work. Defaults never rebind an existing session. A missing or revised profile blocks dispatch, not drafting. Require explicit rebind and renewed confirmation of queued inputs. Store revision references, never credential values.</p>
+<p>A statically registered Projects or Sessions panel requests a paged projection and emits typed intents. The host owns placement, focus, clipping and shortcuts. The project library owns membership, filters, manual rank and revision checks. Each client owns its expansion, scroll, selection and draft state. Enter changes the conversation target; browsing or Esc does not. Removing either panel leaves execution untouched. No plugin requires access to the SQL connection.</p></details>
+<details><summary>Storage policy, dependency and migration</summary>
+<p>One fixed private runtime root per OS user on local storage. Select the configuration identity at initialization; reject a different identity rather than creating a second admission domain through a changed cwd or environment variable. Tests use isolated roots. SQLite is a new dependency only for project clients and runner. Pin, audit and vendor the dependency for offline builds. Use foreign keys on every connection, WAL with FULL synchronous writes, short <code>BEGIN IMMEDIATE</code> mutations and a bounded busy timeout. Never hold SQL transactions across provider calls, process waits or environment operations.</p>
+<p>Protect the directory (0700), files and sidecars (0600); check owner and identity, reject symlinks. Seal prompt, label, profile, paths, events, controls and result bodies before binding them into SQL using a reviewed authenticated-record library with a separate private key. Bind record type, ID and version; no plaintext SQL traces or temporary files. Do not reuse the native journal key. Missing key or failed integrity check stops dispatch. IDs, state and scheduling counters remain locally visible metadata. Delete payloads after handoff to durable history or explicit draft recovery, not before.</p>
+<p>Import the trial’s workspace-scoped prefs once by verified device/inode and source revision. Preserve named members, home coordinator, labels and profile revisions. Assign deterministic initial ranks. Leave unknown profiles unbound. Conflicting memberships require explicit resolution. Keep the old files intact and do not dual-write. An existing busy external session is not enough evidence to adopt it. Refuse a newer catalog version; back up a consistent database before migration.</p>
+</details>
+</section>
+<section id="runner">
+<div class="over">04 / Concurrency and lifetime</div><h2>Starting and stopping use the same gate.</h2>
+<p class="lead">A client must not commit work just as the last runner decides to exit. A short transition lock serializes those two decisions. A different lock proves actual ownership.</p>
+<div class="duo"><div class="box"><h3>Transition gate</h3><p>Short exclusive file lock. Protects submit/resume plus the final idle check. Take it before SQL, release it before waiting on anything slow.</p></div><div class="box"><h3>Owner lock</h3><p>Exclusive lifetime lock held by the detached runner alone. Increment the catalog epoch under ownership. Never elect by PID or heartbeat age.</p></div></div>
+<pre><code>submit(command):
+  under transition gate:
+    receipt = commit_or_lookup(command)
+    if no owner and work needs attention:
+      launch detached runner; await bounded ownership ACK
+  return receipt plus wake status
+
+runner():
+  try owner lock or exit as duplicate
+  commit next epoch; ACK starter before taking transition gate
+  reconcile unfinished rows and resource handles
+  loop:
+    drain control and worker channels; reap completed children
+    admit eligible queue heads in project round-robin order
+    if active: wait for I/O or bounded command check; continue
+    under transition gate:
+      if newly runnable or unresolved cleanup: continue_or_quarantine()
+      else: release owner lock; exit</code></pre>
+<h3>Cold start and shutdown</h3>
+<p>The submitting client launches the trusted llxprt-project executable in runner mode with no controlling terminal, sanitized environment, private working directory, no inherited terminal streams and an allowlist of descriptors. The ready pipe is closed after startup. Do not inherit the client’s lock descriptors into the runner or the runner’s locks into any worker. The runner acquires its own owner lock nonblocking; a losing starter never dispatches.</p>
+<p>Check pending changes at most every 100 ms while workers are active; worker streams wake the event loop independently. Mark capacity waits with their blocking reason. If everything is externally blocked, exit. A later submission, managed resource release or explicit resume triggers another admission pass. No timer service or automatic polling at rest.</p>
+<details><summary>Proposed initial caps and enforcement</summary><p>Four active turns per host, two concurrent writers on distinct approved checkouts, 32 pending runs or 8 MiB of pending prompts total, whichever comes first. Per coordinator turn: four child requests maximum, depth one. Charge child time and calls against a shared allocation at admission, not after all finish. Start with 60 minutes and 240 tool calls total per delegation batch; each child is limited to 15 minutes and 60 calls. Unused allocations expire with the batch. An administrator may lower limits. Reject an over-limit submission before registration.</p><p>Measure execution against a monotonic deadline from claim, including provider backoff and environment startup. Give cancellation five seconds to settle, then terminate owned processes, escalating after two seconds. Verify sandbox teardown separately; if it cannot be proven within ten seconds quarantine the resource. On owner loss, the worker must also enforce its deadline and cancel on managed stdin EOF. Background tools require independent containment and enforced backend limits, not a cooperative promise from a shell.</p></details>
+<details><summary>Race conditions and liveness limits</summary><p>No filesystem lock can make a database commit and process creation atomic. A crash in that gap leaves a queued record. A failed startup returns its existing receipt with <code>wake_failed</code>, not a second attempt. On next client attach check for actionable work without an owner and offer recovery. Same-key resubmission can wake an existing queue, never duplicate its contents. A hung owner is diagnosed, not displaced by an expired timestamp.</p><p>Bound startup ACK and all teardown waits. If cleanup cannot be verified, durably quarantine the resource and leave a recovery action instead of spinning forever. When an external lease is released outside the manager, explicitly resume: no resident process is watching. Keep UI quit, run cancellation and stopping all managed work separate operations.</p></details>
+<details><summary>Admission and fairness</summary><p>Inspect only session heads. A head becomes eligible after its predecessor succeeds and supplies the expected branch position. Compare profile revision, workspace identity, latest tool ceiling, deadline and pool limits. Reject stale bindings before spending model capacity. Claim with a compare-and-set against the current epoch and expected state. Skip blocked projects without starving others. Reserve a project’s remaining delegation allowance in the same transaction as each child receipt; no recursive launch or unbounded pending children.</p><p>Resource reservation is an idempotent second step keyed by run and epoch. A failure before the worker is released can be re-evaluated after verified cleanup. Once the execution barrier may have opened, loss of evidence means interrupted, never a blind retry. External invocations remain protected by the native journal lock.</p></details>
+</section>
+<section id="wire">
+<div class="over">05 / Proposed CLI input contract</div><h2>Where does the first prompt end?</h2>
+<p class="lead">For a text file, at end of file. For a live machine stream, at the newline after the first JSON object. The caller chooses the mode. Never guess from the contents.</p>
+<div class="table"><table><thead><tr><th>Invocation</th><th>What starts one turn?</th></tr></thead><tbody>
+<tr><td><code>--prompt TEXT</code></td><td>Use the argument immediately. No stdin reader needed.</td></tr>
+<tr><td>Plain stdin</td><td>Read the entire bounded UTF-8 input through EOF. Keep blank lines, carriage returns, trailing line breaks and JSON-looking text as prompt content.</td></tr>
+<tr><td><code>--jsonl</code> · proposed</td><td>Read the first complete line, validate one JSON object with a prompt and start the turn. Keep reading controls on the same stdin. Never wait for a second line to begin or for EOF to exit.</td></tr>
+</tbody></table></div>
+<pre>llxprt-code-cli --prompt 'Investigate the menu'
+llxprt-code-cli &lt; mybigprompt.txt
+llxprt-code-cli --jsonl</pre>
+<h3>What the caller writes in JSON Lines mode</h3>
+<pre><code class="ndjson">{"prompt":"Read this file.\r\n\r\nKeep the blank line.\n"}
+{"nudge":"Also test a fixed 50-row viewport.","id":"n_1"}</code></pre>
+<p>These are <strong>two physical lines</strong>, each terminated by LF. The caller serializes each object, writes a newline and flushes. Inside the first line, <code>\r</code> and <code>\n</code> are escaped text until JSON decoding restores the original characters. A pipe is a byte stream: one write can arrive in pieces, or both lines in one read. Only the record delimiter matters.</p>
+<div class="callout"><p><strong>One invocation still means one turn.</strong> A second prompt is invalid. Nudges can steer that turn; they never keep the CLI alive for another one. Queuing the next turn remains the caller’s job.</p></div>
+<details open><summary>Is this reinventing ACP?</summary><p>JSON Lines answers “where does a message end?” It is not the Agent Client Protocol. ACP defines JSON-RPC interactions such as initialization, session creation or loading, prompts, updates, permission requests and cancellation. A second prompt is not something we can assume a peer will merge into an in-flight request.</p><p>V1 uses one process for one turn and a small fixed input vocabulary. No session router, general method registry or editor filesystem protocol in the CLI. If a client needs a long-lived, two-way agent connection, use <a href="https://agentclientprotocol.com/">ACP</a> at that boundary rather than adding an equivalent family of CLI messages. Check the negotiated ACP version for steering support; do not mislabel a queued prompt as a delivered nudge.</p></details>
+<details><summary>Machine example · a script can send an entire file, then intervene</summary>
+<pre>import json, subprocess
+from pathlib import Path
+
+p = subprocess.Popen(["llxprt-code-cli", "--jsonl"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def send(obj):
+    p.stdin.write(json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
+    p.stdin.flush()
+
+send({"prompt": Path("mybigprompt.txt").read_bytes().decode("utf-8")})
+for line in p.stdout:
+    event = json.loads(line)
+    if event["kind"] == "started":  # still no EOF on stdin
+        send({"nudge": "Check the fixed viewport too.", "id": "n_1"})
+    if event["kind"] == "final":
+        break
+p.stdin.close()
+p.wait()</pre>
+<p>Illustrative only. The start event is emitted once after admission. Production clients must drain output concurrently, tolerate a closed pipe on late writes, and verify the final envelope and exit status. Read bytes before decoding to avoid accidental CRLF normalization by a text-mode file reader.</p></details>
+<details><summary>Compatibility, bounds and output</summary><p>Today <code>src/cli.rs::read_stdin_prompt</code> and <code>src/ui.rs::read_request</code> both use bounded reads to EOF. Leave those paths, <code>ui --api-version 1</code>, one-result stdout and existing stderr progress unchanged by default. Reject <code>--prompt</code> together with <code>--jsonl</code>. Do not acquire a session lock while waiting for an initial streaming record.</p>
+<p>Only <code>--jsonl</code> switches to typed JSON Lines on stdout: <code>started</code>, acknowledgements and exactly one <code>final</code> wrapping the existing result. Keep progress on stderr. Never interpret diagnostics, tool output or model text as control messages. Ordinary callers use CLI flags for session, profile and permissions, not fields inside the prompt. Standalone later records are nudges or cancellation, never grant changes.</p>
+<p>Use a bounded, interruptible reader: LF terminates a record; accept CRLF too. Reject invalid UTF-8, malformed, blank, over-limit or unterminated records; never reinterpret them as raw prompt text. Fail before dispatch for invalid first input. Reject invalid later controls explicitly without injecting text. The first wire record is capped at 1 MiB, decoded prompt at 512 KiB; subsequent records at 64 KiB, decoded nudges at 8 KiB. Apply caps before unbounded allocation. Preserve buffered bytes across the first-line transition.</p>
+<p>In standalone stream mode clean EOF after a complete prompt means “no more input,” not cancel. A caller may also keep stdin open: on completion stop the reader without blocking on another read, emit the terminal result and exit. Test writes split inside a UTF-8 code point, merged records, CRLF, literal JSON as plain input, no trailing LF in a plain file, and a writer held open until after child exit.</p></details>
+<details><summary>Managed launch · reuse the existing turn request</summary>
+<p>Probe with the existing capabilities call. Opt into <code>ui --api-version 1 --jsonl</code> only if advertised. Reuse the same framing reader but supply the existing full <code>turn.run</code> request as the first line rather than the standalone prompt shorthand. Reuse <code>parse_request</code> after isolating the record. Validate negotiated <code>data.managed</code> identity, grant ceiling, environment and deadline before constructing arguments in <code>src/ui/turn.rs</code>. Missing required capabilities block dispatch.</p>
+<pre><code class="json">{"v":1,"id":"r_80","op":"turn.run","session":"s_24","cwd":"/work/tree-2","profile":"developer","profile_revision":5,"tools":"native","prompt":"Keep Ctrl+K headings visible.","data":{"managed":{"epoch":12,"expected_head":null,"cwd_identity":[42,908],"environment":{"name":"rust-two","generation":"g9","reservation":"l_5"},"limits":{"wall_ms":900000,"tool_calls":60}}}}</code></pre>
+<p>Commit <code>running</code> before writing the first record. Its terminator replaces a separate go message. The CLI verifies the expected history head under the native lock (null means new only), confirms environment pins and emits <code>started</code> before provider work. Capture recent history through the protected managed projection. Reuse <code>confirm_turn</code> on the unwrapped terminal reply and exit status. Once a first record may have been sent, never automatically resubmit on lost evidence.</p>
+<p><strong>Ownership is explicit.</strong> Only the managed runner owns this stdin writer. Keep it open until terminal output; premature EOF here means owner loss, so cancel and clean up within the deadline. Closing Chat does not close the runner’s pipe. A managed coordinator may additionally receive a scoped host-call reply for a previously issued call ID. Keep this capability separate from ordinary prompts and nudges. No inherited control descriptors beyond stdio, no listening service.</p></details>
+</section>
+<section id="live">
+<div class="over">06 / Live intervention</div><h2>How does a nudge get into the CLI?</h2>
+<p class="lead">The runner starts the CLI in JSON Lines mode. It writes the prompt and flushes a newline. Later it writes a nudge and another newline to the same open stdin.</p>
+<div class="flow" aria-label="Path of nudge n_1 to active run r_80">
+<div class="lane span"><strong>Chat or script → project library</strong><p>“Also test a fixed 50-row viewport.” Store a pending command for run <code>r_80</code> in the catalog. The client can now disconnect.</p></div>
+<div class="between span"><b>↓</b> runner reads pending commands every 100 ms while active</div>
+<div class="lane span owner"><strong>Runner · active[r_80, epoch 12]</strong><p>Find this exact child’s pipe handles in memory. Write the framed instruction. A successful write does not mean the model saw it.</p></div>
+<div class="between span"><b>↓</b> stdin · JSON Lines <b>↑</b> stdout · acknowledgements</div>
+<div class="lane span"><strong>llxprt-code-cli · already running</strong><p>A control reader buffers <code>n_1</code>. After the current tools finish, the model loop adds it as user input to the next request. No second worker, new turn or interrupted shell command.</p></div>
+</div>
+<div class="callout"><p><strong>If this is the last model response:</strong> there is no next request to modify. Show “Not sent — queue as next turn?” Never spend another request automatically.</p></div>
+<details><summary>What stays open?</summary>
+<pre>Parent (runner or script)              One CLI process
+prompt + LF, flush         ──────────► stdin   · starts now
+started                    ◄────────── stdout
+nudge + LF, flush          ──────────► stdin   · same writer
+acknowledgements           ◄────────── stdout
+progress                   ◄────────── stderr
+final result, then exit    ◄────────── stdout</pre>
+<p>One writer per child, no side channel. The CLI reads control lines concurrently with tool and provider I/O. A second client talks to the project library, never directly to a stray PID. For a standalone script the script owns the writer. Plain text mode cannot be retrofitted with a nudge once launched.</p></details>
+<details><summary>Trace: from a second client to the next provider request</summary>
+<p>1. In another terminal, supply this JSON to the proposed <code>llxprt-project request --json</code> on stdin. The project library checks caller access, live run, epoch, capability, size and remaining queue slots. In one transaction deduplicate the request key, save sealed text and assign FIFO order. Return <code>pending</code>.</p>
+<pre><code class="json">{"v":1,"op":"run.nudge","key":"n_1","run":"r_80",
+ "text":"Also test a fixed 50-row viewport."}</code></pre>
+<p>2. The active runner reads pending rows for its epoch. Serialize writes per run, using an in-memory outstanding-ID set so repeated polls do not resend a pending frame. Write one compact JSON object, append LF and flush. While a shell tool is still running the reader can accept this frame:</p>
+<pre><code class="json">{"v":1,"run":"r_80","epoch":12,"seq":4,"id":"n_1","nudge":"Also test a fixed 50-row viewport."}</code></pre>
+<p>3. The reader validates identity, sequencing and the bounded inbox, then replies on stdout. It never edits history itself. The runner mirrors acknowledgements into the control row for any observer. Sequence numbers are independent in each direction.</p>
+<pre><code class="json">{"v":1,"run":"r_80","epoch":12,"seq":7,"kind":"nudge.ack","id":"n_1","status":"received"}</code></pre>
+<p>4. In <code>src/agent.rs::run_tool_rounds</code>, put the hook after <code>execute_tool_round</code> has sealed all tool results and the truncation check has passed, immediately before <code>request_next_round</code>. Only the existing turn writer drains the FIFO. Check grants, deadline and context space; include the text in the next request’s budget. Do not change a batch already sent, a transport retry or a forced final summary.</p>
+<pre>assistant  → tool calls A and B
+results    → A, B                 (complete pairings first)
+user       → Also test a fixed 50-row viewport.  [n_1]
+provider   ← next ordinary request in this same turn</pre>
+<p>5. Persist the input with its ID before acknowledging <code>incorporated</code>. Link the ID to the next native send intent. Report <code>sent</code> only after dispatch evidence, never on a pipe write. Acknowledge with the same ID, not a copy of the text. Dispatch is not proof that the model obeyed.</p></details>
+<details><summary>Final response, race conditions and native journal compatibility</summary>
+<p>At each boundary atomically take the current inbox batch. Later arrivals wait for the following boundary. On finalization close admission, reject pending arrivals, drain acknowledgements and settle the run. A final reply, forced summary, cancellation or exhausted budget can leave a nudge unsent. A definitively unsent instruction remains recoverable, excluded from later provider history until explicitly queued. Distinguish “received by CLI” from “sent to provider.” If evidence was lost, show <code>unknown</code> and reconcile the ID against the journal; never replay it into a replacement run.</p>
+<p>Format 19 does not provide this delivery contract. Introduce versioned native input and disposition records; update validation, history projection, provider ordering, compression, replay and recovery together. Gate nudging on advertised support for this session. Keep old logs readable without appending unknown records. Unsupported runs retain queue and cancellation.</p>
+<p><strong>Acceptance:</strong> pause a fixture tool, nudge from a reconnected client and verify a received acknowledgement before releasing the tool. Capture exactly one copy after the tool result in the next model request. Repeat with a final answer instead of a tool: zero extra sends, visible unsent action. Verify another simultaneous run gets neither the message nor its acknowledgement.</p></details>
+<details><summary>Queue, cancel and observe are independent</summary><p><strong>Queue</strong> freezes a separate next turn with prompt, profile, branch anchor, predecessor and maximum grants. Recheck before dispatch. <strong>Cancel</strong> stops the addressed run, not the view. Persist intent and pause its queue, use priority cancellation and bounded termination/reaping if unresponsive. Confirmed completion wins a late cancel.</p><p><strong>Observe</strong> via the worker’s protected recent-history snapshot plus <code>run.events(after_seq)</code>. A gap returns a new snapshot, not a second open of the busy journal. Each view has its own cursor, focus and drafts. Switching views never retargets a submitted instruction.</p></details>
+<details><summary>Bounded memory and display</summary><p>Initial engineering limits: 64 KiB history page, 1 MiB protected rolling activity per active run, no more than 64 KiB per client fetch, 8 waiting prompts / 2 MiB per session, 8 KiB per nudge and 8 pending nudges per run. Limit the aggregate pending payload per host separately. Drain pipes continuously; coalesce display deltas, never silently drop receipts or terminal state. A full critical channel stops admission instead of blocking the worker indefinitely.</p><p>After verified finish, replace the live tail with the authoritative journal page at the committed history cursor. Do not concatenate duplicate text. The workbench subscribes only to the visible transcript plus lightweight global summaries. Distinguish a managed active session from an unattachable external busy session. Mark activity read per viewer; keep manual order and independent expansion. No eager read of all histories on refresh.</p></details>
+</section>
+<section id="resources">
+<div class="over">07 / Resource authority</div><h2>Ask for a capability. Lease a verified resource.</h2>
+<p class="lead">A conversation costs no checkout, sandbox or GPU. A resource class is a named administrative policy, not a set of arbitrary arguments the model can supply.</p>
+<pre><code class="json">{"class":"gpu-test","sandbox":"required","tree":"exclusive-write",
+ "cpu_cores":4,"ram_mib":8192,"disk_mib":20480,
+ "gpu":{"count":1,"min_vram_mib":12288,"runtime":"cuda"},
+ "network":"off","max_wall_ms":900000}</code></pre>
+<ol class="steps">
+<li><strong>Resolve.</strong> Intersect frozen grants, current user and pool policy, resource class, and session pins. Check profile/account request limits separately from local GPU limits. Use a stable device identity, not a mutable ordinal.</li>
+<li><strong>Reserve as a set.</strong> Under an environment-manager inventory lock, reserve capacity in a deterministic order. Either reserve the whole set or roll back provisional claims. A token records run, epoch, resource IDs, generations and limits. No process waits holding half a set.</li>
+<li><strong>Verify at use.</strong> Recheck cwd device/inode, Git top-level, common directory, expected branch and approved HEAD; verify mounts, worker build, sandbox generation and grants. The worker still takes the real nonblocking environment lock. A reservation is not that lock; the manager must not hold it while asking the worker to acquire it.</li>
+<li><strong>Release.</strong> Close the tool attachment, verify termination, reap the worker, stop managed environments on last release and settle the reservation idempotently. Retain session pins. Quarantine uncertain resources; a lease timeout is not permission to reuse them.</li>
+</ol>
+<h3>Exclusive GPU is a V1 policy, not the lease format.</h3>
+<p>A request describes compute needs. The environment manager returns an allocation ID, device identity, enforceable limits and allocation mode. The project layer holds that opaque lease; it does not maintain a “GPU busy” flag.</p>
+<div class="duo"><div class="box"><h3>V1 · exclusive device</h3><p>Two requests each need 8 GiB on one 24 GiB GPU. The first reserves the device, the second waits. A different GPU remains available. Exclusive reservation does not mean 100% utilization.</p></div><div class="box"><h3>Later · isolated shares</h3><p>A backend could lease two independent hardware partitions. Each has its own allocation ID, compute and memory limits, isolation and cleanup. No change to Chat or the task request. Free VRAM alone never proves safe sharing.</p></div></div>
+<details><summary>GPU and sandbox support matrix</summary><p>Reserve a whole compatible GPU in V1. VRAM is a placement minimum, not a promise of fractional isolation. Count shared unified memory once. Reject unsupported mappings or unenforceable required limits before spending a model request. Linux guest GPU selection depends on <a href="https://github.com/vybestack/llxprt-code-rs/issues/468">#468</a>. Do not infer macOS guest GPU support from host hardware. No fallback to host tools or another device.</p><p>Use preconfigured sandbox environments for managed tool execution. A no-tools discussion is host-side and needs no development sandbox. Unrestricted ordinary CLI host shell remains outside managed containment. The existing Docker/Podman deployment holds one environment lease per attachment, not exclusivity over all mounts. Apply checkout writer exclusion independently, even across different container names. Direct external programs and editors can still modify attached files.</p></details>
+<details><summary>Why eleven trees do not become twelve</summary><p>Register each resource as attached or managed. V1 admits existing verified trees only. Readers share a read-only snapshot; writers need an exclusive approved checkout. If none is eligible, show “waiting for writable checkout” and no child process. No fallback <code>git worktree add</code>. A managed release is not deletion. Only explicit dry-run/review may remove an unpinned, clean, merged managed tree after identity checks. Never auto-prune user-attached, dirty or uncertain resources.</p></details>
+</section>
+<section id="faults">
+<div class="over">08 / Recovery contract</div><h2>What happens when something dies?</h2>
+<p class="lead">Closing Chat is normal. Losing the owner is not. Recovery is based on confirmed evidence, never a stale PID or an assumption that a model request is safe to repeat.</p>
+<div class="pills" aria-label="Illustrative failure cases">
+<button aria-pressed="true">Close Chat</button><button aria-pressed="false">Lose runner</button><button aria-pressed="false">Lose reply</button><button aria-pressed="false">Lose sandbox</button><button aria-pressed="false">No GPU</button>
+</div>
+<div class="box demo" aria-live="polite"><div class="over" id="outcome">Running → running</div><h3 id="case-title">The view disappears. The job does not.</h3><p id="case-body">The worker’s parent is the runner. Reconnect from a fresh UI process and read the run cursor. No resubmission, no extra worker.</p></div>
+<h3>State transitions</h3>
+<pre>queued ⇄ blocked       (reason + explicit wake condition)
+queued → claiming → running → settling → succeeded
+                       ↓          ├──→ failed
+                    stopping ───→ ├──→ cancelled
+                                  └──→ interrupted</pre>
+<p>Cancellation before launch needs no worker. Before a first record can have been sent, a claim can return to blocked after confirmed rollback. After possible dispatch, use settling and evidence-based recovery. Cleanup status is independent of conversation outcome: a successful answer does not clear a quarantined sandbox.</p>
+<div class="table"><table><thead><tr><th>Last durable evidence</th><th>Action after owner election</th></tr></thead><tbody>
+<tr><td>Queued only</td><td>Wake admission without creating a second queue item. Recheck expiry and frozen target.</td></tr>
+<tr><td>Claim, no prompt sent</td><td>Look up reservations by run ID even if the process died before saving their handles. Verify no live child or attachment before rollback.</td></tr>
+<tr><td>Running or stopping</td><td>Fence the old epoch. Wait boundedly for owner-loss shutdown; a busy journal or unverified attachment blocks reuse. Never kill by persisted PID alone.</td></tr>
+<tr><td>Final evidence</td><td>Reconcile persisted matching reply, exit status and native turn evidence. Settle once. If proof is incomplete, show any recovered history but mark the attempt interrupted and pause its queue.</td></tr>
+<tr><td>Disk full / key unavailable</td><td>No new dispatch. Stop active work safely if critical state cannot be recorded. Surface failure; preserve existing records and require recovery. No destructive reset.</td></tr>
+</tbody></table></div>
+<div class="callout"><p>Guarantee: one durable admission per operation key. <strong>Not exactly-once external effects.</strong> A tool can change files before an interruption is known.</p></div>
+</section>
+<section id="tools">
+<div class="over">09 / CLI plugins</div><h2>MCP servers contribute ordinary CLI tools.</h2>
+<p class="lead">Install a server once. Its tools appear alongside built-ins. Enable or disable one tool, disable the whole server, or reload after editing its configuration. None of this requires Chat or a project.</p>
+<div class="flow"><div class="lane"><strong>Built-in providers</strong><p>Native files, shell and optional Exa search.</p></div><div class="lane"><strong>MCP provider</strong><p>Each enabled server contributes named tools with schemas, origin and invocation bindings.</p></div>
+<div class="between span"><b>↓</b> register tools by stable identity</div><div class="lane owner span"><strong>llxprt-code-cli · one tool registry</strong><p>List → filter by policy and grants → publish schemas → validate and dispatch individual calls → account for results. The model never gets a generic MCP escape hatch.</p></div></div>
+<h3>Example · installed tools</h3>
+<pre>Tool                    Source          Status
+read_file               built-in        enabled
+exa_web_search          search          disabled
+issues__get             MCP: issues     enabled
+issues__edit            MCP: issues     disabled</pre>
+<p>Disable <code>issues__edit</code> without losing <code>issues__get</code>. Disable the entire server to suppress both. Re-enable it and the individual choices return. Disabled tools are absent from model schemas and rejected at dispatch.</p>
+<details open><summary>Reload without restarting Chat</summary><p>Proposed CLI operations: <code>tools.list</code>, <code>tools.set_enabled</code>, <code>mcp.set_enabled</code> and <code>mcp.reload</code>. Chat displays their results; scripts use the same interface. The CLI owns configuration and the revisioned catalog. It does not need a resident process.</p>
+<ol><li><strong>Discover.</strong> Validate the new settings. For enabled servers only, connect with scoped credentials and discover a candidate manifest. Apply includes and excludes, stable names and saved per-tool choices keyed by server ID and remote name. No credentials in the manifest.</li>
+<li><strong>Publish.</strong> Compare the configuration revision, then atomically replace the complete manifest. Remove vanished tools. A failed replacement reports the error and leaves that server unavailable until repaired. Never revive a revoked endpoint or accidentally expose a partial discovery.</li>
+<li><strong>Reconcile.</strong> A fresh CLI loads the current revision. A running CLI checks it before dispatch and before publishing the next set of schemas. Revocations apply to the next dispatch. New or materially changed bindings wait for a fresh grant. Never send a stale model call to a replacement endpoint. Previously dispatched calls finish on their original binding or are explicitly cancelled, never replayed.</li></ol>
+<p>Retire affected transports after in-flight calls settle; reap owned children at turn end. Disabling a server stops new connections, including during reload. Lazy schema publication and eager exceptions affect visibility, never authorization.</p></details>
+<details><summary>Provider boundary and dependencies · <a href="https://github.com/vybestack/llxprt-code-rs/issues/564">#564</a></summary><p>Implement MCP as an optional CLI tool provider, not a project extension, Chat plugin or separate always-on service. The provider owns stdio, Streamable HTTP, legacy SSE, negotiation, validation and invocation. Both model schema generation and call validation consult the same effective registry snapshot instead of independent hard-coded name lists. The ordinary tool policy, containment, output caps, cancellation and telemetry still apply. Disabled providers start no processes or network requests.</p></details>
+<h3><a href="https://github.com/vybestack/llxprt-code-rs/issues/565">#565 · Exa search</a></h3>
+<p>The independently enabled <code>exa_web_search</code> tool maps to Exa’s <code>web_search_exa</code>. It may reuse transport code without registering a general-purpose server. Allow keyless use and an optional named <code>exa</code> key or keyfile.</p>
+<p>Search authorizes one specific outbound operation on the host. Its own key is resolved there and never sent to a model or mounted into a guest. Deny when the policy forbids external data transfer. Redact the entire authenticated URL, including in transport diagnostics. Treat returned text as untrusted. Enforce byte, time and tool limits before handing results back.</p>
+<details open><summary>Classic compatibility references · pinned source</summary>
+<p><a href="https://github.com/vybestack/llxprt-code/blob/77f8f4c849d2f6ece26546c297bf2ca7f270d45e/docs/tools/mcp-server.md">MCP server guide</a> · <a href="https://github.com/vybestack/llxprt-code/tree/77f8f4c849d2f6ece26546c297bf2ca7f270d45e/packages/mcp/src">client and auth</a> · <a href="https://github.com/vybestack/llxprt-code/blob/77f8f4c849d2f6ece26546c297bf2ca7f270d45e/packages/tools/src/tools/exa-web-search.ts">Exa tool</a> · <a href="https://github.com/vybestack/llxprt-code/blob/77f8f4c849d2f6ece26546c297bf2ca7f270d45e/packages/core/src/tools/tool-key-storage.ts">tool credentials</a>.</p>
+<p>The Classic implementation defaults to eight results, auto search, fallback crawling and 10,000 context characters. Compatibility is with the actual tool schema. Verify current service behavior separately before release. No paid or real-key call is necessary in CI.</p></details>
+</section>
+<section id="ship">
+<div class="over">10 / Implementation sequence</div><h2>Ship by ownership boundary.</h2>
+<p class="lead">Prove the complete runtime without building Chat. A maintainer authorizes one native child at a time. Stop after each PR for independent review.</p>
+<p><a href="https://github.com/vybestack/llxprt-code-rs/issues/567">#567 · coordination only</a> · <a href="https://github.com/vybestack/llxprt-code-rs/blob/main/project-plans/project-runtime-v1/plan.md">Plan, acceptance criteria and handoffs</a></p>
+<div class="table"><table><thead><tr><th>Child</th><th>Required result</th></tr></thead><tbody>
+<tr><td><a href="https://github.com/vybestack/llxprt-code-rs/issues/568">R1 · #568</a></td><td><strong>Steer one standalone CLI turn with optional JSON Lines input</strong><br>Scripted stdin, mid-turn nudge, late delivery and cancellation. Preserve one-shot modes and journal compatibility.</td></tr>
+<tr><td><a href="https://github.com/vybestack/llxprt-code-rs/issues/569">R2 · #569</a></td><td><strong>Organize projects and sessions from a headless catalog CLI</strong><br>Versioned project library and catalog CLI, protected persistence, stable membership and profile bindings. No processes per saved session.</td></tr>
+<tr><td><a href="https://github.com/vybestack/llxprt-code-rs/issues/570">R3 · #570</a></td><td><strong>Submit, detach and observe bounded tool-free work across clients</strong><br>One finite owner, two clients, bounded live views and verified final history. No Chat bridge dependency.</td></tr>
+<tr><td><a href="https://github.com/vybestack/llxprt-code-rs/issues/571">R4 · #571</a></td><td><strong>Queue, nudge, cancel and recover the right run from a fresh client</strong><br>Steer by run and epoch, pause stale queues and prove no blind retry across injected failures.</td></tr>
+<tr><td><a href="https://github.com/vybestack/llxprt-code-rs/issues/572">R5 · #572</a></td><td><strong>Run managed tools only on verified, independently leased resources</strong><br>Isolated checkout and compute reservations, exclusive GPU policy, actual tool execution and verified cleanup.</td></tr>
+<tr><td><a href="https://github.com/vybestack/llxprt-code-rs/issues/573">R6 · #573</a></td><td><strong>Delegate named work and pass the independent headless release gate</strong><br>Run the independent release journey without building Chat. Review evidence from real processes and record a human sign-off.</td></tr>
+<tr><td><a href="https://github.com/vybestack/llxprt-code-rs/issues/574">R7 · #574</a></td><td><strong>Make Chat the first client without transferring execution ownership</strong><br>Only after sign-off, integrate the same runtime into Chat. Verify cross-client continuity, the terminal journey and the human trial.</td></tr>
+</tbody></table></div>
+<details open><summary>End-to-end acceptance run</summary><p>From one coordinator, start a writable fix and a GPU task in a compatible lab. Confirm both rows appear before model calls. Switch projects while both stream, close all clients, reconnect, nudge one, cancel the other, close again and wait. Assert final journal identity, bounded events, released or explicitly quarantined resources, no extra worktrees and zero remaining llxprt processes. Repeat without a GPU: only that request blocks. Repeat with the runner killed at each launch boundary: no automatic replay after possible dispatch.</p></details>
+<details><summary>Baseline evidence and status</summary><p>This is a design, not implemented behavior. The source baseline uses <a href="https://github.com/vybestack/llxprt-code-rs/blob/71d4f982/src/ui.rs">worker API v1</a>, <a href="https://github.com/vybestack/llxprt-code-rs/blob/71d4f982/docs/session-storage.md">storage format 19</a>, <a href="https://github.com/vybestack/llxprt-code-rs/blob/71d4f982/docs/container-execution.md">existing environment attachment</a> and a <a href="https://github.com/vybestack/llxprt-code-rs/blob/71d4f982/llxprt-chat/src/bridge/turn.rs">Chat-owned bridge</a>. Coordinate the remaining <a href="https://github.com/vybestack/llxprt-code-rs/issues/552">#552 workbench issues</a> around these ownership changes. This proposal does not change their status.</p></details>
+</section>
+</div>
+</div>
+<footer><span>llxprt / V1 technical design · proposed interfaces, not live telemetry</span><span id="position">10 chapters · offline</span></footer>
+</main>
+<script>
+const sections=[...document.querySelectorAll('section')], links=[...document.querySelectorAll('nav a')];
+const get=id=>document.getElementById(id);
+sections.slice(0,-1).forEach((section,i)=>{
+ const next=document.createElement('a');next.href=links[i+1].hash;next.className='next';
+ next.textContent='Next: '+links[i+1].lastChild.textContent.trim()+' →';section.append(next);
+});
+function navigate(){
+ const active=Math.max(0,sections.findIndex(s=>s.id===location.hash.slice(1)));
+ sections.forEach((s,i)=>{s.hidden=i!==active;links[i].setAttribute('aria-current',i===active?'page':'false')});
+ get('position').textContent=`Chapter ${active+1} of ${sections.length} · offline`;
+ window.scrollTo(0,0);
+}
+document.body.classList.add('ready');window.addEventListener('hashchange',navigate);navigate();
+const cases=[
+ ['Running → running','The view disappears. The job does not.','The worker’s parent is the runner. Reconnect from a fresh UI process and read the run cursor. No resubmission, no extra worker.'],
+ ['Running → interrupted','Managed stdin closes.','Stop new sends, cancel owned tools, reconcile on next attach, and quarantine any unverified attachment. A new epoch does not authorize replay.'],
+ ['Settling → interrupted unless proven','A partial stream is not a terminal result.','Check native history and matching saved completion evidence. Expose what was recorded, pause dependent work and require review if completion is uncertain.'],
+ ['Running → interrupted','Containment was lost.','Treat effects of the last tool as unknown. Quarantine the environment until verified stopped. No host fallback and no automatic rerun.'],
+ ['Queued → blocked','No matching GPU, no worker.','Show the missing device requirement in the session row. Other work can proceed. Release provisional claims. If nothing else can run, exit until the next wake.']
+];
+const choices=[...document.querySelectorAll('.pills button')];choices.forEach((b,i)=>b.onclick=()=>{
+ choices.forEach((button,j)=>button.setAttribute('aria-pressed',String(i===j)));
+ ['outcome','case-title','case-body'].forEach((id,k)=>get(id).textContent=cases[i][k]);
+});
+let folded=[];window.onbeforeprint=()=>{folded=[...document.querySelectorAll('details:not([open])')];folded.forEach(d=>d.open=true);sections.forEach(s=>s.hidden=false)};
+window.onafterprint=()=>{folded.forEach(d=>d.open=false);navigate()};get('print').onclick=()=>window.print();
+</script>
+</body>
+</html>

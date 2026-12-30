@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>llxprt · Project architecture / V1</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#0c141c;--fg:#f2f6fa;--muted:#aec0d1;--line:#344452;--mint:#78ebc0;--ice:#95cbff;--gold:#ffcf85;--panel:#141f2a;--mono:ui-monospace,'SFMono-Regular',Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.48 system-ui,-apple-system,sans-serif}main{max-width:1250px;margin:auto;padding:0 36px 48px}header,.line,.bar,.stats,.controls{display:flex;align-items:center;justify-content:space-between;gap:12px}header{padding:19px 0;border-bottom:1px solid var(--line)}.brand{display:flex;gap:12px;align-items:center;font:600 17px var(--mono)}.brand svg{color:var(--mint)}.muted,p{color:var(--muted)}p{margin:0}strong{color:var(--fg);font-weight:620}code{font: .95em var(--mono);color:var(--mint)}.label,small{font:600 11px/1.5 var(--mono);letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}.label{color:var(--mint)}h1,h2,h3{margin:0;line-height:1.16}h1{font-size:clamp(28px,3.4vw,45px);letter-spacing:-.045em;font-weight:625}h2{font-size:20px;letter-spacing:-.025em}h3{font-size:17px}.intro{margin:25px 0 24px}.intro p{margin-top:9px;font-size:clamp(15px,1.4vw,18px)}button{font:inherit;cursor:pointer;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:7px;padding:7px 13px;font-size:13px}button:hover{border-color:var(--mint)}:focus-visible{outline:3px solid var(--gold);outline-offset:3px}.view{display:grid;grid-template-columns:1.65fr 1fr;gap:20px;align-items:stretch}.map,.example{border:1px solid var(--line);border-radius:16px;padding:21px}.map{background:radial-gradient(#283544 0.7px,transparent 1px) 0 0 / 14px 14px;display:flex;flex-direction:column;justify-content:center}.node,.project{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:13px 16px}.node h3,.project h3{font:600 16px/1.35 var(--mono);letter-spacing:-.025em}.node p,.project p{font-size:14px;margin-top:5px}.line{flex-wrap:wrap;gap:5px}.status{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font:12px/1.4 var(--mono)}.status:before{content:'';width:7px;height:7px;background:currentColor;border-radius:50%}.on{color:var(--mint)}.node:first-child h3{color:var(--ice)}.project{border:1px solid #51ad91;background:#102c29;box-shadow:0 0 24px #0e241f}.project h3{color:var(--mint);font-size:19px}.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}.project .split{padding-top:11px;margin-top:11px;border-top:1px solid #35524e}.split p{margin-top:4px}.connector{display:flex;justify-content:center;align-items:center;gap:9px;color:var(--muted);font:12px var(--mono);min-height:34px;text-align:center}.connector b{color:var(--mint);font-size:20px}.node.env h3{color:var(--gold)}.map .foot{margin:12px auto 0;font-size:13px;text-align:center}.example{background:var(--panel);display:flex;flex-direction:column;gap:15px}.example h2{margin:4px 0 1px;font-size:22px}.controls{gap:5px}.controls button{flex:1;font:600 12px var(--mono);padding:7px 2px;line-height:1.4;color:var(--muted)}button[aria-pressed=true]{background:var(--mint);color:var(--bg);border-color:var(--mint)}.example .stats{gap:0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:11px 0}.stats div{display:flex;flex-direction:column;flex:1;align-items:center;gap:2px}.stats div+div{border-left:1px solid var(--line)}.stats b{font:550 23px var(--mono)}.stats small{font-size:10px}.list{display:grid;gap:6px}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#0d1721;border-radius:6px;padding:8px 10px;font-size:14px}.row span:last-child{color:var(--muted);font:12px var(--mono)}.row span.live{color:var(--mint)}.row span.wait{color:var(--gold)}#why{font-size:15px;margin-top:7px}.note{padding-top:11px;border-top:1px solid var(--line);font-size:13px;margin-top:auto}.below{margin:28px 0 16px}.below h2{margin-bottom:12px}details{border-top:1px solid var(--line);padding:0 4px}details:last-child{border-bottom:1px solid var(--line)}summary{cursor:pointer;padding:14px 0;list-style:none;display:flex;align-items:center;gap:16px;font-weight:550}summary::-webkit-details-marker{display:none}summary:after{content:'+';margin-left:auto;color:var(--mint);font:20px var(--mono)}details[open] summary:after{content:'−'}details p{max-width:90ch;margin:0 0 14px 31px;font-size:15px}footer{font-size:13px;color:var(--muted)}
+@media(max-width:1000px){main{padding:0 20px 32px}.view{grid-template-columns:1.4fr 1fr;gap:12px}.map,.example{padding:14px}.node,.project{padding:12px}.split{gap:10px}.node h3{font-size:15px}}
+@media(max-width:830px){.view{grid-template-columns:1fr}.example{gap:12px}.brand .muted{display:none}.intro{margin:20px 0}.map{background:none}.example h2{font-size:20px}}
+@media(max-width:520px){main{padding:0 12px 26px}.split{grid-template-columns:1fr}.map .split:has(>.connector){grid-template-columns:1fr 1fr}.bar{gap:7px}.bar small{font-size:10px}.connector{font-size:11px}details p{margin-left:0}.map,.example{padding:11px}header{flex-wrap:wrap}}
+@media print{*{color:#111!important;background:white!important;box-shadow:none!important;border-color:#aaa!important}main{padding:0}button{display:none}.view{display:block}.map,.example,details{break-inside:avoid;margin-bottom:12px}.below{break-before:page}details{display:block}summary:after{display:none}body{font-size:13px}details p{font-size:13px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="brand"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 6l10-5 10 5-10 5zM2 12l10 5 10-5M2 18l10 5 10-5"/></svg>llxprt <span class="muted">/ architecture</span></div>
+ <div class="bar"><small>V1 proposal · one host</small><button id="print">Print / PDF</button></div>
+</header>
+<section class="intro">
+ <h1>The project layer owns the work.</h1>
+ <p>Chat translates human input. A worker executes one turn. <strong>Neither manages projects, other workers or machines.</strong></p>
+</section>
+<div class="view">
+ <section class="map" aria-label="V1 component map">
+  <div class="node"><div class="line"><h3>llxprt-chat &nbsp;·&nbsp; scripts</h3><span id="ui" class="status on">Chat open</span></div>
+   <p>Show projects, sessions and activity. Send commands to a session ID. Switching views never redirects a running turn.</p></div>
+  <div class="connector"><b>↓</b> submit, queue, nudge, cancel &nbsp; <b>↑</b> status, events</div>
+  <div class="project"><div class="line"><h3>llxprt-project</h3><span id="owner" class="status on">1 runner</span></div>
+   <p>One Rust library and CLI. Shared by every client on this host.</p>
+   <div class="split">
+    <div><strong>Catalog · persistent</strong><p>Project order, session IDs, coordinator, profiles, queues and run records. Data on disk, not idle processes.</p></div>
+    <div><strong>Runner · only during work</strong><p>One per user across projects. Admits work, acquires leases, starts and reaps workers, and publishes progress.</p></div>
+   </div>
+  </div>
+  <div class="split"><div class="connector"><b>↕</b> turn + events</div><div class="connector"><b>↕</b> request + lease</div></div>
+  <div class="split">
+   <div class="node"><div class="line"><h3>llxprt-code-cli</h3><span id="worker" class="status on">2 active</span></div><p>One invocation per turn. Owns model calls, the tool registry (including MCP) and the authoritative transcript. Still works alone.</p></div>
+   <div class="node env"><div class="line"><h3>llxprt-env</h3><span id="lease" class="status on">2 leases</span></div><p>Independent resource manager. Assigns worktrees, sandboxes, CPU, RAM, disk, GPU devices and GPU memory.</p></div>
+  </div>
+  <p class="foot">The runner passes a verified lease to the worker. Agents never provision resources.</p>
+ </section>
+ <section class="example" aria-label="Illustrative lifecycle, not live telemetry">
+  <div><span class="label">Walkthrough · illustrative</span><h2>Delegate, close chat, come back.</h2></div>
+  <div class="controls" role="group" aria-label="Choose a step">
+   <button aria-pressed="false">Idle</button><button aria-pressed="true">Start</button><button aria-pressed="false">Close</button><button aria-pressed="false">Return</button><button aria-pressed="false">Done</button>
+  </div>
+  <div class="stats"><div><b id="views">1</b><small>Chat</small></div><div><b id="runners">1</b><small>Runner</small></div><div><b id="workers">2</b><small>Workers</small></div><div><b id="gpus">1</b><small>GPU leases</small></div></div>
+  <div class="list"><small>Project / llxprt-code-rs</small>
+   <div class="row"><span>Coordinator</span><span>Idle</span></div>
+   <div class="row"><span>Fix Ctrl+K</span><span id="job1" class="live">Running</span></div>
+   <div class="row"><span>GPU benchmark</span><span id="job2" class="live">Running</span></div>
+  </div>
+  <div aria-live="polite" aria-atomic="true"><h3 id="headline">The coordinator is already done.</h3><p id="why">Two named sessions appear before launch. One gets a writable sandbox; the other gets a GPU. The coordinator gets receipts, not shell calls that wait for completion.</p></div>
+  <p class="note"><strong>What stays alive?</strong> Only admitted work and its owner. No process per saved session, permanent coordinator or always-on project service.</p>
+ </section>
+</div>
+<section class="below"><h2>V1 contracts</h2>
+ <details><summary><span class="label">01</span> How projects and delegation work without a server</summary>
+  <p><strong>Project → sessions → runs.</strong> A project has an ID, not a directory for an identity. It references permitted roots and a resource pool. The coordinator is a designated session, not a second kind of process. Membership, manual order and profile references belong to the catalog. Focus, filters, drafts and layout belong to each UI.</p>
+  <p><strong>One local command path.</strong> Chat calls the project library; scripts call its CLI. A coordinator uses a granted, structured start operation handled by the runner, never a shell command inside the sandbox. One private transaction registers the session, immutable request and idempotency key. The caller gets IDs immediately, even when capacity is unavailable. Delegates cannot delegate again in V1.</p>
+  <p><strong>No network listener.</strong> A per-user local SQLite store holds project metadata, bounded pending commands and run summaries. Protect sensitive payloads to the session store’s standard. Clients read by revision. A submitter ensures an independent runner exists under the same local lock used for its final queue check and exit. This avoids both double launch and lost wakeups. A crash leaves inspectable requests for the next project command. Plain worker invocations bypass this layer entirely.</p>
+ </details>
+ <details><summary><span class="label">02</span> Who limits background work and cleans up after a crash?</summary>
+  <p><strong>Admission precedes spawning.</strong> One writer per session. Reserve capacity across all projects, including a hard concurrency cap, maximum outstanding requests, finite turn deadline, tool budget and cumulative delegation budget. Queue only bounded, explicitly submitted work. If no work can progress, record the blocker and exit. Resource release, another submission or explicit resume can wake the runner.</p>
+  <p><strong>Ownership is mandatory.</strong> A runner lives outside the terminal and owns worker process groups. Managed CLI turns treat premature closure of the runner’s stdin writer as owner loss. Cancel targets one run; timeouts escalate from cooperative cancellation to termination and reaping. Background shell work requires a backend that can contain and stop descendants. A process group alone is not a sandbox.</p>
+  <p><strong>Reconcile before reuse.</strong> Require a matching run ID, terminal worker result and process exit. On lost ownership, reconcile against the native journal and environment identity. Mark uncertain outcomes interrupted, pause dependent work and quarantine unverified leases. Never replay a prompt or reassign a possibly live resource on timeout alone.</p>
+ </details>
+ <details><summary><span class="label">03</span> How GPU capacity, sandboxes and worktrees are assigned</summary>
+  <p><strong>Request capabilities, not machines.</strong> A task asks for read-only source, isolated writes, a build environment or GPU compute. The independent resource layer extends the existing environment registry and leases. It chooses only authorized, verified resources. No resources are acquired merely by creating a session.</p>
+  <p><strong>GPU is a capacity constraint.</strong> Account for device identity, runtime compatibility and memory demand. V1 leases a whole compatible device. Later a backend may offer isolated partitions through the same lease interface. Count unified memory against host RAM once. An unsupported device mapping blocks the job; it never silently grants host execution. Remote provider quotas are separate from local GPU allocations.</p>
+  <p><strong>Sandbox by default for managed tool use.</strong> V1 leases preconfigured environments, not an automatically growing fleet. Stop managed environments on last release; never stop or delete a user-attached one. Preserve directory and container generation pins. Returning a lease does not erase a checkout. Cap managed tree count and disk usage. Prune only by explicit reviewed action, never dirty or unmerged work.</p>
+ </details>
+ <details><summary><span class="label">04</span> How observation, queued prompts and nudges cross the boundary</summary>
+  <p><strong>Observe without reopening a locked journal.</strong> The runner publishes a bounded, protected recent-history snapshot and a sequenced live event window per run. Reattach by session and run ID. Mark truncated activity explicitly. After completion, switch back to native paged history and discard temporary activity. An externally launched, unmanaged busy worker is labeled busy, not falsely shown as attachable.</p>
+  <p><strong>Queue</strong> binds the next turn to a session, branch, profile revision and maximum tool grants. Revalidate before dispatch. <strong>Nudge</strong> targets one running turn. With optional JSON Lines input, the runner writes a prompt record and then a nudge record to the same stdin. A newline after the first object starts work without waiting for EOF. The CLI buffers the text until all current tool results are recorded, then includes it as user input in the next model request. If there is no next request, show “not sent.” A nudge never raises permissions or resets budgets. <strong>Cancel</strong> stops the addressed run, not the view.</p>
+  <p><strong>Worker boundary.</strong> Keep existing single-turn CLI behavior and streamed events. Plain stdin stays one prompt through EOF, including every newline. Only explicit --jsonl mode treats a physical line as a message; line breaks in the prompt are JSON escapes. The CLI exits after one turn even if the writer stays open. No project, scheduler, UI or ACP dependency in the worker. V1 is local; future editor or remote clients can use an ACP adapter outside the core.</p>
+ </details>
+ <details><summary><span class="label">05</span> CLI tools and MCP reload</summary><p><strong>Proposed binary name: llxprt-code-cli.</strong> Installed MCP servers add ordinary tools to the CLI’s registry. Enable or disable individual tools or a whole server. Reload reconfigured servers without restarting Chat. No project component is required. See technical proposal chapters 6, 7 and 9 for nudges, GPU allocation and tool lifecycle.</p></details>
+</section>
+<footer><strong>V1 acceptance:</strong> Start two jobs, switch projects, close chat, reopen, observe and nudge one run, cancel the other, then close chat again. Confirm no remaining llxprt processes or active leases, and both histories intact.</footer>
+</main>
+<script>
+const states = [
+ [0,0,0,'—','—','Projects are records, not processes.','The project and coordinator exist on disk. No chat is open, no runner is waiting, and no worktree or GPU is reserved. The two jobs have not been requested.'],
+ [1,2,1,'Running','Running','The coordinator is already done.','Two named sessions appear before launch. One gets a writable sandbox; the other gets a GPU. The coordinator gets receipts, not shell calls that wait for completion.'],
+ [0,2,1,'Running','Running','Chat exits. Both jobs continue.','The runner owns the workers and their deadlines. It drains progress to a bounded activity window. Closing the terminal removes a viewer, not the owner.'],
+ [1,1,1,'Complete','Running','Reattach to the benchmark.','The menu fix finished and released its sandbox. The GPU job is still streaming. Switch projects freely, or nudge this run to include peak memory in its report.'],
+ [0,0,0,'Complete','Complete','No llxprt processes remain.','The benchmark finishes, the GPU lease is released and the runner exits. Close chat. The next client sees both sessions and their results, without starting either job again.']
+];
+const byId=id=>document.getElementById(id), buttons=[...document.querySelectorAll('.controls button')];
+function show(i){
+ const [views,workers,gpus,one,two,title,body]=states[i], runners=Number(workers>0);
+ buttons.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
+ for(const [key,val] of Object.entries({views,runners,workers,gpus,headline:title,why:body,job1:one,job2:two})) byId(key).textContent=val;
+ for(const id of ['job1','job2'])byId(id).classList.toggle('live',byId(id).textContent==='Running');
+ for(const [id,text,on] of [['ui',views?'Chat open':'Chat closed',views],['owner',runners?'1 runner':'No runner',runners],['worker',workers+' active',workers],['lease',workers+(workers===1?' lease':' leases'),workers]]){
+  byId(id).textContent=text;byId(id).classList.toggle('on',Boolean(on));
+ }
+}
+buttons.forEach((b,i)=>b.addEventListener('click',()=>show(i)));
+byId('print').onclick=()=>window.print();
+let expanded=[];
+window.onbeforeprint=()=>{expanded=[...document.querySelectorAll('details:not([open])')];expanded.forEach(d=>d.open=true)};
+window.onafterprint=()=>expanded.forEach(d=>d.open=false);
+</script>
+</body>
+</html>
