@@ -1,0 +1,13 @@
+{
+  "crate": "pkg-config",
+  "version": "0.3.32",
+  "source": "https://static.crates.io/crates/pkg-config/pkg-config-0.3.32.crate",
+  "repository": "https://github.com/rust-lang/pkg-config-rs",
+  "source_commit": "d75288fde2a0da850cd6834934cd9cba8cefc04d",
+  "archive_sha256": "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "registry-vendor/pkg-config-0.3.32/LICENSE-APACHE",
+    "registry-vendor/pkg-config-0.3.32/LICENSE-MIT"
+  ]
+}

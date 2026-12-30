@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "llxprt-project"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+rusqlite = {version = "=0.44.0", default-features = false, features = ["bundled", "fallible_uint"]}
+libc = "=0.2.189"
+chacha20poly1305 = "=0.10.1"
+getrandom = "=0.4.3"
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+zeroize = "=1.9.0"
+serde = {version = "=1.0.229", features = ["derive"]}
+serde_json = "=1.0.157"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[features]
+fixtures = []

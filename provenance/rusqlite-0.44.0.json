@@ -1,0 +1,12 @@
+{
+  "crate": "rusqlite",
+  "version": "0.44.0",
+  "source": "https://static.crates.io/crates/rusqlite/rusqlite-0.44.0.crate",
+  "repository": "https://github.com/rusqlite/rusqlite",
+  "source_commit": "2bf39cdd95c32d5eb83dd98acda531ac9acbd1b4",
+  "archive_sha256": "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9",
+  "license": "MIT",
+  "license_files": [
+    "registry-vendor/rusqlite-0.44.0/LICENSE"
+  ]
+}

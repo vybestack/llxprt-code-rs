@@ -1,0 +1,13 @@
+{
+  "crate": "fallible-streaming-iterator",
+  "version": "0.1.9",
+  "source": "https://static.crates.io/crates/fallible-streaming-iterator/fallible-streaming-iterator-0.1.9.crate",
+  "repository": "https://github.com/sfackler/fallible-streaming-iterator",
+  "source_commit": null,
+  "archive_sha256": "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a",
+  "license": "MIT/Apache-2.0",
+  "license_files": [
+    "registry-vendor/fallible-streaming-iterator-0.1.9/LICENSE-APACHE",
+    "registry-vendor/fallible-streaming-iterator-0.1.9/LICENSE-MIT"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "crate": "libsqlite3-sys",
+  "version": "0.41.0",
+  "source": "https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.41.0.crate",
+  "repository": "https://github.com/rusqlite/rusqlite",
+  "source_commit": "2bf39cdd95c32d5eb83dd98acda531ac9acbd1b4",
+  "archive_sha256": "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa",
+  "license": "MIT",
+  "license_files": [
+    "registry-vendor/libsqlite3-sys-0.41.0/LICENSE"
+  ]
+}

@@ -11,9 +11,13 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-LOCKS = [ROOT / "Cargo.lock", ROOT / "xtask" / "Cargo.lock", ROOT / "evals/encryption-offline/Cargo.lock", ROOT / "llxprt-chat/Cargo.lock"] + sorted(
-    (ROOT / "vendor").glob("*/Cargo.lock")
-)
+LOCKS = [
+    ROOT / "Cargo.lock",
+    ROOT / "xtask/Cargo.lock",
+    ROOT / "evals/encryption-offline/Cargo.lock",
+    ROOT / "llxprt-chat/Cargo.lock",
+    ROOT / "llxprt-project/Cargo.lock",
+] + sorted((ROOT / "vendor").glob("*/Cargo.lock"))
 SOURCE = ROOT / "registry-vendor"
 
 
