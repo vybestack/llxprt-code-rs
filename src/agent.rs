@@ -529,12 +529,27 @@ impl Turn<'_> {
         store: &SessionStore,
         reserved: &ReservedRequest,
     ) -> Result<CompletedRun, AgentError> {
-        let result = self.run_live(store, reserved).map_err(|mut error| {
+        let mut result = self.run_live(store, reserved).map_err(|mut error| {
             error.retry_attempts = Some(self.retry_attempts.get());
             error
         });
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
+        crate::cli::jsonl::stop();
+        if crate::cli::jsonl::cancelled() {
+            result = Err(AgentError::new(
+                crate::envelope::Code::Turn,
+                "cancelled",
+                "turn cancelled",
+            ));
+        }
+        let late = crate::cli::jsonl::take();
+        if !late.is_empty() {
+            match record_inputs(store, reserved, &late, None) {
+                Ok(()) => crate::cli::jsonl::late(&late),
+                Err(e) => result = Err(e),
+            }
+        }
         self.close_run(
             store,
             reserved,
@@ -728,6 +743,30 @@ impl Turn<'_> {
                 // loop exit resolves the forced summary from here.
                 break;
             }
+            self.check_time_limit(store, reserved, &attempt.rounds)?;
+            if !attempt.budget_exhausted
+                && self
+                    .max_tool_calls
+                    .is_none_or(|limit| attempt.usage.total_calls < limit)
+            {
+                let inputs = crate::cli::jsonl::take();
+                if !inputs.is_empty() {
+                    let messages: Vec<_> = inputs.iter().map(|i| i.message()).collect();
+                    for m in &messages {
+                        attempt.requests.push(m.clone());
+                    }
+                    if attempt.requests.over_budget(tools, self.context_limit) {
+                        for _ in &messages {
+                            attempt.requests.pop_pending();
+                        }
+                        record_inputs(store, reserved, &inputs, None)?;
+                        crate::cli::jsonl::late(&inputs);
+                    } else {
+                        record_inputs(store, reserved, &inputs, Some(&messages))?;
+                        crate::cli::jsonl::incorporated(&inputs);
+                    }
+                }
+            }
             self.request_next_round(store, reserved, tools, attempt)?;
         }
         Ok(())
@@ -881,6 +920,17 @@ impl Turn<'_> {
     }
 }
 
+fn record_inputs(
+    store: &SessionStore,
+    reserved: &ReservedRequest,
+    inputs: &[crate::session::log_file::nudge::Input],
+    messages: Option<&[ModelRequest]>,
+) -> Result<(), AgentError> {
+    store
+        .log()
+        .and_then(|mut log| Ok(log.record_inputs(&reserved.request, inputs, messages)?))
+        .map_err(AgentError::from_store)
+}
 enum RoundFailure {
     RequestBound {
         limit: u64,

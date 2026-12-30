@@ -145,11 +145,11 @@ impl Command {
                     .map_err(|e| Error::new(Code::Config, "config-home", e))?;
                 let root = crate::session_location::root(&root, &id)
                     .map_err(|e| Error::new(Code::Session, "verify", e.to_string()))?;
-                SessionStore::verify_at(&id, &root)
+                let version = SessionStore::verify_at(&id, &root)
                     .map_err(|e| Error::new(Code::Session, "verify", e.to_string()))?;
                 Ok(format!(
                     "{}\n",
-                    json!({"session_id":session,"status":"ok","session_state_version":crate::session::STORE_VERSION})
+                    json!({"session_id":session,"status":"ok","session_state_version":version})
                 ))
             }
         }

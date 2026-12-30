@@ -320,6 +320,8 @@ pub type Message = serdes_ai::core::ModelRequest;
 /// Logical transport coordinates, independent of the file location and process.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SendIntent {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nudge_ids: Vec<String>,
     pub identity: String,
     pub branch: String,
     pub epoch: u64,

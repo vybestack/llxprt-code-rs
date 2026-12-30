@@ -50,6 +50,8 @@ pub(super) struct Seed {
     pub totals: Totals,
     pub ids: BTreeSet<String>,
     pub sends: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "super::nudge::Ledger::empty")]
+    pub nudges: super::nudge::Ledger,
     /// Where this turn starts in the predecessor, which still holds its earlier rounds.
     pub origin: Offset,
     requests: usize,
@@ -145,6 +147,7 @@ impl Store {
             totals: turn.totals.clone(),
             ids: turn.ids.clone(),
             sends: turn.sends.clone(),
+            nudges: turn.nudges.clone(),
             origin: r.start,
             requests: messages.count(),
             context: turn.context.clone(),

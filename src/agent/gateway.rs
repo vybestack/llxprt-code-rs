@@ -82,6 +82,7 @@ impl Turn<'_> {
         self.restore_baseline(audit, &shape, &basis)?;
         let admission = self.admission(&shape, tools, &basis);
         let intent = SendIntent {
+            nudge_ids: Vec::new(),
             identity: String::new(),
             branch: reserved.branch_id.clone(),
             attempt: reserved.attempt,
@@ -109,6 +110,7 @@ impl Turn<'_> {
             .provider_intent(reserved, intent)
             .map_err(RoundFailure::RetryStore)?;
         let admitted = permit.consume();
+        crate::cli::jsonl::intent(&admitted.nudge_ids);
         let mut reply = match self.round_once(store, requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
@@ -255,6 +257,7 @@ impl Turn<'_> {
                 (&project, self.backend.buckets().map(|b| b.serving())),
             )
             .map_err(RoundFailure::RetryStore)?;
+        crate::cli::jsonl::sent(&send.nudge_ids);
         if !answers {
             let message = reply.with_request(&project, Clone::clone);
             self.admitted_message.replace(Some(message));

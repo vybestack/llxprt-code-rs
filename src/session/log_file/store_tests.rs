@@ -14,6 +14,7 @@ fn start(store: &mut Store, root: &Path) -> Request {
 }
 fn intent(r: &Request, id: &str) -> SendIntent {
     SendIntent {
+        nudge_ids: Vec::new(),
         identity: id.into(),
         branch: r.branch_id.clone(),
         epoch: 1,

@@ -363,7 +363,9 @@ impl Pass {
                 ModelRequestPart::ToolReturn(result) => self.ids.returned(result)?,
                 ModelRequestPart::UserPrompt(_) => {
                     self.finish()?;
-                    self.turn += 1;
+                    if request.kind != crate::session::log_file::nudge::MARKER {
+                        self.turn += 1;
+                    }
                 }
                 _ => self.finish()?,
             }

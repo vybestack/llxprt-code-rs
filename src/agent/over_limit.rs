@@ -62,6 +62,9 @@ fn text_len(content: &serdes_ai::core::messages::ToolReturnContent) -> Option<us
 
 /// Whether `request` carries `prompt`, which marks where the current turn starts.
 pub(super) fn is_prompt(request: &serdes_ai::core::ModelRequest, prompt: &str) -> bool {
+    if request.kind == crate::session::log_file::nudge::MARKER {
+        return false;
+    }
     request.parts.iter().any(|part| {
         if let serdes_ai::core::ModelRequestPart::UserPrompt(p) = part {
             p.content.as_text() == Some(prompt)

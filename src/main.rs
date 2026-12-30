@@ -56,7 +56,7 @@ fn main() {
         Ok(id) => id,
         Err(message) => {
             let outcome = Err(cli::AppError::new(cli::Code::Usage, "session", message));
-            println!("{}", cli::json(&outcome, &session_hint));
+            cli::jsonl::finish(cli::json(&outcome, &session_hint));
             std::process::exit(cli::Code::Usage as i32);
         }
     };
@@ -67,7 +67,7 @@ fn main() {
     };
     if let Err(error) = cli::validate_cli_limits(&args) {
         let outcome = Err(error);
-        println!("{}", cli::json(&outcome, &session_hint));
+        cli::jsonl::finish(cli::json(&outcome, &session_hint));
         std::process::exit(cli::exit_code(&outcome));
     }
     if render_transcript(&args) {
@@ -81,7 +81,7 @@ fn main() {
             ),
             Err(error) => {
                 let outcome = Err(error);
-                println!("{}", cli::json(&outcome, &session_hint));
+                cli::jsonl::finish(cli::json(&outcome, &session_hint));
                 std::process::exit(cli::exit_code(&outcome));
             }
         }
@@ -115,7 +115,7 @@ fn main() {
     }
     let value = guard.json(&outcome, &session_hint);
     let code = cli::exit_code(&outcome);
-    println!("{value}");
+    cli::jsonl::finish(value);
     std::process::exit(code);
 }
 
@@ -190,9 +190,6 @@ fn exit_profile_error(
 ) -> ! {
     let mut app = cli::AppError::profiling(error);
     app.session_status = Some(status.into());
-    print!(
-        "{}",
-        String::from_utf8_lossy(&cli::envelope(&Err(app), session).to_line())
-    );
+    cli::jsonl::finish(cli::json(&Err(app), session));
     std::process::exit(cli::Code::Profiling as i32)
 }

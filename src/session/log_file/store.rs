@@ -99,17 +99,26 @@ impl Workspace {
 
 impl Store {
     pub fn open(root: &Path, name: &str, cwd: &Path) -> Result<Self> {
-        Self::load(root, name, Some(cwd), true)
+        Self::open_version(root, name, cwd, crate::session::STORE_VERSION)
+    }
+    pub(crate) fn open_version(root: &Path, name: &str, cwd: &Path, version: u32) -> Result<Self> {
+        Self::load(root, name, Some(cwd), true, version)
     }
     pub fn open_read_only(root: &Path, name: &str, cwd: &Path) -> Result<Self> {
-        Self::load(root, name, Some(cwd), false)
+        Self::load(root, name, Some(cwd), false, crate::session::STORE_VERSION)
     }
     /// Inspection has no caller workspace. The first authenticated start or Head
     /// supplies the identity, and subsequent reservations still verify it.
     pub(crate) fn open_unbound(root: &Path, name: &str, writable: bool) -> Result<Self> {
-        Self::load(root, name, None, writable)
+        Self::load(root, name, None, writable, crate::session::STORE_VERSION)
     }
-    fn load(root: &Path, name: &str, cwd: Option<&Path>, writable: bool) -> Result<Self> {
+    fn load(
+        root: &Path,
+        name: &str,
+        cwd: Option<&Path>,
+        writable: bool,
+        version: u32,
+    ) -> Result<Self> {
         if !crate::session::is_safe_component(name) {
             return Err(StoreError::Invalid("session name"));
         }
@@ -119,7 +128,7 @@ impl Store {
         } else if !writable {
             LogFile::open_latest_read_only(root, name)?
         } else if !root.try_exists().map_err(LogError::Io)? || discover(root, name)?.is_empty() {
-            match LogFile::create(root, name, 1) {
+            match LogFile::create_version(root, name, 1, version) {
                 Err(LogError::Io(e)) if e.kind() == ErrorKind::AlreadyExists => {
                     LogFile::open_latest(root, name)?
                 }
@@ -169,6 +178,9 @@ impl Store {
         self.head
             .turn_count
             .checked_add(u64::from(self.active.is_some()))
+    }
+    pub fn version(&self) -> u32 {
+        self.log.version()
     }
     pub fn head(&self) -> &Head {
         &self.head

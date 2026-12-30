@@ -221,6 +221,10 @@ fn run_request(request: RunRequest<'_>) -> Result<RunOutcome, AppError> {
         )));
     }
     let output_caps = agent.output_caps();
+    {
+        let log = store.log().map_err(session_error)?;
+        jsonl::start(log.version(), !reserved.replay && log.accepts_nudges());
+    }
     let result = agent.run(store, &reserved).map_err(agent_error);
     let run = publish_telemetry(telemetry_output, result)?;
     Ok(RunOutcome {
@@ -297,8 +301,14 @@ fn open_session<'a>(
     use sha2::{Digest, Sha256};
     if session.is_none() {
         *session = Some(
-            SessionStore::open_in(target.id, target.config, Some(target.cwd), false)
-                .map_err(session_error)?,
+            SessionStore::open_version(
+                target.id,
+                target.config,
+                Some(target.cwd),
+                false,
+                jsonl::new_version(),
+            )
+            .map_err(session_error)?,
         );
     }
     let store = session.as_ref().expect("session opened");

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[command(
     name = "llxprt-code-rs",
     version,
-    about = "Headless coding agent. Exactly one JSON object on stdout per run.",
+    about = "Headless coding agent. One JSON result by default; --jsonl opts into streaming.",
     after_help = "Examples:\n  llxprt-code-rs --session demo --cwd ws -p 'fix the test' 2>thinking.jsonl\n  llxprt-code-rs --session demo -p 'now add coverage'\n  llxprt-code-rs --session demo --emit all -p 'inspect' 2>turn.jsonl\n  llxprt-code-rs transcript --session demo --turn 1 --json\n\nExit codes: 2 usage, 3 config, 4 session, 5 model, 6 turn.\nReturned readable thinking is emitted and persisted by default. Text/calls/results are optional.\nTranscript human output and --help/--version are stdout protocol exceptions."
 )]
 pub struct Args {

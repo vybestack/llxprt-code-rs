@@ -17,6 +17,7 @@ use crate::settings::Settings;
 use std::io::IsTerminal;
 
 mod args;
+pub mod jsonl;
 mod namespace;
 pub use args::Args;
 pub(crate) mod run;
@@ -24,7 +25,7 @@ pub use run::{run_discussion, run_guarded, run_profiled};
 
 /// Read-only capability document. This build loads only the current store format.
 pub fn session_state_versions() -> serde_json::Value {
-    serde_json::json!({"session_state_versions": [crate::session::STORE_VERSION]})
+    serde_json::json!({"session_state_versions": [crate::session::STORE_VERSION,crate::session::NUDGE_STORE_VERSION]})
 }
 
 /// Re-exported exit code type (defined in the leaf `envelope` module).
@@ -256,12 +257,12 @@ impl RunGuard {
         outcome: &Result<RunOutcome, AppError>,
         session_id: &str,
     ) -> serde_json::Value {
-        let checkpoint = self.session.as_ref().and_then(|s| {
+        let context = self.session.as_ref().and_then(|s| {
             s.log()
                 .ok()
-                .map(|log| log.head().context.checkpoint.clone())
+                .map(|log| (log.version(), log.head().context.checkpoint.clone()))
         });
-        envelope_with_context(outcome, session_id, checkpoint).to_value()
+        envelope_with_context(outcome, session_id, context).to_value()
     }
 }
 
@@ -289,13 +290,13 @@ fn profiling_envelope(error_session_id: &str, error: &AppError) -> Envelope {
 fn envelope_with_context(
     outcome: &Result<RunOutcome, AppError>,
     error_session_id: &str,
-    checkpoint: Option<crate::session::log_file::ContextCheckpoint>,
+    context: Option<(u32, crate::session::log_file::ContextCheckpoint)>,
 ) -> Envelope {
     use crate::context_policy::progress::TerminalOutcome;
-    let opened = checkpoint.is_some();
+    let version = context.as_ref().map(|(version, _)| *version);
     let mut envelope = match outcome {
         Ok(o) => {
-            let declared = checkpoint.unwrap_or_default();
+            let declared = context.map(|(_, c)| c).unwrap_or_default();
             debug_assert_eq!(error_session_id, o.session.id);
             let summary = if declared.preserved.is_empty() {
                 o.run.summary.clone()
@@ -306,7 +307,7 @@ fn envelope_with_context(
             Envelope::Ok(OkEnvelope {
                 telemetry: o.run.telemetry.clone(),
                 session_id: o.session.id.clone(),
-                session_state_version: crate::session::STORE_VERSION,
+                session_state_version: version.unwrap_or(crate::session::STORE_VERSION),
                 session_dir: o.session_dir.display().to_string(),
                 turn: u64::from(o.run.turn),
                 attempt: u64::from(o.run.attempt),
@@ -356,9 +357,8 @@ fn envelope_with_context(
     };
     if let Envelope::Error(detail) = &mut envelope {
         // An open journal already passed the format check, even in a private guest store.
-        detail.session_state_version = opened
-            .then_some(crate::session::STORE_VERSION)
-            .or_else(|| crate::session::persisted_version(error_session_id));
+        detail.session_state_version =
+            version.or_else(|| crate::session::persisted_version(error_session_id));
     }
     envelope
 }
@@ -418,7 +418,7 @@ fn has_session_argument(args: &[std::ffi::OsString]) -> bool {
 /// Try-parse the CLI args, turning usage errors into a JSON error object. `--help` and
 /// `--version` are protocol exceptions and exit 0 here (Clap prints them).
 pub fn parse_args_fallback(session_hint: &str) -> Args {
-    use clap::Parser;
+    use clap::{CommandFactory, FromArgMatches};
     let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if !has_session_argument(&argv[1..]) {
         argv.splice(
@@ -426,8 +426,34 @@ pub fn parse_args_fallback(session_hint: &str) -> Args {
             [std::ffi::OsString::from("--session"), session_hint.into()],
         );
     }
-    match Args::try_parse_from(argv) {
-        Ok(a) => a,
+    let command = Args::command().arg(
+        clap::Arg::new("jsonl")
+            .long("jsonl")
+            .help("Read one prompt and optional nudge/cancel records; emit JSON Lines")
+            .action(clap::ArgAction::SetTrue)
+            .conflicts_with_all([
+                "prompt",
+                "print_config",
+                "oauth_login",
+                "session_state_versions",
+            ]),
+    );
+    match command.try_get_matches_from(&argv).and_then(|mut m| {
+        let stream = m.get_flag("jsonl");
+        Args::from_arg_matches_mut(&mut m).map(|args| (args, stream))
+    }) {
+        Ok((mut a, stream)) => {
+            if stream {
+                match jsonl::prompt(a.command.is_some()) {
+                    Ok(p) => a.prompt = Some(p),
+                    Err(error) => {
+                        jsonl::finish(json(&Err(error), session_hint));
+                        std::process::exit(2);
+                    }
+                }
+            }
+            a
+        }
         Err(e) => {
             use clap::error::ErrorKind;
             if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
@@ -435,16 +461,24 @@ pub fn parse_args_fallback(session_hint: &str) -> Args {
                 std::process::exit(0);
             }
             let message = sanitized_clap_diagnostic(&e);
-            print!(
-                "{}",
-                String::from_utf8_lossy(
-                    &envelope(
-                        &Err(AppError::new(Code::Usage, "usage", message)),
-                        session_hint
-                    )
-                    .to_line()
-                )
+            let error = envelope(
+                &Err(AppError::new(Code::Usage, "usage", message)),
+                session_hint,
             );
+            // Clap can reject conflicting flags before the stream is initialized.
+            if argv
+                .iter()
+                .skip(1)
+                .take_while(|a| *a != "--")
+                .any(|a| a == "--jsonl")
+            {
+                println!(
+                    "{}",
+                    serde_json::json!({"kind":"final","result":error.to_value()})
+                );
+            } else {
+                print!("{}", String::from_utf8_lossy(&error.to_line()));
+            }
             std::process::exit(2);
         }
     }

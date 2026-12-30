@@ -37,7 +37,7 @@ impl SessionState {
     }
 
     fn validate_header(&self) -> Result<(), StoreError> {
-        if self.version != STORE_VERSION {
+        if !matches!(self.version, STORE_VERSION | NUDGE_STORE_VERSION) {
             return Err(StoreError::Corrupt(format!(
                 "unsupported state version {}",
                 self.version
