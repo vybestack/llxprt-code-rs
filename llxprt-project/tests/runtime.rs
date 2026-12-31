@@ -1368,3 +1368,33 @@ fn r4_wait_does_not_reset_deadline() {
     assert_eq!(get(root, &b)["snapshot"]["reason"], "deadline");
     assert_eq!(get(root, &c)["state"], "paused");
 }
+
+#[test]
+fn managed_active_during_catalog_reads() {
+    use llxprt_project::{Catalog, Error, Request};
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let l = fixture(root);
+    let mut q = submit(root, "busy");
+    let run = call(root, q.clone());
+    let held = accept(&l);
+    q["v"] = json!(1);
+    q["key"] = json!("extra");
+    let catalog = Catalog::fixture(root.into());
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..500 {
+                call(root, json!({"op":"project.list"}));
+            }
+        });
+        for _ in 0..3000 {
+            let request = Request::parse(q.to_string().as_bytes()).unwrap();
+            let err = catalog.execute(request).unwrap_err();
+            assert!(matches!(err, Error::Active), "{err:?}");
+        }
+    });
+    answer(held);
+    assert_eq!(end(root, &run)["state"], "succeeded");
+    idle(root);
+    assert!(l.accept().is_err());
+}
