@@ -16,9 +16,11 @@ use std::path::PathBuf;
 
 mod catalog;
 mod context;
+pub(crate) mod managed;
 pub mod session_names;
 mod stored;
 mod turn;
+pub use managed::run_managed;
 mod workspace;
 use catalog::*;
 use stored::*;
@@ -161,6 +163,13 @@ pub fn dispatch(req: Request) -> (UiReply, i32) {
     }
     match req.op.as_str() {
         "capabilities" => (capabilities_reply(req.id), 0),
+        "turn.run" if req.data.as_ref().and_then(|d| d.get("managed")).is_some() => err(
+            req.id,
+            "managed_requires_jsonl",
+            "managed turns require JSON Lines".into(),
+            false,
+            2,
+        ),
         "turn.run" => run_turn(req),
         "sessions.resolve" => {
             if let Err(e) = check_scope(&req) {
@@ -209,6 +218,7 @@ fn capabilities_reply(id: String) -> UiReply {
         ok: true,
         data: Some(serde_json::json!({
             "api_version": API_VERSION,
+            "managed_jsonl": 1,
             "ops": OPS,
             "limits": {
                 "request_bytes": REQUEST_CAP,

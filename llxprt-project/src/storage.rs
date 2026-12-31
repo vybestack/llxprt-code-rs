@@ -18,13 +18,13 @@ use zeroize::Zeroizing;
 
 const BUSY: Duration = Duration::from_secs(5);
 const DB: &str = "catalog.db";
-const KEY: &str = "catalog.key";
+pub(crate) const KEY: &str = "catalog.key";
 
 #[derive(Serialize, Deserialize, PartialEq)]
 pub(crate) struct Directory {
     pub path: PathBuf,
-    dev: u64,
-    ino: u64,
+    pub dev: u64,
+    pub ino: u64,
 }
 impl Directory {
     pub fn pin(path: &Path) -> Result<Self> {
@@ -51,7 +51,7 @@ impl Directory {
 #[derive(Serialize, Deserialize, PartialEq)]
 pub(crate) struct Identity {
     root: Directory,
-    config: Directory,
+    pub config: Directory,
     db: (u64, u64),
     key: (u64, u64),
 }
@@ -106,7 +106,7 @@ pub(crate) fn uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
 }
-fn private(path: &Path, dir: bool) -> Result<(u64, u64)> {
+pub(crate) fn private(path: &Path, dir: bool) -> Result<(u64, u64)> {
     check_mode(path.symlink_metadata()?, dir)
 }
 fn private_mode(owner: u32, mode: u32, dir: bool) -> bool {
@@ -166,14 +166,15 @@ pub(crate) fn header(db: &Connection, rev: u64) -> Result<String> {
 // Stream length-delimited columns in primary-key order, without decrypting them.
 pub(crate) fn snapshot(db: &Connection) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    for (table, sql) in [
+    let mut queries = vec![
         "SELECT id,CAST(rank AS TEXT),coordinator,config FROM project ORDER BY id",
         "SELECT id,project,CAST(archived AS TEXT),binding FROM member ORDER BY id",
         "SELECT token,value FROM receipt ORDER BY token",
-    ]
-    .iter()
-    .enumerate()
-    {
+    ];
+    if db.table_exists(None, "run")? {
+        queries.extend(["SELECT CAST(epoch AS TEXT) FROM runtime", "SELECT id,session,state,CAST(epoch AS TEXT),CAST(bytes AS TEXT),CAST(seq AS TEXT),spec FROM run ORDER BY id"]);
+    }
+    for (table, sql) in queries.iter().enumerate() {
         let mut stmt = db.prepare(sql)?;
         let columns = stmt.column_count();
         let mut rows = stmt.query([])?;

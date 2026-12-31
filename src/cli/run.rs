@@ -45,7 +45,7 @@ pub fn run_discussion(args: Args) -> Result<RunOutcome, AppError> {
 }
 
 fn run_inner(
-    args: Args,
+    mut args: Args,
     profiler: Option<crate::memory_profile::Profiler>,
     guard: &mut RunGuard,
     force_no_tools: bool,
@@ -64,6 +64,21 @@ fn run_inner(
         args.container.as_deref(),
     )?;
     guard.session = existing;
+    if crate::ui::managed::active() {
+        let existing = guard.session.is_some();
+        crate::ui::managed::validate_presence(existing)?;
+        if !existing {
+            guard.session = Some(
+                SessionStore::open_in(&session_id, config_home.as_path(), Some(&cwd), false)
+                    .map_err(session_error)?,
+            );
+        }
+        args.ui_pinned_profile = Some(crate::ui::managed::validate(
+            guard.session.as_ref().expect("locked"),
+            existing,
+            config_home.as_path(),
+        )?);
+    }
     let cache_output = open_cache_output(&args, &config_home)?;
     let telemetry_output = open_telemetry_output(&args, &config_home)?;
     // Issue 88: install the cancellation handlers before anything else so a `kill -TERM` on this
@@ -225,8 +240,10 @@ fn run_request(request: RunRequest<'_>) -> Result<RunOutcome, AppError> {
         let log = store.log().map_err(session_error)?;
         jsonl::start(log.version(), !reserved.replay && log.accepts_nudges());
     }
+    crate::ui::managed::started(store, &reserved)?;
     let result = agent.run(store, &reserved).map_err(agent_error);
     let run = publish_telemetry(telemetry_output, result)?;
+    crate::ui::managed::completed(store)?;
     Ok(RunOutcome {
         session: session_id,
         session_dir: store.session_root().to_path_buf(),
@@ -289,6 +306,9 @@ fn resolve_session_id(args: &Args) -> Result<SessionId, AppError> {
 }
 
 pub(super) fn session_error(e: crate::session::StoreError) -> AppError {
+    if matches!(e, crate::session::StoreError::Busy) && crate::ui::managed::active() {
+        return AppError::new(Code::Session, "external_busy", "session busy");
+    }
     AppError::new(Code::Session, "session-store", e.to_string())
 }
 

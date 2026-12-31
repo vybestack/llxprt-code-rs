@@ -12,6 +12,7 @@ pub(super) type Inventory = BTreeMap<String, ProfileRevision>;
 pub(super) struct Context<'a> {
     pub db: &'a Connection,
     pub vault: &'a Vault,
+    pub config: &'a Directory,
     pub profiles: Inventory,
     pub rev: u64,
 }
@@ -43,7 +44,7 @@ fn identifier(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
-fn fresh(prefix: &str) -> Result<String> {
+pub(super) fn fresh(prefix: &str) -> Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
     Ok(format!("{prefix}-{:032x}", u128::from_le_bytes(bytes)))
@@ -58,6 +59,21 @@ impl Command {
                 && search.as_ref().is_none_or(|s| s.len() <= 256)
         };
         let valid = match self {
+            Submit {
+                tools,
+                prompt,
+                wall_ms,
+                project,
+                session,
+            } => {
+                identifier(project)
+                    && identifier(session)
+                    && tools == "none"
+                    && !prompt.trim().is_empty()
+                    && prompt.len() <= 512 * 1024
+                    && (1..=900000).contains(&wall_ms.unwrap_or(900000))
+            }
+            Run { run } | Events { run, .. } => identifier(run),
             Create {
                 name,
                 session,
@@ -308,6 +324,15 @@ impl Context<'_> {
     }
     pub fn apply(&mut self, cmd: Command) -> Result<Value> {
         match cmd {
+            Submit {
+                project,
+                session,
+                prompt,
+                wall_ms,
+                ..
+            } => self.submit(project, session, prompt, wall_ms.unwrap_or(900000)),
+            Run { run } => self.observe(&run, None),
+            Events { run, after_seq } => self.observe(&run, Some(after_seq.unwrap_or(0))),
             Create {
                 name,
                 workspace,
@@ -432,5 +457,27 @@ impl Context<'_> {
                 Ok(json!({"project":project,"session":session}))
             }
         }
+    }
+}
+
+impl Context<'_> {
+    pub(super) fn destination(&self, project: &str, session: &str) -> Result<runtime::Destination> {
+        let (_, _, p) = self.project(project)?;
+        let (archived, m) = self.member(project, session)?;
+        let profile = m.profile.ok_or(Error::Invalid)?;
+        let revision = m.revision.ok_or(Error::Invalid)?;
+        if archived || self.profiles.get(&profile) != Some(&revision) {
+            return Err(Error::Invalid);
+        }
+        let number = revision.revision.parse().map_err(|_| Error::Invalid)?;
+        if number == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(runtime::Destination {
+            workspace: p.workspace,
+            profile,
+            revision: number,
+            since: revision.since,
+        })
     }
 }

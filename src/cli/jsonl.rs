@@ -28,11 +28,11 @@ struct Cancel {
 // Keep one read-ahead buffer through the prompt/control handoff. Never grow
 // a record beyond its wire cap; discard an oversized suffix through LF.
 #[derive(Default)]
-struct Reader {
+pub(crate) struct Reader {
     rest: Vec<u8>,
 }
 impl Reader {
-    fn next(&mut self, limit: usize, stop: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn next(&mut self, limit: usize, stop: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
         let mut oversized = false;
         loop {
@@ -224,15 +224,16 @@ impl Stream {
     }
 }
 pub(crate) fn cancelled() -> bool {
-    STREAM
-        .get()
-        .is_some_and(|s| s.cancel.load(Ordering::Acquire))
+    crate::ui::managed::cancelled()
+        || STREAM
+            .get()
+            .is_some_and(|s| s.cancel.load(Ordering::Acquire))
 }
 pub(crate) async fn interruptible<T, E>(
     f: impl std::future::Future<Output = Result<T, E>>,
     cancel: E,
 ) -> Result<T, E> {
-    if STREAM.get().is_none() {
+    if STREAM.get().is_none() && !crate::ui::managed::active() {
         return f.await;
     }
     let mut f = std::pin::pin!(f);

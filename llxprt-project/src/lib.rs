@@ -1,5 +1,6 @@
-//! V1 headless catalog. No journal, environment manager or worker access.
+//! Headless catalog and finite discussion runner.
 mod model;
+mod runtime;
 mod storage;
 use model::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -12,6 +13,8 @@ pub type Profiles = BTreeMap<String, String>;
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {
+    Active,
+    Capacity,
     Invalid,
     Version,
     Conflict,
@@ -27,6 +30,8 @@ pub enum Error {
 impl Error {
     pub fn response(&self) -> (u8, Value) {
         let (code, name) = match self {
+            Self::Active => (2, "managed_active"),
+            Self::Capacity => (2, "capacity"),
             Self::Invalid => (2, "invalid_request"),
             Self::Version => (2, "unsupported_version"),
             Self::Conflict => (2, "operation_conflict"),
@@ -72,6 +77,18 @@ pub struct Defaults {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub enum Command {
+    #[serde(rename = "session.submit")]
+    Submit {
+        project: String,
+        session: String,
+        prompt: String,
+        tools: String,
+        wall_ms: Option<u64>,
+    },
+    #[serde(rename = "run.get")]
+    Run { run: String },
+    #[serde(rename = "run.events")]
+    Events { run: String, after_seq: Option<u64> },
     #[serde(rename = "project.create")]
     Create {
         name: String,
@@ -168,7 +185,7 @@ pub struct Request {
 }
 impl Request {
     pub fn parse(input: &[u8]) -> Result<Self> {
-        if input.len() > 65536 {
+        if input.len() > 1048576 {
             return Err(Error::Invalid);
         }
         // Deserialize directly: parsing through Value would silently accept duplicate
@@ -187,6 +204,9 @@ impl Request {
             expected_rev,
             command,
         } = serde_json::from_slice(input)?;
+        if input.len() > 65536 && !matches!(command, Submit { .. }) {
+            return Err(Error::Invalid);
+        }
         if v != 1 {
             return Err(Error::Version);
         }
@@ -201,6 +221,8 @@ impl Request {
 pub struct Catalog {
     home: PathBuf,
     config: PathBuf,
+    #[cfg(any(debug_assertions, feature = "fixtures"))]
+    fixture: bool,
 }
 impl Catalog {
     pub fn local() -> Result<Self> {
@@ -231,12 +253,18 @@ impl Catalog {
         if !config.is_absolute() {
             return Err(Error::Identity);
         }
-        Ok(Self { home, config })
+        Ok(Self {
+            home,
+            config,
+            #[cfg(any(debug_assertions, feature = "fixtures"))]
+            fixture,
+        })
     }
     #[cfg(any(debug_assertions, feature = "fixtures"))]
     pub fn fixture(home: PathBuf) -> Self {
         Self {
             config: home.clone(),
+            fixture: true,
             home,
         }
     }
@@ -244,7 +272,7 @@ impl Catalog {
     pub fn fixture_cli(home: PathBuf) -> Result<Self> {
         Self::configured(home, true)
     }
-    pub fn execute(&self, request: Request) -> Result<Value> {
+    fn transaction(&self, request: Request) -> Result<Value> {
         let Request {
             command,
             key,
@@ -252,12 +280,17 @@ impl Catalog {
         } = request;
         let query = matches!(
             command,
-            Projects { .. } | Get { .. } | Sessions { .. } | Session { .. }
+            Run { .. }
+                | Events { .. }
+                | Projects { .. }
+                | Get { .. }
+                | Sessions { .. }
+                | Session { .. }
         );
         if query != key.is_none()
             || key.as_ref().is_some_and(|s| !reference(s))
             || (!query
-                && !matches!(command, Create { .. } | Register { .. })
+                && !matches!(command, Create { .. } | Register { .. } | Submit { .. })
                 && expected_rev.is_none())
         {
             return Err(Error::Invalid);
@@ -286,13 +319,16 @@ impl Catalog {
         if saved != identity {
             return Err(Error::Identity);
         }
-        if !query && snapshot != storage::snapshot(&tx)? {
+        if (!query || matches!(command, Run { .. } | Events { .. }))
+            && snapshot != storage::snapshot(&tx)?
+        {
             return Err(Error::Protected);
         }
         let mut ctx = Context {
             db: &tx,
             vault: &vault,
             profiles,
+            config: &identity.config,
             rev,
         };
         let mut receipt = None;
