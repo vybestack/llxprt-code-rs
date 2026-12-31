@@ -113,6 +113,8 @@ struct Output {
     lost: bool,
     acks: Vec<Value>,
     sequence: u64,
+    start: Option<Value>,
+    starts: usize,
 }
 impl Output {
     fn stdout(&mut self, v: Option<Value>, probe: bool, job: &Job) -> Result<()> {
@@ -151,6 +153,20 @@ impl Output {
                 if v["kind"] == "nudge.ack" {
                     self.acks.push(v)
                 }
+            }
+            Some("session.start")
+                if job.spec.delegation.is_some()
+                    && self.started.is_some()
+                    && self.start.is_none()
+                    && self.starts < 4
+                    && v["v"] == 1
+                    && v["run"] == job.id
+                    && matches!(v["round"].as_u64(), Some(1..=4))
+                    && matches!(v["ordinal"].as_u64(), Some(0..=3))
+                    && v["args"].as_str().is_some_and(|a| a.len() <= 16384) =>
+            {
+                self.starts += 1;
+                self.start = Some(v);
             }
             Some("final") => self.terminal = Some(v),
             _ => return Err(Error::Unavailable),
@@ -228,6 +244,13 @@ fn request(cat: &Catalog, job: &Job, mode: Mode, deadline: Instant) -> Result<Ve
         grant["reservation"] = json!(token);
         grant["limits"]["tool_calls"] = json!(1);
     }
+    if mode == Mode::Turn
+        && let Some(grant) = &s.delegation
+    {
+        request["tools"] = json!("native");
+        request["data"]["managed"]["environment"] = json!(grant.environment());
+        request["data"]["managed"]["limits"]["tool_calls"] = json!(4);
+    }
     let mut wire = serde_json::to_vec(&request)?;
     if wire.len() > MAX {
         return Err(Error::Invalid);
@@ -254,6 +277,7 @@ struct Writer {
     offset: usize,
     first: bool,
     sent: usize,
+    sequence: usize,
     cancelling: Option<Instant>,
 }
 impl Writer {
@@ -284,7 +308,24 @@ impl Writer {
         data.flush(cat, job)?;
         let ready =
             data.terminal.is_none() && self.offset == self.wire.len() && self.cancelling.is_none();
-        let (cancel, input) = cat.owner_update(|c| c.poll(job, &data.acks, self.sent, ready))?;
+        let (cancel, mut input) = cat
+            .owner_update(|c| c.poll(job, &data.acks, self.sent, ready && data.start.is_none()))?;
+        if ready
+            && !cancel
+            && let Some(frame) = data.start.take()
+        {
+            let result = match cat.owner_update(|c| c.start(job, &frame)) {
+                Ok(receipt) => {
+                    boundary(cat, "start-commit");
+                    receipt
+                }
+                Err(e) if e.response().0 != 4 => e.response().1,
+                Err(e) => return Err(e),
+            };
+            input = Some(
+                json!({"reply":{"round":frame["round"],"ordinal":frame["ordinal"],"result":result}}),
+            );
+        }
         data.acks.clear();
         if cancel || data.terminal.is_none() {
             self.control(job, cancel, input)?;
@@ -305,8 +346,9 @@ impl Writer {
                 frame["v"] = json!(1);
                 frame["epoch"] = json!(job.epoch);
                 frame["run"] = json!(job.id);
-                frame["seq"] = json!(self.sent + 1);
-                if !cancel {
+                self.sequence += 1;
+                frame["seq"] = json!(self.sequence);
+                if !cancel && frame.get("reply").is_none() {
                     self.sent += 1;
                 }
                 self.wire = serde_json::to_vec(&frame)?;
@@ -393,6 +435,7 @@ fn exchange(
         offset: 0,
         first: true,
         sent: 0,
+        sequence: 0,
         cancelling: None,
     };
     let mut data = Output::default();
@@ -410,6 +453,9 @@ fn exchange(
         if !probe && writer.first {
             let cancel = cat.owner_update(|c| {
                 let s = &job.spec;
+                if s.delegation.is_some() {
+                    c.require_coordinator(&s.project, &s.session)?;
+                }
                 if c.destination(&s.project, &s.session).as_ref().ok() != Some(&s.dest) {
                     return Err(Error::Stale);
                 }
@@ -514,6 +560,14 @@ fn confirm_turn(job: &Job, output: Output, exit: ExitStatus) -> Result<(&'static
         ));
     }
     let start = output.started.ok_or(Error::Unavailable)?;
+    let declared = d["declared_tool_calls"]
+        .as_u64()
+        .ok_or(Error::Unavailable)?;
+    let valid_cap = if job.spec.delegation.is_some() {
+        (1..=4).contains(&declared)
+    } else {
+        declared == u64::from(job.reservation.is_some())
+    };
     if !exit.success()
         || reply["ok"] != true
         || !reply["error"].is_null()
@@ -523,8 +577,8 @@ fn confirm_turn(job: &Job, output: Output, exit: ExitStatus) -> Result<(&'static
         || d["attempt"] != start["attempt"]
         || d["branch_id"] != start["branch"]
         || d["replayed"] != false
-        || d["tool_calls"].as_u64().is_none_or(|n| n>u64::from(job.reservation.is_some()))
-        || d["declared_tool_calls"]!=u64::from(job.reservation.is_some())
+        || d["tool_calls"].as_u64().is_none_or(|n| n>declared)
+        || !valid_cap
         // Native budget_exhausted is true for a zero-call allowance, even
         // on an ordinary answer. Check actual and declared calls instead.
         || !d["terminal_outcome"].is_null()
@@ -598,6 +652,7 @@ pub(super) fn execute(cat: &Catalog, mut job: Job) -> Result<()> {
                     && v["data"]["api_version"] == 1
                     && v["data"]["managed_jsonl"] == 1
                     && v["data"]["managed_controls"] == 1
+                    && (job.spec.delegation.is_none() || v["data"]["managed_start"] == 1)
                     && (job.reservation.is_none() || v["data"]["managed_writer"] == 2)
                     && v["data"]["ops"]
                         .as_array()

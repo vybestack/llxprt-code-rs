@@ -1,5 +1,6 @@
 //! Streaming, one process / one turn. Only the binary installs a stream.
 //! The reader owns framing and admission; only the turn writer touches the store.
+pub(crate) mod host;
 use crate::session::{log_file::nudge::Input, NUDGE_STORE_VERSION, STORE_VERSION};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -344,6 +345,16 @@ pub(crate) fn managed(mut reader: Reader, run: String, epoch: u64, hooks: Contro
                 continue;
             };
             seq += 1;
+            if let Some(reply) = frame.reply {
+                if frame.id.is_some()
+                    || frame.nudge.is_some()
+                    || frame.cancel.is_some()
+                    || !host::deliver(reply)
+                {
+                    break;
+                }
+                continue;
+            }
             match (frame.id, frame.nudge, frame.cancel) {
                 (None, None, Some(true)) => {
                     (hooks.ack)("cancel.ack", "", "received");
@@ -372,6 +383,7 @@ struct Control {
     run: String,
     epoch: u64,
     seq: u64,
+    reply: Option<host::Reply>,
     id: Option<String>,
     nudge: Option<String>,
     cancel: Option<bool>,

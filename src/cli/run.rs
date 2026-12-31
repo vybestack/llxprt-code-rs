@@ -501,7 +501,7 @@ fn build_agent(
             )
         })?),
     };
-    if crate::agent::isolated::selected() {
+    if crate::agent::isolated::selected() || crate::jsonl::host::enabled() {
         if max_tool_calls == Some(0) {
             return Err(AppError::new(
                 Code::Usage,
@@ -509,7 +509,8 @@ fn build_agent(
                 "profile denies tool calls",
             ));
         }
-        max_tool_calls = Some(1);
+        let cap = if crate::jsonl::host::enabled() { 4 } else { 1 };
+        max_tool_calls = Some(max_tool_calls.unwrap_or(cap).min(cap));
     }
     let turn_time = settings.budgets.turn_time.value;
     let mut agent = CodingAgent::new_with_backend(constructed.backend, cwd, args.allow_shell)

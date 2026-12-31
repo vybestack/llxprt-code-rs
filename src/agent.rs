@@ -764,6 +764,7 @@ impl Turn<'_> {
             call,
             parsed,
             body_budget,
+            (attempt.rounds.len() + 1, index),
         )?;
         self.observe_tool(
             attempt.rounds.len() + 1,

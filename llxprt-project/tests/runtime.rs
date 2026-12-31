@@ -1521,5 +1521,11 @@ fn managed_active_during_catalog_reads() {
     assert!(l.accept().is_err());
 }
 
+#[path = "runtime/delegation.rs"]
+mod delegation;
 #[path = "runtime/resources.rs"]
 mod resources;
+
+#[cfg(target_os = "macos")]
+#[path = "runtime/footprint.rs"]
+mod footprint;

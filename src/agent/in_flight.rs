@@ -9,7 +9,12 @@ impl Turn<'_> {
         call: &ToolCall,
         parsed: JsonValue,
         body_budget: usize,
+        (round, ordinal): (usize, usize),
     ) -> Result<(bool, String), ToolCallFailure> {
+        if crate::jsonl::host::enabled() {
+            return crate::jsonl::host::invoke(&call.name, &call.args_json, round, ordinal)
+                .map_err(|()| ToolCallFailure::Interrupted("owner reply lost".into()));
+        }
         if super::isolated::selected() {
             return super::isolated::dispatch(&call.name, &parsed)
                 .map_err(|e| ToolCallFailure::Interrupted(e.into()));

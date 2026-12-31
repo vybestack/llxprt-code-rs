@@ -200,6 +200,7 @@ fn valid_policy(r: &Request, g: &Grant) -> bool {
         g.environment.as_str(),
         g.limits.tool_calls,
     ) {
+        (None, Some(ToolsPolicy::Native), "delegate" | "delegate:blue", 4) => true,
         (None, Some(ToolsPolicy::None), "discussion", 0) => true,
         (Some(t), Some(ToolsPolicy::Native), "writer", 1) => {
             cfg!(target_os = "macos")
@@ -257,6 +258,16 @@ pub fn run_managed() -> ! {
         std::process::exit(2)
     };
     let owner = OWNER.get_or_init(|| owner);
+    if matches!(
+        owner.grant.environment.as_str(),
+        "delegate" | "delegate:blue"
+    ) {
+        crate::jsonl::host::install(
+            &owner.request.id,
+            owner.grant.epoch,
+            owner.grant.environment == "delegate:blue",
+        );
+    }
     crate::jsonl::install_owner_cancel(&CANCEL);
     cli::run::install_managed(cli::run::ManagedHooks {
         validate_presence,

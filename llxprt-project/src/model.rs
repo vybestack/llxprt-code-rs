@@ -66,8 +66,10 @@ impl Command {
                 identifier(project)
                     && predecessor.as_deref().is_none_or(identifier)
                     && identifier(session)
-                    && (matches!(tools.as_str(), "none" | "gpu-test")
-                        || tools.strip_prefix("writer:").is_some_and(identifier))
+                    && (matches!(
+                        tools.as_str(),
+                        "none" | "gpu-test" | "delegate" | "delegate:blue"
+                    ) || tools.strip_prefix("writer:").is_some_and(identifier))
                     && !prompt.trim().is_empty()
                     && prompt.len() <= 512 * 1024
                     && (1..=900000).contains(&wall_ms.unwrap_or(900000))
@@ -528,6 +530,12 @@ impl Context<'_> {
 }
 
 impl Context<'_> {
+    pub(super) fn require_coordinator(&self, project: &str, session: &str) -> Result<()> {
+        if self.project(project)?.1 != session {
+            return Err(Error::Coordinator);
+        }
+        Ok(())
+    }
     pub(super) fn destination(&self, project: &str, session: &str) -> Result<runtime::Destination> {
         let (_, _, p) = self.project(project)?;
         let (archived, m) = self.member(project, session)?;

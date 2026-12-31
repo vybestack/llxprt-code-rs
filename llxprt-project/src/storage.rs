@@ -184,6 +184,9 @@ pub(crate) fn snapshot(db: &Connection) -> Result<[u8; 32]> {
     if db.table_exists(None, "queue")? {
         queries.push("SELECT run,coalesce(parent,''),CAST(resumed AS TEXT),CAST(cancel AS TEXT),controls FROM queue ORDER BY run");
     }
+    if db.table_exists(None, "delegation")? {
+        queries.push("SELECT parent,child FROM delegation ORDER BY child");
+    }
     for (table, sql) in queries.iter().enumerate() {
         let mut stmt = db.prepare(sql)?;
         let columns = stmt.column_count();

@@ -1,5 +1,7 @@
 # llxprt-project · catalog and finite runner
 
+[Headless delegation trial (R6 · #573, draft)](R6.md) uses the fixed R5 writer.
+
 [Managed writer trial (R5 · #572)](R5.md) extends the discussion contract below.
 
 Independent Unix Rust workspace and lockfile. One request, one JSON reply, exit.
