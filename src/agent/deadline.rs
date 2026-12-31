@@ -132,7 +132,7 @@ impl<'a> Turn<'a> {
         reserved: &ReservedRequest,
         rounds: &[RoundRecord],
     ) -> Result<(), AgentError> {
-        if crate::cli::jsonl::cancelled()
+        if crate::jsonl::cancelled()
             || self
                 .deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -148,7 +148,7 @@ impl<'a> Turn<'a> {
         reserved: &ReservedRequest,
         rounds: &[RoundRecord],
     ) -> AgentError {
-        if crate::cli::jsonl::cancelled() {
+        if crate::jsonl::cancelled() {
             return AgentError::new(crate::envelope::Code::Turn, "cancelled", "turn cancelled");
         }
         self.dead_coded(
@@ -170,7 +170,7 @@ impl<'a> Turn<'a> {
         self.runtime
             .as_ref()
             .expect("turn runtime")
-            .block_on(crate::cli::jsonl::interruptible(
+            .block_on(crate::jsonl::interruptible(
                 async {
                     match self.deadline {
                         Some(deadline) => {
@@ -272,7 +272,7 @@ impl<'a> Turn<'a> {
             .runtime
             .as_ref()
             .expect("the turn runtime outlives every provider round")
-            .block_on(crate::cli::jsonl::interruptible(
+            .block_on(crate::jsonl::interruptible(
                 async {
                     if self
                         .deadline

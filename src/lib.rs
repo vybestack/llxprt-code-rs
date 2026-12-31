@@ -24,6 +24,7 @@ pub mod context_kernel;
 pub mod envelope;
 pub mod grade;
 pub mod harness;
+pub mod jsonl;
 mod jsonl_sink;
 #[cfg(target_os = "macos")]
 mod keychain;
