@@ -1,4 +1,6 @@
-# llxprt-project · catalog and finite discussion runner (R4 · #571)
+# llxprt-project · catalog and finite runner
+
+[Managed writer trial (R5 · #572)](R5.md) extends the discussion contract below.
 
 Independent Unix Rust workspace and lockfile. One request, one JSON reply, exit.
 No resident daemon or checkout allocation. Registration records a

@@ -223,6 +223,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "llxprt-env-primitives"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "llxprt-project"
 version = "0.1.0"
 dependencies = [
@@ -230,6 +239,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac",
  "libc",
+ "llxprt-env-primitives",
  "rusqlite",
  "serde",
  "serde_json",

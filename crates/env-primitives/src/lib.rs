@@ -21,3 +21,9 @@ pub fn registry_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "HOME is not set".to_string())?;
     Ok(PathBuf::from(home).join(".config").join("llxprt-env"))
 }
+
+pub mod capacity;
+pub mod writer;
+
+#[cfg(target_os = "macos")]
+pub mod seatbelt;

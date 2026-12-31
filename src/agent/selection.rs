@@ -19,6 +19,14 @@ impl CodingAgent {
         if self.tools_disabled {
             return Vec::new();
         }
+        if super::isolated::selected() {
+            let mut specs = crate::tools::tool_specs(false);
+            specs.retain(|s| s.name == "write_file");
+            for spec in &mut specs {
+                spec.description = "Write result.txt once (4096 UTF-8 bytes maximum).".into();
+            }
+            return specs;
+        }
         match &self.container {
             Some(selection) => {
                 container::effective_specs(self.allow_shell, &selection.record.grants)

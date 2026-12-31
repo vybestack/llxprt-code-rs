@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 use storage::Directory;
 mod controls;
 mod owner;
+mod resources;
 mod worker;
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -15,6 +16,8 @@ pub(super) struct Destination {
 }
 #[derive(Serialize, Deserialize)]
 struct Spec {
+    #[serde(default)]
+    resource: Option<resources::RequestClass>,
     project: String,
     session: String,
     dest: Destination,
@@ -31,6 +34,7 @@ fn pinned_file(head: &Value) -> bool {
     matches!(head["file"].as_array().map(Vec::as_slice), Some([dev, ino]) if dev.is_u64() && ino.is_u64())
 }
 struct Job {
+    reservation: Option<llxprt_env_primitives::writer::Reservation>,
     id: String,
     epoch: u64,
     config_identity: (u64, u64),
@@ -79,6 +83,7 @@ impl Context<'_> {
     }
     pub(super) fn submit(
         &self,
+        tools: &str,
         project: String,
         session: String,
         prompt: String,
@@ -105,7 +110,12 @@ impl Context<'_> {
             None => Value::Null,
         };
         let id = fresh("run")?;
+        let resource = resources::RequestClass::freeze(self.home, &dest.workspace.path, tools);
+        if let Some(pin) = resource.as_ref().and_then(|r| r.pin.as_ref()) {
+            self.pin_writer(&project, &session, pin)?;
+        }
         let spec = Spec {
+            resource,
             project,
             session,
             dest,
@@ -294,6 +304,7 @@ impl Context<'_> {
             return Err(Error::Protected);
         }
         let job = Job {
+            reservation: None,
             id,
             epoch,
             deadline,

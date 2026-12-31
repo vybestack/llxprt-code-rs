@@ -491,7 +491,7 @@ fn build_agent(
     cwd: &std::path::Path,
     profiler: Option<crate::memory_profile::Profiler>,
 ) -> Result<CodingAgent, AppError> {
-    let max_tool_calls = match settings.budgets.max_tool_calls.value {
+    let mut max_tool_calls = match settings.budgets.max_tool_calls.value {
         -1 => None,
         value => Some(usize::try_from(value).map_err(|_| {
             AppError::new(
@@ -501,6 +501,16 @@ fn build_agent(
             )
         })?),
     };
+    if crate::agent::isolated::selected() {
+        if max_tool_calls == Some(0) {
+            return Err(AppError::new(
+                Code::Usage,
+                "containment_required",
+                "profile denies tool calls",
+            ));
+        }
+        max_tool_calls = Some(1);
+    }
     let turn_time = settings.budgets.turn_time.value;
     let mut agent = CodingAgent::new_with_backend(constructed.backend, cwd, args.allow_shell)
         .map_err(|error| AppError::new(error.code, error.key, error.message))?;

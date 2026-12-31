@@ -221,6 +221,7 @@ fn capabilities_reply(id: String) -> UiReply {
         data: Some(serde_json::json!({
             "api_version": API_VERSION,
             "managed_jsonl": 1,
+            "managed_writer": 2 * u8::from(cfg!(target_os="macos")),
             "managed_controls": 1,
             "ops": OPS,
             "limits": {

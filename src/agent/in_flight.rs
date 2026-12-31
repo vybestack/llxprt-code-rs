@@ -10,6 +10,10 @@ impl Turn<'_> {
         parsed: JsonValue,
         body_budget: usize,
     ) -> Result<(bool, String), ToolCallFailure> {
+        if super::isolated::selected() {
+            return super::isolated::dispatch(&call.name, &parsed)
+                .map_err(|e| ToolCallFailure::Interrupted(e.into()));
+        }
         let admitted_here = match &self.container {
             Some(selection) => {
                 super::container::admitted(&call.name, self.allow_shell, &selection.record.grants)

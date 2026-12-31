@@ -30,7 +30,7 @@ fn usage() -> &'static str {
      [--network off|on] [--gpu ID]\n\
      llxprt-env create NAME --config FILE\n\
      llxprt-env start NAME | stop NAME | inspect NAME | usage NAME | clean NAME [--yes]\n\
-     llxprt-env attach NAME"
+     llxprt-env attach NAME | resources | clear-quarantine RUN EPOCH"
 }
 
 fn real_main(args: Vec<String>) -> Result<(), EnvError> {
@@ -38,6 +38,21 @@ fn real_main(args: Vec<String>) -> Result<(), EnvError> {
         return Err(EnvError::Usage("missing command".into()));
     };
     match cmd {
+        "clear-quarantine" if args.len() == 3 => {
+            let root = llxprt_env::registry::registry_dir()?;
+            let epoch = args[2]
+                .parse()
+                .map_err(|_| EnvError::Usage("invalid epoch".into()))?;
+            llxprt_env_primitives::writer::clear_quarantine(&root, &args[1], epoch)
+                .map_err(|reason| EnvError::Io(reason.into()))?;
+            println!("quarantine cleared");
+            Ok(())
+        }
+        "resources" if args.len() == 1 => {
+            let root = llxprt_env::registry::registry_dir()?;
+            println!("{}", llxprt_env_primitives::writer::inventory(&root));
+            Ok(())
+        }
         "create" => cmd_create(&args[1..]),
         "start" => {
             let name = single_name(&args[1..], "start")?;

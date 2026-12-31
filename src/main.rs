@@ -6,6 +6,14 @@ use llxprt_code_rs::{cli, memory_profile::Profiler};
 /// request from stdin and prints one reply. Returns only for other commands.
 fn run_ui_if_requested() {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if argv.len() == 1 && argv[0] == "--isolated-writer-v1" {
+        std::process::exit(if llxprt_env_primitives::seatbelt::run().is_ok() {
+            0
+        } else {
+            4
+        });
+    }
     if argv.first().is_none_or(|a| a != "ui") {
         return;
     }

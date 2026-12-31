@@ -50,7 +50,7 @@ impl Directory {
 }
 #[derive(Serialize, Deserialize, PartialEq)]
 pub(crate) struct Identity {
-    root: Directory,
+    pub root: Directory,
     pub config: Directory,
     db: (u64, u64),
     key: (u64, u64),

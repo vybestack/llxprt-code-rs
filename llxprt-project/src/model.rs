@@ -10,6 +10,7 @@ pub(super) struct ProfileRevision {
 pub(super) type Inventory = BTreeMap<String, ProfileRevision>;
 
 pub(super) struct Context<'a> {
+    pub home: &'a std::path::Path,
     pub db: &'a Connection,
     pub vault: &'a Vault,
     pub config: &'a Directory,
@@ -24,6 +25,8 @@ struct Project {
 }
 #[derive(Serialize, Deserialize)]
 struct Member {
+    #[serde(default)]
+    writer: Option<llxprt_env_primitives::writer::Pin>,
     name: String,
     profile: Option<String>,
     revision: Option<ProfileRevision>,
@@ -63,7 +66,8 @@ impl Command {
                 identifier(project)
                     && predecessor.as_deref().is_none_or(identifier)
                     && identifier(session)
-                    && tools == "none"
+                    && (matches!(tools.as_str(), "none" | "gpu-test")
+                        || tools.strip_prefix("writer:").is_some_and(identifier))
                     && !prompt.trim().is_empty()
                     && prompt.len() <= 512 * 1024
                     && (1..=900000).contains(&wall_ms.unwrap_or(900000))
@@ -127,6 +131,7 @@ impl Member {
     fn new(name: String, profile: Option<String>, profiles: &Inventory) -> Self {
         let revision = profile.as_ref().and_then(|p| profiles.get(p)).cloned();
         Self {
+            writer: None,
             name,
             profile,
             revision,
@@ -198,6 +203,23 @@ impl Context<'_> {
             self.vault
                 .open(&format!("member:1:{project}:{id}:{archived}"), &data)?,
         ))
+    }
+    pub(super) fn pin_writer(
+        &self,
+        project: &str,
+        id: &str,
+        pin: &llxprt_env_primitives::writer::Pin,
+    ) -> Result<()> {
+        let (archived, mut member) = self.member(project, id)?;
+        if let Some(bound) = member.writer {
+            return if bound == *pin {
+                Ok(())
+            } else {
+                Err(Error::Identity)
+            };
+        }
+        member.writer = Some(pin.clone());
+        self.save_member(project, id, archived, &member, false)
     }
     fn save_member(
         &self,
@@ -337,14 +359,18 @@ impl Context<'_> {
     }
     pub fn apply(&mut self, cmd: Command) -> Result<Value> {
         match cmd {
+            Resources {} => Ok(llxprt_env_primitives::writer::inventory(
+                &self.home.join(".config/llxprt-env"),
+            )),
             Submit {
                 project,
                 session,
                 prompt,
                 wall_ms,
                 predecessor,
-                ..
+                tools,
             } => self.submit(
+                &tools,
                 project,
                 session,
                 prompt,
@@ -488,7 +514,10 @@ impl Context<'_> {
                     &project,
                     &session,
                     a,
-                    &Member::new(m.name, profile, &self.profiles),
+                    &Member {
+                        writer: m.writer,
+                        ..Member::new(m.name, profile, &self.profiles)
+                    },
                     false,
                 )?;
                 Ok(json!({"project":project,"session":session}))

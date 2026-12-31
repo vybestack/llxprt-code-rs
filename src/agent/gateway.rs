@@ -101,6 +101,7 @@ impl Turn<'_> {
                 .saturating_add(crate::limits::MAX_TURN_ARGS_BYTES)
                 .saturating_mul(6),
         };
+        super::isolated::verify().map_err(|e| RoundFailure::Model(e.into()))?;
         let permit = store
             .provider_intent(reserved, intent)
             .map_err(RoundFailure::RetryStore)?;

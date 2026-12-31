@@ -195,6 +195,7 @@ impl Catalog {
                 let start = c.observe(&id, None)?["snapshot"].clone();
                 jobs.push((
                     Job {
+                        reservation: None,
                         id,
                         epoch,
                         spec,
@@ -221,6 +222,9 @@ impl Catalog {
         self.owner_update(|c| {
             let old = c.epoch()?;
             for ((job, mut snapshot), evidence) in orphaned.into_iter().zip(recovered) {
+                if let Some(r) = &job.spec.resource {
+                    r.recover(self, &job, &mut snapshot);
+                }
                 let id = job.id;
                 snapshot
                     .as_object_mut()

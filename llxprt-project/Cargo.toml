@@ -9,6 +9,7 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+llxprt-env-primitives = { path = "../crates/env-primitives" }
 rusqlite = {version = "=0.44.0", default-features = false, features = ["bundled", "fallible_uint"]}
 libc = "=0.2.189"
 chacha20poly1305 = "=0.10.1"
