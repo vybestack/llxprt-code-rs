@@ -8,17 +8,17 @@ export CARGO_HOME="$CARGO_TARGET_DIR/cargo-home" TMPDIR="$CARGO_TARGET_DIR/tmp"
 mkdir -p "$CARGO_HOME" "$TMPDIR"
 scratch=$(mktemp -d "$TMPDIR/r6.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-base=ed8b8801523657c666f6e753fa673883d2037bee
+base=591f0100a70bb0e1f78f9ef98da93657ec47515c
 mkdir "$scratch/src"
 git archive "$base" | tar -xf - -C "$scratch/src"
 build() {
-    cargo build --quiet --locked --offline --bin llxprt-code-rs
-    cargo build --quiet --locked --offline --manifest-path llxprt-project/Cargo.toml --all-features
+    cargo build --target-dir "$1" --quiet --locked --offline --bin llxprt-code-rs
+    cargo build --target-dir "$1" --quiet --locked --offline --manifest-path llxprt-project/Cargo.toml --all-features
 }
 # Independent build outputs: same package versions must never alias R6 artifacts.
 echo "Building R5 $base and current checkout (dev)"
-(cd "$scratch/src"; export CARGO_TARGET_DIR="$scratch/build"; build)
-build
+(cd "$scratch/src"; build "$scratch/build")
+build "$CARGO_TARGET_DIR"
 python3 -I - "$scratch" "$CARGO_TARGET_DIR" <<'PY'
 import json, pathlib, statistics, subprocess, sys, time
 scratch, current = map(pathlib.Path, sys.argv[1:])

@@ -2,6 +2,10 @@
 //! never the provider's call ID, identifies it on the owner's private pipes.
 use super::*;
 use std::sync::mpsc;
+// Compact v1 success JSON: 82 bytes of framing and fixed fields, plus
+// project-<32 hex>, run-<32 hex> and session-<32 hex>. Errors are smaller.
+pub(crate) const RECEIPT_BYTES: usize = 82 + 40 + 36 + 40;
+
 struct Host {
     run: &'static str,
     epoch: u64,
@@ -86,7 +90,7 @@ pub(crate) fn invoke(
         ordinal,
         send,
     });
-    let event = json!({"kind":"session.start","v":1,"run":host.run,"epoch":host.epoch,"round":round,"ordinal":ordinal,"args":args});
+    let event = json!({"kind":"session.start","v":1,"run":host.run,"epoch":host.epoch,"round":round,"ordinal":ordinal,"receipt_bytes":RECEIPT_BYTES,"args":args});
     {
         let mut out = io::stdout().lock();
         writeln!(out, "{event}")

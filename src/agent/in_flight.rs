@@ -12,8 +12,16 @@ impl Turn<'_> {
         (round, ordinal): (usize, usize),
     ) -> Result<(bool, String), ToolCallFailure> {
         if crate::jsonl::host::enabled() {
-            return crate::jsonl::host::invoke(&call.name, &call.args_json, round, ordinal)
-                .map_err(|()| ToolCallFailure::Interrupted("owner reply lost".into()));
+            let reply = crate::jsonl::host::invoke(&call.name, &call.args_json, round, ordinal)
+                .map_err(|()| ToolCallFailure::Interrupted("owner reply lost".into()))?;
+            // Fail closed on protocol drift or redaction rather than let the
+            // ordinary output renderer silently alter a critical receipt.
+            if reply.1.len() > crate::jsonl::host::RECEIPT_BYTES.min(body_budget)
+                || crate::redact::scrub_secrets(&reply.1, &self.secrets) != reply.1
+            {
+                return Err(ToolCallFailure::OutputCap);
+            }
+            return Ok(reply);
         }
         if super::isolated::selected() {
             return super::isolated::dispatch(&call.name, &parsed)

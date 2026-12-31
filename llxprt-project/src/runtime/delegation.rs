@@ -174,7 +174,13 @@ impl Context<'_> {
                 Err(Error::Conflict)
             };
         }
+        let reserved = frame["receipt_bytes"].as_u64().ok_or(Error::Invalid)?;
         let result = self.register_child(job, start)?;
+        // Roll back the whole registration if the encoded schema ever outgrows
+        // the worker's reservation. Existing receipts above are never replayed.
+        if serde_json::to_vec(&result)?.len() as u64 > reserved {
+            return Err(Error::Capacity);
+        }
         self.db.execute(
             "INSERT INTO receipt VALUES(?,?)",
             params![token, self.vault.seal(&aad, &(fingerprint, &result))?],
@@ -211,13 +217,19 @@ mod tests {
         Ok((tmp, cat))
     }
     fn frame(round: u64, ordinal: u64) -> Value {
-        json!({"round":round,"ordinal":ordinal,"args":json!({"profile":"same","instruction":"task","resource":"discussion","name":"audit"}).to_string()})
+        json!({"round":round,"ordinal":ordinal,"receipt_bytes":198,"args":json!({"profile":"same","instruction":"task","resource":"discussion","name":"audit"}).to_string()})
     }
     #[test]
     fn replay_before_budget_across_projects() -> Result<()> {
         let (_tmp, cat) = fixture()?;
         let a = lead(&cat, "a")?;
         let b = lead(&cat, "b")?;
+        let mut short = frame(1, 0);
+        short["receipt_bytes"] = json!(197);
+        assert!(matches!(
+            cat.owner_update(|c| c.start(&a, &short)),
+            Err(Error::Capacity)
+        ));
         let first = cat.owner_update(|c| c.start(&a, &frame(1, 0)))?;
         for i in 1..4 {
             let other = cat.owner_update(|c| c.start(&a, &frame(1, i)))?;

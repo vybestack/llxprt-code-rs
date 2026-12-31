@@ -40,9 +40,12 @@ fn invoke(s: TcpStream, calls: &[Value]) {
             .collect::<Vec<_>>(),
     );
 }
-fn send_tools(mut s: TcpStream, calls: &[(&str, Value)]) {
+fn send_tools(s: TcpStream, calls: &[(&str, Value)]) {
+    send_round(s, calls, "call");
+}
+fn send_round(mut s: TcpStream, calls: &[(&str, Value)], prefix: &str) {
     let calls:Vec<_>=calls.iter().enumerate().map(|(i,(name,v))|{
-        json!({"id":format!("call-{i}"),"type":"function","function":{"name":name,"arguments":v.to_string()}})
+        json!({"id":format!("{prefix}-{i}"),"type":"function","function":{"name":name,"arguments":v.to_string()}})
     }).collect();
     let body=json!({"id":"x","object":"chat.completion","created":1,"model":"saved-model","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":calls},"finish_reason":"tool_calls"}]}).to_string();
     write!(s,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
@@ -487,3 +490,5 @@ fn lost_reply_preserves_one_child() {
     idle(root);
     assert!(l.accept().is_err());
 }
+
+mod receipt_budget;
