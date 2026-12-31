@@ -39,39 +39,11 @@ impl Reader {
             if stop.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            if self.rest.is_empty() {
-                let mut fd = libc::pollfd {
-                    fd: 0,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: one initialized descriptor. The sole stdin reader uses a
-                // direct read, so poll never misses Rust-side buffered bytes.
-                match unsafe { libc::poll(&mut fd, 1, 20) } {
-                    0 => continue,
-                    -1 => {
-                        let e = io::Error::last_os_error();
-                        if e.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return Err(e);
-                    }
-                    _ => {}
-                }
-                let mut buf = [0; 8192];
-                // SAFETY: stdin is borrowed, never closed or reconfigured here.
-                let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
-                if n < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(err);
-                }
-                if n == 0 {
-                    return Ok((oversized || !line.is_empty()).then(Vec::new));
-                }
-                self.rest.extend_from_slice(&buf[..n as usize]);
+            if self.rest.is_empty() && !self.refill(stop)? {
+                return Ok(
+                    (!stop.load(Ordering::Acquire) && (oversized || !line.is_empty()))
+                        .then(Vec::new),
+                );
             }
             let lf = self.rest.iter().position(|b| *b == b'\n');
             let len = lf.unwrap_or(self.rest.len());
@@ -85,6 +57,43 @@ impl Reader {
             }
             self.rest.clear();
         }
+    }
+
+    // Bound the time to notice a stop when the writer holds stdin open.
+    fn refill(&mut self, stop: &AtomicBool) -> io::Result<bool> {
+        while !stop.load(Ordering::Acquire) {
+            let mut fd = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized descriptor. The sole stdin reader uses a
+            // direct read, so poll never misses Rust-side buffered bytes.
+            match unsafe { libc::poll(&mut fd, 1, 20) } {
+                0 => continue,
+                -1 => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                _ => {}
+            }
+            let mut buf = [0; 8192];
+            // SAFETY: stdin is borrowed, never closed or reconfigured here.
+            let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            self.rest.extend_from_slice(&buf[..n as usize]);
+            return Ok(n != 0);
+        }
+        Ok(false)
     }
 }
 #[derive(Default)]

@@ -68,12 +68,7 @@ impl Turn<'_> {
         let epoch = audit.epoch();
         let shape = requests.shape();
         self.check_projection(audit, &shape, tools)?;
-        let changed = store
-            .publish_render_contract(reserved, publication.clone())
-            .map_err(RoundFailure::RetryStore)?;
-        if changed {
-            self.check_request_bound(&shape, tools)?;
-        }
+        self.publish_checked_render(context, &publication, &shape, tools)?;
         let basis = request_budget::baseline::SendBasis {
             branch_id: &reserved.branch_id,
             epoch,
@@ -145,6 +140,23 @@ impl Turn<'_> {
         self.accept_reply(&basis, requests.len());
         Ok(reply)
     }
+
+    fn publish_checked_render(
+        &self,
+        (store, reserved): (&SessionStore, &ReservedRequest),
+        publication: &RenderPublication,
+        shape: &Shape,
+        tools: &[crate::tools::ToolSpec],
+    ) -> Result<(), RoundFailure> {
+        let changed = store
+            .publish_render_contract(reserved, publication.clone())
+            .map_err(RoundFailure::RetryStore)?;
+        if changed {
+            self.check_request_bound(shape, tools)?;
+        }
+        Ok(())
+    }
+
     fn reject_failure(
         &self,
         store: &SessionStore,
