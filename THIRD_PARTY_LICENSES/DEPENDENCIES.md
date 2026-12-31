@@ -66,6 +66,7 @@ locked offline metadata; these rows do not add dependencies to the worker.
 | getrandom | 0.4.3 | runtime | MIT OR Apache-2.0 | registry |
 | hmac | 0.12.1 | runtime | MIT OR Apache-2.0 | registry |
 | libc | 0.2.189 | runtime | MIT OR Apache-2.0 | registry |
+| llxprt-env-primitives | 0.1.0 | runtime | Apache-2.0 | path `crates/env-primitives` |
 | rusqlite | 0.44.0 | runtime | MIT | registry |
 | serde | 1.0.229 | runtime | MIT OR Apache-2.0 | registry |
 | serde_json | 1.0.157 | runtime | MIT OR Apache-2.0 | registry |

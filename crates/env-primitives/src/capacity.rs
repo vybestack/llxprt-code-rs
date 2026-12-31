@@ -45,29 +45,6 @@ pub fn allocate(
         device,
     })
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn exclusive_compatible_devices_only() {
-        let devices = ["a", "b"].map(|id| Device {
-            stable_id: id.into(),
-            runtime: "cuda".into(),
-            vram_mib: 24576,
-        });
-        let request = |run, held: &[Allocation], runtime, min| {
-            allocate(run, 7, &devices, held, Some((runtime, min)))
-        };
-        let a = request("first", &[], "cuda", 8192).unwrap();
-        let b = request("second", std::slice::from_ref(&a), "cuda", 8192).unwrap();
-        assert_ne!(a.device, b.device);
-        assert!(request("third", &[a, b], "cuda", 1).is_err());
-        assert!(request("wrong", &[], "metal", 1).is_err());
-        assert!(request("large", &[], "cuda", 24577).is_err());
-        assert!(allocate("cpu", 8, &[], &[], None).is_ok());
-    }
-}
-
 /// Administrative budgets, not measurements of host utilization. V1 charges
 /// the complete set to one durable claim; aliases never have their own pools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,5 +72,28 @@ impl Capacity {
             writers: self.writers.checked_sub(used.writers)?,
             environments: self.environments.checked_sub(used.environments)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exclusive_compatible_devices_only() {
+        let devices = ["a", "b"].map(|id| Device {
+            stable_id: id.into(),
+            runtime: "cuda".into(),
+            vram_mib: 24576,
+        });
+        let request = |run, held: &[Allocation], runtime, min| {
+            allocate(run, 7, &devices, held, Some((runtime, min)))
+        };
+        let a = request("first", &[], "cuda", 8192).unwrap();
+        let b = request("second", std::slice::from_ref(&a), "cuda", 8192).unwrap();
+        assert_ne!(a.device, b.device);
+        assert!(request("third", &[a, b], "cuda", 1).is_err());
+        assert!(request("wrong", &[], "metal", 1).is_err());
+        assert!(request("large", &[], "cuda", 24577).is_err());
+        assert!(allocate("cpu", 8, &[], &[], None).is_ok());
     }
 }
