@@ -44,15 +44,6 @@ pub fn run_discussion(args: Args) -> Result<RunOutcome, AppError> {
     run_inner(args, None, &mut RunGuard::default(), true)
 }
 
-fn new_managed_store(
-    session: &SessionId,
-    config: &Path,
-    cwd: &Path,
-) -> Result<SessionStore, AppError> {
-    SessionStore::open_version(session, config, Some(cwd), false, jsonl::new_version())
-        .map_err(session_error)
-}
-
 fn run_inner(
     mut args: Args,
     profiler: Option<crate::memory_profile::Profiler>,
@@ -74,15 +65,11 @@ fn run_inner(
     )?;
     guard.session = existing;
     if crate::ui::managed::active() {
-        let existing = guard.session.is_some();
-        crate::ui::managed::validate_presence(existing)?;
-        if !existing {
-            guard.session = Some(new_managed_store(&session_id, config_home.as_path(), &cwd)?);
-        }
-        args.ui_pinned_profile = Some(crate::ui::managed::validate(
-            guard.session.as_ref().expect("locked"),
-            existing,
+        args.ui_pinned_profile = Some(pin_managed_session(
+            guard,
+            &session_id,
             config_home.as_path(),
+            &cwd,
         )?);
     }
     let cache_output = open_cache_output(&args, &config_home)?;
@@ -142,6 +129,34 @@ fn run_inner(
         agent,
         telemetry_output,
     })
+}
+
+/// Pin the profile under the same exclusive lock used for reservation.
+fn pin_managed_session(
+    guard: &mut RunGuard,
+    session_id: &SessionId,
+    config_home: &Path,
+    cwd: &Path,
+) -> Result<Profile, AppError> {
+    let existing = guard.session.is_some();
+    crate::ui::managed::validate_presence(existing)?;
+    if !existing {
+        guard.session = Some(
+            SessionStore::open_version(
+                session_id,
+                config_home,
+                Some(cwd),
+                false,
+                jsonl::new_version(),
+            )
+            .map_err(session_error)?,
+        );
+    }
+    crate::ui::managed::validate(
+        guard.session.as_ref().expect("locked"),
+        existing,
+        config_home,
+    )
 }
 
 struct RunRequest<'a> {
