@@ -153,8 +153,14 @@ impl ManagedHooks {
         (self.validate_presence)(existing)?;
         if !existing {
             guard.session = Some(
-                SessionStore::open_in(session_id, config_home, Some(cwd), false)
-                    .map_err(session_error)?,
+                SessionStore::open_version(
+                    session_id,
+                    config_home,
+                    Some(cwd),
+                    false,
+                    jsonl::new_version(),
+                )
+                .map_err(session_error)?,
             );
         }
         (self.validate)(

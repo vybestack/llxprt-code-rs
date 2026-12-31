@@ -1,8 +1,8 @@
-//! The only waiting state is a single submitted discussion per session. A
-//! claim is also our conservative dispatch barrier: even a crash during the
-//! capability probe cannot cause an automatic second attempt.
+//! Durable per-session chains. Only a verified predecessor supplies a new cursor.
 use super::*;
+use std::time::{Duration, Instant, SystemTime};
 use storage::Directory;
+mod controls;
 mod owner;
 mod worker;
 
@@ -20,8 +20,15 @@ struct Spec {
     dest: Destination,
     prompt: String,
     wall_ms: u64,
+    #[serde(default)] // R3 only recorded the execution cap.
+    expires: Option<SystemTime>,
     head: Value,
     history: Value,
+}
+// R3 authenticated the logical head but not the native generation file.
+// Never fill in missing identity from whatever now occupies the path.
+fn pinned_file(head: &Value) -> bool {
+    matches!(head["file"].as_array().map(Vec::as_slice), Some([dev, ino]) if dev.is_u64() && ino.is_u64())
 }
 struct Job {
     id: String,
@@ -32,21 +39,33 @@ struct Job {
 }
 
 impl Context<'_> {
-    pub(super) fn submit(
-        &self,
-        project: String,
-        session: String,
-        prompt: String,
-        wall_ms: u64,
-    ) -> Result<Value> {
-        self.db.execute_batch(include_str!("runtime/schema.sql"))?;
-        let dest = self.destination(&project, &session)?;
-        if self
+    fn check_queue(&self, session: &str, prompt: &str, predecessor: Option<&str>) -> Result<()> {
+        let tail: Option<String> = self
             .db
-            .prepare("SELECT 1 FROM run WHERE session=? AND state IN ('queued','running')")?
-            .exists([&session])?
-        {
-            return Err(Error::Active);
+            .query_row(
+                // A client may reconnect only after the last attempt failed. Allow
+                // linking that tail explicitly; eligibility still requires resume.
+                "SELECT id FROM (SELECT id,state FROM run WHERE session=?1
+                 ORDER BY rowid DESC LIMIT 1) WHERE (?2 AND state!='succeeded') OR EXISTS
+                 (SELECT 1 FROM run WHERE session=?1 AND state IN ('queued','running'))",
+                params![session, predecessor.is_some()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if predecessor != tail.as_deref() {
+            return Err(if predecessor.is_some() {
+                Error::Stale
+            } else {
+                Error::Active
+            });
+        }
+        let (waiting, size): (usize, usize) = self.db.query_one(
+            "SELECT count(*),coalesce(sum(bytes),0) FROM run WHERE session=? AND state='queued'",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if waiting >= 8 || size + prompt.len() > 2 * 1024 * 1024 {
+            return Err(Error::Capacity);
         }
         let (count, bytes): (usize, usize) = self.db.query_one(
             "SELECT count(*),coalesce(sum(bytes),0) FROM run WHERE state='queued'",
@@ -56,6 +75,19 @@ impl Context<'_> {
         if count >= 32 || bytes + prompt.len() > 8 * 1024 * 1024 {
             return Err(Error::Capacity);
         }
+        Ok(())
+    }
+    pub(super) fn submit(
+        &self,
+        project: String,
+        session: String,
+        prompt: String,
+        wall_ms: u64,
+        predecessor: Option<String>,
+    ) -> Result<Value> {
+        self.extend_runtime()?;
+        let dest = self.destination(&project, &session)?;
+        self.check_queue(&session, &prompt, predecessor.as_deref())?;
         // Only a previous verified managed completion supplies a parent. Never
         // silently adopt an unrelated journal just because its session ID matches.
         let previous=self.db.query_row(
@@ -63,7 +95,13 @@ impl Context<'_> {
             [&session],|r|r.get::<_,String>(0),
         ).optional()?;
         let prior = match previous {
-            Some(id) => self.observe(&id, None)?["snapshot"].clone(),
+            Some(id) => {
+                let snapshot = self.observe(&id, None)?["snapshot"].clone();
+                if !pinned_file(&snapshot["head"]) {
+                    return Err(Error::UnverifiedCursor);
+                }
+                snapshot
+            }
             None => Value::Null,
         };
         let id = fresh("run")?;
@@ -73,6 +111,7 @@ impl Context<'_> {
             dest,
             prompt,
             wall_ms,
+            expires: Some(SystemTime::now() + Duration::from_millis(wall_ms)),
             head: prior["head"].clone(),
             history: prior["history"].clone(),
         };
@@ -90,7 +129,13 @@ impl Context<'_> {
                 )?
             ],
         )?;
-        Ok(json!({"run":id,"session":spec.session,"project":spec.project,"state":"queued"}))
+        self.db.execute(
+            "INSERT INTO queue(run,parent) VALUES(?,?)",
+            params![id, predecessor],
+        )?;
+        Ok(
+            json!({"predecessor":predecessor,"run":id,"session":spec.session,"project":spec.project,"state":"queued"}),
+        )
     }
     pub(super) fn observe(&self, id: &str, after: Option<u64>) -> Result<Value> {
         if !self.db.table_exists(None, "run")? {
@@ -107,6 +152,9 @@ impl Context<'_> {
             .ok_or(Error::Missing)?;
         let snapshot: Value = self.vault.open(&format!("snapshot:1:{id}:{seq}"), &data)?;
         let mut view = json!({"run":id,"session":session,"state":state,"epoch":epoch,"seq":seq,"snapshot":snapshot});
+        if self.db.table_exists(None, "queue")? {
+            self.decorate(id, &mut view)?;
+        }
         if let Some(after) = after {
             if after > seq {
                 return Err(Error::Invalid);
@@ -200,7 +248,7 @@ impl Context<'_> {
         }
         let mut stmt = self.db.prepare(
             "SELECT r.id,r.spec FROM run r JOIN member m ON r.session=m.id
-             WHERE state='queued' ORDER BY m.project<=?,m.project,r.rowid LIMIT 1",
+             WHERE r.id IN eligible ORDER BY m.project<=?,m.project,r.rowid LIMIT 1",
         )?;
         let Some((id, data)) = stmt
             .query_row([last], |r| {
@@ -210,8 +258,33 @@ impl Context<'_> {
         else {
             return Ok(None);
         };
-        let spec: Spec = self.vault.open(&format!("spec:1:{id}"), &data)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(spec.wall_ms);
+        let mut spec: Spec = self.vault.open(&format!("spec:1:{id}"), &data)?;
+        if let Some(parent) = self
+            .db
+            .query_row(
+                "SELECT parent FROM queue WHERE run=? AND resumed=0",
+                [&id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        {
+            let v = self.observe(&parent, None)?;
+            if v["state"] != "succeeded" || v["session"] != spec.session {
+                return Err(Error::Protected);
+            }
+            spec.head = v["snapshot"]["head"].clone();
+            spec.history = v["snapshot"]["history"].clone();
+        }
+        // Waiting and explicit resume never replenish a frozen budget. Cap
+        // the monotonic execution timer even if the wall clock moved back.
+        let cap = Duration::from_millis(spec.wall_ms);
+        let remaining = spec.expires.map_or(cap, |end| {
+            end.duration_since(SystemTime::now())
+                .unwrap_or_default()
+                .min(cap)
+        });
+        let deadline = Instant::now() + remaining;
         let claimed = self.db.execute(
             "UPDATE run SET state='running',epoch=? WHERE id=? AND session=?
              AND state='queued' AND ?=(SELECT epoch FROM runtime)",
@@ -227,6 +300,15 @@ impl Context<'_> {
             config_identity: (self.config.dev, self.config.ino),
             spec,
         };
+        // An R3 continuation can also be queued at upgrade, bypassing submit.
+        if !job.spec.head.is_null() && !pinned_file(&job.spec.head) {
+            self.finish(&job, "failed", json!({"reason":"unverified_cursor"}))?;
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            self.finish(&job, "failed", json!({"reason":"deadline"}))?;
+            return Ok(None);
+        }
         if self
             .destination(&job.spec.project, &job.spec.session)
             .as_ref()
@@ -236,7 +318,7 @@ impl Context<'_> {
             self.finish(&job, "failed", json!({"reason":"binding_changed"}))?;
             return Ok(None);
         }
-        let event = json!({"kind":"dispatch"});
+        let event = json!({"kind":"claim"});
         self.publish(
             &job.id,
             epoch,
@@ -247,6 +329,7 @@ impl Context<'_> {
         Ok(Some(job))
     }
     fn finish(&self, job: &Job, state: &str, snapshot: Value) -> Result<()> {
+        self.settle_controls(&job.id)?;
         self.publish(
             &job.id,
             job.epoch,
@@ -258,6 +341,28 @@ impl Context<'_> {
 }
 
 impl Catalog {
+    // Fail the entire owner closed on loss of critical storage. In particular,
+    // a transient outage must not let another scoped worker continue to run
+    // while the admission thread returns and waits for it to join.
+    fn owner_update<T>(&self, f: impl FnOnce(&Context<'_>) -> Result<T>) -> Result<T> {
+        use std::sync::atomic::Ordering;
+        if self.owner_fault.load(Ordering::Acquire) {
+            return Err(Error::Unavailable);
+        }
+        let result = self.update(|c| {
+            if self.owner_fault.load(Ordering::Acquire) {
+                return Err(Error::Unavailable);
+            }
+            f(c)
+        });
+        if matches!(
+            result,
+            Err(Error::Unavailable | Error::Protected | Error::Identity | Error::Format)
+        ) {
+            self.owner_fault.store(true, Ordering::Release);
+        }
+        result
+    }
     // Scheduling changes are not membership edits. Keep the catalog revision
     // stable while authenticating the scheduling index with the same header.
     fn update<T>(&self, f: impl FnOnce(&Context<'_>) -> Result<T>) -> Result<T> {
@@ -267,26 +372,11 @@ impl Catalog {
             identity,
         } = Store::open(&self.home, &self.config, false)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (rev, state): (u64, Vec<u8>) =
-            tx.query_one("SELECT rev,state FROM catalog", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        let aad = storage::header(&tx, rev)?;
-        let (saved, profiles, digest): (Identity, Inventory, [u8; 32]) =
-            vault.open(&aad, &state)?;
-        if saved != identity || digest != storage::snapshot(&tx)? {
-            return Err(Error::Protected);
-        }
-        let ctx = Context {
-            db: &tx,
-            vault: &vault,
-            rev,
-            profiles,
-            config: &identity.config,
-        };
+        let (ctx, digest) = Self::verified_context(&tx, &vault, &identity, true)?;
         let result = f(&ctx)?;
         let next = storage::snapshot(&tx)?;
         if next != digest {
+            let aad = storage::header(&tx, ctx.rev)?;
             tx.execute(
                 "UPDATE catalog SET state=?",
                 [vault.seal(&aad, &(&identity, ctx.profiles, next))?],
@@ -295,4 +385,36 @@ impl Catalog {
         tx.commit()?;
         Ok(result)
     }
+}
+
+#[test]
+fn r4_unverified_r3_cursor_refused_before_admission() -> Result<()> {
+    let tmp = tempfile::tempdir_in(".")?;
+    let home = tmp.path().canonicalize()?;
+    let catalog = Catalog::fixture(home.clone());
+    let request = |v: Value| catalog.transaction(Request::parse(&serde_json::to_vec(&v)?)?);
+    request(
+        json!({"v":1,"op":"profiles.set","expected_rev":0,"key":"profiles","profiles":{"trial":"1"}}),
+    )?;
+    let p = request(
+        json!({"v":1,"op":"project.create","key":"create","workspace":home,"name":"legacy","profile":"trial"}),
+    )?;
+    let mut q = json!({"v":1,"op":"session.submit","key":"first","session":p["session"],"project":p["project"],"prompt":"first","tools":"none"});
+    let run = request(q.clone())?;
+    // Seal the R3 success shape without manufacturing a generation file pin.
+    let head =
+        json!({"generation":0,"identity":vec![1;32],"journal":"journal","next_branch":2,"tip":1});
+    catalog.update(|c| {
+        let job = c.claim(c.epoch()?, "")?.unwrap();
+        let snapshot = json!({
+            "head":head,"history":{"gap":true},"branch":"b1","turn":1,
+            "attempt":1,"summary":"ok","truncated":false
+        });
+        c.finish(&job, "succeeded", snapshot)
+    })?;
+    q["key"] = json!("next");
+    assert!(matches!(request(q), Err(Error::UnverifiedCursor)));
+    let view = request(json!({"v":1,"op":"run.get","run":run["run"]}))?;
+    assert_eq!(view["snapshot"]["head"], head);
+    Ok(())
 }

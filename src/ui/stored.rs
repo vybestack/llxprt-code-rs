@@ -74,6 +74,16 @@ pub(super) fn sessions_get(req: Request) -> (UiReply, i32) {
             2,
         );
     };
+    if req
+        .data
+        .as_ref()
+        .is_some_and(|v| v["managed_evidence"] == 1)
+    {
+        return match managed::evidence(&req, &session, &root) {
+            Some(data) => ok(req.id, data),
+            None => err(req.id, "unverified", "journal unavailable".into(), false, 4),
+        };
+    }
     match crate::session::sessions_list::get_session(&session, &root) {
         Ok(Some(mut summary)) => match workspace::activity(&root, &summary.id) {
             Ok(activity) => {

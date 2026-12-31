@@ -50,6 +50,34 @@ pub(super) fn fresh(prefix: &str) -> Result<String> {
     Ok(format!("{prefix}-{:032x}", u128::from_le_bytes(bytes)))
 }
 impl Command {
+    fn valid_runtime(&self) -> bool {
+        match self {
+            Submit {
+                tools,
+                prompt,
+                wall_ms,
+                predecessor,
+                project,
+                session,
+            } => {
+                identifier(project)
+                    && predecessor.as_deref().is_none_or(identifier)
+                    && identifier(session)
+                    && tools == "none"
+                    && !prompt.trim().is_empty()
+                    && prompt.len() <= 512 * 1024
+                    && (1..=900000).contains(&wall_ms.unwrap_or(900000))
+            }
+            Nudge { run, epoch, text } => {
+                identifier(run) && *epoch > 0 && !text.trim().is_empty() && text.len() <= 8192
+            }
+            Cancel { run, .. } => identifier(run),
+            Resume { run, predecessor } => identifier(run) && identifier(predecessor),
+            Run { run, control } => identifier(run) && control.as_deref().is_none_or(identifier),
+            Events { run, .. } => identifier(run),
+            _ => true,
+        }
+    }
     pub(super) fn validate(&self) -> Result<()> {
         let refs = |names: &[&Option<String>]| names.iter().all(|s| s.as_deref().is_none_or(alias));
         let label =
@@ -59,21 +87,6 @@ impl Command {
                 && search.as_ref().is_none_or(|s| s.len() <= 256)
         };
         let valid = match self {
-            Submit {
-                tools,
-                prompt,
-                wall_ms,
-                project,
-                session,
-            } => {
-                identifier(project)
-                    && identifier(session)
-                    && tools == "none"
-                    && !prompt.trim().is_empty()
-                    && prompt.len() <= 512 * 1024
-                    && (1..=900000).contains(&wall_ms.unwrap_or(900000))
-            }
-            Run { run } | Events { run, .. } => identifier(run),
             Create {
                 name,
                 session,
@@ -102,7 +115,7 @@ impl Command {
                 profiles.len() <= 512 && profiles.iter().all(|(k, v)| alias(k) && reference(v))
             }
             Projects { limit, search, .. } | Sessions { limit, search, .. } => page(*limit, search),
-            _ => true,
+            _ => self.valid_runtime(),
         };
         if !valid {
             return Err(Error::Invalid);
@@ -329,10 +342,29 @@ impl Context<'_> {
                 session,
                 prompt,
                 wall_ms,
+                predecessor,
                 ..
-            } => self.submit(project, session, prompt, wall_ms.unwrap_or(900000)),
-            Run { run } => self.observe(&run, None),
+            } => self.submit(
+                project,
+                session,
+                prompt,
+                wall_ms.unwrap_or(900000),
+                predecessor,
+            ),
+            Nudge { run, epoch, text } => self.control(&run, epoch, Some(text)),
+            Cancel { run, epoch } => self.control(&run, epoch, None),
+            Resume { run, predecessor } => self.resume(&run, &predecessor),
+            Run {
+                run,
+                control: Some(id),
+            } => self.draft(&run, &id),
+            Run { run, control: None } => self.observe(&run, None),
             Events { run, after_seq } => self.observe(&run, Some(after_seq.unwrap_or(0))),
+            catalog => self.apply_catalog(catalog),
+        }
+    }
+    fn apply_catalog(&mut self, cmd: Command) -> Result<Value> {
+        match cmd {
             Create {
                 name,
                 workspace,
@@ -397,6 +429,11 @@ impl Context<'_> {
                     .collect();
                 Ok(json!({}))
             }
+            member => self.apply_member(member),
+        }
+    }
+    fn apply_member(&mut self, cmd: Command) -> Result<Value> {
+        match cmd {
             Register {
                 project,
                 name,
@@ -456,6 +493,7 @@ impl Context<'_> {
                 )?;
                 Ok(json!({"project":project,"session":session}))
             }
+            _ => Err(Error::Invalid),
         }
     }
 }

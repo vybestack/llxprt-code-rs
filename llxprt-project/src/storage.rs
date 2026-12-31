@@ -181,6 +181,9 @@ pub(crate) fn snapshot(db: &Connection) -> Result<[u8; 32]> {
     if db.table_exists(None, "run")? {
         queries.extend(["SELECT CAST(epoch AS TEXT) FROM runtime", "SELECT id,session,state,CAST(epoch AS TEXT),CAST(bytes AS TEXT),CAST(seq AS TEXT),spec FROM run ORDER BY id"]);
     }
+    if db.table_exists(None, "queue")? {
+        queries.push("SELECT run,coalesce(parent,''),CAST(resumed AS TEXT),CAST(cancel AS TEXT),controls FROM queue ORDER BY run");
+    }
     for (table, sql) in queries.iter().enumerate() {
         let mut stmt = db.prepare(sql)?;
         let columns = stmt.column_count();

@@ -24,6 +24,7 @@ pub enum Error {
     Coordinator,
     Protected,
     Identity,
+    UnverifiedCursor,
     Format,
     Unavailable,
 }
@@ -39,6 +40,7 @@ impl Error {
             Self::Missing => (2, "not_found"),
             Self::Membership => (2, "membership_conflict"),
             Self::Coordinator => (2, "coordinator_required"),
+            Self::UnverifiedCursor => (4, "unverified_cursor"),
             Self::Identity => (4, "identity_mismatch"),
             Self::Format => (4, "unsupported_format"),
             Self::Protected => (4, "protected_state"),
@@ -84,9 +86,24 @@ pub enum Command {
         prompt: String,
         tools: String,
         wall_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        predecessor: Option<String>,
     },
+    #[serde(rename = "run.nudge")]
+    Nudge {
+        run: String,
+        epoch: u64,
+        text: String,
+    },
+    #[serde(rename = "run.cancel")]
+    Cancel { run: String, epoch: u64 },
+    #[serde(rename = "queue.resume")]
+    Resume { run: String, predecessor: String },
     #[serde(rename = "run.get")]
-    Run { run: String },
+    Run {
+        run: String,
+        control: Option<String>,
+    },
     #[serde(rename = "run.events")]
     Events { run: String, after_seq: Option<u64> },
     #[serde(rename = "project.create")]
@@ -184,6 +201,35 @@ pub struct Request {
     pub expected_rev: Option<u64>,
 }
 impl Request {
+    fn validate(&self) -> Result<bool> {
+        let query = matches!(
+            &self.command,
+            Run { .. }
+                | Events { .. }
+                | Projects { .. }
+                | Get { .. }
+                | Sessions { .. }
+                | Session { .. }
+        );
+        if query != self.key.is_none()
+            || self.key.as_ref().is_some_and(|s| !reference(s))
+            || (!query
+                && !matches!(
+                    &self.command,
+                    Create { .. }
+                        | Register { .. }
+                        | Submit { .. }
+                        | Nudge { .. }
+                        | Cancel { .. }
+                        | Resume { .. }
+                )
+                && self.expected_rev.is_none())
+        {
+            return Err(Error::Invalid);
+        }
+        self.command.validate()?;
+        Ok(query)
+    }
     pub fn parse(input: &[u8]) -> Result<Self> {
         if input.len() > 1048576 {
             return Err(Error::Invalid);
@@ -219,6 +265,7 @@ impl Request {
 }
 
 pub struct Catalog {
+    owner_fault: std::sync::atomic::AtomicBool,
     home: PathBuf,
     config: PathBuf,
     #[cfg(any(debug_assertions, feature = "fixtures"))]
@@ -254,6 +301,7 @@ impl Catalog {
             return Err(Error::Identity);
         }
         Ok(Self {
+            owner_fault: Default::default(),
             home,
             config,
             #[cfg(any(debug_assertions, feature = "fixtures"))]
@@ -263,6 +311,7 @@ impl Catalog {
     #[cfg(any(debug_assertions, feature = "fixtures"))]
     pub fn fixture(home: PathBuf) -> Self {
         Self {
+            owner_fault: Default::default(),
             config: home.clone(),
             fixture: true,
             home,
@@ -272,30 +321,42 @@ impl Catalog {
     pub fn fixture_cli(home: PathBuf) -> Result<Self> {
         Self::configured(home, true)
     }
+    fn verified_context<'a>(
+        tx: &'a Connection,
+        vault: &'a storage::Vault,
+        identity: &'a Identity,
+        verify_schedule: bool,
+    ) -> Result<(Context<'a>, [u8; 32])> {
+        let (rev, state): (u64, Vec<u8>) =
+            tx.query_one("SELECT rev,state FROM catalog", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let (saved, profiles, snapshot): (Identity, Inventory, [u8; 32]) =
+            vault.open(&storage::header(tx, rev)?, &state)?;
+        if &saved != identity {
+            return Err(Error::Identity);
+        }
+        if verify_schedule && snapshot != storage::snapshot(tx)? {
+            return Err(Error::Protected);
+        }
+        Ok((
+            Context {
+                db: tx,
+                vault,
+                profiles,
+                config: &identity.config,
+                rev,
+            },
+            snapshot,
+        ))
+    }
     fn transaction(&self, request: Request) -> Result<Value> {
+        let query = request.validate()?;
         let Request {
             command,
             key,
             expected_rev,
         } = request;
-        let query = matches!(
-            command,
-            Run { .. }
-                | Events { .. }
-                | Projects { .. }
-                | Get { .. }
-                | Sessions { .. }
-                | Session { .. }
-        );
-        if query != key.is_none()
-            || key.as_ref().is_some_and(|s| !reference(s))
-            || (!query
-                && !matches!(command, Create { .. } | Register { .. } | Submit { .. })
-                && expected_rev.is_none())
-        {
-            return Err(Error::Invalid);
-        }
-        command.validate()?;
         let Store {
             mut conn,
             vault,
@@ -310,27 +371,9 @@ impl Catalog {
         } else {
             TransactionBehavior::Immediate
         })?;
-        let (rev, state): (u64, Vec<u8>) =
-            tx.query_one("SELECT rev,state FROM catalog", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        let (saved, profiles, snapshot): (Identity, Inventory, [u8; 32]) =
-            vault.open(&storage::header(&tx, rev)?, &state)?;
-        if saved != identity {
-            return Err(Error::Identity);
-        }
-        if (!query || matches!(command, Run { .. } | Events { .. }))
-            && snapshot != storage::snapshot(&tx)?
-        {
-            return Err(Error::Protected);
-        }
-        let mut ctx = Context {
-            db: &tx,
-            vault: &vault,
-            profiles,
-            config: &identity.config,
-            rev,
-        };
+        let verify_schedule = !query || matches!(command, Run { .. } | Events { .. });
+        let (mut ctx, _) = Self::verified_context(&tx, &vault, &identity, verify_schedule)?;
+        let rev = ctx.rev;
         let mut receipt = None;
         if let Some(key) = key {
             // One host caller scope per account. Keep both user keys and request hashes out of SQL.
