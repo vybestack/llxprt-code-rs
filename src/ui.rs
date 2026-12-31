@@ -171,18 +171,7 @@ pub fn dispatch(req: Request) -> (UiReply, i32) {
             2,
         ),
         "turn.run" => run_turn(req),
-        "sessions.resolve" => {
-            if let Err(e) = check_scope(&req) {
-                return *e;
-            }
-            match session_names::resolve(
-                req.session.as_deref().unwrap_or_default(),
-                req.cwd.as_deref(),
-            ) {
-                Ok(id) => ok(req.id, serde_json::json!({"id":id})),
-                Err(message) => err(req.id, "session", message, false, 2),
-            }
-        }
+        "sessions.resolve" => resolve_session(req),
         "sessions.list" => sessions_list(req),
         "sessions.get" => sessions_get(req),
         "history.page" => history_page(req),
@@ -208,6 +197,19 @@ pub fn dispatch(req: Request) -> (UiReply, i32) {
             false,
             2,
         ),
+    }
+}
+
+fn resolve_session(req: Request) -> (UiReply, i32) {
+    if let Err(e) = check_scope(&req) {
+        return *e;
+    }
+    match session_names::resolve(
+        req.session.as_deref().unwrap_or_default(),
+        req.cwd.as_deref(),
+    ) {
+        Ok(id) => ok(req.id, serde_json::json!({"id":id})),
+        Err(message) => err(req.id, "session", message, false, 2),
     }
 }
 
