@@ -4,6 +4,19 @@ use crate::agent::container;
 use crate::session::ReservedRequest;
 use std::path::{Path, PathBuf};
 
+/// Installed only by a one-turn managed worker, before entering the CLI.
+pub(crate) struct ManagedHooks {
+    pub validate_presence: fn(bool) -> Result<(), AppError>,
+    pub validate: fn(&SessionStore, bool, &Path) -> Result<Profile, AppError>,
+    pub started: fn(&SessionStore, &ReservedRequest) -> Result<(), AppError>,
+    pub completed: fn(&SessionStore) -> Result<(), AppError>,
+}
+static MANAGED: std::sync::OnceLock<ManagedHooks> = std::sync::OnceLock::new();
+
+pub(crate) fn install_managed(hooks: ManagedHooks) {
+    assert!(MANAGED.set(hooks).is_ok());
+}
+
 /// Maps a digest-size-floor failure to its CLI boundary error (issue 125): a tightening
 /// refusal is a digest-size-floor configuration error carrying the actionable message;
 /// a recovery or publication failure keeps the code/path the matching failure at this
@@ -64,13 +77,9 @@ fn run_inner(
         args.container.as_deref(),
     )?;
     guard.session = existing;
-    if crate::ui::managed::active() {
-        args.ui_pinned_profile = Some(pin_managed_session(
-            guard,
-            &session_id,
-            config_home.as_path(),
-            &cwd,
-        )?);
+    if let Some(hooks) = MANAGED.get() {
+        args.ui_pinned_profile =
+            Some(hooks.pin_session(guard, &session_id, config_home.as_path(), &cwd)?);
     }
     let cache_output = open_cache_output(&args, &config_home)?;
     let telemetry_output = open_telemetry_output(&args, &config_home)?;
@@ -131,26 +140,29 @@ fn run_inner(
     })
 }
 
-/// Pin the profile under the same exclusive lock used for reservation.
-fn pin_managed_session(
-    guard: &mut RunGuard,
-    session_id: &SessionId,
-    config_home: &Path,
-    cwd: &Path,
-) -> Result<Profile, AppError> {
-    let existing = guard.session.is_some();
-    crate::ui::managed::validate_presence(existing)?;
-    if !existing {
-        guard.session = Some(
-            SessionStore::open_in(session_id, config_home, Some(cwd), false)
-                .map_err(session_error)?,
-        );
+impl ManagedHooks {
+    /// Pin the profile under the same exclusive lock used for reservation.
+    fn pin_session(
+        &self,
+        guard: &mut RunGuard,
+        session_id: &SessionId,
+        config_home: &Path,
+        cwd: &Path,
+    ) -> Result<Profile, AppError> {
+        let existing = guard.session.is_some();
+        (self.validate_presence)(existing)?;
+        if !existing {
+            guard.session = Some(
+                SessionStore::open_in(session_id, config_home, Some(cwd), false)
+                    .map_err(session_error)?,
+            );
+        }
+        (self.validate)(
+            guard.session.as_ref().expect("locked"),
+            existing,
+            config_home,
+        )
     }
-    crate::ui::managed::validate(
-        guard.session.as_ref().expect("locked"),
-        existing,
-        config_home,
-    )
 }
 
 struct RunRequest<'a> {
@@ -255,10 +267,14 @@ fn run_request(request: RunRequest<'_>) -> Result<RunOutcome, AppError> {
         let log = store.log().map_err(session_error)?;
         jsonl::start(log.version(), !reserved.replay && log.accepts_nudges());
     }
-    crate::ui::managed::started(store, &reserved)?;
+    if let Some(hooks) = MANAGED.get() {
+        (hooks.started)(store, &reserved)?;
+    }
     let result = agent.run(store, &reserved).map_err(agent_error);
     let run = publish_telemetry(telemetry_output, result)?;
-    crate::ui::managed::completed(store)?;
+    if let Some(hooks) = MANAGED.get() {
+        (hooks.completed)(store)?;
+    }
     Ok(RunOutcome {
         session: session_id,
         session_dir: store.session_root().to_path_buf(),
@@ -321,7 +337,7 @@ fn resolve_session_id(args: &Args) -> Result<SessionId, AppError> {
 }
 
 pub(super) fn session_error(e: crate::session::StoreError) -> AppError {
-    if matches!(e, crate::session::StoreError::Busy) && crate::ui::managed::active() {
+    if matches!(e, crate::session::StoreError::Busy) && MANAGED.get().is_some() {
         return AppError::new(Code::Session, "external_busy", "session busy");
     }
     AppError::new(Code::Session, "session-store", e.to_string())

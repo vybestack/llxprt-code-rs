@@ -38,13 +38,10 @@ struct Owner {
 static OWNER: OnceLock<Owner> = OnceLock::new();
 static HEAD: OnceLock<Value> = OnceLock::new();
 static CANCEL: AtomicBool = AtomicBool::new(false);
-pub(crate) fn active() -> bool {
-    OWNER.get().is_some()
-}
-pub(crate) fn cancelled() -> bool {
+fn cancelled() -> bool {
     CANCEL.load(Ordering::Acquire)
 }
-pub(crate) fn validate_presence(existing: bool) -> Result<(), AppError> {
+fn validate_presence(existing: bool) -> Result<(), AppError> {
     let grant = &OWNER.get().ok_or_else(reject)?.grant;
     if existing == grant.expected_head.is_null() || cancelled() {
         return Err(reject());
@@ -94,7 +91,7 @@ fn recent(r: &Request, reply: &UiReply) -> Option<Value> {
     (value.to_string().len() <= 16384).then_some(value)
 }
 /// Called before configuring or reserving a turn, while holding the native lock.
-pub(crate) fn validate(
+fn validate(
     store: &SessionStore,
     existing: bool,
     config: &Path,
@@ -123,8 +120,8 @@ pub(crate) fn validate(
     )
     .map_err(|_| reject())
 }
-pub(crate) fn started(store: &SessionStore, r: &ReservedRequest) -> Result<(), AppError> {
-    let Some(o) = OWNER.get() else { return Ok(()) };
+fn started(store: &SessionStore, r: &ReservedRequest) -> Result<(), AppError> {
+    let o = OWNER.get().ok_or_else(reject)?;
     if cancelled() || r.replay || r.retry {
         return Err(reject());
     }
@@ -134,11 +131,8 @@ pub(crate) fn started(store: &SessionStore, r: &ReservedRequest) -> Result<(), A
         .and_then(|_| out.flush())
         .map_err(|_| reject())
 }
-pub(crate) fn completed(store: &SessionStore) -> Result<(), AppError> {
-    if active() {
-        HEAD.set(head(store)?).map_err(|_| reject())?;
-    }
-    Ok(())
+fn completed(store: &SessionStore) -> Result<(), AppError> {
+    HEAD.set(head(store)?).map_err(|_| reject())
 }
 fn prepare(line: &[u8]) -> Option<Owner> {
     let mut r = parse_request(line).ok()?;
@@ -189,6 +183,13 @@ pub fn run_managed() -> ! {
         std::process::exit(2)
     };
     let owner = OWNER.get_or_init(|| owner);
+    crate::jsonl::install_owner_cancel(&CANCEL);
+    cli::run::install_managed(cli::run::ManagedHooks {
+        validate_presence,
+        validate,
+        started,
+        completed,
+    });
     // The deadline and EOF watchdogs also cover blocking setup and provider calls.
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(owner.grant.limits.wall_ms));
