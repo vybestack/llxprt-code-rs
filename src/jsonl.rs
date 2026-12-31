@@ -1,6 +1,5 @@
 //! Standalone, one process / one turn. Only the binary installs a stream.
 //! The reader owns framing and admission; only the turn writer touches the store.
-use super::{AppError, Code};
 use crate::session::{log_file::nudge::Input, NUDGE_STORE_VERSION, STORE_VERSION};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -135,30 +134,20 @@ pub fn finish(value: Value) {
         println!("{value}");
     }
 }
-pub(super) fn prompt(subcommand: bool) -> Result<String, AppError> {
+pub(super) fn prompt(subcommand: bool) -> Result<String, &'static str> {
     let s = STREAM.get_or_init(Stream::default);
     if subcommand {
-        return Err(AppError::new(
-            Code::Usage,
-            "jsonl",
-            "cannot combine with subcommands",
-        ));
+        return Err("cannot combine with subcommands");
     }
     let mut reader = Reader::default();
     let line = reader
         .next(1024 * 1024, &s.stop)
-        .map_err(|_| AppError::new(Code::Usage, "jsonl", "stdin read failed"))?
+        .map_err(|_| "stdin read failed")?
         .unwrap_or_default();
     let prompt = object::<First>(&line)
         .map(|f| f.prompt)
         .filter(|p| !p.trim().is_empty() && p.len() <= 512 * 1024)
-        .ok_or_else(|| {
-            AppError::new(
-                Code::Usage,
-                "jsonl",
-                "expected one bounded LF-terminated prompt object",
-            )
-        })?;
+        .ok_or("expected one bounded LF-terminated prompt object")?;
     *s.reader.lock().unwrap() = Some(reader);
     Ok(prompt)
 }

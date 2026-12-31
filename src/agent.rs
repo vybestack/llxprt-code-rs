@@ -478,18 +478,18 @@ impl Turn<'_> {
         });
         let active = self.active(store, reserved);
         let (store, reserved) = active.pair();
-        crate::cli::jsonl::stop();
-        if crate::cli::jsonl::cancelled() {
+        crate::jsonl::stop();
+        if crate::jsonl::cancelled() {
             result = Err(AgentError::new(
                 crate::envelope::Code::Turn,
                 "cancelled",
                 "turn cancelled",
             ));
         }
-        let late = crate::cli::jsonl::take();
+        let late = crate::jsonl::take();
         if !late.is_empty() {
             match record_inputs(store, reserved, &late, None) {
-                Ok(()) => crate::cli::jsonl::late(&late),
+                Ok(()) => crate::jsonl::late(&late),
                 Err(e) => result = Err(e),
             }
         }
@@ -692,7 +692,7 @@ impl Turn<'_> {
                     .max_tool_calls
                     .is_none_or(|limit| attempt.usage.total_calls < limit)
             {
-                let inputs = crate::cli::jsonl::take();
+                let inputs = crate::jsonl::take();
                 if !inputs.is_empty() {
                     let messages: Vec<_> = inputs.iter().map(|i| i.message()).collect();
                     for m in &messages {
@@ -703,10 +703,10 @@ impl Turn<'_> {
                             attempt.requests.pop_pending();
                         }
                         record_inputs(store, reserved, &inputs, None)?;
-                        crate::cli::jsonl::late(&inputs);
+                        crate::jsonl::late(&inputs);
                     } else {
                         record_inputs(store, reserved, &inputs, Some(&messages))?;
-                        crate::cli::jsonl::incorporated(&inputs);
+                        crate::jsonl::incorporated(&inputs);
                     }
                 }
             }
