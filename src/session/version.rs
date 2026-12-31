@@ -86,7 +86,7 @@ pub(crate) fn persisted_version(name: &str) -> Option<u32> {
     let mut header = [0; log_file::format::FILE_HEADER_SIZE];
     file.read_exact(&mut header).ok()?;
     match log_file::format::FileHeader::decode(header) {
-        Ok(h) if h.generation == generation => Some(STORE_VERSION),
+        Ok(h) if h.generation == generation => Some(h.version.into()),
         Err(LogError::Version(v)) => Some(v.into()),
         _ => None,
     }

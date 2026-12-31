@@ -132,9 +132,10 @@ impl<'a> Turn<'a> {
         reserved: &ReservedRequest,
         rounds: &[RoundRecord],
     ) -> Result<(), AgentError> {
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        if crate::jsonl::cancelled()
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
         {
             return Err(self.time_exhausted(store, reserved, rounds));
         }
@@ -147,6 +148,9 @@ impl<'a> Turn<'a> {
         reserved: &ReservedRequest,
         rounds: &[RoundRecord],
     ) -> AgentError {
+        if crate::jsonl::cancelled() {
+            return AgentError::new(crate::envelope::Code::Turn, "cancelled", "turn cancelled");
+        }
         self.dead_coded(
             store,
             reserved,
@@ -166,17 +170,22 @@ impl<'a> Turn<'a> {
         self.runtime
             .as_ref()
             .expect("turn runtime")
-            .block_on(async {
-                match self.deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
-                        .await
-                        .map_err(|_| RoundFailure::TurnTime),
-                    None => {
-                        tokio::time::sleep(delay).await;
-                        Ok(())
+            .block_on(crate::jsonl::interruptible(
+                async {
+                    match self.deadline {
+                        Some(deadline) => {
+                            tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
+                                .await
+                                .map_err(|_| RoundFailure::TurnTime)
+                        }
+                        None => {
+                            tokio::time::sleep(delay).await;
+                            Ok(())
+                        }
                     }
-                }
-            })
+                },
+                RoundFailure::TurnTime,
+            ))
     }
 
     pub(super) fn round_once(
@@ -263,33 +272,39 @@ impl<'a> Turn<'a> {
             .runtime
             .as_ref()
             .expect("the turn runtime outlives every provider round")
-            .block_on(async {
-                if self
-                    .deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                {
-                    return Err(RoundFailure::TurnTime);
-                }
-                if reattempt {
-                    self.retry_attempts.set(self.retry_attempts.get() + 1);
-                }
-                let request = collector.scope(async {
-                    match requests {
-                        SendView::Resident(history) => backend.request_shared(history, tools).await,
-                        SendView::Saved(feed) => {
-                            let feed: std::sync::Arc<dyn serdes_ai::models::history::RecordFeed> =
-                                (*feed).clone();
-                            backend.request_records(feed, tools).await
-                        }
+            .block_on(crate::jsonl::interruptible(
+                async {
+                    if self
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        return Err(RoundFailure::TurnTime);
                     }
-                });
-                match self.deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, request)
-                        .await
-                        .map_err(|_| RoundFailure::TurnTime),
-                    None => Ok(request.await),
-                }
-            })?
+                    if reattempt {
+                        self.retry_attempts.set(self.retry_attempts.get() + 1);
+                    }
+                    let request = collector.scope(async {
+                        match requests {
+                            SendView::Resident(history) => {
+                                backend.request_shared(history, tools).await
+                            }
+                            SendView::Saved(feed) => {
+                                let feed: std::sync::Arc<
+                                    dyn serdes_ai::models::history::RecordFeed,
+                                > = (*feed).clone();
+                                backend.request_records(feed, tools).await
+                            }
+                        }
+                    });
+                    match self.deadline {
+                        Some(deadline) => tokio::time::timeout_at(deadline, request)
+                            .await
+                            .map_err(|_| RoundFailure::TurnTime),
+                        None => Ok(request.await),
+                    }
+                },
+                RoundFailure::TurnTime,
+            ))?
             .map_err(|error| {
                 if let Some(events) = backend.stream_interruption() {
                     return RoundFailure::StreamInterrupted(events);

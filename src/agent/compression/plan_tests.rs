@@ -195,3 +195,19 @@ fn a_call_and_all_of_its_results_stay_or_go_together() {
         }
     }
 }
+
+#[test]
+fn nudge_keeps_the_current_prompt_and_latest_pair_together() {
+    let mut requests = vec![system_request("system"), user_request("same")];
+    requests.extend(tool_round("old"));
+    requests.extend(tool_round("latest"));
+    requests.push(
+        crate::session::log_file::nudge::Input {
+            id: "n".into(),
+            nudge: "same".into(),
+        }
+        .message(),
+    );
+    assert_eq!(kept(&requests, 1), Some(vec![0, 1, 4, 5, 6]));
+    assert!(!crate::agent::over_limit::is_prompt(&requests[6], "same"));
+}

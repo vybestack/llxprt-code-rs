@@ -3,6 +3,7 @@ use crate::session::log_file::{format::*, LogError};
 
 pub(super) fn header() -> FileHeader {
     FileHeader {
+        version: 19,
         salt: std::array::from_fn(|i| i as u8),
         generation: 0x0102030405060708,
         created: 0x1112131415161718,
@@ -45,13 +46,13 @@ fn kinds_have_stable_numbers() {
     use RecordKind::*;
     let kinds = [
         Seed, TurnStart, Message, SendIntent, Reply, ToolStart, ToolResult, Policy, Telemetry,
-        TurnEnd, Head,
+        TurnEnd, Head, Nudge,
     ];
     for (n, kind) in (1u8..).zip(kinds) {
         assert_eq!(n, kind as u8);
         assert_eq!(RecordKind::try_from(n).unwrap(), kind);
     }
-    for byte in [0, 12, 255] {
+    for byte in [0, 13, 255] {
         assert!(matches!(
             RecordKind::try_from(byte),
             Err(LogError::UnknownKind(_))

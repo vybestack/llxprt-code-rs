@@ -17,6 +17,9 @@ fn at(generation: u64, offset: u64, source: LogError) -> LogError {
 /// open for the link check. Do not inspect the tail first: damage later in
 /// the file must not hide an earlier error.
 pub fn verify(root: &Path, name: &str) -> Result<(), LogError> {
+    verify_version(root, name).map(drop)
+}
+pub(crate) fn verify_version(root: &Path, name: &str) -> Result<u32, LogError> {
     let dir = ownership::directory(root)?;
     let generations = list(&dir, name)?;
     if generations.is_empty() {
@@ -44,7 +47,7 @@ pub fn verify(root: &Path, name: &str) -> Result<(), LogError> {
     if list(&dir, name)? != generations {
         return Err(LogError::Stale);
     }
-    Ok(())
+    Ok(newest.version())
 }
 
 fn check_link(log: &LogFile, old: Option<&LogFile>) -> Result<(), LogError> {
@@ -55,6 +58,9 @@ fn check_link(log: &LogFile, old: Option<&LogFile>) -> Result<(), LogError> {
         records::{Head, Payload},
         rollover::Seed,
     };
+    if log.version() != old.version() {
+        return Err(LogError::Generation);
+    }
     let frame = log.read_at(Offset::FIRST)?;
     // Low-level LogFile users may store opaque bodies. A published
     // Store head always requires a typed link, even for a malformed Seed.

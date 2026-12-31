@@ -8,7 +8,7 @@ pub const TRAILER_SIZE: usize = 8;
 pub const OVERHEAD: usize = RECORD_HEADER_SIZE + TAG_SIZE + TRAILER_SIZE;
 pub const MAX_BODY_SIZE: usize = 64 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"LLXSLOG\0";
-const VERSION: u16 = crate::session::STORE_VERSION as u16;
+
 pub(super) const TRAILER_MAGIC: u32 = u32::from_le_bytes(*b"SL19");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -43,6 +43,7 @@ pub enum RecordKind {
     Telemetry = 9,
     TurnEnd = 10,
     Head = 11,
+    Nudge = 12,
 }
 
 impl TryFrom<u8> for RecordKind {
@@ -51,7 +52,7 @@ impl TryFrom<u8> for RecordKind {
         use RecordKind::*;
         [
             Seed, TurnStart, Message, SendIntent, Reply, ToolStart, ToolResult, Policy, Telemetry,
-            TurnEnd, Head,
+            TurnEnd, Head, Nudge,
         ]
         .into_iter()
         .find(|kind| *kind as u8 == byte)
@@ -61,6 +62,7 @@ impl TryFrom<u8> for RecordKind {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileHeader {
+    pub version: u16,
     pub salt: [u8; 16],
     pub generation: u64,
     pub created: u64,
@@ -70,7 +72,7 @@ impl FileHeader {
     pub fn encode(&self) -> [u8; FILE_HEADER_SIZE] {
         let mut buf = [0; FILE_HEADER_SIZE];
         buf[..8].copy_from_slice(MAGIC);
-        buf[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        buf[8..10].copy_from_slice(&self.version.to_le_bytes());
         buf[16..32].copy_from_slice(&self.salt);
         buf[32..40].copy_from_slice(&self.generation.to_le_bytes());
         buf[40..48].copy_from_slice(&self.created.to_le_bytes());
@@ -82,7 +84,10 @@ impl FileHeader {
             return Err(LogError::FileMagic);
         }
         let version = u16::from_le_bytes([buf[8], buf[9]]);
-        if version != VERSION {
+        if !matches!(
+            u32::from(version),
+            crate::session::STORE_VERSION | crate::session::NUDGE_STORE_VERSION
+        ) {
             return Err(LogError::Version(version));
         }
         if buf[10..16] != [0; 6] || buf[48..] != [0; 16] {
@@ -93,6 +98,7 @@ impl FileHeader {
             return Err(LogError::Generation);
         }
         Ok(Self {
+            version,
             salt: field(&buf, 16),
             generation,
             created: u64::from_le_bytes(field(&buf, 40)),

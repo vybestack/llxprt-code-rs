@@ -54,6 +54,7 @@ impl Store {
     pub fn send_intent(&mut self, r: &Request, mut intent: SendIntent) -> Result<SendPermit> {
         let turn = self.current(r)?;
         let mut batch = Batch::new(&self.log, Some(turn.tip));
+        intent.nudge_ids = turn.nudges.pending.clone();
         intent.retry = turn
             .retry
             .as_ref()

@@ -32,23 +32,36 @@ pub(super) fn log_name(name: &str, generation: u64) -> Result<String, LogError> 
 }
 
 impl LogFile {
+    pub fn version(&self) -> u32 {
+        u16::from_le_bytes([self.codec.header[8], self.codec.header[9]]).into()
+    }
     pub fn create(root: &Path, name: &str, generation: u64) -> Result<Self, LogError> {
+        Self::create_version(root, name, generation, crate::session::STORE_VERSION)
+    }
+    pub(super) fn create_version(
+        root: &Path,
+        name: &str,
+        generation: u64,
+        version: u32,
+    ) -> Result<Self, LogError> {
         log_name(name, generation)?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(root)?;
-        Self::create_in(ownership::directory(root)?, name, generation)
+        Self::create_in(ownership::directory(root)?, name, generation, version)
     }
 
     pub(super) fn create_in(
         dir: openat::Dir,
         name: &str,
         generation: u64,
+        version: u32,
     ) -> Result<Self, LogError> {
         let path = log_name(name, generation)?;
         let user = key::user_key(&dir, true)?;
         let header = FileHeader {
+            version: version as u16,
             salt: key::random()?,
             generation,
             created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),

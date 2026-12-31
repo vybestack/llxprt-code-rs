@@ -50,7 +50,7 @@ impl SessionStore {
             tool_entry_count: branches.iter().map(|b| b.tool_entry_count).sum(),
             round_count_total: branches.iter().map(|b| b.round_count).sum(),
             render_contracts,
-            version: STORE_VERSION,
+            version: log.version(),
             session_id: self.session_id.clone(),
             cwd: (!workspace.cwd.is_empty()).then(|| workspace.cwd.clone()),
             cwd_dev: workspace.dev,

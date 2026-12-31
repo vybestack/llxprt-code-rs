@@ -62,7 +62,8 @@ pub(in crate::agent) struct Kind {
 impl Kind {
     pub(in crate::agent) fn of(request: &ModelRequest) -> Self {
         Self {
-            user_turn: is_user_turn(request),
+            user_turn: request.kind != crate::session::log_file::nudge::MARKER
+                && is_user_turn(request),
             summary: is_summary(request),
             calls: has_calls(request),
             tool_return: is_tool_return(request),

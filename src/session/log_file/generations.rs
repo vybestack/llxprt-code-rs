@@ -70,7 +70,7 @@ pub fn create_next(prev: &LogFile) -> Result<LogFile, LogError> {
     if previous.is_some() && prev.scan_back_to(RecordKind::Head)?.found.is_none() {
         return Err(LogError::IncompleteRollover(n));
     }
-    LogFile::create_in(dir.try_clone()?, name, next)
+    LogFile::create_in(dir.try_clone()?, name, next, prev.version())
 }
 
 impl LogFile {

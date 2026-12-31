@@ -9,6 +9,8 @@ use std::{
 };
 
 pub const STORE_VERSION: u32 = 19;
+/// Standalone streaming opts into a distinct authenticated file header.
+pub const NUDGE_STORE_VERSION: u32 = 20;
 pub mod buckets;
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
 pub const MAX_BRANCHES: usize = 4096;
@@ -205,7 +207,7 @@ impl std::fmt::Display for StoreError {
                 "session append durability is unknown; the transaction may exist and must be resolved before retry: {m}"
             ),
             StoreError::UnsupportedFormat { found } => format!(
-                "Session uses storage format {found}, but this build supports only format {STORE_VERSION}. Start a new session or use a format-{found} build to open this session. No files were changed."
+                "Session uses storage format {found}, but this build supports only formats {STORE_VERSION} and {NUDGE_STORE_VERSION}. Start a new session or use a format-{found} build to open this session. No files were changed."
             ),
         };
         f.write_str(&crate::redact::scrub_and_bound_diagnostic(&rendered))
@@ -309,11 +311,10 @@ impl SessionId {
     }
 }
 impl SessionStore {
-    pub(crate) fn verify_at(session: &SessionId, config: &Path) -> Result<(), StoreError> {
+    pub(crate) fn verify_at(session: &SessionId, config: &Path) -> Result<u32, StoreError> {
         let root = config.join("code-rs-sessions");
         version::refuse_directory(&root, &session.id)?;
-        log_file::verify(&root, &session.id).map_err(log_file::StoreError::from)?;
-        Ok(())
+        Ok(log_file::verify_version(&root, &session.id).map_err(log_file::StoreError::from)?)
     }
     pub fn load(session: &SessionId) -> Result<Self, StoreError> {
         Self::load_at(session, &paths::config_root().map_err(StoreError::Io)?)
@@ -344,10 +345,19 @@ impl SessionStore {
         cwd: Option<&Path>,
         read_only: bool,
     ) -> Result<Self, StoreError> {
+        Self::open_version(session, config, cwd, read_only, STORE_VERSION)
+    }
+    pub(crate) fn open_version(
+        session: &SessionId,
+        config: &Path,
+        cwd: Option<&Path>,
+        read_only: bool,
+        version: u32,
+    ) -> Result<Self, StoreError> {
         let root = config.join("code-rs-sessions");
         version::refuse_directory(&root, &session.id)?;
         let inner = match cwd {
-            Some(path) if !read_only => Store::open(&root, &session.id, path)?,
+            Some(path) if !read_only => Store::open_version(&root, &session.id, path, version)?,
             Some(path) => Store::open_read_only(&root, &session.id, path)?,
             None => Store::open_unbound(&root, &session.id, !read_only)?,
         };

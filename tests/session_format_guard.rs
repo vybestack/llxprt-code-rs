@@ -5,12 +5,12 @@
 //! Changing any covered production source requires a store-version bump and a new
 //! pin. This deliberately errs on the side of versioning compatible implementation
 //! edits rather than silently advertising an incompatible worker for repin.
-use llxprt_code_rs::session::STORE_VERSION;
+use llxprt_code_rs::session::{NUDGE_STORE_VERSION, STORE_VERSION};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const PINNED_VERSION: u32 = 19;
-const PINNED_SHA256: &str = "803efe71918a442a69e1bff67b67db4a18ed7b3dd8ec3660423842df14bc7b44";
+const PINNED_VERSION: u32 = 20;
+const PINNED_SHA256: &str = "8b9eb10ebcbf28e831edecfab4893e5a2e05df5518fb14a74048af6094f6903f";
 
 fn storage_sources(path: &Path, files: &mut Vec<PathBuf>) {
     if path.is_dir() {
@@ -79,8 +79,9 @@ fn persisted_layout_changes_require_a_store_version_bump() {
             )
         })
         .collect();
+    assert_eq!(STORE_VERSION, 19);
     assert_eq!(
-        STORE_VERSION, PINNED_VERSION,
+        NUDGE_STORE_VERSION, PINNED_VERSION,
         "pin the new version's storage sources"
     );
     assert_eq!(

@@ -68,12 +68,7 @@ impl Turn<'_> {
         let epoch = audit.epoch();
         let shape = requests.shape();
         self.check_projection(audit, &shape, tools)?;
-        let changed = store
-            .publish_render_contract(reserved, publication.clone())
-            .map_err(RoundFailure::RetryStore)?;
-        if changed {
-            self.check_request_bound(&shape, tools)?;
-        }
+        self.publish_checked_render(context, &publication, &shape, tools)?;
         let basis = request_budget::baseline::SendBasis {
             branch_id: &reserved.branch_id,
             epoch,
@@ -82,6 +77,7 @@ impl Turn<'_> {
         self.restore_baseline(audit, &shape, &basis)?;
         let admission = self.admission(&shape, tools, &basis);
         let intent = SendIntent {
+            nudge_ids: Vec::new(),
             identity: String::new(),
             branch: reserved.branch_id.clone(),
             attempt: reserved.attempt,
@@ -109,6 +105,7 @@ impl Turn<'_> {
             .provider_intent(reserved, intent)
             .map_err(RoundFailure::RetryStore)?;
         let admitted = permit.consume();
+        crate::jsonl::intent(&admitted.nudge_ids);
         let mut reply = match self.round_once(store, requests, tools, reattempt, &basis) {
             Ok(reply) => reply,
             Err(error) => {
@@ -143,6 +140,23 @@ impl Turn<'_> {
         self.accept_reply(&basis, requests.len());
         Ok(reply)
     }
+
+    fn publish_checked_render(
+        &self,
+        (store, reserved): (&SessionStore, &ReservedRequest),
+        publication: &RenderPublication,
+        shape: &Shape,
+        tools: &[crate::tools::ToolSpec],
+    ) -> Result<(), RoundFailure> {
+        let changed = store
+            .publish_render_contract(reserved, publication.clone())
+            .map_err(RoundFailure::RetryStore)?;
+        if changed {
+            self.check_request_bound(shape, tools)?;
+        }
+        Ok(())
+    }
+
     fn reject_failure(
         &self,
         store: &SessionStore,
@@ -255,6 +269,7 @@ impl Turn<'_> {
                 (&project, self.backend.buckets().map(|b| b.serving())),
             )
             .map_err(RoundFailure::RetryStore)?;
+        crate::jsonl::sent(&send.nudge_ids);
         if !answers {
             let message = reply.with_request(&project, Clone::clone);
             self.admitted_message.replace(Some(message));

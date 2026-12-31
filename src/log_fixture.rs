@@ -22,6 +22,7 @@ impl Fixture for SessionStore {
     fn send(&self, r: &ReservedRequest) -> Result<String, StoreError> {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         let intent = SendIntent {
+            nudge_ids: Vec::new(),
             identity: format!("fixture-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
             branch: r.branch_id.clone(),
             epoch: 1,

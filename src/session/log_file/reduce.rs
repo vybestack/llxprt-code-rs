@@ -27,6 +27,9 @@ enum Phase {
 #[derive(Clone)]
 pub(super) struct Turn {
     pub request: Request,
+    pub nudges: super::nudge::Ledger,
+    supports_nudges: bool,
+    boundary: bool,
     /// The file this turn appends to.
     pub generation: u64,
     pub tip: Offset,
@@ -72,6 +75,9 @@ impl Store {
             file_salt: self.file_salt()?,
         };
         Ok(Turn {
+            nudges: Default::default(),
+            supports_nudges: self.version() == crate::session::NUDGE_STORE_VERSION,
+            boundary: false,
             request,
             generation: self.log.generation,
             tip: frame.offset,
@@ -119,6 +125,7 @@ impl Turn {
         self.tip = tip;
         self.totals = seed.totals;
         self.sends = seed.sends;
+        self.nudges = seed.nudges;
         self.ids = seed.ids;
         self.request.round_count = self.totals.rounds;
     }
@@ -126,7 +133,16 @@ impl Turn {
         if self.telemetry || frame.back != Some(self.tip) {
             return Err(StoreError::Transition);
         }
+        if self.nudges.expected.is_some() && frame.kind != RecordKind::Message {
+            return Err(StoreError::Transition);
+        }
         match (&self.phase, frame.kind) {
+            (_, RecordKind::Nudge) if self.supports_nudges => {
+                self.nudges.record(
+                    super::nudge::RecordV1::decode(frame)?,
+                    self.boundary && self.can_cut(),
+                )?;
+            }
             (Phase::Replacement, RecordKind::Message) => self.message(&Message::decode(frame)?)?,
             (Phase::Replacement, _) => return Err(StoreError::Transition),
             (Phase::ResultMessage(_), RecordKind::Message) => self.tool_result(frame)?,
@@ -261,6 +277,7 @@ impl Turn {
         }
         self.totals.tool_entries += 1;
         self.totals.result_bytes += result.compact.as_ref().unwrap_or(&text).len();
+        self.boundary = self.pending.is_empty();
         self.phase = if self.pending.is_empty() {
             Phase::Ready
         } else {
@@ -306,6 +323,7 @@ impl Turn {
     }
     fn message(&mut self, message: &Message) -> Result<()> {
         use serdes_ai::core::ModelRequestPart::*;
+        self.nudges.message(message)?;
         self.phase = match (&self.phase, message.parts.as_slice()) {
             (Phase::Replacement, [SystemPrompt(_)]) => Phase::Ready,
             (Phase::Prompt, [SystemPrompt(_)])
@@ -344,6 +362,13 @@ impl Turn {
         Ok(())
     }
     fn send(&mut self, intent: SendIntent) -> Result<()> {
+        self.boundary = false;
+        if intent.nudge_ids != self.nudges.pending
+            || (!intent.nudge_ids.is_empty()
+                && intent.kind != crate::context_gateway::TurnKind::Conversation)
+        {
+            return Err(StoreError::Transition);
+        }
         if let Some(old) = self.retry.take() {
             if old.retry.checked_add(1) != Some(intent.retry)
                 || old.request_hash != intent.request_hash
@@ -386,6 +411,7 @@ impl Turn {
         pos: Offset,
     ) -> Result<()> {
         let sent = self.sent.take().ok_or(StoreError::Transition)?;
+        self.nudges.pending.clear();
         if reply.identity != sent.identity || len > sent.allowance {
             return Err(StoreError::Invalid("response identity or allowance"));
         }

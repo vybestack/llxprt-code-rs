@@ -227,11 +227,47 @@ Example success object:
  "prompt_digest":"bfee86137d1c2b3e"}
 ```
 
+## Steer one standalone turn (`--jsonl`)
+
+Run `llxprt-code-rs --jsonl` with your normal profile, session and tool flags,
+not `--prompt`. Write UTF-8 objects to stdin, flushing each LF (CRLF works too):
+
+```jsonl
+{"prompt":"First line.\r\n\r\nLast line."}
+{"id":"n1","nudge":"Also check the width."}
+```
+
+The first line starts work without EOF. Only nudges or `{"cancel":true}` may
+follow. EOF closes input, not the turn. Drain stdout and stderr concurrently.
+Progress stays on stderr. Read `started` for `session_state_version` and `nudges`;
+format 19 and completed replays refuse steering (`unsupported`). A `final` record
+wraps the usual envelope in `result`; check the exit status too. No need to close
+the writer first. Invalid first records fail before admission. Later invalid
+records yield `control.ack` with `rejected` and never become prompts.
+
+Wire limits: 1 MiB first, 64 KiB thereafter; decoded prompt 512 KiB, nudge 8 KiB.
+IDs use 1–128 ASCII letters, digits, `_`, `-` or `.`. Up to eight pending,
+64 distinct IDs per attempt (`full` or `duplicate` otherwise). `nudge.ack`
+reports the ID and status: `received` is volatile, `incorporated` follows a
+journal sync after the complete tool batch, `sent` requires an admitted reply.
+It does not imply compliance. `too_late` means no delivery; `unknown` means
+an intent without conclusive evidence. Do not automatically resend. Inspect the
+latest attempt with `Store::latest_nudges`. Cancellation acknowledges receipt
+with `cancel.ack`; wait for the terminal result.
+
+Reviewer demo (scripted loopback only, no user profile):
+
+```sh
+cargo test --locked --offline --test runtime_r1 -- paused_tool finishing cancel_group --nocapture --test-threads=1
+cargo test --locked --offline --test runtime_r1 --test ui_protocol --test session_state_versions
+cargo test --locked --offline --lib nudge
+```
+
 ## Session-store capability query (worker repin)
 
 ```sh
 llxprt-code-rs --session-state-versions < /dev/null
-# {"session_state_versions":[19]}
+# {"session_state_versions":[19,20]}
 ```
 
 Use this flag **alone**. It exits 0 with exactly one JSON object, without reading
@@ -249,12 +285,12 @@ the field rather than inventing a persisted format. Non-turn outputs such as
 `--print-config`, transcript rendering and the capability probe are not terminal
 turn envelopes.
 
-Keep `session::STORE_VERSION` and the file header version in sync. Bump both
+Keep the advertised native versions and file headers in sync. Bump the format
 for incompatible layout changes. `tests/session_format_guard.rs` pins the
 storage sources including the framed log codecs, context, reasoning and
 telemetry. The guard deliberately detects even compatible source changes.
-This build reads and writes **format 19**. Use a matching build to open an
-older session or start a new one. There is no migration on open.
+Ordinary new sessions use **format 19**. New `--jsonl` sessions use **format 20**.
+Both remain in their original format across opens and compression. No migration on open.
 
 ## `--session` and `--turn` semantics (documented current behavior)
 
@@ -279,7 +315,7 @@ older session or start a new one. There is no migration on open.
   generation without changing them. The envelope's `session_dir` is a logical path.
 - `--cwd` is pinned to the session on its first turn; subsequent turns on the same session
   with a different cwd are rejected. `-p`/`--prompt` sets the prompt; when it is
-  omitted the entire stdin is the prompt.
+  omitted the entire stdin is the prompt unless `--jsonl` is explicit.
 
 ## Tool subset
 

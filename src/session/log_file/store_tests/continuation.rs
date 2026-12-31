@@ -369,3 +369,119 @@ fn followups_continue_completed_tip_across_journal_promotion() {
         }
     }
 }
+
+#[test]
+fn nudge_boundary_version_and_pairing_are_enforced_before_append() {
+    for version in [19, 20] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut s = Store::open_version(root, "chat", root, version).unwrap();
+        let r = start(&mut s, root);
+        let input = [nudge::Input {
+            id: "n".into(),
+            nudge: "steer".into(),
+        }];
+        let messages = [input[0].message()];
+        assert!(s.record_inputs(&r, &input, Some(&messages)).is_err());
+        s.send_intent(&r, intent(&r, "first")).unwrap().consume();
+        admit(&mut s, &r, "first", &["a", "b"]).unwrap();
+        s.complete_tool(&r, &tool("a")).unwrap();
+        assert!(s.record_inputs(&r, &input, Some(&messages)).is_err());
+        s.complete_tool(&r, &tool("b")).unwrap();
+        let log = root.join("chat.0001.log");
+        let before = fs::read(&log).unwrap();
+        assert!(s
+            .record_inputs(&r, &input, Some(&[user_request("not the nudge")]))
+            .is_err());
+        if version == 19 {
+            assert!(s.record_inputs(&r, &input, Some(&messages)).is_err());
+            assert!(s.record_inputs(&r, &input, None).is_err());
+        }
+        assert_eq!(before, fs::read(&log).unwrap());
+        if version == 20 {
+            s.record_inputs(&r, &input, Some(&messages)).unwrap();
+            let before = fs::read(&log).unwrap();
+            assert!(s.record_inputs(&r, &input, Some(&messages)).is_err());
+            assert_eq!(before, fs::read(&log).unwrap());
+        }
+    }
+}
+#[test]
+fn nudge_compression_replay_and_crash_recovery() {
+    use nudge::Status;
+    for status in [Status::Unsent, Status::Unknown, Status::Sent] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut s = Store::open_version(root, "chat", root, 20).unwrap();
+        let r = start(&mut s, root);
+        s.start_epoch(&r).unwrap();
+        round(&mut s, &r, "a");
+        let input = [nudge::Input {
+            id: "n".into(),
+            nudge: "steer".into(),
+        }];
+        let m = input[0].message();
+        s.record_inputs(&r, &input, Some(std::slice::from_ref(&m)))
+            .unwrap();
+        let r = s
+            .promote(&r, vec![user_request("hello"), m], SeedCarry::default())
+            .unwrap();
+        assert_eq!(s.version(), 20);
+        assert!(s.record_inputs(&r, &input, None).is_err());
+        if status != Status::Unsent {
+            let send = s.send_intent(&r, intent(&r, "next")).unwrap().consume();
+            assert_eq!(send.nudge_ids, ["n"]);
+        }
+        if status == Status::Sent {
+            admit(&mut s, &r, "next", &[]).unwrap();
+            s.finalize(&r, "answer", None).unwrap();
+        }
+        drop(s);
+        verify(root, "chat").unwrap();
+        let mut s = open(root);
+        let deliveries = s.latest_nudges().unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].input.nudge, "steer");
+        assert_eq!(deliveries[0].status, status);
+        assert_eq!(deliveries[0].intent.is_some(), status != Status::Unsent);
+        if status == Status::Sent {
+            let replay = s.start_request(Some(1), None, "hello", root).unwrap();
+            assert!(replay.replay);
+            assert_eq!(s.sync_count(), 0);
+        }
+        let next = start(&mut s, root);
+        let copies = s
+            .history(&next)
+            .unwrap()
+            .cursor()
+            .filter(|m| m.as_ref().unwrap().kind == nudge::MARKER)
+            .count();
+        assert_eq!(copies, usize::from(status == Status::Sent));
+    }
+}
+
+#[test]
+fn nudge_inspection_before_reserving_crash_admitted_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = Store::open_version(root, "chat", root, 20).unwrap();
+    let r = start(&mut s, root);
+    s.send_intent(&r, intent(&r, "done")).unwrap().consume();
+    let mut answer = reply(&[]);
+    answer.finish_reason = Some(serdes_ai::core::messages::FinishReason::Stop);
+    s.admit_reply(&r, "done", &mut answer, vec![]).unwrap();
+    s.record_inputs(
+        &r,
+        &[nudge::Input {
+            id: "n".into(),
+            nudge: "late".into(),
+        }],
+        None,
+    )
+    .unwrap();
+    drop(s);
+    let s = open(root);
+    let deliveries = s.latest_nudges().unwrap();
+    assert_eq!(deliveries[0].status, nudge::Status::TooLate);
+    assert_eq!(s.sync_count(), 0);
+}

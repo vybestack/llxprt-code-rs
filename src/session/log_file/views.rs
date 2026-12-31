@@ -201,6 +201,7 @@ impl Store {
                 return Err(StoreError::Corrupt);
             }
             let mut view = Projection::new(self.validate_start(&frame, carry.start)?, ordinal);
+            view.nudges = older.nudges;
             view.rounds = older.rounds;
             view.round_count = older.round_count;
             view.tool_entries = older.tool_entries;
@@ -239,6 +240,7 @@ impl Store {
         } else if self
             .active
             .as_ref()
+            .or(self.admitted.as_ref())
             .is_none_or(|t| t.request.start != start || t.tip != tip)
         {
             return Err(StoreError::Corrupt);
@@ -248,6 +250,7 @@ impl Store {
 }
 
 pub(super) struct Projection {
+    pub nudges: Vec<super::nudge::Delivery>,
     pub start: TurnStart,
     pub rounds: Vec<RoundRecord>,
     pub outcome: Option<Outcome>,
@@ -269,6 +272,7 @@ pub(super) struct Projection {
 impl Projection {
     pub(super) fn new(start: TurnStart, selected_round: Option<usize>) -> Self {
         Self {
+            nudges: Vec::new(),
             start,
             rounds: vec![],
             outcome: None,
@@ -297,9 +301,13 @@ impl Projection {
             return self.complete(result, live);
         }
         match frame.kind {
+            RecordKind::Nudge => self.nudges.push(super::nudge::Delivery::from_record(
+                super::nudge::RecordV1::decode(frame)?,
+            )),
             RecordKind::SendIntent => {
                 self.after_tool = false;
                 let send = SendIntent::decode(frame)?;
+                super::nudge::Delivery::link(&mut self.nudges, &send)?;
                 if send.branch != self.start.branch
                     || self.pending_send().is_some()
                     || !self.planned.is_empty()
@@ -380,6 +388,11 @@ impl Projection {
             .ok_or(StoreError::Corrupt)
     }
     fn admit(&mut self, reply: Reply, recover: bool) -> Result<()> {
+        for item in &mut self.nudges {
+            if item.intent.as_ref() == Some(&reply.identity) {
+                item.status = super::nudge::Status::Sent;
+            }
+        }
         let send = self.intent()?;
         if send.identity != reply.identity {
             return Err(StoreError::Corrupt);

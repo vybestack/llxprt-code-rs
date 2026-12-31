@@ -1,4 +1,4 @@
-//! Append-only session logs, format 19.
+//! Append-only session logs, formats 19 (one-shot) and 20 (nudge capable).
 mod evidence;
 pub use evidence::EvidencePlace;
 pub mod format;
@@ -7,6 +7,7 @@ mod generations;
 pub use generations::{create_next, discover};
 mod verify;
 pub use verify::verify;
+pub(crate) use verify::verify_version;
 mod key;
 mod ownership;
 mod reader;
@@ -77,6 +78,7 @@ pub enum LogError {
     Stale,
 }
 
+pub mod nudge;
 #[cfg(test)]
 mod payload_tests;
 mod policy;

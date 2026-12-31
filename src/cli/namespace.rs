@@ -140,7 +140,8 @@ pub(super) fn prepare_claim(
         .map_err(invalid)?;
     let claimed = fs::symlink_metadata(&path).map_err(invalid)?;
     let store =
-        SessionStore::open_in(id, &path, Some(cwd), false).map_err(super::run::session_error)?;
+        SessionStore::open_version(id, &path, Some(cwd), false, super::jsonl::new_version())
+            .map_err(super::run::session_error)?;
     validate_claim_identity(&path, &claimed)?;
     Ok(store)
 }

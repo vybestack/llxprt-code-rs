@@ -132,6 +132,7 @@ impl super::Turn<'_> {
         calls: &[ToolCall],
     ) -> Result<(), AgentError> {
         for (index, call) in calls.iter().enumerate() {
+            self.check_time_limit(context.store, context.reserved, &attempt.rounds)?;
             let position = (index, calls.len());
             self.update_profile_usage(&attempt.usage);
             let round_index = attempt.rounds.len() + 1;
