@@ -1,7 +1,7 @@
 use super::*;
 use std::{fs, os::unix::fs::OpenOptionsExt};
 
-fn inventory(root: &Path, network: bool) {
+pub(super) fn inventory(root: &Path, network: bool) {
     let pool = root.join(".config/llxprt-env");
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
@@ -32,7 +32,7 @@ fn inventory(root: &Path, network: bool) {
         file.write_all(content.as_bytes()).unwrap();
     }
 }
-fn writer(root: &Path, name: &str, class: &str) -> Value {
+pub(super) fn writer(root: &Path, name: &str, class: &str) -> Value {
     let p = call(
         root,
         json!({"op":"project.create","key":name,"workspace":root.join("tree"),"name":name,"profile":"trial"}),
@@ -104,20 +104,20 @@ fn writer_alias_contention() {
     println!("blue and green: 1 tree before/after, writer_busy then explicit retry succeeded");
 }
 #[cfg(target_os = "macos")]
-fn tool(mut s: TcpStream, path: &str) {
+pub(super) fn tool(mut s: TcpStream, path: &str) {
     let args = json!({"path":path,"content":"from sandbox"});
     let body=json!({"id":"x","object":"chat.completion","created":1,"model":"saved-model","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call-one","type":"function","function":{"name":"write_file","arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]}).to_string();
     write!(s,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
 }
 #[cfg(target_os = "macos")]
-fn live(root: &Path, a: &Value) -> Value {
+pub(super) fn live(root: &Path, a: &Value) -> Value {
     wait(|| {
         let v = get(root, a);
         (v["snapshot"]["sandbox"].is_u64()).then_some(v)
     })
 }
 #[cfg(target_os = "macos")]
-fn gone(v: &Value) {
+pub(super) fn gone(v: &Value) {
     let pid = v["snapshot"]["sandbox"].as_i64().unwrap() as i32;
     assert!(pid > 1);
     // SAFETY: signal zero probes only the sandbox reported by this turn.

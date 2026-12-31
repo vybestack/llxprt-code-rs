@@ -3,6 +3,7 @@ use super::*;
 use std::time::{Duration, Instant, SystemTime};
 use storage::Directory;
 mod controls;
+mod delegation;
 mod owner;
 mod resources;
 mod worker;
@@ -16,6 +17,8 @@ pub(super) struct Destination {
 }
 #[derive(Serialize, Deserialize)]
 struct Spec {
+    #[serde(default)]
+    delegation: Option<delegation::Grant>,
     #[serde(default)]
     resource: Option<resources::RequestClass>,
     project: String,
@@ -110,11 +113,17 @@ impl Context<'_> {
             None => Value::Null,
         };
         let id = fresh("run")?;
-        let resource = resources::RequestClass::freeze(self.home, &dest.workspace.path, tools);
+        let delegation = self.grant(tools, &project, &session, &dest)?;
+        let resource = if delegation.is_some() {
+            None
+        } else {
+            resources::RequestClass::freeze(self.home, &dest.workspace.path, tools)
+        };
         if let Some(pin) = resource.as_ref().and_then(|r| r.pin.as_ref()) {
             self.pin_writer(&project, &session, pin)?;
         }
         let spec = Spec {
+            delegation,
             resource,
             project,
             session,
@@ -164,6 +173,7 @@ impl Context<'_> {
         let mut view = json!({"run":id,"session":session,"state":state,"epoch":epoch,"seq":seq,"snapshot":snapshot});
         if self.db.table_exists(None, "queue")? {
             self.decorate(id, &mut view)?;
+            self.children(id, &mut view)?;
         }
         if let Some(after) = after {
             if after > seq {
@@ -355,7 +365,7 @@ impl Catalog {
     // Fail the entire owner closed on loss of critical storage. In particular,
     // a transient outage must not let another scoped worker continue to run
     // while the admission thread returns and waits for it to join.
-    fn owner_update<T>(&self, f: impl FnOnce(&Context<'_>) -> Result<T>) -> Result<T> {
+    fn owner_update<T>(&self, f: impl FnOnce(&mut Context<'_>) -> Result<T>) -> Result<T> {
         use std::sync::atomic::Ordering;
         if self.owner_fault.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
@@ -374,23 +384,23 @@ impl Catalog {
         }
         result
     }
-    // Scheduling changes are not membership edits. Keep the catalog revision
-    // stable while authenticating the scheduling index with the same header.
-    fn update<T>(&self, f: impl FnOnce(&Context<'_>) -> Result<T>) -> Result<T> {
+    // Only membership edits with a new receipt advance ctx.rev. Authenticate
+    // both the scheduling index and any new members under the same header.
+    fn update<T>(&self, f: impl FnOnce(&mut Context<'_>) -> Result<T>) -> Result<T> {
         let Store {
             mut conn,
             vault,
             identity,
         } = Store::open(&self.home, &self.config, false)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (ctx, digest) = Self::verified_context(&tx, &vault, &identity, true)?;
-        let result = f(&ctx)?;
+        let (mut ctx, digest) = Self::verified_context(&tx, &vault, &identity, true)?;
+        let result = f(&mut ctx)?;
         let next = storage::snapshot(&tx)?;
         if next != digest {
             let aad = storage::header(&tx, ctx.rev)?;
             tx.execute(
-                "UPDATE catalog SET state=?",
-                [vault.seal(&aad, &(&identity, ctx.profiles, next))?],
+                "UPDATE catalog SET rev=?,state=?",
+                params![ctx.rev, vault.seal(&aad, &(&identity, ctx.profiles, next))?],
             )?;
         }
         tx.commit()?;

@@ -37,6 +37,18 @@ impl super::Turn<'_> {
         // gets explicit refusals for the rest, and the turn resolves through a
         // forced summary instead of dying mid-work.
         let skipped = split_over_budget(self.max_tool_calls, &attempt.usage, &mut calls);
+        if crate::jsonl::host::enabled()
+            && !self.receipts_fit(&attempt.usage, calls.len(), skipped.len())
+        {
+            return Err(self.dead_coded(
+                store,
+                reserved,
+                crate::envelope::Code::Turn,
+                "turn-budget",
+                "insufficient tool output budget for delegation receipts",
+                &attempt.rounds,
+            ));
+        }
         let truncated = !skipped.is_empty();
         if truncated {
             attempt.budget_exhausted = true;
@@ -68,6 +80,25 @@ impl super::Turn<'_> {
         refuse_over_budget(self.max_tool_calls, attempt, &mut round, &skipped);
         self.seal_round(store, reserved, attempt, round, calls.len())?;
         Ok(truncated)
+    }
+
+    // Reserve the entire batch before the first host operation. The last
+    // admitted call carries the notice; each forced refusal (smaller than
+    // a receipt) also carries it. Prior rounds already charged live bytes.
+    fn receipts_fit(&self, usage: &TurnUsage, calls: usize, skipped: usize) -> bool {
+        let notice = budget_notice(self.max_tool_calls, usage.total_calls + calls);
+        let suffix = if notice.is_empty() {
+            0
+        } else {
+            notice.len() + 2
+        };
+        let slot = crate::jsonl::host::RECEIPT_BYTES;
+        let needed = slot
+            .saturating_mul(calls)
+            .saturating_add(suffix)
+            .saturating_add((slot + suffix).saturating_mul(skipped));
+        slot + suffix <= self.output_caps.tool
+            && needed <= self.output_caps.turn.saturating_sub(usage.output_bytes)
     }
 
     /// Records a round in which no call ran because tools are disabled.
