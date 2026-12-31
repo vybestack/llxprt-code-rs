@@ -1,5 +1,5 @@
 //! A managed invocation owns the process. No stream state is installed for
-//! ordinary UI or standalone turns. The only allowed control is writer loss.
+//! ordinary UI or standalone turns.
 use super::*;
 use crate::session::{ReservedRequest, SessionStore};
 use serde_json::{json, Value};
@@ -37,6 +37,27 @@ struct Owner {
 }
 static OWNER: OnceLock<Owner> = OnceLock::new();
 static HEAD: OnceLock<Value> = OnceLock::new();
+static SUPPORT: AtomicBool = AtomicBool::new(false);
+pub(crate) fn supports_nudges() -> bool {
+    SUPPORT.load(Ordering::Acquire)
+}
+pub(crate) fn ack(kind: &str, id: &str, status: &str) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let o = OWNER.get().expect("managed control");
+    let mut out = io::stdout().lock();
+    let event = json!({"kind":kind,"v":1,"run":o.request.id,"epoch":o.grant.epoch,"seq":SEQ.fetch_add(1,Ordering::Relaxed),"id":id,"status":status});
+    if writeln!(out, "{event}").and_then(|()| out.flush()).is_err() {
+        cancel();
+    }
+}
+pub(crate) fn cancel() {
+    if !CANCEL.swap(true, Ordering::AcqRel) {
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(5));
+            std::process::exit(7)
+        });
+    }
+}
 static CANCEL: AtomicBool = AtomicBool::new(false);
 pub(crate) fn active() -> bool {
     OWNER.get().is_some()
@@ -64,29 +85,46 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
 }
 fn head(store: &SessionStore) -> Result<Value, AppError> {
     let log = store.log().map_err(|_| reject())?;
+    let r = &OWNER.get().ok_or_else(reject)?.request;
+    cursor(&log, r)
+}
+fn cursor(log: &crate::session::log_file::Store, r: &Request) -> Result<Value, AppError> {
     use sha2::{Digest, Sha256};
     let h = log.head();
+    // The initial journal label is shared. Pin the generation file identity
+    // as well as the authenticated cursor while the native lock is held.
+    let session = parse_session(r).map_err(|_| reject())?;
+    let generation = h.generation.checked_add(1).ok_or_else(reject)?;
+    let path = config_root(r)
+        .map_err(|_| reject())?
+        .join("code-rs-sessions")
+        .join(format!("{}.{generation:04}.log", session.id));
+    let file = path.symlink_metadata().map_err(|_| reject())?;
+    if !file.is_file() {
+        return Err(reject());
+    }
     let encoded = serde_json::to_value(h).map_err(|_| reject())?;
     let identity: [u8; 32] = Sha256::digest(encoded.to_string()).into();
     Ok(
-        json!({"journal":h.journal_id,"generation":h.generation,"tip":h.active_tip.map(|o|o.get()),"identity":identity,"next_branch":h.next_branch_seq}),
+        json!({"file":[file.dev(),file.ino()],"journal":h.journal_id,"generation":h.generation,"tip":h.active_tip.map(|o|o.get()),"identity":identity,"next_branch":h.next_branch_seq}),
     )
 }
 // Read only after the native writer has released its handle. Never bypass
 // contention: a busy or changed journal cannot supply our committed tail.
 fn recent(r: &Request, reply: &UiReply) -> Option<Value> {
+    tail(r, reply.data.as_ref()?["branch_id"].as_str()?, HEAD.get()?)
+}
+fn tail(r: &Request, branch: &str, h: &Value) -> Option<Value> {
     use crate::session::history_page::{page_history, PageMode, PageRequest};
-    let data = reply.data.as_ref()?;
     let page = page_history(&PageRequest {
         config_root: crate::session::paths::config_root().ok()?,
         session: parse_session(r).ok()?,
-        branch: Some(data["branch_id"].as_str()?.into()),
+        branch: Some(branch.into()),
         cursor: None,
         mode: PageMode::Tail,
         byte_limit: 2048,
     })
     .ok()?;
-    let h = HEAD.get()?;
     if h["journal"] != page.journal || h["generation"] != page.generation {
         return None;
     }
@@ -128,7 +166,10 @@ pub(crate) fn started(store: &SessionStore, r: &ReservedRequest) -> Result<(), A
     if cancelled() || r.replay || r.retry {
         return Err(reject());
     }
-    let event = json!({"kind":"started","id":o.request.id,"epoch":o.grant.epoch,"session":o.request.session,"turn":r.turn,"attempt":r.attempt,"branch":r.branch_id,"journal":head(store)?["journal"],"prompt":r.prompt.chars().take(512).collect::<String>()});
+    let supported = store.log().map_err(|_| reject())?.accepts_nudges();
+    SUPPORT.store(supported, Ordering::Release);
+    let cursor = head(store)?;
+    let event = json!({"kind":"started","file":cursor["file"],"nudges":supported,"id":o.request.id,"epoch":o.grant.epoch,"session":o.request.session,"turn":r.turn,"attempt":r.attempt,"branch":r.branch_id,"journal":cursor["journal"],"prompt":r.prompt.chars().take(512).collect::<String>()});
     let mut out = io::stdout().lock();
     writeln!(out, "{event}")
         .and_then(|_| out.flush())
@@ -192,18 +233,51 @@ pub fn run_managed() -> ! {
     // The deadline and EOF watchdogs also cover blocking setup and provider calls.
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(owner.grant.limits.wall_ms));
-        CANCEL.store(true, Ordering::Release);
+        cancel();
     });
-    thread::spawn(move || {
-        let _ = reader.next(0, &CANCEL);
-        CANCEL.store(true, Ordering::Release);
-        thread::sleep(Duration::from_secs(5));
-        std::process::exit(7)
-    });
+    cli::jsonl::managed(reader, owner.request.id.clone(), owner.grant.epoch);
     let (reply, code) = run_turn(owner.request.clone());
+    cli::jsonl::stop();
+    cli::jsonl::late(&cli::jsonl::take());
     println!(
         "{}",
         json!({"kind":"final","result":reply,"epoch":owner.grant.epoch,"head":HEAD.get(),"history":recent(&owner.request,&reply).unwrap_or_else(||json!({"gap":true}))})
     );
     std::process::exit(code)
+}
+
+/// Never open a writer to diagnose an orphan. A busy journal supplies no proof.
+pub(super) fn evidence(
+    r: &Request,
+    session: &crate::session::SessionId,
+    root: &Path,
+) -> Option<Value> {
+    use crate::session::log_file::{nudge::Status, Store};
+    let cwd = r.cwd.as_deref()?;
+    let log = Store::open_read_only(&root.join("code-rs-sessions"), &session.id, cwd).ok()?;
+    let workspace = &log.head().workspace;
+    if identity(cwd)? != (workspace.dev, workspace.ino) {
+        return None;
+    }
+    let latest = log.page_heading(None, true).ok()??;
+    let (branch, turn, attempt) = (latest.branch_id, latest.turn, latest.attempt);
+    let head = cursor(&log, r).ok()?;
+    let deliveries: Vec<_> = log
+        .latest_nudges()
+        .ok()?
+        .into_iter()
+        .map(|d| {
+            let status = match d.status {
+                Status::Sent => "sent",
+                Status::TooLate | Status::Unsent => "unsent",
+                Status::Unknown => "unknown",
+            };
+            json!({"id":d.input.id,"status":status})
+        })
+        .collect();
+    drop(log);
+    let history = tail(r, &branch, &head);
+    Some(
+        json!({"session":session.id,"branch":branch,"turn":turn,"attempt":attempt,"head":head,"history":history,"deliveries":deliveries}),
+    )
 }

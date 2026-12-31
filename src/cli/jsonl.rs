@@ -1,4 +1,4 @@
-//! Standalone, one process / one turn. Only the binary installs a stream.
+//! Streaming, one process / one turn. Only the binary installs a stream.
 //! The reader owns framing and admission; only the turn writer touches the store.
 use super::{AppError, Code};
 use crate::session::{log_file::nudge::Input, NUDGE_STORE_VERSION, STORE_VERSION};
@@ -115,6 +115,11 @@ fn emit(v: Value) {
     let _ = writeln!(out, "{v}").and_then(|_| out.flush());
 }
 fn ack(id: &str, status: &str) {
+    if crate::ui::managed::active() {
+        crate::ui::managed::ack("nudge.ack", id, status);
+        return;
+    }
+
     emit(json!({"kind":"nudge.ack","id":id,"status":status}));
 }
 pub fn finish(value: Value) {
@@ -154,6 +159,9 @@ pub(super) fn prompt(subcommand: bool) -> Result<String, AppError> {
     Ok(prompt)
 }
 pub(super) fn start(version: u32, supported: bool) {
+    if crate::ui::managed::active() {
+        return;
+    }
     let Some(s) = STREAM.get() else { return };
     emit(json!({"kind":"started","session_state_version":version,"nudges":supported}));
     let mut reader = s.reader.lock().unwrap().take().unwrap();
@@ -208,6 +216,9 @@ impl Stream {
             emit(json!({"kind":"control.ack","status":"rejected"}));
             return;
         }
+        self.admit(input, supported);
+    }
+    fn admit(&self, input: Input, supported: bool) {
         let mut inbox = self.inbox.lock().unwrap();
         let id = &input.id;
         if !supported {
@@ -294,4 +305,54 @@ pub(crate) fn late(inputs: &[Input]) {
     for i in inputs {
         ack(&i.id, "too_late");
     }
+}
+
+// Managed controls share the ordinary turn writer and native format 20 ledger.
+// Only this reader owns stdin; EOF is distinct from an orderly reader stop.
+pub(crate) fn managed(mut reader: Reader, run: String, epoch: u64) {
+    let s = STREAM.get_or_init(Stream::default);
+    *s.worker.lock().unwrap() = Some(thread::spawn(move || {
+        let mut seq = 1;
+        while let Ok(Some(line)) = reader.next(65536, &s.stop) {
+            if s.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(frame) = object::<Control>(&line)
+                .filter(|f| f.v == 1 && f.run == run && f.epoch == epoch && f.seq == seq)
+            else {
+                crate::ui::managed::ack("control.ack", "", "rejected");
+                continue;
+            };
+            seq += 1;
+            match (frame.id, frame.nudge, frame.cancel) {
+                (None, None, Some(true)) => {
+                    crate::ui::managed::ack("cancel.ack", "", "received");
+                    break;
+                }
+                (Some(id), Some(nudge), None) => {
+                    let input = Input { id, nudge };
+                    if input.valid() {
+                        s.admit(input, crate::ui::managed::supports_nudges());
+                    } else {
+                        crate::ui::managed::ack("control.ack", "", "rejected");
+                    }
+                }
+                _ => crate::ui::managed::ack("control.ack", "", "rejected"),
+            }
+        }
+        if !s.stop.load(Ordering::Acquire) {
+            crate::ui::managed::cancel();
+        }
+    }));
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Control {
+    v: u32,
+    run: String,
+    epoch: u64,
+    seq: u64,
+    id: Option<String>,
+    nudge: Option<String>,
+    cancel: Option<bool>,
 }

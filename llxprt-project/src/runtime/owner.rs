@@ -45,7 +45,10 @@ impl Catalog {
         self.lock(true)?.ok_or(Error::Unavailable)
     }
     pub fn execute(&self, request: Request) -> Result<Value> {
-        let submit = matches!(request.command, Submit { .. });
+        let submit = matches!(
+            request.command,
+            Submit { .. } | Resume { .. } | Nudge { .. } | Cancel { .. }
+        );
         let attach = matches!(request.command, Run { .. } | Events { .. });
         if !submit && !attach {
             return self.transaction(request);
@@ -63,7 +66,7 @@ impl Catalog {
                 result = self.transaction(Request {
                     command: match after {
                         Some(after_seq) => Events { run, after_seq },
-                        None => Run { run },
+                        None => Run { run, control: None },
                     },
                     expected_rev: None,
                     key: None,
@@ -78,8 +81,11 @@ impl Catalog {
             return Ok("active");
         }
         if !self.update(|c| {
+            c.extend_runtime()?;
             Ok(c.db
-                .prepare("SELECT 1 FROM run WHERE state IN ('queued','running')")?
+                .prepare(
+                    "SELECT 1 FROM eligible UNION ALL SELECT 1 FROM run WHERE state='running'",
+                )?
                 .exists([])?)
         })? {
             return Ok("idle");
@@ -173,6 +179,68 @@ impl Catalog {
         }
         Ok(cmd)
     }
+    fn recover(&self) -> Result<u64> {
+        let orphaned = self.owner_update(|c| {
+            c.extend_runtime()?;
+            let epoch = c.epoch()?;
+            let mut jobs = vec![];
+            let mut stmt =
+                c.db.prepare("SELECT id,spec FROM run WHERE state='running'")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let spec = c
+                    .vault
+                    .open(&format!("spec:1:{id}"), &row.get::<_, Vec<u8>>(1)?)?;
+                let start = c.observe(&id, None)?["snapshot"].clone();
+                jobs.push((
+                    Job {
+                        id,
+                        epoch,
+                        spec,
+                        config_identity: (c.config.dev, c.config.ino),
+                        deadline: Instant::now(),
+                    },
+                    start,
+                ));
+            }
+            Ok(jobs)
+        })?;
+        // Keep SQL transactions short. The lifetime lock, not a PID or timeout,
+        // excludes any other owner while the bounded inspection children run.
+        let recovered = thread::scope(|scope| {
+            let readers: Vec<_> = orphaned
+                .iter()
+                .map(|(job, start)| scope.spawn(|| worker::evidence(self, job, start)))
+                .collect();
+            readers
+                .into_iter()
+                .map(|r| r.join().unwrap_or(None))
+                .collect::<Vec<_>>()
+        });
+        self.owner_update(|c| {
+            let old = c.epoch()?;
+            for ((job, mut snapshot), evidence) in orphaned.into_iter().zip(recovered) {
+                let id = job.id;
+                snapshot
+                    .as_object_mut()
+                    .ok_or(Error::Protected)?
+                    .remove("latest");
+                c.reconcile(&id, &mut snapshot, evidence.as_ref())?;
+                snapshot["reason"] = json!("owner_lost");
+                c.settle_controls(&id)?;
+                c.publish(
+                    &id,
+                    old,
+                    "interrupted",
+                    &snapshot,
+                    &[json!({"kind":"owner_lost"})],
+                )?;
+            }
+            c.db.execute("UPDATE runtime SET epoch=epoch+1", [])?;
+            c.epoch()
+        })
+    }
     pub fn run_owner(&self) -> Result<()> {
         // Reject an ordinary terminal invocation of the internal entry point.
         // SAFETY: these calls only read the calling process's session IDs.
@@ -198,26 +266,7 @@ impl Catalog {
         pid.try_lock().map_err(|_| Error::Unavailable)?;
         pid.set_len(0)?;
         writeln!(&pid, "{}", std::process::id())?;
-        let epoch = self.update(|c| {
-            let old = c.epoch()?;
-            let mut stmt = c.db.prepare("SELECT id FROM run WHERE state='running'")?;
-            let ids = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for id in ids {
-                let mut snapshot = c.observe(&id, None)?["snapshot"].clone();
-                snapshot["reason"] = json!("owner_lost");
-                c.publish(
-                    &id,
-                    old,
-                    "interrupted",
-                    &snapshot,
-                    &[json!({"kind":"owner_lost"})],
-                )?;
-            }
-            c.db.execute("UPDATE runtime SET epoch=epoch+1", [])?;
-            c.epoch()
-        })?;
+        let epoch = self.recover()?;
         // A submitter may disappear after commit, even before reading ACK.
         // The elected owner still owes a drain to every committed submitter.
         let mut ready = std::io::stdout().lock();
@@ -237,7 +286,7 @@ impl Catalog {
             let mut last = String::new();
             loop {
                 while active < 4 {
-                    let Some(job) = self.update(|c| c.claim(epoch, &last))? else {
+                    let Some(job) = self.owner_update(|c| c.claim(epoch, &last))? else {
                         break;
                     };
                     last.clone_from(&job.spec.project);
@@ -257,11 +306,9 @@ impl Catalog {
                     continue;
                 }
                 let _gate = self.gate()?;
-                if !self.update(|c| {
-                    Ok(c.db
-                        .prepare("SELECT 1 FROM run WHERE state='queued'")?
-                        .exists([])?)
-                })? {
+                if !self
+                    .owner_update(|c| Ok(c.db.prepare("SELECT 1 FROM eligible")?.exists([])?))?
+                {
                     drop(pid);
                     drop(owner);
                     return Ok(());

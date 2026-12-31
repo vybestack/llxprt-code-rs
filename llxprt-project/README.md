@@ -1,4 +1,4 @@
-# llxprt-project · catalog and finite discussion runner (R3 · #570)
+# llxprt-project · catalog and finite discussion runner (R4 · #571)
 
 Independent Unix Rust workspace and lockfile. One request, one JSON reply, exit.
 No resident daemon or checkout allocation. Registration records a
@@ -8,7 +8,7 @@ session ID, **not** ownership of any native history or an execution grant.
 
 ```sh
 # Rust 1.89+ and a C compiler, no registry access or system SQLite needed.
-export LIBSQLITE3_SYS_USE_PKG_CONFIG=0 CARGO_NET_OFFLINE=true
+export LIBSQLITE3_SYS_USE_PKG_CONFIG=0 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4
 export CARGO_TARGET_DIR="$PWD/llxprt-project/target"
 export CARGO_HOME="$CARGO_TARGET_DIR/cargo-home" TMPDIR="$CARGO_TARGET_DIR/tmp"
 mkdir -p "$CARGO_HOME" "$TMPDIR"
@@ -45,7 +45,7 @@ executables together in a trusted directory (owner or root, no group/other write
 Each line below represents a separate `llxprt-project request --json` invocation.
 Substitute the IDs returned by creation and submission. Bind a current saved UI
 profile with a positive decimal revision first; only new native journals and
-continuations from a verified managed success are accepted.
+continuations from a verified managed cursor are accepted.
 
 ```json
 {"v":1,"op":"session.submit","key":"ask-1","project":"PROJECT","session":"SESSION","tools":"none","prompt":"Explain this approach","wall_ms":60000}
@@ -58,8 +58,9 @@ not part of the receipt: `started`, `active`, `idle` or `wake_failed`. Retry
 with the same key and identical input to wake without duplicating work. Read
 current state by run ID. Attaching to outstanding work can start a new owner;
 unconfirmed dispatches become interrupted, never automatically replayed.
-`managed_active` rejects a second submission; `external_busy` ends the run
-without waiting on another native writer. No client controls or managed tools.
+`managed_active` rejects a second submission without an explicit predecessor;
+`external_busy` ends the run without waiting on another native writer. Tools
+remain disabled, including during recovery.
 
 The transition gate locks a read-only handle to the pinned catalog key. The
 runner holds an exclusive lock on the pinned catalog directory until the final
@@ -69,8 +70,9 @@ fences claims and progress updates; observing an interrupted run does not resend
 
 The owner checks capacity every 50 ms while active, admitting four discussions
 with one per session, at most 32 waiting or 8 MiB of prompts. Submit wire limit
-1 MiB, decoded prompt 512 KiB; wall budget 1–900000 ms from claim (default max).
-The worker negotiates `managed_jsonl:1` before `ui --api-version 1 --jsonl`.
+1 MiB, decoded prompt 512 KiB; wall budget 1–900000 ms from submission (default max), including queue waits and pauses.
+Legacy R3 rows without a stored expiry retain their claim-relative cap.
+The worker negotiates `managed_jsonl:1` and `managed_controls:1` before `ui --api-version 1 --jsonl`.
 Its private stdin remains open until completion; owner EOF cancels the turn.
 Activity is provisional. Use `next_seq` to page (64 KiB replies, 32 retained
 events); on `gap` refresh from `snapshot`. Missing rows inside the retained
@@ -81,6 +83,76 @@ First submission extends the catalog. Run IDs, session relation, status, epoch,
 lengths and sequence are visible. Specs, snapshot and event bodies are sealed;
 success clears the spec. Run observations also verify the scheduling digest,
 so their cost includes scanning the catalog. Use matching binaries after upgrade.
+
+## Queue and control from a fresh process
+
+Send each example separately. Use the actual run IDs and the **observed**
+`run.get` epoch, not an epoch from a previous run or a submit receipt.
+
+```json
+{"v":1,"op":"session.submit","key":"ask-2","project":"PROJECT","session":"SESSION","predecessor":"A","prompt":"Next question","tools":"none"}
+{"v":1,"op":"run.nudge","key":"steer","run":"A","epoch":1,"text":"Check the width too"}
+{"v":1,"op":"run.cancel","key":"stop","run":"B","epoch":1}
+{"v":1,"op":"run.get","run":"A"}
+{"v":1,"op":"run.get","run":"A","control":"UNSENT_ID"}
+{"v":1,"op":"queue.resume","key":"continue","run":"A2","predecessor":"A"}
+```
+
+* Supply the final expanded UTF-8 prompt. The catalog seals those literal bytes,
+  target and workspace identity, profile revision, lineage and wall budget;
+  dispatch never expands files or grants tools. While work is outstanding,
+  append only at that session's tail. Waiting (including paused) is capped at
+  8 entries or 2 MiB per session and 32 or 8 MiB overall. A successful parent
+  supplies the next native cursor. A failed, cancelled or interrupted parent
+  pauses its successor. Use `queue.resume` **only** for that paused successor,
+  naming its direct parent. If a client reconnects after an unsuccessful run
+  with no successor, it can name that last run as `predecessor` on a new
+  submit. Check `run.get` for `paused`, then resume explicitly. Resume does
+  not reset the deadline, retry the parent or adopt an
+  unrelated head. A stale binding or foreign journal can still block dispatch.
+* Only nudge a running attempt with `snapshot.nudges:true`. New managed logs
+  use format 20. A keyed receipt returns an ID and `pending`, not delivery.
+  Poll `controls` in `run.get`: `forwarding` means a possible pipe handoff,
+  `received` means CLI acceptance, `incorporated` means journaled, `sent`
+  requires dispatch evidence. At most eight IDs per attempt, 8192 bytes each.
+  `unsent` text is recoverable one ID at a time with `control` after settlement;
+  submit it again only by explicit choice. `unknown` is not proof of non-delivery.
+  No ID carries forward. A final answer does not trigger an extra request.
+* Cancel queued or paused work with epoch 0. A running cancellation returns
+  `stopping`; check the final state separately. A verified completion wins
+  even when `cancel_requested` is true. Worker shutdown allows five seconds
+  for cooperation, then TERM, two seconds before KILL and a bounded reap.
+* On owner loss a new lock holder checks the native journal read-only against
+  the saved session, file, journal, branch, turn and attempt. Evidence may
+  restore dispositions and a cursor for explicit resume, not manufacture a
+  successful exit. Missing evidence stays uncertain. No PID or elapsed time
+  authorizes takeover. Queue links and cancel/resume flags are visible;
+  control bodies are sealed and covered by the catalog digest. While active,
+  the owner polls controls about every 50 ms per worker and rechecks before
+  writing the initial frame, including partial writes; digest work scales
+  with catalog size. Recovery can spawn a short-lived inspection child per
+  orphan. No extra resident process is required.
+
+### R4 review fixtures
+
+After building both binaries above, from `llxprt-project` run
+`cargo test --offline --locked --test runtime r4_ -- --nocapture --test-threads=4`.
+The fixtures use isolated roots and loopback, not an account profile.
+
+Independent dirty-tree review on `05328c1112`: 17 R4 tests passed (none
+ignored). Three regression tests failed before the fixes:
+`r4_cancel_at_first_write_prevents_dispatch` and `r4_wait_does_not_reset_deadline`
+each observed a provider connection and now observe none for the cancelled
+or expired instruction. `r4_queue_after_lost_reply_requires_explicit_resume`
+previously returned `stale_revision`; it now verifies pause and turn 2 after
+explicit resume from matching journal evidence.
+
+| Check | Test and expected observation |
+|---|---|
+| Queue | `r4_waiting_limits_and_cancel_before_launch`, `r4_waiting_byte_limits`, `r4_stale_binding_pauses_only_one_chain`, `r4_foreign_head_cannot_advance_frozen_queue`, `r4_resume_across_cancelled_middle_uses_successful_ancestor`: reject excess and stale work; resume only from the verified chain. |
+| Reconnect | `r4_demo_epoch_queue_and_cancel`: A received then unsent, B cancelled, A2 turn 2, three requests and idle. `r4_final_and_exit_win_cancel_before_settlement` checks the late-cancel race. |
+| Recovery | `r4_crash_at_dispatch_no_replay_and_resume`: kill before launch/write, after write, or before final settlement. Expect 0/0/1/1 requests before explicit resume, interrupted parent and paused successor. Last case drops a disposition ACK and recovers unsent from the journal. `r4_stopped_owner_not_replaced`, `r4_storage_outage_before_dispatch` and `r4_key_outage_stops_worker` check fencing and storage loss. |
+| Transport | `r4_real_managed_epoch_and_sequence` exercises actual managed frames. `r4_controlled_round_trip` uses a deterministic pipe peer for FIFO and sent ACKs, **not** a real managed tool round. From the checkout root run `cargo test --locked --offline -p llxprt-code-rs --test runtime_r1` for real standalone `paused_tool` and `finishing`. Integrated managed multi-round delivery remains required in R5. |
 
 ## Machine contract
 
@@ -96,7 +168,7 @@ Every request needs `v:1` and `op`. Persist a unique `key` per mutation before
 sending. Keys are scoped to this account's local host client. Same key and
 normalized request (including `expected_rev`) replay the original receipt;
 changed input conflicts. `expected_rev` is mandatory for updates, optional for
-creation, registration and snapshot reads. Start at revision 0. Success returns
+creation, registration, runtime commands and snapshot reads. Start at revision 0. Success returns
 `ok:true`, `catalog_rev`, and on mutation `op` (the key) and affected IDs. Failure
 returns `ok:false,error`; exit 2 for invalid or denied requests including conflicts,
 3 for stale revisions, 4 for unavailable, identity, format or integrity failures.

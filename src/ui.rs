@@ -219,6 +219,7 @@ fn capabilities_reply(id: String) -> UiReply {
         data: Some(serde_json::json!({
             "api_version": API_VERSION,
             "managed_jsonl": 1,
+            "managed_controls": 1,
             "ops": OPS,
             "limits": {
                 "request_bytes": REQUEST_CAP,

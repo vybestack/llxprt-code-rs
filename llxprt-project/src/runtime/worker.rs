@@ -7,13 +7,33 @@ use std::{
     process::{Child, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
+// Debug-only rendezvous for process-boundary crash tests. No signal handling
+// or alternate dispatch path; the test kills its own detached session leader.
+#[cfg(any(debug_assertions, feature = "fixtures"))]
+fn boundary(cat: &Catalog, point: &str) {
+    if cat.fixture && cat.home.join(format!("hold-{point}")).is_file() {
+        let _ = std::fs::File::create_new(cat.home.join("at-boundary"));
+        let until = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < until {
+            if cat.home.join("release-boundary").is_file() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::process::exit(4);
+    }
+}
+#[cfg(not(any(debug_assertions, feature = "fixtures")))]
+fn boundary(_: &Catalog, _: &str) {}
 const MAX: usize = 1 << 20;
-struct Owned(Child);
+struct Owned {
+    child: Child,
+    grace_end: Option<Instant>,
+}
 impl Owned {
-    fn reaped(&mut self, seconds: u64) -> bool {
-        let end = Instant::now() + Duration::from_secs(seconds);
+    fn reaped(&mut self, end: Instant) -> bool {
         loop {
-            match self.0.try_wait() {
+            match self.child.try_wait() {
                 Ok(Some(_)) => return true,
                 Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
                 _ => return false,
@@ -25,19 +45,22 @@ impl Drop for Owned {
     fn drop(&mut self) {
         // exchange's locally owned pipes drop first. Managed EOF requests
         // cooperative shutdown even when the frame parser failed.
-        self.0.stdin.take();
-        if self.reaped(5) {
+        self.child.stdin.take();
+        let grace = self
+            .grace_end
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+        if self.reaped(grace) {
             return;
         }
         // SAFETY: only signal our own unreaped child, never a recorded PID.
-        if matches!(self.0.try_wait(), Ok(None)) {
+        if matches!(self.child.try_wait(), Ok(None)) {
             unsafe {
-                libc::kill(self.0.id() as i32, libc::SIGTERM);
+                libc::kill(self.child.id() as i32, libc::SIGTERM);
             }
         }
-        if !self.reaped(2) {
-            let _ = self.0.kill();
-            if !self.reaped(2) {
+        if !self.reaped(Instant::now() + Duration::from_secs(2)) {
+            let _ = self.child.kill();
+            if !self.reaped(Instant::now() + Duration::from_secs(2)) {
                 // Do not admit more work on an unproven release. Leave the
                 // dispatch fenced for recovery by the next owner.
                 std::process::exit(4);
@@ -88,6 +111,8 @@ struct Output {
     terminal: Option<Value>,
     events: Vec<Value>,
     lost: bool,
+    acks: Vec<Value>,
+    sequence: u64,
 }
 impl Output {
     fn stdout(&mut self, v: Option<Value>, probe: bool, job: &Job) -> Result<()> {
@@ -115,6 +140,17 @@ impl Output {
             {
                 self.events.push(json!({"kind":"started"}));
                 self.started = Some(v)
+            }
+            Some("nudge.ack" | "cancel.ack")
+                if v["v"] == 1
+                    && v["run"] == job.id
+                    && v["seq"] == self.sequence + 1
+                    && self.sequence < 32 =>
+            {
+                self.sequence += 1;
+                if v["kind"] == "nudge.ack" {
+                    self.acks.push(v)
+                }
             }
             Some("final") => self.terminal = Some(v),
             _ => return Err(Error::Unavailable),
@@ -148,38 +184,23 @@ impl Output {
             .unwrap_or_else(|| json!({"kind":"dispatch"}));
         snapshot["history"] = job.spec.history.clone();
         snapshot["latest"] = self.events.last().cloned().unwrap_or_default();
-        cat.update(|c| c.publish(&job.id, job.epoch, "running", &snapshot, &self.events))?;
+        cat.owner_update(|c| c.publish(&job.id, job.epoch, "running", &snapshot, &self.events))?;
         self.events.clear();
         Ok(())
     }
 }
-fn exchange(
-    cat: &Catalog,
-    job: &Job,
-    deadline: Instant,
-    probe: bool,
-) -> Result<(Output, ExitStatus)> {
-    let mut cmd = cat.process("llxprt-code-rs", false)?;
-    cmd.args(["ui", "--api-version", "1"]);
-    if !probe {
-        cmd.arg("--jsonl");
-    }
-    let mut owned = Owned(
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-    let child = &mut owned.0;
-    let mut stdin = child.stdin.take();
-    let mut stdout = child.stdout.take().ok_or(Error::Unavailable)?;
-    let mut stderr = child.stderr.take().ok_or(Error::Unavailable)?;
-    nonblock(stdin.as_ref().ok_or(Error::Unavailable)?)?;
-    nonblock(&stdout)?;
-    nonblock(&stderr)?;
+#[derive(PartialEq)]
+enum Mode {
+    Probe,
+    Turn,
+    Evidence,
+}
+fn request(cat: &Catalog, job: &Job, mode: Mode, deadline: Instant) -> Result<Vec<u8>> {
     let s = &job.spec;
     let d = &s.dest;
-    let request = if probe {
+    let request = if mode == Mode::Evidence {
+        json!({"v":1,"id":job.id,"op":"sessions.get","session":s.session,"cwd":d.workspace.path,"data":{"managed_evidence":1}})
+    } else if mode == Mode::Probe {
         json!({"v":1,"id":job.id,"op":"capabilities"})
     } else {
         let remaining = deadline
@@ -203,65 +224,218 @@ fn exchange(
         return Err(Error::Invalid);
     }
     wire.push(b'\n');
-    let mut pending = &wire[..];
-    let mut data = Output::default();
-    let (mut out, mut err) = (Frames::default(), Frames::default());
-    let mut eof = [false; 2];
-    let mut status = None;
-    let mut flush = Instant::now();
-    loop {
-        if Instant::now() >= deadline {
-            return Err(Error::Unavailable);
-        }
-        if !pending.is_empty() {
-            let input = stdin.as_mut().ok_or(Error::Unavailable)?;
-            match input.write(pending) {
-                Ok(n) => pending = &pending[n..],
+    if mode == Mode::Turn {
+        cat.owner_update(|c| {
+            let event = json!({"kind":"dispatch"});
+            c.publish(
+                &job.id,
+                job.epoch,
+                "running",
+                &event,
+                std::slice::from_ref(&event),
+            )
+        })?;
+        boundary(cat, "before-write");
+    }
+    Ok(wire)
+}
+struct Writer {
+    stdin: Option<std::process::ChildStdin>,
+    wire: Vec<u8>,
+    offset: usize,
+    first: bool,
+    sent: usize,
+    cancelling: Option<Instant>,
+}
+impl Writer {
+    fn write(&mut self, cat: &Catalog, probe: bool) -> Result<()> {
+        if self.offset < self.wire.len() {
+            let input = self.stdin.as_mut().ok_or(Error::Unavailable)?;
+            match input.write(&self.wire[self.offset..]) {
+                Ok(n) => self.offset += n,
+                Err(e) if !self.first && e.kind() == ErrorKind::BrokenPipe => {
+                    self.offset = self.wire.len()
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => (),
                 Err(_) => return Err(Error::Unavailable),
             }
-            if pending.is_empty() && probe {
-                stdin.take();
+            if self.offset == self.wire.len() {
+                if self.first && !probe {
+                    boundary(cat, "after-write");
+                }
+                self.first = false;
+                if probe {
+                    self.stdin.take();
+                }
             }
         }
+        Ok(())
+    }
+    fn update(&mut self, cat: &Catalog, job: &Job, data: &mut Output) -> Result<()> {
+        data.flush(cat, job)?;
+        let ready =
+            data.terminal.is_none() && self.offset == self.wire.len() && self.cancelling.is_none();
+        let (cancel, input) = cat.owner_update(|c| c.poll(job, &data.acks, self.sent, ready))?;
+        data.acks.clear();
+        if cancel || data.terminal.is_none() {
+            self.control(job, cancel, input)?;
+        }
+        Ok(())
+    }
+    fn control(&mut self, job: &Job, cancel: bool, input: Option<Value>) -> Result<()> {
+        if self.cancelling.is_none() {
+            if cancel {
+                self.cancelling = Some(Instant::now() + Duration::from_secs(5));
+            }
+            if self.offset == self.wire.len() && (cancel || input.is_some()) {
+                let mut frame = if cancel {
+                    json!({"cancel":true})
+                } else {
+                    input.ok_or(Error::Protected)?
+                };
+                frame["v"] = json!(1);
+                frame["epoch"] = json!(job.epoch);
+                frame["run"] = json!(job.id);
+                frame["seq"] = json!(self.sent + 1);
+                if !cancel {
+                    self.sent += 1;
+                }
+                self.wire = serde_json::to_vec(&frame)?;
+                self.wire.push(b'\n');
+                self.offset = 0;
+            } else if cancel {
+                self.stdin.take();
+                self.offset = self.wire.len();
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Pipes {
+    out: Frames,
+    err: Frames,
+    eof: [bool; 2],
+}
+impl Pipes {
+    fn drain<'a>(
+        &mut self,
+        stdout: &'a mut dyn Read,
+        stderr: &'a mut dyn Read,
+        data: &mut Output,
+        probe: bool,
+        job: &Job,
+    ) -> Result<bool> {
         let mut buf = [0; 32768];
         let mut activity = false;
-        for (i, pipe) in [&mut stdout as &mut dyn Read, &mut stderr]
-            .into_iter()
-            .enumerate()
-        {
-            if eof[i] {
+        for (i, pipe) in [stdout, stderr].into_iter().enumerate() {
+            if self.eof[i] {
                 continue;
             }
             match pipe.read(&mut buf) {
-                Ok(0) => eof[i] = true,
+                Ok(0) => self.eof[i] = true,
                 Ok(n) => {
                     activity = true;
                     if i == 0 {
-                        out.feed(&buf[..n], MAX, |v| data.stdout(v, probe, job))?
+                        self.out
+                            .feed(&buf[..n], MAX, |v| data.stdout(v, probe, job))?
                     } else if !probe {
-                        err.feed(&buf[..n], 16384, |v| data.stderr(v))?
+                        self.err.feed(&buf[..n], 16384, |v| data.stderr(v))?
                     }
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
                 Err(_) => return Err(Error::Unavailable),
             }
         }
+        Ok(activity)
+    }
+}
+fn exchange(
+    cat: &Catalog,
+    job: &Job,
+    deadline: Instant,
+    mode: Mode,
+) -> Result<(Output, ExitStatus)> {
+    let probe = mode != Mode::Turn;
+    let mut cmd = cat.process("llxprt-code-rs", false)?;
+    cmd.args(["ui", "--api-version", "1"]);
+    if !probe {
+        cmd.arg("--jsonl");
+    }
+    let mut owned = Owned {
+        grace_end: None,
+        child: cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    };
+    let child = &mut owned.child;
+    let stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().ok_or(Error::Unavailable)?;
+    let mut stderr = child.stderr.take().ok_or(Error::Unavailable)?;
+    nonblock(stdin.as_ref().ok_or(Error::Unavailable)?)?;
+    nonblock(&stdout)?;
+    nonblock(&stderr)?;
+    let mut writer = Writer {
+        stdin,
+        wire: request(cat, job, mode, deadline)?,
+        offset: 0,
+        first: true,
+        sent: 0,
+        cancelling: None,
+    };
+    let mut data = Output::default();
+    let mut pipes = Pipes::default();
+    let mut status = None;
+    let mut flush = Instant::now();
+    loop {
+        if Instant::now() >= deadline
+            || owned.grace_end.is_some_and(|limit| Instant::now() >= limit)
+        {
+            return Err(Error::Unavailable);
+        }
+        // Dispatch intent is durable, but cancellation or storage loss can
+        // intervene before the first write (or while a partial frame stalls).
+        if !probe && writer.first {
+            cat.owner_update(|c| {
+                let s = &job.spec;
+                let d = &s.dest;
+                if c.poll(job, &[], 0, false)?.0
+                    || c.destination(&s.project, &s.session).as_ref().ok() != Some(d)
+                {
+                    return Err(Error::Stale);
+                }
+                Ok(())
+            })?;
+            if Instant::now() >= deadline {
+                return Err(Error::Unavailable);
+            }
+        }
+        writer.write(cat, probe)?;
+        let activity = pipes.drain(&mut stdout, &mut stderr, &mut data, probe, job)?;
+        #[cfg(any(debug_assertions, feature = "fixtures"))]
+        if !data.acks.is_empty() && cat.fixture && cat.home.join("lose-disposition").is_file() {
+            data.acks.retain(|ack| ack["status"] != "too_late");
+        }
         if status.is_none() {
             status = child.try_wait()?;
         }
-        if let Some(exit) = status.filter(|_| eof == [true, true]) {
-            if !out.buf.is_empty() || out.overflow || !pending.is_empty() {
+        if let Some(exit) = status.filter(|_| pipes.eof == [true, true]) {
+            if !pipes.out.buf.is_empty() || pipes.out.overflow || writer.first {
                 return Err(Error::Unavailable);
             }
             if !probe {
-                data.lost |= err.overflow || !err.buf.is_empty();
+                boundary(cat, "terminal");
+                data.lost |= pipes.err.overflow || !pipes.err.buf.is_empty();
                 data.flush(cat, job)?;
+                cat.owner_update(|c| c.poll(job, &data.acks, writer.sent, false))?;
             }
             return Ok((data, exit));
         }
         if !probe && flush.elapsed() >= Duration::from_millis(50) {
-            data.flush(cat, job)?;
+            writer.update(cat, job, &mut data)?;
+            owned.grace_end = writer.cancelling;
             flush = Instant::now();
         }
         if !activity {
@@ -281,6 +455,18 @@ fn matches_history(page: &Value, head: &Value, start: &Value) -> bool {
                             && row["attempt"] == start["attempt"]
                     })
             }))
+}
+fn valid_cursor(v: &Value, start: &Value) -> bool {
+    let head = &v["head"];
+    start["file"].is_array()
+        && head["file"] == start["file"]
+        && head.to_string().len() <= 1024
+        && head["journal"] == start["journal"]
+        && head["generation"].is_u64()
+        && head["tip"].is_u64()
+        && head["identity"].as_array().is_some_and(|a| a.len() == 32)
+        && v["history"].to_string().len() <= 16384
+        && matches_history(&v["history"], head, start)
 }
 fn confirm_turn(job: &Job, output: Output, exit: ExitStatus) -> Result<(&'static str, Value)> {
     let v = output.terminal.ok_or(Error::Unavailable)?;
@@ -322,13 +508,7 @@ fn confirm_turn(job: &Job, output: Output, exit: ExitStatus) -> Result<(&'static
         // Native budget_exhausted is true for a zero-call allowance, even
         // on an ordinary answer. Check actual and declared calls instead.
         || !d["terminal_outcome"].is_null()
-        || v["head"].to_string().len()>1024
-        || !matches_history(&v["history"],&v["head"],&start)
-        || !v["head"]["generation"].is_u64()
-        || v["head"]["identity"].as_array().is_none_or(|a|a.len()!=32)
-        || v["history"].to_string().len()>16384
-        || v["head"]["journal"] != start["journal"]
-        || !v["head"]["tip"].is_u64()
+        || !valid_cursor(&v,&start)
     {
         return Err(Error::Unavailable);
     }
@@ -338,13 +518,45 @@ fn confirm_turn(job: &Job, output: Output, exit: ExitStatus) -> Result<(&'static
         json!({"branch":d["branch_id"],"turn":d["turn"],"attempt":d["attempt"],"head":v["head"],"history":v["history"],"summary":summary.chars().take(4096).collect::<String>(),"truncated":summary.chars().count()>4096}),
     ))
 }
+// Inspection uses a fresh read-only worker, never turn.run. A cursor is only
+// eligible for *explicit* resume after matching the durable start identity.
+pub(super) fn evidence(cat: &Catalog, job: &Job, start: &Value) -> Option<Value> {
+    if start["kind"] != "started" {
+        return None;
+    }
+    let (output, exit) = exchange(
+        cat,
+        job,
+        Instant::now() + Duration::from_millis(1800),
+        Mode::Evidence,
+    )
+    .ok()?;
+    let v = output.terminal?;
+    let data = &v["data"];
+    if !exit.success()
+        || v["id"] != job.id
+        || v["ok"] != true
+        || v["v"] != 1
+        || data["session"] != job.spec.session
+        || !start["file"].is_array()
+        || data["head"]["file"] != start["file"]
+        || data["head"]["journal"] != start["journal"]
+        || ["branch", "turn", "attempt"]
+            .iter()
+            .any(|k| data[*k] != start[*k])
+    {
+        return None;
+    }
+    Some(data.clone())
+}
 pub(super) fn execute(cat: &Catalog, job: Job) -> Result<()> {
+    boundary(cat, "before-launch");
     let deadline = job.deadline;
     let capable = exchange(
         cat,
         &job,
         deadline.min(Instant::now() + Duration::from_secs(5)),
-        true,
+        Mode::Probe,
     )
     .ok()
     .is_some_and(|(out, status)| {
@@ -355,6 +567,7 @@ pub(super) fn execute(cat: &Catalog, job: Job) -> Result<()> {
                     && v["ok"] == true
                     && v["data"]["api_version"] == 1
                     && v["data"]["managed_jsonl"] == 1
+                    && v["data"]["managed_controls"] == 1
                     && v["data"]["ops"]
                         .as_array()
                         .is_some_and(|ops| ops.iter().any(|op| op == "turn.run"))
@@ -366,14 +579,36 @@ pub(super) fn execute(cat: &Catalog, job: Job) -> Result<()> {
     let (state, body) = if !capable {
         ("failed", json!({"reason":"unsupported_worker"}))
     } else {
-        exchange(cat, &job, deadline, false)
+        exchange(cat, &job, deadline, Mode::Turn)
             .and_then(|(out, status)| confirm_turn(&job, out, status))
             .unwrap_or_else(|_| {
-                (
-                    "interrupted",
-                    json!({"reason":if Instant::now()>=deadline{"deadline"}else{"unconfirmed"}}),
-                )
+                let reason = if Instant::now() >= deadline {
+                    "deadline"
+                } else {
+                    "unconfirmed"
+                };
+                ("interrupted", json!({"reason":reason}))
             })
     };
-    cat.update(|c| c.finish(&job, state, body))
+    let mut body = body;
+    let view = cat.owner_update(|c| c.observe(&job.id, None))?;
+    let unresolved = view["controls"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|i| !matches!(i["status"].as_str(), Some("sent" | "unsent")))
+    });
+    let evidence = if matches!(state, "interrupted" | "failed") || unresolved {
+        evidence(cat, &job, &view["snapshot"])
+    } else {
+        None
+    };
+    cat.owner_update(|c| {
+        c.reconcile(&job.id, &mut body, evidence.as_ref())?;
+        if state != "succeeded" && c.poll(&job, &[], 0, false)?.0 {
+            body["reason"] = json!("cancelled");
+            c.finish(&job, "failed", body)
+        } else {
+            c.finish(&job, state, body)
+        }
+    })
 }

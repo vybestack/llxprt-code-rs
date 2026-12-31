@@ -44,6 +44,15 @@ pub fn run_discussion(args: Args) -> Result<RunOutcome, AppError> {
     run_inner(args, None, &mut RunGuard::default(), true)
 }
 
+fn new_managed_store(
+    session: &SessionId,
+    config: &Path,
+    cwd: &Path,
+) -> Result<SessionStore, AppError> {
+    SessionStore::open_version(session, config, Some(cwd), false, jsonl::new_version())
+        .map_err(session_error)
+}
+
 fn run_inner(
     mut args: Args,
     profiler: Option<crate::memory_profile::Profiler>,
@@ -68,10 +77,7 @@ fn run_inner(
         let existing = guard.session.is_some();
         crate::ui::managed::validate_presence(existing)?;
         if !existing {
-            guard.session = Some(
-                SessionStore::open_in(&session_id, config_home.as_path(), Some(&cwd), false)
-                    .map_err(session_error)?,
-            );
+            guard.session = Some(new_managed_store(&session_id, config_home.as_path(), &cwd)?);
         }
         args.ui_pinned_profile = Some(crate::ui::managed::validate(
             guard.session.as_ref().expect("locked"),
