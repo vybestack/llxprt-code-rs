@@ -63,6 +63,35 @@ pub fn round_limit_message(max_rounds: usize) -> String {
 }
 
 impl super::CodingAgent {
+    /// Override the outbound model-request timeout (`None` = backend default).
+    pub fn with_request_timeout(mut self, timeout: Option<std::time::Duration>) -> CodingAgent {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Attach the optional process-memory event sink.
+    pub fn with_profiler(
+        mut self,
+        profiler: Option<crate::memory_profile::Profiler>,
+    ) -> CodingAgent {
+        self.profiler = profiler;
+        self
+    }
+
+    /// Attach the independent, explicitly requested cache-observation file.
+    pub(crate) fn with_cache_output(mut self, output: Option<crate::cache_output::Output>) -> Self {
+        self.cache_output = output;
+        self
+    }
+
+    /// Attach explicit secret values this agent must scrub from provider error text before
+    /// any CLI output, stderr, or session persistence. The values live only on this agent; there
+    /// is no process-global secret state, so nothing can leak across requests or tests.
+    pub fn with_secrets(mut self, secrets: Vec<String>) -> CodingAgent {
+        self.secrets = secrets;
+        self
+    }
+
     /// Discussion turns: advertise no tools and refuse every call at execution.
     pub fn with_tools_disabled(mut self, disabled: bool) -> Self {
         self.tools_disabled = disabled;

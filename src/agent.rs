@@ -227,38 +227,26 @@ impl CodingAgent {
             message: m,
             code: crate::envelope::Code::Config,
         })?;
-        let workspace = crate::tools::WorkspaceCap::open(cwd).map_err(|message| {
-            crate::adapter::ModelErrorAdapter {
-                key: "workspace",
-                message,
-                code: crate::envelope::Code::Config,
-            }
-        })?;
+        let workspace = Self::open_workspace(cwd)?;
         let adapter = make_adapter(config)?;
-        Ok(CodingAgent {
-            backend: std::sync::Arc::new(adapter),
-            cwd: cwd.to_path_buf(),
+        let mut agent = Self::from_workspace(
+            std::sync::Arc::new(adapter),
+            cwd.to_path_buf(),
             workspace,
-            max_tool_calls: None,
-            turn_time_budget: None,
-            output_caps: OutputCaps::default(),
-            digest_size_floor: crate::context_ingress::filter::DEFAULT_DIGEST_SIZE_FLOOR,
-            request_timeout: None,
-            max_rounds: MAX_TURN_ROUNDS,
-            unattended: false,
             allow_shell,
-            tools_disabled: false,
-            secrets: config.secret_values(),
-            prompt_notes: None,
-            shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
-            context_limit: config.context_limit,
-            checkpoint_requested: false,
-            compression: Default::default(),
-            emitter: Default::default(),
-            profiler: None,
-            cache_output: None,
-            container: None,
-            container_attachment: Default::default(),
+        );
+        agent.secrets = config.secret_values();
+        agent.context_limit = config.context_limit;
+        Ok(agent)
+    }
+
+    fn open_workspace(
+        cwd: &std::path::Path,
+    ) -> Result<crate::tools::WorkspaceCap, crate::adapter::ModelErrorAdapter> {
+        crate::tools::WorkspaceCap::open(cwd).map_err(|message| crate::adapter::ModelErrorAdapter {
+            key: "workspace",
+            message,
+            code: crate::envelope::Code::Config,
         })
     }
 
@@ -267,38 +255,13 @@ impl CodingAgent {
         cwd: &std::path::Path,
         allow_shell: bool,
     ) -> Result<CodingAgent, crate::adapter::ModelErrorAdapter> {
-        let workspace = crate::tools::WorkspaceCap::open(cwd).map_err(|message| {
-            crate::adapter::ModelErrorAdapter {
-                key: "workspace",
-                message,
-                code: crate::envelope::Code::Config,
-            }
-        })?;
-        Ok(CodingAgent {
-            backend: std::sync::Arc::from(backend),
-            cwd: cwd.to_path_buf(),
+        let workspace = Self::open_workspace(cwd)?;
+        Ok(Self::from_workspace(
+            backend.into(),
+            cwd.to_path_buf(),
             workspace,
-            max_tool_calls: None,
-            turn_time_budget: None,
-            output_caps: OutputCaps::default(),
-            digest_size_floor: crate::context_ingress::filter::DEFAULT_DIGEST_SIZE_FLOOR,
-            request_timeout: None,
-            max_rounds: MAX_TURN_ROUNDS,
-            unattended: false,
             allow_shell,
-            tools_disabled: false,
-            secrets: Vec::new(),
-            prompt_notes: None,
-            shell_timeouts: crate::tools::ShellTimeoutPolicy::default(),
-            context_limit: None,
-            checkpoint_requested: false,
-            compression: Default::default(),
-            emitter: Default::default(),
-            profiler: None,
-            cache_output: None,
-            container: None,
-            container_attachment: Default::default(),
-        })
+        ))
     }
 
     /// Build an agent over an arbitrary backend (used by tests with a mock).
@@ -309,8 +272,17 @@ impl CodingAgent {
     ) -> CodingAgent {
         let workspace = crate::tools::WorkspaceCap::open(&cwd)
             .expect("test backend workspace must be an existing directory");
+        Self::from_workspace(backend.into(), cwd, workspace, allow_shell)
+    }
+
+    fn from_workspace(
+        backend: std::sync::Arc<dyn ChatBackend>,
+        cwd: std::path::PathBuf,
+        workspace: crate::tools::WorkspaceCap,
+        allow_shell: bool,
+    ) -> Self {
         CodingAgent {
-            backend: std::sync::Arc::from(backend),
+            backend,
             cwd,
             workspace,
             max_tool_calls: None,
@@ -334,35 +306,6 @@ impl CodingAgent {
             container: None,
             container_attachment: Default::default(),
         }
-    }
-
-    /// Override the outbound model-request timeout (`None` = backend default).
-    pub fn with_request_timeout(mut self, timeout: Option<std::time::Duration>) -> CodingAgent {
-        self.request_timeout = timeout;
-        self
-    }
-
-    /// Attach the optional process-memory event sink.
-    pub fn with_profiler(
-        mut self,
-        profiler: Option<crate::memory_profile::Profiler>,
-    ) -> CodingAgent {
-        self.profiler = profiler;
-        self
-    }
-
-    /// Attach the independent, explicitly requested cache-observation file.
-    pub(crate) fn with_cache_output(mut self, output: Option<crate::cache_output::Output>) -> Self {
-        self.cache_output = output;
-        self
-    }
-
-    /// Attach explicit secret values this agent must scrub from provider error text before
-    /// any CLI output, stderr, or session persistence. The values live only on this agent; there
-    /// is no process-global secret state, so nothing can leak across requests or tests.
-    pub fn with_secrets(mut self, secrets: Vec<String>) -> CodingAgent {
-        self.secrets = secrets;
-        self
     }
 
     /// Number of backend model calls this agent has made so far.
