@@ -898,12 +898,38 @@ fn r4_crash_at_dispatch_no_replay_and_resume() {
 
 #[test]
 fn r4_controlled_round_trip() {
+    controlled_peer("", false);
+}
+#[test]
+fn r4_sent_survives_late_ack() {
+    controlled_peer("too_late", false);
+}
+#[test]
+fn r4_sent_survives_duplicate_ack_batch() {
+    controlled_peer(
+        "unknown received incorporated sent full unsupported duplicate",
+        false,
+    );
+}
+#[test]
+fn r4_sent_survives_repeated_wire_sequence() {
+    controlled_peer("repeat-seq", false);
+}
+#[test]
+fn r4_unconfirmed_survives_late_cancel() {
+    controlled_peer("", true);
+}
+fn controlled_peer(late: &str, cancel: bool) {
     // A deterministic pipe peer, not a tool-capable discussion. It reports
     // dispatch only after capturing the input once in a second simulated batch.
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = tempfile::tempdir_in(".").unwrap();
     let root = tmp.path();
     let l = fixture(root);
+    std::fs::write(root.join("late"), late).unwrap();
+    if cancel {
+        std::fs::write(root.join("hold-terminal"), []).unwrap();
+    }
     let client = root.join("llxprt-project");
     std::fs::copy(PROJECT, &client).unwrap();
     let mut file = std::fs::OpenOptions::new()
@@ -931,18 +957,49 @@ for i in 1 2; do
  ack $((3*i-1)) incorporated
  printf '%s\n' "$frame" >> "$HOME/batches"
  ack $((3*i)) sent
+ if test "$i" = 1; then first=$n; fi
+done
+if test "$(cat "$HOME/late")" = repeat-seq; then
+ ack 6 sent
+ exit
+fi
+n=$first
+seq=7
+for status in $(cat "$HOME/late"); do
+ ack "$seq" "$status"
+ seq=$((seq+1))
 done
 "#).unwrap();
     drop(file);
     let a = exec_bin(root, false, submit(root, "transport"), &client);
     wait(|| (get(root, &a)["snapshot"]["nudges"] == true).then_some(()));
     for key in ["one", "two"] {
+        // Only release the second batch after observing the first delivery.
+        if key == "two" {
+            wait(|| (get(root, &a)["controls"][0]["status"] == "sent").then_some(()));
+        }
         let q = json!({"op":"run.nudge","key":key,"run":a["run"],"epoch":1,"text":key});
         let r = call(root, q.clone());
         assert_eq!(call(root, q)["id"], r["id"]);
     }
+    if cancel {
+        wait(|| root.join("at-boundary").is_file().then_some(()));
+        call(
+            root,
+            json!({"op":"run.cancel","key":"late","run":a["run"],"epoch":1}),
+        );
+        std::fs::write(root.join("release-boundary"), []).unwrap();
+    }
     let done = end(root, &a);
     assert_eq!(done["state"], "interrupted", "no final, no success");
+    assert_eq!(done["snapshot"]["reason"], "unconfirmed");
+    assert_eq!(done["cancel_requested"], cancel);
+    let draft = exec(
+        root,
+        false,
+        json!({"op":"run.get","run":a["run"],"control":done["controls"][0]["id"]}),
+    );
+    assert_eq!(draft["error"], "not_found");
     let frames: Vec<Value> = std::fs::read_to_string(root.join("batches"))
         .unwrap()
         .lines()
@@ -1179,12 +1236,29 @@ fn r4_resume_across_cancelled_middle_uses_successful_ancestor() {
 
 #[test]
 fn r4_final_and_exit_win_cancel_before_settlement() {
+    late_cancel("succeeded");
+}
+#[test]
+fn r4_failure_wins_late_cancel() {
+    late_cancel("failed");
+}
+fn late_cancel(expected: &str) {
     let tmp = tempfile::tempdir_in(".").unwrap();
     let root = tmp.path();
     let l = fixture(root);
     std::fs::write(root.join("hold-terminal"), []).unwrap();
     let a = call(root, submit(root, "final"));
-    answer(accept(&l));
+    let mut stream = accept(&l);
+    if expected == "failed" {
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        drop(stream);
+    } else {
+        answer(stream);
+    }
     wait(|| root.join("at-boundary").is_file().then_some(()));
     let epoch = get(root, &a)["epoch"].clone();
     let intent = call(
@@ -1196,7 +1270,14 @@ fn r4_final_and_exit_win_cancel_before_settlement() {
     assert_eq!(intent["state"], "stopping");
     let final_view = get(root, &a);
     assert_eq!(final_view["cancel_requested"], true);
-    assert_eq!(final_view["state"], "succeeded");
+    assert_eq!(
+        final_view["state"], expected,
+        "{}",
+        final_view["snapshot"]["reason"]
+    );
+    if expected == "failed" {
+        assert_eq!(final_view["snapshot"]["reason"], "model-permanent");
+    }
     assert!(l.accept().is_err());
 }
 
@@ -1321,6 +1402,13 @@ fn r4_cancel_at_first_write_prevents_dispatch() {
 
 #[test]
 fn r4_queue_after_lost_reply_requires_explicit_resume() {
+    lost_reply(false);
+}
+#[test]
+fn r4_cancel_does_not_resolve_owner_loss() {
+    lost_reply(true);
+}
+fn lost_reply(cancel: bool) {
     let tmp = tempfile::tempdir_in(".").unwrap();
     let root = tmp.path();
     let l = fixture(root);
@@ -1330,11 +1418,21 @@ fn r4_queue_after_lost_reply_requires_explicit_resume() {
     let stream = accept(&l);
     wait(|| (get(root, &a)["snapshot"]["kind"] == "started").then_some(()));
     answer(stream);
+    if cancel {
+        wait(|| root.join("at-boundary").is_file().then_some(()));
+        let epoch = get(root, &a)["epoch"].clone();
+        call(
+            root,
+            json!({"op":"run.cancel","key":"stop","run":a["run"],"epoch":epoch}),
+        );
+    }
     kill_at_boundary(root);
     std::fs::remove_file(root.join("hold-terminal")).unwrap();
     let lost = get(root, &a);
     idle(root);
     assert_eq!(lost["state"], "interrupted");
+    assert_eq!(lost["cancel_requested"], cancel);
+    assert_eq!(lost["snapshot"]["reason"], "owner_lost");
     assert!(lost["snapshot"]["recovered_head"].is_object());
     let next = queue(root, q, &a, "next");
     assert_eq!(get(root, &next)["state"], "paused");

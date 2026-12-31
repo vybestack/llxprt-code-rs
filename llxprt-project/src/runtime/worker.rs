@@ -350,12 +350,13 @@ impl Pipes {
         Ok(activity)
     }
 }
+// None is a locally confirmed cancellation before the prompt terminator.
 fn exchange(
     cat: &Catalog,
     job: &Job,
     deadline: Instant,
     mode: Mode,
-) -> Result<(Output, ExitStatus)> {
+) -> Result<Option<(Output, ExitStatus)>> {
     let probe = mode != Mode::Turn;
     let mut cmd = cat.process("llxprt-code-rs", false)?;
     cmd.args(["ui", "--api-version", "1"]);
@@ -398,22 +399,29 @@ fn exchange(
         // Dispatch intent is durable, but cancellation or storage loss can
         // intervene before the first write (or while a partial frame stalls).
         if !probe && writer.first {
-            cat.owner_update(|c| {
+            let cancel = cat.owner_update(|c| {
                 let s = &job.spec;
-                let d = &s.dest;
-                if c.poll(job, &[], 0, false)?.0
-                    || c.destination(&s.project, &s.session).as_ref().ok() != Some(d)
-                {
+                if c.destination(&s.project, &s.session).as_ref().ok() != Some(&s.dest) {
                     return Err(Error::Stale);
                 }
-                Ok(())
+                Ok(c.poll(job, &[], 0, false)?.0)
             })?;
+            if cancel {
+                // Only here can we prove the prompt LF never reached the child.
+                return Ok(None);
+            }
             if Instant::now() >= deadline {
                 return Err(Error::Unavailable);
             }
         }
         writer.write(cat, probe)?;
-        let activity = pipes.drain(&mut stdout, &mut stderr, &mut data, probe, job)?;
+        let activity = pipes.drain(&mut stdout, &mut stderr, &mut data, probe, job);
+        // A repeated sequence still fails the exchange, but must not discard
+        // valid ACKs earlier in the same read. Never forward more input here.
+        if activity.is_err() && !data.acks.is_empty() {
+            cat.owner_update(|c| c.poll(job, &data.acks, writer.sent, false))?;
+        }
+        let activity = activity?;
         #[cfg(any(debug_assertions, feature = "fixtures"))]
         if !data.acks.is_empty() && cat.fixture && cat.home.join("lose-disposition").is_file() {
             data.acks.retain(|ack| ack["status"] != "too_late");
@@ -431,7 +439,7 @@ fn exchange(
                 data.flush(cat, job)?;
                 cat.owner_update(|c| c.poll(job, &data.acks, writer.sent, false))?;
             }
-            return Ok((data, exit));
+            return Ok(Some((data, exit)));
         }
         if !probe && flush.elapsed() >= Duration::from_millis(50) {
             writer.update(cat, job, &mut data)?;
@@ -458,7 +466,7 @@ fn matches_history(page: &Value, head: &Value, start: &Value) -> bool {
 }
 fn valid_cursor(v: &Value, start: &Value) -> bool {
     let head = &v["head"];
-    start["file"].is_array()
+    pinned_file(start)
         && head["file"] == start["file"]
         && head.to_string().len() <= 1024
         && head["journal"] == start["journal"]
@@ -530,7 +538,7 @@ pub(super) fn evidence(cat: &Catalog, job: &Job, start: &Value) -> Option<Value>
         Instant::now() + Duration::from_millis(1800),
         Mode::Evidence,
     )
-    .ok()?;
+    .ok()??;
     let v = output.terminal?;
     let data = &v["data"];
     if !exit.success()
@@ -538,7 +546,7 @@ pub(super) fn evidence(cat: &Catalog, job: &Job, start: &Value) -> Option<Value>
         || v["ok"] != true
         || v["v"] != 1
         || data["session"] != job.spec.session
-        || !start["file"].is_array()
+        || !pinned_file(start)
         || data["head"]["file"] != start["file"]
         || data["head"]["journal"] != start["journal"]
         || ["branch", "turn", "attempt"]
@@ -559,6 +567,7 @@ pub(super) fn execute(cat: &Catalog, job: Job) -> Result<()> {
         Mode::Probe,
     )
     .ok()
+    .flatten()
     .is_some_and(|(out, status)| {
         status.success()
             && out.terminal.is_some_and(|v| {
@@ -580,7 +589,10 @@ pub(super) fn execute(cat: &Catalog, job: Job) -> Result<()> {
         ("failed", json!({"reason":"unsupported_worker"}))
     } else {
         exchange(cat, &job, deadline, Mode::Turn)
-            .and_then(|(out, status)| confirm_turn(&job, out, status))
+            .and_then(|exit| match exit {
+                Some((out, status)) => confirm_turn(&job, out, status),
+                None => Ok(("failed", json!({"reason":"cancelled"}))),
+            })
             .unwrap_or_else(|_| {
                 let reason = if Instant::now() >= deadline {
                     "deadline"
@@ -604,11 +616,7 @@ pub(super) fn execute(cat: &Catalog, job: Job) -> Result<()> {
     };
     cat.owner_update(|c| {
         c.reconcile(&job.id, &mut body, evidence.as_ref())?;
-        if state != "succeeded" && c.poll(&job, &[], 0, false)?.0 {
-            body["reason"] = json!("cancelled");
-            c.finish(&job, "failed", body)
-        } else {
-            c.finish(&job, state, body)
-        }
+        // Intent alone cannot replace a final+exit or resolve a lost reply.
+        c.finish(&job, state, body)
     })
 }

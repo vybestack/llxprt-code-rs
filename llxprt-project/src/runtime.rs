@@ -25,6 +25,11 @@ struct Spec {
     head: Value,
     history: Value,
 }
+// R3 authenticated the logical head but not the native generation file.
+// Never fill in missing identity from whatever now occupies the path.
+fn pinned_file(head: &Value) -> bool {
+    matches!(head["file"].as_array().map(Vec::as_slice), Some([dev, ino]) if dev.is_u64() && ino.is_u64())
+}
 struct Job {
     id: String,
     epoch: u64,
@@ -90,7 +95,13 @@ impl Context<'_> {
             [&session],|r|r.get::<_,String>(0),
         ).optional()?;
         let prior = match previous {
-            Some(id) => self.observe(&id, None)?["snapshot"].clone(),
+            Some(id) => {
+                let snapshot = self.observe(&id, None)?["snapshot"].clone();
+                if !pinned_file(&snapshot["head"]) {
+                    return Err(Error::UnverifiedCursor);
+                }
+                snapshot
+            }
             None => Value::Null,
         };
         let id = fresh("run")?;
@@ -289,6 +300,11 @@ impl Context<'_> {
             config_identity: (self.config.dev, self.config.ino),
             spec,
         };
+        // An R3 continuation can also be queued at upgrade, bypassing submit.
+        if !job.spec.head.is_null() && !pinned_file(&job.spec.head) {
+            self.finish(&job, "failed", json!({"reason":"unverified_cursor"}))?;
+            return Ok(None);
+        }
         if Instant::now() >= deadline {
             self.finish(&job, "failed", json!({"reason":"deadline"}))?;
             return Ok(None);
@@ -369,4 +385,36 @@ impl Catalog {
         tx.commit()?;
         Ok(result)
     }
+}
+
+#[test]
+fn r4_unverified_r3_cursor_refused_before_admission() -> Result<()> {
+    let tmp = tempfile::tempdir_in(".")?;
+    let home = tmp.path().canonicalize()?;
+    let catalog = Catalog::fixture(home.clone());
+    let request = |v: Value| catalog.transaction(Request::parse(&serde_json::to_vec(&v)?)?);
+    request(
+        json!({"v":1,"op":"profiles.set","expected_rev":0,"key":"profiles","profiles":{"trial":"1"}}),
+    )?;
+    let p = request(
+        json!({"v":1,"op":"project.create","key":"create","workspace":home,"name":"legacy","profile":"trial"}),
+    )?;
+    let mut q = json!({"v":1,"op":"session.submit","key":"first","session":p["session"],"project":p["project"],"prompt":"first","tools":"none"});
+    let run = request(q.clone())?;
+    // Seal the R3 success shape without manufacturing a generation file pin.
+    let head =
+        json!({"generation":0,"identity":vec![1;32],"journal":"journal","next_branch":2,"tip":1});
+    catalog.update(|c| {
+        let job = c.claim(c.epoch()?, "")?.unwrap();
+        let snapshot = json!({
+            "head":head,"history":{"gap":true},"branch":"b1","turn":1,
+            "attempt":1,"summary":"ok","truncated":false
+        });
+        c.finish(&job, "succeeded", snapshot)
+    })?;
+    q["key"] = json!("next");
+    assert!(matches!(request(q), Err(Error::UnverifiedCursor)));
+    let view = request(json!({"v":1,"op":"run.get","run":run["run"]}))?;
+    assert_eq!(view["snapshot"]["head"], head);
+    Ok(())
 }

@@ -24,6 +24,7 @@ pub enum Error {
     Coordinator,
     Protected,
     Identity,
+    UnverifiedCursor,
     Format,
     Unavailable,
 }
@@ -39,6 +40,7 @@ impl Error {
             Self::Missing => (2, "not_found"),
             Self::Membership => (2, "membership_conflict"),
             Self::Coordinator => (2, "coordinator_required"),
+            Self::UnverifiedCursor => (4, "unverified_cursor"),
             Self::Identity => (4, "identity_mismatch"),
             Self::Format => (4, "unsupported_format"),
             Self::Protected => (4, "protected_state"),

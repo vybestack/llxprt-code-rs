@@ -6,6 +6,34 @@ struct Nudge {
     text: String,
     status: String,
 }
+impl Nudge {
+    fn ack(&mut self, status: &str) -> Result<()> {
+        self.status = match (self.status.as_str(), status) {
+            ("forwarding", "received") => "received",
+            ("received", "incorporated") => "incorporated",
+            ("incorporated", "sent") => {
+                self.text.clear();
+                "sent"
+            }
+            ("forwarding", "unsupported" | "full")
+            | ("forwarding" | "received" | "incorporated", "too_late") => "unsent",
+            ("forwarding" | "received" | "incorporated", "unknown") => "unknown",
+            // An already seen ID is not new delivery evidence. Only journal
+            // reconciliation can resolve uncertainty after a terminal ACK.
+            (_, "duplicate")
+            | ("received" | "incorporated", "received")
+            | ("incorporated", "incorporated")
+            | (
+                "sent" | "unsent" | "unknown",
+                "received" | "incorporated" | "sent" | "too_late" | "unsupported" | "full"
+                | "unknown",
+            ) => return Ok(()),
+            _ => return Err(Error::Protected),
+        }
+        .into();
+        Ok(())
+    }
+}
 impl Context<'_> {
     pub(super) fn extend_runtime(&self) -> Result<()> {
         if !self.db.table_exists(None, "queue")? {
@@ -264,18 +292,7 @@ impl Context<'_> {
                 .take(sent)
                 .find(|i| ack["id"] == i.id)
                 .ok_or(Error::Protected)?;
-            item.status = match (item.status.as_str(), ack["status"].as_str()) {
-                ("forwarding", Some("received")) => "received",
-                ("received", Some("incorporated")) => "incorporated",
-                ("incorporated", Some("sent")) => {
-                    item.text.clear();
-                    "sent"
-                }
-                (_, Some("too_late" | "unsupported" | "full")) => "unsent",
-                (_, Some("unknown")) => "unknown",
-                _ => return Err(Error::Protected),
-            }
-            .into();
+            item.ack(ack["status"].as_str().ok_or(Error::Protected)?)?;
         }
         // Commit the possible handoff *before* touching the pipe. If the owner
         // dies, only untouched pending rows are definitively unsent.

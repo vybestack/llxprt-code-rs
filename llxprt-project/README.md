@@ -72,6 +72,15 @@ The owner checks capacity every 50 ms while active, admitting four discussions
 with one per session, at most 32 waiting or 8 MiB of prompts. Submit wire limit
 1 MiB, decoded prompt 512 KiB; wall budget 1–900000 ms from submission (default max), including queue waits and pauses.
 Legacy R3 rows without a stored expiry retain their claim-relative cap.
+
+**Upgrading R3 histories:** R3 heads lack a generation file device/inode.
+`run.get` still reads the old snapshot, but `session.submit` returns
+`unverified_cursor` (exit 4) before creating a continuation. An already queued
+R3 continuation fails with the same snapshot reason before worker launch.
+Keep the old history for inspection and use `session.register` with a fresh
+session ID and current profile for new work. This starts a separate history;
+there is no automatic rebind, replay or trust in the file now at that path.
+
 The worker negotiates `managed_jsonl:1` and `managed_controls:1` before `ui --api-version 1 --jsonl`.
 Its private stdin remains open until completion; owner EOF cancels the turn.
 Activity is provisional. Use `next_seq` to page (64 KiB replies, 32 retained
@@ -117,10 +126,14 @@ Send each example separately. Use the actual run IDs and the **observed**
   requires dispatch evidence. At most eight IDs per attempt, 8192 bytes each.
   `unsent` text is recoverable one ID at a time with `control` after settlement;
   submit it again only by explicit choice. `unknown` is not proof of non-delivery.
+  Late and duplicate ACKs cannot undo `sent` or recreate a draft. Reusing a
+  wire sequence fails the exchange without discarding earlier valid ACKs.
   No ID carries forward. A final answer does not trigger an extra request.
 * Cancel queued or paused work with epoch 0. A running cancellation returns
-  `stopping`; check the final state separately. A verified completion wins
-  even when `cancel_requested` is true. Worker shutdown allows five seconds
+  `stopping`; check the final state separately. Intent alone never overwrites
+  a confirmed failure or success, or resolves an interruption. `cancelled`
+  requires a stop before dispatch or a matching cancellation final and exit.
+  Worker shutdown allows five seconds
   for cooperation, then TERM, two seconds before KILL and a bounded reap.
 * On owner loss a new lock holder checks the native journal read-only against
   the saved session, file, journal, branch, turn and attempt. Evidence may
@@ -153,6 +166,22 @@ explicit resume from matching journal evidence.
 | Reconnect | `r4_demo_epoch_queue_and_cancel`: A received then unsent, B cancelled, A2 turn 2, three requests and idle. `r4_final_and_exit_win_cancel_before_settlement` checks the late-cancel race. |
 | Recovery | `r4_crash_at_dispatch_no_replay_and_resume`: kill before launch/write, after write, or before final settlement. Expect 0/0/1/1 requests before explicit resume, interrupted parent and paused successor. Last case drops a disposition ACK and recovers unsent from the journal. `r4_stopped_owner_not_replaced`, `r4_storage_outage_before_dispatch` and `r4_key_outage_stops_worker` check fencing and storage loss. |
 | Transport | `r4_real_managed_epoch_and_sequence` exercises actual managed frames. `r4_controlled_round_trip` uses a deterministic pipe peer for FIFO and sent ACKs, **not** a real managed tool round. From the checkout root run `cargo test --locked --offline -p llxprt-code-rs --test runtime_r1` for real standalone `paused_tool` and `finishing`. Integrated managed multi-round delivery remains required in R5. |
+
+### #571 blocker retest on `302bd06a24` plus working-tree changes
+
+Run the `r4_` command above (23 runtime tests) and
+`cargo test --offline --locked --lib r4_unverified_r3_cursor_refused_before_admission`.
+
+| Regression | Before → after |
+|---|---|
+| `r4_failure_wins_late_cancel`, `r4_unconfirmed_survives_late_cancel` | Both settled as cancelled → HTTP 400 stays `failed/model-permanent`; missing final stays `interrupted/unconfirmed`. `r4_cancel_does_not_resolve_owner_loss` verifies `interrupted/owner_lost` despite intent and a recovered head. |
+| `r4_sent_survives_*` | A fresh observer saw `sent` regress to `unsent` on `too_late`; a duplicate batch could fault the owner. Now both IDs stay `sent`, draft lookup returns `not_found`, and no final means interruption. Repeating the last sequence previously lost a buffered `sent` to `unknown`; the valid prefix now survives. |
+| R3 upgrade | Scratch Rust clients used both binaries built from `runtime/r3` (`40a9900670`) to commit a loopback success and, separately, leave a continuation queued. R4 read the sealed head (`generation`, `identity`, `journal`, `next_branch`, `tip`; no `file`). Both paths previously reached worker `managed_mismatch`. Both now report `unverified_cursor`, zero continuation requests. A fresh session succeeded and the R3 snapshot remained unchanged. |
+
+The cross-version builds and catalogs were temporary; the library test seals
+that legacy head shape locally. No new tables, processes or polling loops.
+Debug binaries on this host: project 7,331,744 → 7,335,328 bytes; worker
+unchanged at 53,225,280 bytes.
 
 ## Machine contract
 
