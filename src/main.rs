@@ -36,6 +36,9 @@ fn run_ui_if_requested() {
         println!("{reply}");
         std::process::exit(2);
     }
+    if rest.iter().any(|a| a == "--jsonl") {
+        llxprt_code_rs::ui::run_managed();
+    }
     llxprt_code_rs::ui::run_stdin();
 }
 

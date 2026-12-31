@@ -18,13 +18,13 @@ use zeroize::Zeroizing;
 
 const BUSY: Duration = Duration::from_secs(5);
 const DB: &str = "catalog.db";
-const KEY: &str = "catalog.key";
+pub(crate) const KEY: &str = "catalog.key";
 
 #[derive(Serialize, Deserialize, PartialEq)]
 pub(crate) struct Directory {
     pub path: PathBuf,
-    dev: u64,
-    ino: u64,
+    pub dev: u64,
+    pub ino: u64,
 }
 impl Directory {
     pub fn pin(path: &Path) -> Result<Self> {
@@ -51,7 +51,7 @@ impl Directory {
 #[derive(Serialize, Deserialize, PartialEq)]
 pub(crate) struct Identity {
     root: Directory,
-    config: Directory,
+    pub config: Directory,
     db: (u64, u64),
     key: (u64, u64),
 }
@@ -106,7 +106,7 @@ pub(crate) fn uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
 }
-fn private(path: &Path, dir: bool) -> Result<(u64, u64)> {
+pub(crate) fn private(path: &Path, dir: bool) -> Result<(u64, u64)> {
     check_mode(path.symlink_metadata()?, dir)
 }
 fn private_mode(owner: u32, mode: u32, dir: bool) -> bool {
@@ -127,14 +127,21 @@ fn check_mode(m: fs::Metadata, dir: bool) -> Result<(u64, u64)> {
 fn sidecars(root: &Path) -> Result<()> {
     for suffix in ["-journal", "-wal", "-shm"] {
         let path = root.join(format!("{DB}{suffix}"));
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            meta => {
-                check_mode(meta?, false)?;
-            }
-        }
+        check_sidecar(|| path.symlink_metadata())?;
     }
     Ok(())
+}
+fn check_sidecar(mut stat: impl FnMut() -> std::io::Result<fs::Metadata>) -> Result<()> {
+    // SQLite's last connection can unlink a sidecar during lstat. Recheck the
+    // name once for an otherwise private, unlinked file; never trust a replacement.
+    let current = match stat() {
+        Ok(m) if m.is_file() && m.nlink() == 0 && private_mode(m.uid(), m.mode(), false) => stat(),
+        other => other,
+    };
+    match current {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        meta => check_mode(meta?, false).map(|_| ()),
+    }
 }
 fn create(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
@@ -166,14 +173,15 @@ pub(crate) fn header(db: &Connection, rev: u64) -> Result<String> {
 // Stream length-delimited columns in primary-key order, without decrypting them.
 pub(crate) fn snapshot(db: &Connection) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    for (table, sql) in [
+    let mut queries = vec![
         "SELECT id,CAST(rank AS TEXT),coordinator,config FROM project ORDER BY id",
         "SELECT id,project,CAST(archived AS TEXT),binding FROM member ORDER BY id",
         "SELECT token,value FROM receipt ORDER BY token",
-    ]
-    .iter()
-    .enumerate()
-    {
+    ];
+    if db.table_exists(None, "run")? {
+        queries.extend(["SELECT CAST(epoch AS TEXT) FROM runtime", "SELECT id,session,state,CAST(epoch AS TEXT),CAST(bytes AS TEXT),CAST(seq AS TEXT),spec FROM run ORDER BY id"]);
+    }
+    for (table, sql) in queries.iter().enumerate() {
         let mut stmt = db.prepare(sql)?;
         let columns = stmt.column_count();
         let mut rows = stmt.query([])?;
@@ -332,6 +340,32 @@ pub(crate) fn account_home() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlinked_sidecar_requires_a_fresh_private_file_or_absence() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("catalog.db-shm");
+        let old = create(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(old.metadata().unwrap().nlink(), 0);
+        let recheck = || {
+            let mut first = Some(old.metadata());
+            check_sidecar(|| first.take().unwrap_or_else(|| path.symlink_metadata()))
+        };
+        recheck().unwrap();
+        create(&path).unwrap();
+        recheck().unwrap();
+        let target = dir.path().join("target");
+        fs::hard_link(&path, &target).unwrap();
+        assert!(matches!(recheck(), Err(Error::Protected)));
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(matches!(recheck(), Err(Error::Protected)));
+        assert!(matches!(
+            check_sidecar(|| old.metadata()),
+            Err(Error::Protected)
+        ));
+    }
 
     #[test]
     fn reject_non_private_modes_and_wrong_owner() {

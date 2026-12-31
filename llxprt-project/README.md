@@ -1,7 +1,7 @@
-# llxprt-project · R2 catalog (#569)
+# llxprt-project · catalog and finite discussion runner (R3 · #570)
 
 Independent Unix Rust workspace and lockfile. One request, one JSON reply, exit.
-No daemon, provider, worker, checkout allocation or journal access. Registration records a
+No resident daemon or checkout allocation. Registration records a
 session ID, **not** ownership of any native history or an execution grant.
 
 ## Reproduce from checkout root
@@ -14,6 +14,7 @@ export CARGO_HOME="$CARGO_TARGET_DIR/cargo-home" TMPDIR="$CARGO_TARGET_DIR/tmp"
 mkdir -p "$CARGO_HOME" "$TMPDIR"
 python3 scripts/verify-registry-vendor.py
 bash scripts/verify-vendor-licenses.sh
+cargo build --offline --locked --bin llxprt-code-rs
 cd llxprt-project
 cargo build --offline --locked
 cargo test --offline --locked --test catalog demo_restart_order_and_stale_write -- --exact --nocapture
@@ -31,9 +32,59 @@ environment; absent any profile directory selector or home variable the fixture
 also supplies the config directory. Use the feature
 for optimized tests. A production release rejects the fixture variable.
 
+## Detached discussions
+
+Build both binaries in the same target directory as above. With that environment,
+from `llxprt-project`, run `cargo test --locked --offline --test runtime -- --nocapture`.
+`demo_detach` holds two loopback requests until both submitters exit, observes
+from new processes, compares native history and waits for the group to exit.
+`loss_eof_and_no_replay` kills the isolated runner while both requests are open.
+The worker is required, not skipped. Installations must keep the two regular
+executables together in a trusted directory (owner or root, no group/other writes).
+
+Each line below represents a separate `llxprt-project request --json` invocation.
+Substitute the IDs returned by creation and submission. Bind a current saved UI
+profile with a positive decimal revision first; only new native journals and
+continuations from a verified managed success are accepted.
+
+```json
+{"v":1,"op":"session.submit","key":"ask-1","project":"PROJECT","session":"SESSION","tools":"none","prompt":"Explain this approach","wall_ms":60000}
+{"v":1,"op":"run.get","run":"RUN"}
+{"v":1,"op":"run.events","run":"RUN","after_seq":0}
+```
+
+Submission stores the receipt before launch. `wake` is a fresh observation,
+not part of the receipt: `started`, `active`, `idle` or `wake_failed`. Retry
+with the same key and identical input to wake without duplicating work. Read
+current state by run ID. Attaching to outstanding work can start a new owner;
+unconfirmed dispatches become interrupted, never automatically replayed.
+`managed_active` rejects a second submission; `external_busy` ends the run
+without waiting on another native writer. No client controls or managed tools.
+
+The transition gate locks a read-only handle to the pinned catalog key. The
+runner holds an exclusive lock on the pinned catalog directory until the final
+idle check under that gate. The `owner` PID file is diagnostic, not an election
+token. Losing the startup ACK reader does not abandon committed work. The epoch
+fences claims and progress updates; observing an interrupted run does not resend it.
+
+The owner checks capacity every 50 ms while active, admitting four discussions
+with one per session, at most 32 waiting or 8 MiB of prompts. Submit wire limit
+1 MiB, decoded prompt 512 KiB; wall budget 1–900000 ms from claim (default max).
+The worker negotiates `managed_jsonl:1` before `ui --api-version 1 --jsonl`.
+Its private stdin remains open until completion; owner EOF cancels the turn.
+Activity is provisional. Use `next_seq` to page (64 KiB replies, 32 retained
+events); on `gap` refresh from `snapshot`. Missing rows inside the retained
+window instead fail with `protected_state`. Success requires matching final and
+exit, and includes a bounded native history tail or gap, not a second transcript.
+
+First submission extends the catalog. Run IDs, session relation, status, epoch,
+lengths and sequence are visible. Specs, snapshot and event bodies are sealed;
+success clears the spec. Run observations also verify the scheduling digest,
+so their cost includes scanning the catalog. Use matching binaries after upgrade.
+
 ## Machine contract
 
-`llxprt-project request --json` takes a single UTF-8 object (≤64 KiB) on stdin
+`llxprt-project request --json` takes a single UTF-8 object (≤64 KiB except submit) on stdin
 through EOF. The library accepts `Request::parse` or typed `Request`/`Command`
 through `Catalog::execute`. Example shape (replace the canonical workspace):
 

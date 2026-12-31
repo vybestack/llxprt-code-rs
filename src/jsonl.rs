@@ -27,11 +27,11 @@ struct Cancel {
 // Keep one read-ahead buffer through the prompt/control handoff. Never grow
 // a record beyond its wire cap; discard an oversized suffix through LF.
 #[derive(Default)]
-struct Reader {
+pub(crate) struct Reader {
     rest: Vec<u8>,
 }
 impl Reader {
-    fn next(&mut self, limit: usize, stop: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn next(&mut self, limit: usize, stop: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
         let mut oversized = false;
         loop {
@@ -111,6 +111,14 @@ struct Stream {
     cancel: AtomicBool,
 }
 static STREAM: OnceLock<Stream> = OnceLock::new();
+// Owner loss can interrupt a turn without installing a standalone inbox.
+static OWNER_CANCEL: OnceLock<&'static AtomicBool> = OnceLock::new();
+
+pub(crate) fn install_owner_cancel(signal: &'static AtomicBool) {
+    OWNER_CANCEL
+        .set(signal)
+        .expect("owner signal already installed");
+}
 pub(crate) fn new_version() -> u32 {
     if STREAM.get().is_some() {
         NUDGE_STORE_VERSION
@@ -222,15 +230,18 @@ impl Stream {
     }
 }
 pub(crate) fn cancelled() -> bool {
-    STREAM
+    OWNER_CANCEL
         .get()
-        .is_some_and(|s| s.cancel.load(Ordering::Acquire))
+        .is_some_and(|signal| signal.load(Ordering::Acquire))
+        || STREAM
+            .get()
+            .is_some_and(|s| s.cancel.load(Ordering::Acquire))
 }
 pub(crate) async fn interruptible<T, E>(
     f: impl std::future::Future<Output = Result<T, E>>,
     cancel: E,
 ) -> Result<T, E> {
-    if STREAM.get().is_none() {
+    if STREAM.get().is_none() && OWNER_CANCEL.get().is_none() {
         return f.await;
     }
     let mut f = std::pin::pin!(f);
@@ -291,4 +302,36 @@ pub(crate) fn late(inputs: &[Input]) {
     for i in inputs {
         ack(&i.id, "too_late");
     }
+}
+
+#[test]
+fn owner_signal_interrupts_without_standalone_stream() {
+    // Isolate process-wide installation from other library tests.
+    const CHILD: &str = "LLXPRT_TEST_OWNER_SIGNAL";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "jsonl::owner_signal_interrupts_without_standalone_stream",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    static SIGNAL: AtomicBool = AtomicBool::new(false);
+    install_owner_cancel(&SIGNAL);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let work = async {
+            SIGNAL.store(true, Ordering::Release);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Ok(())
+        };
+        assert_eq!(interruptible(work, "cancelled").await, Err("cancelled"));
+    });
 }
