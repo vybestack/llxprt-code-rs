@@ -55,9 +55,9 @@ def dependency_kind(scope: str, dependency: dict) -> str:
     raise RuntimeError(f"undocumented dependency scope: {dependency}")
 
 
-def expected_records() -> dict[str, dict[str, set[str]]]:
+def expected_records(manifests) -> dict[str, dict[str, set[str]]]:
     records: dict[str, dict[str, set[str]]] = {}
-    for manifest, scope in MANIFESTS:
+    for manifest, scope in manifests:
         data = metadata(manifest)
         manifest_path = str(manifest.resolve())
         package = next(item for item in data["packages"] if item["manifest_path"] == manifest_path)
@@ -79,11 +79,11 @@ def expected_records() -> dict[str, dict[str, set[str]]]:
     return records
 
 
-def documented_records() -> dict[str, tuple[str, str, str, str]]:
+def documented_records(heading: str) -> dict[str, tuple[str, str, str, str]]:
     records = {}
     in_table = False
     for line in INVENTORY.read_text(encoding="utf-8").splitlines():
-        if line == HEADING:
+        if line == heading:
             in_table = True
             continue
         if in_table and line.startswith("## "):
@@ -104,9 +104,9 @@ def one(values: set[str], field: str, name: str) -> str:
     return next(iter(values))
 
 
-def main() -> None:
+def verify(manifests, heading: str) -> None:
     expected = {}
-    for name, record in expected_records().items():
+    for name, record in expected_records(manifests).items():
         kinds = " + ".join(sorted(record["kinds"], key=KIND_ORDER.__getitem__))
         expected[name] = (
             one(record["versions"], "versions", name),
@@ -114,7 +114,7 @@ def main() -> None:
             one(record["licenses"], "licenses", name),
             one(record["sources"], "sources", name),
         )
-    documented = documented_records()
+    documented = documented_records(heading)
     if documented != expected:
         missing = sorted(expected.keys() - documented.keys())
         extra = sorted(documented.keys() - expected.keys())
@@ -134,4 +134,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    verify(MANIFESTS, HEADING)
+    verify([(ROOT / "llxprt-project/Cargo.toml", "project")], "## Standalone llxprt-project direct dependencies")

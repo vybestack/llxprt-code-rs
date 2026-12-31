@@ -1,0 +1,13 @@
+{
+  "crate": "vcpkg",
+  "version": "0.2.15",
+  "source": "https://static.crates.io/crates/vcpkg/vcpkg-0.2.15.crate",
+  "repository": "https://github.com/mcgoo/vcpkg-rs",
+  "source_commit": "e7d37e095ef2aa85c80242aa3850d442832b7b54",
+  "archive_sha256": "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426",
+  "license": "MIT/Apache-2.0",
+  "license_files": [
+    "registry-vendor/vcpkg-0.2.15/LICENSE-APACHE",
+    "registry-vendor/vcpkg-0.2.15/LICENSE-MIT"
+  ]
+}

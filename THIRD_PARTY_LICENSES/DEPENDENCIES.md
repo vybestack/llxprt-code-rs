@@ -55,9 +55,27 @@ serdes-ai-streaming, serdes-ai-tools, serdes-ai-toolsets, serdes-ai-macros at
 `0.2.6`, plus the client-only serdes-ai-responses snapshot at `0.3.0`. Each declares
 `license = "MIT"` in its vendored `Cargo.toml` (see `THIRD_PARTY_LICENSES/README.md`).
 
+## Standalone llxprt-project direct dependencies
+
+Separate catalog workspace. The verifier uses `llxprt-project/Cargo.lock` with
+locked offline metadata; these rows do not add dependencies to the worker.
+
+| Crate | Version | Kind | License | Source |
+| ----- | ------- | ---- | ------- | ------ |
+| chacha20poly1305 | 0.10.1 | runtime | Apache-2.0 OR MIT | registry |
+| getrandom | 0.4.3 | runtime | MIT OR Apache-2.0 | registry |
+| hmac | 0.12.1 | runtime | MIT OR Apache-2.0 | registry |
+| libc | 0.2.189 | runtime | MIT OR Apache-2.0 | registry |
+| rusqlite | 0.44.0 | runtime | MIT | registry |
+| serde | 1.0.229 | runtime | MIT OR Apache-2.0 | registry |
+| serde_json | 1.0.157 | runtime | MIT OR Apache-2.0 | registry |
+| sha2 | 0.10.9 | runtime | MIT OR Apache-2.0 | registry |
+| tempfile | 3.27.0 | dev-only | MIT OR Apache-2.0 | registry |
+| zeroize | 1.9.0 | runtime | Apache-2.0 OR MIT | registry |
+
 ## Scope of this inventory
 
-- It lists the crates the root and xtask manifests depend on directly and the SPDX `license`
+- It lists the crates the root, xtask and standalone project manifests depend on directly and the SPDX `license`
   values Cargo metadata carries, plus the vendored serdes-ai workspace.
 - The transitive closure of those crates' own (registry) dependencies is not enumerated
   here; `Cargo.lock` is the authoritative list of every locked crate if you need it.
