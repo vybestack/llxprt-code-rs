@@ -79,6 +79,8 @@ pub struct Defaults {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub enum Command {
+    #[serde(rename = "resources.list")]
+    Resources {},
     #[serde(rename = "session.submit")]
     Submit {
         project: String,
@@ -204,7 +206,8 @@ impl Request {
     fn validate(&self) -> Result<bool> {
         let query = matches!(
             &self.command,
-            Run { .. }
+            Resources {}
+                | Run { .. }
                 | Events { .. }
                 | Projects { .. }
                 | Get { .. }
@@ -341,6 +344,7 @@ impl Catalog {
         }
         Ok((
             Context {
+                home: identity.root.path.parent().ok_or(Error::Identity)?,
                 db: tx,
                 vault,
                 profiles,

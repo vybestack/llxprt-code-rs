@@ -42,6 +42,7 @@ mod turn_caps;
 use deadline::Turn;
 mod finish;
 mod in_flight;
+pub(crate) mod isolated;
 mod over_limit;
 pub use finish::finish_check;
 
@@ -688,9 +689,10 @@ impl Turn<'_> {
             }
             self.check_time_limit(store, reserved, &attempt.rounds)?;
             if !attempt.budget_exhausted
-                && self
+                // The one-shot isolated writer still owes a final model call.
+                && (isolated::selected() || self
                     .max_tool_calls
-                    .is_none_or(|limit| attempt.usage.total_calls < limit)
+                    .is_none_or(|limit| attempt.usage.total_calls < limit))
             {
                 let inputs = crate::jsonl::take();
                 if !inputs.is_empty() {

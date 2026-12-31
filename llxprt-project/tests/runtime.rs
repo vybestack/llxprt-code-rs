@@ -29,6 +29,15 @@ fn project(root: &Path) -> std::path::PathBuf {
     }
     bin.join("llxprt-project")
 }
+// Keep the negative fixtures in private sibling layouts, but reuse the
+// already executable inode. Parallel cold copies on macOS can consume the
+// runner ACK and worker probe budgets before the fixture exchanges a frame.
+fn stage_project(dest: impl AsRef<Path>) {
+    if let Err(e) = std::fs::hard_link(PROJECT, &dest) {
+        assert_eq!(e.kind(), std::io::ErrorKind::CrossesDevices, "{e}");
+        std::fs::copy(PROJECT, dest).unwrap();
+    }
+}
 fn exec(root: &Path, ui: bool, q: Value) -> Value {
     exec_bin(root, ui, q, &project(root))
 }
@@ -101,7 +110,7 @@ fn wait<T>(mut check: impl FnMut() -> Option<T>) -> T {
 fn accept(l: &TcpListener) -> TcpStream {
     read_request(wait(|| l.accept().ok()).0)
 }
-fn read_request(mut s: TcpStream) -> TcpStream {
+fn read_body(mut s: TcpStream) -> (TcpStream, Value) {
     use std::io::{BufRead, BufReader};
     s.set_nonblocking(false).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
@@ -144,6 +153,10 @@ fn read_request(mut s: TcpStream) -> TcpStream {
     }
     let body: Value = serde_json::from_slice(&buf).unwrap();
     assert_eq!(body["model"], "saved-model");
+    (s, body)
+}
+fn read_request(s: TcpStream) -> TcpStream {
+    let (s, body) = read_body(s);
     assert!(body["tools"].is_null() || body["tools"] == json!([]));
     assert!(body["messages"].to_string().contains("canary prompt"));
     assert!(!body["messages"].to_string().contains("canary steer"));
@@ -251,6 +264,9 @@ fn idle(root: &Path) {
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
         .then_some(())
     });
+    // A parallel fixture can fork while we hold the election probe. Don't
+    // let its inherited descriptor suppress the next recovery election.
+    lock.unlock().unwrap();
 }
 fn assert_private(root: &Path) {
     for file in std::fs::read_dir(root.join(".llxprt-project")).unwrap() {
@@ -360,7 +376,7 @@ fn failed_startup_and_incompatible_worker() {
     assert_eq!(exec(root, false, q.clone())["error"], "invalid_request");
     q["tools"] = json!("none");
     let client = root.join("client");
-    std::fs::copy(PROJECT, &client).unwrap();
+    stage_project(&client);
     let r = exec_bin(root, false, q.clone(), &client);
     assert_eq!(r["wake"], "wake_failed", "{r}");
     assert_eq!(r["state"], "queued");
@@ -368,11 +384,11 @@ fn failed_startup_and_incompatible_worker() {
         exec_bin(root, false, json!({"op":"run.get","run":r["run"]}), &client)["state"],
         "queued"
     );
-    std::fs::copy(PROJECT, root.join("llxprt-project")).unwrap();
-    std::fs::copy(PROJECT, root.join("llxprt-code-rs")).unwrap();
+    stage_project(root.join("llxprt-project"));
+    stage_project(root.join("llxprt-code-rs"));
     let again = exec_bin(root, false, q, &client);
     assert_eq!(again["run"], r["run"]);
-    assert_eq!(again["wake"], "started");
+    assert_eq!(again["wake"], "started", "{again}");
     assert_eq!(end(root, &r)["snapshot"]["reason"], "unsupported_worker");
     idle(root);
     assert!(l.accept().is_err());
@@ -579,7 +595,7 @@ fn review_detach_before_ack_still_drains_committed_work() {
     let root = tmp.path();
     let l = fixture(root);
     let client = root.join("client");
-    std::fs::copy(PROJECT, &client).unwrap();
+    stage_project(&client);
     let r = exec_bin(root, false, submit(root, "pending"), &client);
     assert_eq!(r["wake"], "wake_failed");
     let dir = root.join(".llxprt-project");
@@ -670,7 +686,7 @@ fn queued_workspace_replacement_blocks_only_that_run() {
         json!({"op":"project.create","key":"p","name":"p","workspace":workspace,"profile":"trial"}),
     );
     let client = root.join("client");
-    std::fs::copy(PROJECT, &client).unwrap();
+    stage_project(&client);
     let queued = exec_bin(
         root,
         false,
@@ -697,7 +713,7 @@ fn simultaneous_attach_and_retry_wake_one_queued_receipt() {
     let root = tmp.path();
     let l = fixture(root);
     let client = root.join("client");
-    std::fs::copy(PROJECT, &client).unwrap();
+    stage_project(&client);
     let request = submit(root, "waiting");
     let receipt = exec_bin(root, false, request.clone(), &client);
     assert_eq!(receipt["wake"], "wake_failed");
@@ -931,7 +947,7 @@ fn controlled_peer(late: &str, cancel: bool) {
         std::fs::write(root.join("hold-terminal"), []).unwrap();
     }
     let client = root.join("llxprt-project");
-    std::fs::copy(PROJECT, &client).unwrap();
+    stage_project(&client);
     let mut file = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -972,7 +988,15 @@ done
 "#).unwrap();
     drop(file);
     let a = exec_bin(root, false, submit(root, "transport"), &client);
-    wait(|| (get(root, &a)["snapshot"]["nudges"] == true).then_some(()));
+    assert_eq!(a["wake"], "started", "{a}");
+    wait(|| {
+        let view = get(root, &a);
+        assert!(
+            matches!(view["state"].as_str(), Some("running" | "queued")),
+            "{view}"
+        );
+        (view["snapshot"]["nudges"] == true).then_some(())
+    });
     for key in ["one", "two"] {
         // Only release the second batch after observing the first delivery.
         if key == "two" {
@@ -1024,7 +1048,7 @@ fn r4_waiting_limits_and_cancel_before_launch() {
     let root = tmp.path();
     let l = fixture(root);
     let client = root.join("client");
-    std::fs::copy(PROJECT, &client).unwrap();
+    stage_project(&client);
     let mut first = Value::Null;
     for session in 0..5 {
         let mut q = submit(root, &format!("s{session}"));
@@ -1052,7 +1076,7 @@ fn r4_storage_outage_before_dispatch() {
     let root = tmp.path();
     let l = fixture(root);
     let client = root.join("client");
-    std::fs::copy(PROJECT, &client).unwrap();
+    stage_project(&client);
     let q = submit(root, "a");
     let r = exec_bin(root, false, q.clone(), &client);
     assert_eq!(r["wake"], "wake_failed");
@@ -1134,7 +1158,7 @@ fn r4_waiting_byte_limits() {
     let root = tmp.path();
     let l = fixture(root);
     let client = root.join("client");
-    std::fs::copy(PROJECT, &client).unwrap();
+    stage_project(&client);
     for session in 0..5 {
         let mut q = submit(root, &format!("s{session}"));
         for i in 0..5 {
@@ -1322,7 +1346,7 @@ fn r4_foreign_head_cannot_advance_frozen_queue() {
     let root = tmp.path();
     let l = fixture(root);
     let client = root.join("client");
-    std::fs::copy(PROJECT, &client).unwrap();
+    stage_project(&client);
     let mut q = submit(root, "foreign");
     let a = exec_bin(root, false, q.clone(), &client);
     assert_eq!(a["wake"], "wake_failed");
@@ -1496,3 +1520,6 @@ fn managed_active_during_catalog_reads() {
     idle(root);
     assert!(l.accept().is_err());
 }
+
+#[path = "runtime/resources.rs"]
+mod resources;

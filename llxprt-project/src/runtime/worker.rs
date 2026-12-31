@@ -198,7 +198,7 @@ enum Mode {
 fn request(cat: &Catalog, job: &Job, mode: Mode, deadline: Instant) -> Result<Vec<u8>> {
     let s = &job.spec;
     let d = &s.dest;
-    let request = if mode == Mode::Evidence {
+    let mut request = if mode == Mode::Evidence {
         json!({"v":1,"id":job.id,"op":"sessions.get","session":s.session,"cwd":d.workspace.path,"data":{"managed_evidence":1}})
     } else if mode == Mode::Probe {
         json!({"v":1,"id":job.id,"op":"capabilities"})
@@ -219,6 +219,15 @@ fn request(cat: &Catalog, job: &Job, mode: Mode, deadline: Instant) -> Result<Ve
             }}
         })
     };
+    if mode == Mode::Turn
+        && let Some(token) = &job.reservation
+    {
+        request["tools"] = json!("native");
+        let grant = &mut request["data"]["managed"];
+        grant["environment"] = json!("writer");
+        grant["reservation"] = json!(token);
+        grant["limits"]["tool_calls"] = json!(1);
+    }
     let mut wire = serde_json::to_vec(&request)?;
     if wire.len() > MAX {
         return Err(Error::Invalid);
@@ -478,6 +487,9 @@ fn valid_cursor(v: &Value, start: &Value) -> bool {
 }
 fn confirm_turn(job: &Job, output: Output, exit: ExitStatus) -> Result<(&'static str, Value)> {
     let v = output.terminal.ok_or(Error::Unavailable)?;
+    if job.reservation.is_some() && v["cleanup"] != "verified" {
+        return Err(Error::Unavailable);
+    }
     let reply = &v["result"];
     let d = &reply["data"];
     if reply["v"] != 1 || reply["id"] != job.id {
@@ -511,8 +523,8 @@ fn confirm_turn(job: &Job, output: Output, exit: ExitStatus) -> Result<(&'static
         || d["attempt"] != start["attempt"]
         || d["branch_id"] != start["branch"]
         || d["replayed"] != false
-        || d["tool_calls"] != 0
-        || d["declared_tool_calls"]!=0
+        || d["tool_calls"].as_u64().is_none_or(|n| n>u64::from(job.reservation.is_some()))
+        || d["declared_tool_calls"]!=u64::from(job.reservation.is_some())
         // Native budget_exhausted is true for a zero-call allowance, even
         // on an ordinary answer. Check actual and declared calls instead.
         || !d["terminal_outcome"].is_null()
@@ -557,7 +569,16 @@ pub(super) fn evidence(cat: &Catalog, job: &Job, start: &Value) -> Option<Value>
     }
     Some(data.clone())
 }
-pub(super) fn execute(cat: &Catalog, job: Job) -> Result<()> {
+pub(super) fn execute(cat: &Catalog, mut job: Job) -> Result<()> {
+    if let Err(reason) = job.reserve(cat) {
+        return cat.owner_update(|c| {
+            c.finish(
+                &job,
+                "failed",
+                json!({"reason":reason,"retry":"new submission"}),
+            )
+        });
+    }
     boundary(cat, "before-launch");
     let deadline = job.deadline;
     let capable = exchange(
@@ -577,6 +598,7 @@ pub(super) fn execute(cat: &Catalog, job: Job) -> Result<()> {
                     && v["data"]["api_version"] == 1
                     && v["data"]["managed_jsonl"] == 1
                     && v["data"]["managed_controls"] == 1
+                    && (job.reservation.is_none() || v["data"]["managed_writer"] == 2)
                     && v["data"]["ops"]
                         .as_array()
                         .is_some_and(|ops| ops.iter().any(|op| op == "turn.run"))
@@ -603,6 +625,7 @@ pub(super) fn execute(cat: &Catalog, job: Job) -> Result<()> {
             })
     };
     let mut body = body;
+    job.settle(cat, state, &mut body);
     let view = cat.owner_update(|c| c.observe(&job.id, None))?;
     let unresolved = view["controls"].as_array().is_some_and(|items| {
         items

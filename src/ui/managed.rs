@@ -1,6 +1,7 @@
 //! A managed invocation owns the process. No stream state is installed for
 //! ordinary UI or standalone turns.
 use super::*;
+use crate::agent::isolated;
 use crate::session::{ReservedRequest, SessionStore};
 use serde_json::{json, Value};
 use std::{
@@ -23,6 +24,7 @@ struct Grant {
     cwd_identity: (u64, u64),
     expected_head: Value,
     environment: String,
+    reservation: Option<llxprt_env_primitives::writer::Reservation>,
     limits: Limits,
 }
 #[derive(Deserialize)]
@@ -150,6 +152,21 @@ fn validate(
     {
         return Err(reject());
     }
+    if let Some(token) = &g.reservation {
+        let pid =
+            isolated::start(token, r.cwd.as_deref().ok_or_else(reject)?).map_err(|reason| {
+                AppError::new(
+                    Code::Usage,
+                    if reason == "attachment_busy" {
+                        "attachment_busy"
+                    } else {
+                        "containment_required"
+                    },
+                    "writer unavailable",
+                )
+            })?;
+        SANDBOX.set(pid).map_err(|_| reject())?;
+    }
     crate::ui_turn::resolve_turn(
         config,
         r.profile.as_deref().ok_or_else(reject)?,
@@ -158,6 +175,7 @@ fn validate(
     )
     .map_err(|_| reject())
 }
+static SANDBOX: OnceLock<u32> = OnceLock::new();
 fn started(store: &SessionStore, r: &ReservedRequest) -> Result<(), AppError> {
     let o = OWNER.get().ok_or_else(reject)?;
     if cancelled() || r.replay || r.retry {
@@ -166,7 +184,7 @@ fn started(store: &SessionStore, r: &ReservedRequest) -> Result<(), AppError> {
     let supported = store.log().map_err(|_| reject())?.accepts_nudges();
     SUPPORT.store(supported, Ordering::Release);
     let cursor = head(store)?;
-    let event = json!({"kind":"started","file":cursor["file"],"nudges":supported,"id":o.request.id,"epoch":o.grant.epoch,"session":o.request.session,"turn":r.turn,"attempt":r.attempt,"branch":r.branch_id,"journal":cursor["journal"],"prompt":r.prompt.chars().take(512).collect::<String>()});
+    let event = json!({"sandbox":SANDBOX.get(),"kind":"started","file":cursor["file"],"nudges":supported,"id":o.request.id,"epoch":o.grant.epoch,"session":o.request.session,"turn":r.turn,"attempt":r.attempt,"branch":r.branch_id,"journal":cursor["journal"],"prompt":r.prompt.chars().take(512).collect::<String>()});
     let mut out = io::stdout().lock();
     writeln!(out, "{event}")
         .and_then(|_| out.flush())
@@ -175,6 +193,23 @@ fn started(store: &SessionStore, r: &ReservedRequest) -> Result<(), AppError> {
 fn completed(store: &SessionStore) -> Result<(), AppError> {
     HEAD.set(head(store)?).map_err(|_| reject())
 }
+fn valid_policy(r: &Request, g: &Grant) -> bool {
+    match (
+        &g.reservation,
+        r.tools,
+        g.environment.as_str(),
+        g.limits.tool_calls,
+    ) {
+        (None, Some(ToolsPolicy::None), "discussion", 0) => true,
+        (Some(t), Some(ToolsPolicy::Native), "writer", 1) => {
+            cfg!(target_os = "macos")
+                && t.allocation.run == r.id
+                && t.allocation.epoch == g.epoch
+                && t.allocation.device.is_none()
+        }
+        _ => false,
+    }
+}
 fn prepare(line: &[u8]) -> Option<Owner> {
     let mut r = parse_request(line).ok()?;
     let data = r.data.take()?;
@@ -182,7 +217,7 @@ fn prepare(line: &[u8]) -> Option<Owner> {
     if data.as_object()?.len() != 1
         || r.v != 1
         || r.op != "turn.run"
-        || r.tools != Some(ToolsPolicy::None)
+        || !valid_policy(&r, &grant)
         || r.scope.is_some()
         || r.mode.is_some()
         || r.limit.is_some()
@@ -195,8 +230,6 @@ fn prepare(line: &[u8]) -> Option<Owner> {
         || r.avoid_emoji
         || r.profile_revision? == 0
         || grant.epoch == 0
-        || grant.environment != "discussion"
-        || grant.limits.tool_calls != 0
         || !(1..=900000).contains(&grant.limits.wall_ms)
         || identity(&config_root(&r).ok()?)? != grant.config_identity
         || identity(r.cwd.as_deref()?)? != grant.cwd_identity
@@ -247,11 +280,16 @@ pub fn run_managed() -> ! {
         },
     );
     let (reply, code) = run_turn(owner.request.clone());
+    let cleanup = if isolated::cleanup() {
+        "verified"
+    } else {
+        "unconfirmed"
+    };
     cli::jsonl::stop();
     cli::jsonl::late(&cli::jsonl::take());
     println!(
         "{}",
-        json!({"kind":"final","result":reply,"epoch":owner.grant.epoch,"head":HEAD.get(),"history":recent(&owner.request,&reply).unwrap_or_else(||json!({"gap":true}))})
+        json!({"kind":"final","cleanup":cleanup,"result":reply,"epoch":owner.grant.epoch,"head":HEAD.get(),"history":recent(&owner.request,&reply).unwrap_or_else(||json!({"gap":true}))})
     );
     std::process::exit(code)
 }
