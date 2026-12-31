@@ -1,6 +1,5 @@
 //! Streaming, one process / one turn. Only the binary installs a stream.
 //! The reader owns framing and admission; only the turn writer touches the store.
-use super::{AppError, Code};
 use crate::session::{log_file::nudge::Input, NUDGE_STORE_VERSION, STORE_VERSION};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -112,6 +111,14 @@ struct Stream {
     cancel: AtomicBool,
 }
 static STREAM: OnceLock<Stream> = OnceLock::new();
+// Owner loss can interrupt a turn without installing a standalone inbox.
+static OWNER_CANCEL: OnceLock<&'static AtomicBool> = OnceLock::new();
+
+pub(crate) fn install_owner_cancel(signal: &'static AtomicBool) {
+    OWNER_CANCEL
+        .set(signal)
+        .expect("owner signal already installed");
+}
 pub(crate) fn new_version() -> u32 {
     if STREAM.get().is_some() {
         NUDGE_STORE_VERSION
@@ -124,8 +131,8 @@ fn emit(v: Value) {
     let _ = writeln!(out, "{v}").and_then(|_| out.flush());
 }
 fn ack(id: &str, status: &str) {
-    if crate::ui::managed::active() {
-        crate::ui::managed::ack("nudge.ack", id, status);
+    if let Some(hooks) = CONTROL.get() {
+        (hooks.ack)("nudge.ack", id, status);
         return;
     }
 
@@ -140,35 +147,25 @@ pub fn finish(value: Value) {
         println!("{value}");
     }
 }
-pub(super) fn prompt(subcommand: bool) -> Result<String, AppError> {
+pub(super) fn prompt(subcommand: bool) -> Result<String, &'static str> {
     let s = STREAM.get_or_init(Stream::default);
     if subcommand {
-        return Err(AppError::new(
-            Code::Usage,
-            "jsonl",
-            "cannot combine with subcommands",
-        ));
+        return Err("cannot combine with subcommands");
     }
     let mut reader = Reader::default();
     let line = reader
         .next(1024 * 1024, &s.stop)
-        .map_err(|_| AppError::new(Code::Usage, "jsonl", "stdin read failed"))?
+        .map_err(|_| "stdin read failed")?
         .unwrap_or_default();
     let prompt = object::<First>(&line)
         .map(|f| f.prompt)
         .filter(|p| !p.trim().is_empty() && p.len() <= 512 * 1024)
-        .ok_or_else(|| {
-            AppError::new(
-                Code::Usage,
-                "jsonl",
-                "expected one bounded LF-terminated prompt object",
-            )
-        })?;
+        .ok_or("expected one bounded LF-terminated prompt object")?;
     *s.reader.lock().unwrap() = Some(reader);
     Ok(prompt)
 }
 pub(super) fn start(version: u32, supported: bool) {
-    if crate::ui::managed::active() {
+    if CONTROL.get().is_some() {
         return;
     }
     let Some(s) = STREAM.get() else { return };
@@ -244,7 +241,9 @@ impl Stream {
     }
 }
 pub(crate) fn cancelled() -> bool {
-    crate::ui::managed::cancelled()
+    OWNER_CANCEL
+        .get()
+        .is_some_and(|signal| signal.load(Ordering::Acquire))
         || STREAM
             .get()
             .is_some_and(|s| s.cancel.load(Ordering::Acquire))
@@ -253,7 +252,7 @@ pub(crate) async fn interruptible<T, E>(
     f: impl std::future::Future<Output = Result<T, E>>,
     cancel: E,
 ) -> Result<T, E> {
-    if STREAM.get().is_none() && !crate::ui::managed::active() {
+    if STREAM.get().is_none() && OWNER_CANCEL.get().is_none() {
         return f.await;
     }
     let mut f = std::pin::pin!(f);
@@ -318,7 +317,19 @@ pub(crate) fn late(inputs: &[Input]) {
 
 // Managed controls share the ordinary turn writer and native format 20 ledger.
 // Only this reader owns stdin; EOF is distinct from an orderly reader stop.
-pub(crate) fn managed(mut reader: Reader, run: String, epoch: u64) {
+pub(crate) struct ControlHooks {
+    pub ack: fn(&str, &str, &str),
+    pub supports_nudges: fn() -> bool,
+    pub cancel: fn(),
+}
+static CONTROL: OnceLock<ControlHooks> = OnceLock::new();
+
+pub(crate) fn managed(mut reader: Reader, run: String, epoch: u64, hooks: ControlHooks) {
+    assert!(
+        CONTROL.set(hooks).is_ok(),
+        "control hooks already installed"
+    );
+    let hooks = CONTROL.get().expect("installed");
     let s = STREAM.get_or_init(Stream::default);
     *s.worker.lock().unwrap() = Some(thread::spawn(move || {
         let mut seq = 1;
@@ -329,28 +340,28 @@ pub(crate) fn managed(mut reader: Reader, run: String, epoch: u64) {
             let Some(frame) = object::<Control>(&line)
                 .filter(|f| f.v == 1 && f.run == run && f.epoch == epoch && f.seq == seq)
             else {
-                crate::ui::managed::ack("control.ack", "", "rejected");
+                (hooks.ack)("control.ack", "", "rejected");
                 continue;
             };
             seq += 1;
             match (frame.id, frame.nudge, frame.cancel) {
                 (None, None, Some(true)) => {
-                    crate::ui::managed::ack("cancel.ack", "", "received");
+                    (hooks.ack)("cancel.ack", "", "received");
                     break;
                 }
                 (Some(id), Some(nudge), None) => {
                     let input = Input { id, nudge };
                     if input.valid() {
-                        s.admit(input, crate::ui::managed::supports_nudges());
+                        s.admit(input, (hooks.supports_nudges)());
                     } else {
-                        crate::ui::managed::ack("control.ack", "", "rejected");
+                        (hooks.ack)("control.ack", "", "rejected");
                     }
                 }
-                _ => crate::ui::managed::ack("control.ack", "", "rejected"),
+                _ => (hooks.ack)("control.ack", "", "rejected"),
             }
         }
         if !s.stop.load(Ordering::Acquire) {
-            crate::ui::managed::cancel();
+            (hooks.cancel)();
         }
     }));
 }
@@ -364,4 +375,36 @@ struct Control {
     id: Option<String>,
     nudge: Option<String>,
     cancel: Option<bool>,
+}
+
+#[test]
+fn owner_signal_interrupts_without_standalone_stream() {
+    // Isolate process-wide installation from other library tests.
+    const CHILD: &str = "LLXPRT_TEST_OWNER_SIGNAL";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "jsonl::owner_signal_interrupts_without_standalone_stream",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    static SIGNAL: AtomicBool = AtomicBool::new(false);
+    install_owner_cancel(&SIGNAL);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let work = async {
+            SIGNAL.store(true, Ordering::Release);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Ok(())
+        };
+        assert_eq!(interruptible(work, "cancelled").await, Err("cancelled"));
+    });
 }

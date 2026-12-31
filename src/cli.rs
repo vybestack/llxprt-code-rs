@@ -17,7 +17,7 @@ use crate::settings::Settings;
 use std::io::IsTerminal;
 
 mod args;
-pub mod jsonl;
+pub use crate::jsonl;
 mod namespace;
 pub use args::Args;
 pub(crate) mod run;
@@ -447,6 +447,7 @@ pub fn parse_args_fallback(session_hint: &str) -> Args {
                 match jsonl::prompt(a.command.is_some()) {
                     Ok(p) => a.prompt = Some(p),
                     Err(error) => {
+                        let error = AppError::new(Code::Usage, "jsonl", error);
                         jsonl::finish(json(&Err(error), session_hint));
                         std::process::exit(2);
                     }
