@@ -127,14 +127,21 @@ fn check_mode(m: fs::Metadata, dir: bool) -> Result<(u64, u64)> {
 fn sidecars(root: &Path) -> Result<()> {
     for suffix in ["-journal", "-wal", "-shm"] {
         let path = root.join(format!("{DB}{suffix}"));
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            meta => {
-                check_mode(meta?, false)?;
-            }
-        }
+        check_sidecar(|| path.symlink_metadata())?;
     }
     Ok(())
+}
+fn check_sidecar(mut stat: impl FnMut() -> std::io::Result<fs::Metadata>) -> Result<()> {
+    // SQLite's last connection can unlink a sidecar during lstat. Recheck the
+    // name once for an otherwise private, unlinked file; never trust a replacement.
+    let current = match stat() {
+        Ok(m) if m.is_file() && m.nlink() == 0 && private_mode(m.uid(), m.mode(), false) => stat(),
+        other => other,
+    };
+    match current {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        meta => check_mode(meta?, false).map(|_| ()),
+    }
 }
 fn create(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
@@ -333,6 +340,32 @@ pub(crate) fn account_home() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlinked_sidecar_requires_a_fresh_private_file_or_absence() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("catalog.db-shm");
+        let old = create(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(old.metadata().unwrap().nlink(), 0);
+        let recheck = || {
+            let mut first = Some(old.metadata());
+            check_sidecar(|| first.take().unwrap_or_else(|| path.symlink_metadata()))
+        };
+        recheck().unwrap();
+        create(&path).unwrap();
+        recheck().unwrap();
+        let target = dir.path().join("target");
+        fs::hard_link(&path, &target).unwrap();
+        assert!(matches!(recheck(), Err(Error::Protected)));
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(matches!(recheck(), Err(Error::Protected)));
+        assert!(matches!(
+            check_sidecar(|| old.metadata()),
+            Err(Error::Protected)
+        ));
+    }
 
     #[test]
     fn reject_non_private_modes_and_wrong_owner() {
